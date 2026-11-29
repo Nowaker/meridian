@@ -301,9 +301,44 @@ describe("proxy async ops", () => {
       })
     })
 
+    it.each(["api", "oauth-token"] as const)("maintains the bare macOS store for a %s profile without overrides", async type => {
+      await observeMaintenance("darwin", async fixture => {
+        await fixture.start([{ id: "fallback", type }])
+        expect(fixture.reads).toEqual(["bare"])
+        await fixture.tick()
+        expect(fixture.reads).toEqual(["bare"])
+      })
+    })
+
+    it("does not read the bare macOS store for profiles with auth overrides", async () => {
+      await observeMaintenance("darwin", async fixture => {
+        await fixture.start([
+          { id: "api", type: "api", apiKey: "fixture-key" },
+          { id: "base-url", type: "api", baseUrl: "https://example.invalid" },
+          { id: "setup-token", type: "oauth-token", oauthToken: "fixture-token" },
+          { id: "named", claudeConfigDir: join(configDir, "named") },
+        ])
+        expect(fixture.reads).toEqual(["named"])
+      })
+    })
+
+    it("does not poll the bare macOS store again for fallback profiles when a Max profile already uses it", async () => {
+      await observeMaintenance("darwin", async fixture => {
+        await fixture.start([
+          { id: "api-fallback", type: "api" },
+          { id: "max", claudeConfigDir: join(homedir(), ".claude") },
+          { id: "token-fallback", type: "oauth-token" },
+        ])
+        expect(fixture.reads).toEqual(["bare"])
+      })
+    })
+
     it("keeps the default scheduler as well as the profile sweep on Linux", async () => {
       await observeMaintenance("linux", async fixture => {
-        await fixture.start([{ id: "named", claudeConfigDir: join(configDir, "named") }])
+        await fixture.start([
+          { id: "named", claudeConfigDir: join(configDir, "named") },
+          { id: "fallback", type: "api" },
+        ])
         expect(fixture.schedulerStarts).toEqual([[]])
         expect(fixture.reads).toEqual(["named"])
       })

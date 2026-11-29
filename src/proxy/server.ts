@@ -613,10 +613,23 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig): Promise<void> {
   // A profile adopted from a followed instance is that instance's to maintain;
   // its plan is re-read there.
   const adopted = new Set(adoptedProfiles().map(p => p.id))
+  const macosMaintainedKeys = usesMacosCredentialStore() ? new Set<string>() : undefined
+  let needsDefaultFallback = false
   for (const profile of profiles) {
     const resolved = resolveProfile(config.profiles, config.defaultProfile, profile.id)
     const store = credentialStoreForProfile(resolved)
-    if (store) await ensureFreshToken(store, undefined, !adopted.has(profile.id)).catch(() => {})
+    if (store) {
+      if (store.refreshKey !== undefined) macosMaintainedKeys?.add(store.refreshKey)
+      await ensureFreshToken(store, undefined, !adopted.has(profile.id)).catch(() => false)
+    } else if (macosMaintainedKeys && Object.keys(resolved.env).length === 0) {
+      needsDefaultFallback = true
+    }
+  }
+  if (macosMaintainedKeys && needsDefaultFallback) {
+    const store = createPlatformCredentialStore()
+    if (store.refreshKey === undefined || !macosMaintainedKeys.has(store.refreshKey)) {
+      await ensureFreshToken(store, undefined, true).catch(() => false)
+    }
   }
 }
 
