@@ -174,6 +174,8 @@ mock.module("../proxy/tokenRefresh", () => ({
   ensureFreshToken: async () => false,
   startBackgroundRefresh: () => undefined,
   stopBackgroundRefresh: () => undefined,
+  usesMacosCredentialStore: () => false,
+  onMacosCredentialAccessFailure: () => () => undefined,
   getAuthRenewalStatus: async () => ({ renewalRequiredSoon: false }),
   getStoredPlanFields: async () => ({}),
   resolveRenewalWarnDays: () => 3,

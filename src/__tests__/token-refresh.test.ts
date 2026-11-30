@@ -121,6 +121,17 @@ describe("refreshOAuthToken", () => {
     expect(await refreshOAuthToken(store)).toBe(false)
   })
 
+  it("does not send a rotating grant when only the cached credential is readable", async () => {
+    const store = { ...makeStore().store, async readAuthoritative() { return null } }
+    const tokenCalls = countTokenRefreshes()
+    const { refreshOAuthToken } = await import("../proxy/tokenRefresh")
+
+    const refreshed = await refreshOAuthToken(store)
+
+    expect(tokenCalls()).toBe(0)
+    expect(refreshed).toBe(false)
+  })
+
   it("returns false when credentials have no refreshToken", async () => {
     const { store } = makeStore({
       ...MOCK_CREDENTIALS,

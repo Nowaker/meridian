@@ -2,7 +2,7 @@
  * Cross-platform OAuth token refresh for Claude Code credentials.
  *
  * Storage backends:
- *   macOS  — system Keychain via /usr/bin/security (no prompt — pre-authorised)
+ *   macOS  — Apple-tool-owned generic passwords in the system Keychain
  *   Linux  — ~/.claude/.credentials.json
  *
  * The credential store is dependency-injectable for testing. Production code
@@ -14,18 +14,19 @@
  * issuing a second network request and racing on the write.
  */
 
-import { execFile as execFileCb } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir, platform, userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { promisify } from "node:util"
+import { z } from "zod"
 import { claudeLog } from "../logger"
 import { authLifecycleFor, noteRefreshRejected, noteRefreshSucceeded, recordInBackground, refreshTokenId } from "./authLifecycle"
 import { isCredentialsReadOnly, refuseCredentialWrite } from "./credentialsMode"
+import { createMacosCredentialCache } from "./macosCredentialCache"
+import { macosCredentialValueFits, readMacosCredential, writeMacosCredential } from "./macosCredentialCommand"
+import type { MacosCredentialFailure } from "./macosCredentialCommand"
+import { inspectMacosCredential } from "./macosCredentialInspection"
 import { planReadingDue, readPlanUpdate, resetPlanRecheck, runCredentialMaintenance } from "./planRecheck"
-
-const execFile = promisify(execFileCb)
 
 const OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 const OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -95,6 +96,9 @@ export interface CredentialStore {
   /** Stable identity for in-flight refresh deduplication across store instances. */
   refreshKey?: string
   read(): Promise<CredentialsFile | null>
+  /** Bypass positive caching for mutations and refusal confirmation, not failure backoff. */
+  readAuthoritative?(purpose?: "refresh"): Promise<CredentialsFile | null>
+  fitsWrite?(credentials: CredentialsFile): boolean
   write(credentials: CredentialsFile): Promise<boolean>
 }
 
@@ -152,74 +156,133 @@ export function serializeCredentials(credentials: CredentialsFile): string {
 // preserve the original encoding on write so Claude Code can always read back
 // what we write.
 
-function parseKeychainValue(raw: string): { credentials: CredentialsFile; wasHex: boolean } | null {
-  const trimmed = raw.trim()
-  // Try raw JSON first
+const keychainCredentialsSchema = z.looseObject({
+  claudeAiOauth: z.looseObject({
+    accessToken: z.string().default(""),
+    refreshToken: z.string().default(""),
+    expiresAt: z.number().default(0),
+    refreshTokenExpiresAt: z.number().optional(),
+    scopes: z.array(z.string()).optional(),
+    subscriptionType: z.string().optional(),
+    rateLimitTier: z.string().optional(),
+    seatTier: z.string().nullable().optional(),
+    planCheckedAt: z.number().optional(),
+  }),
+})
+
+type KeychainEncoding = "json" | "hex"
+type KeychainCredential = { readonly credentials: CredentialsFile; readonly encoding: KeychainEncoding }
+
+function parseKeychainValue(value: Buffer): KeychainCredential | null {
   try {
-    return { credentials: JSON.parse(trimmed) as CredentialsFile, wasHex: false }
-  } catch {}
-  // Try hex-decoded JSON (Claude Code's format after `claude login`)
-  try {
-    const decoded = Buffer.from(trimmed, "hex").toString("utf-8")
-    return { credentials: JSON.parse(decoded) as CredentialsFile, wasHex: true }
-  } catch {}
-  return null
+    const decoder = new TextDecoder("utf-8", { fatal: true })
+    const text = decoder.decode(value).trim()
+    const encoding = /^(?:[\da-f]{2})+$/i.test(text) ? "hex" : "json"
+    const json = encoding === "hex" ? decoder.decode(Buffer.from(text, "hex")) : text
+    const parsed = keychainCredentialsSchema.safeParse(JSON.parse(json))
+    return parsed.success ? { credentials: parsed.data, encoding } : null
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof TypeError) return null
+    throw error
+  }
 }
 
-// Track encoding format across read → write within the same refresh call.
-// Keyed by service name so per-profile stores don't clobber each other.
-const keychainWasHexByService = new Map<string, boolean>()
+function encodeKeychainValue({ credentials, encoding }: KeychainCredential): Buffer {
+  const json = Buffer.from(serializeCredentials(credentials))
+  return encoding === "hex" ? Buffer.from(json.toString("hex")) : json
+}
 
-function buildMacosStore(serviceName: string): CredentialStore {
-  return guardCredentialWrites({
-    refreshKey: `keychain:${serviceName}`,
+const macosStores = new Map<string, CredentialStore>()
+const KEYCHAIN_DIAGNOSTIC_INTERVAL_MS = 5 * 60_000
 
-    async read() {
+export type MacosCredentialAccessFailure = {
+  readonly key: string
+  readonly operation: "read" | "write" | "refresh"
+  readonly reason: MacosCredentialFailure | "invalid-credentials"
+}
+
+const macosCredentialFailureListeners = new Set<(failure: MacosCredentialAccessFailure) => void>()
+
+export function onMacosCredentialAccessFailure(listener: (failure: MacosCredentialAccessFailure) => void): () => void {
+  macosCredentialFailureListeners.add(listener)
+  return () => { macosCredentialFailureListeners.delete(listener) }
+}
+
+function macosStoreFor(service: string): CredentialStore {
+  const existing = macosStores.get(service)
+  if (existing) return existing
+
+  const item = { service, account: userInfo().username }
+  const options = { inspect: inspectMacosCredential }
+  const key = `keychain:${service}`
+  const nextDiagnosticAt = new Map<MacosCredentialAccessFailure["operation"], number>()
+  function reportFailure(operation: MacosCredentialAccessFailure["operation"], reason: MacosCredentialAccessFailure["reason"]): void {
+    if (macosCredentialFailureListeners.size === 0 || (operation === "read" && reason === "not-found")) return
+    const now = performance.now()
+    if (now < (nextDiagnosticAt.get(operation) ?? 0)) return
+    nextDiagnosticAt.set(operation, now + KEYCHAIN_DIAGNOSTIC_INTERVAL_MS)
+    for (const listener of macosCredentialFailureListeners) {
       try {
-        const { stdout } = await execFile(
-          "/usr/bin/security",
-          ["find-generic-password", "-s", serviceName, "-a", userInfo().username, "-w"],
-          { timeout: 5000 }
-        )
-        const parsed = parseKeychainValue(stdout)
-        if (!parsed) throw new Error("Could not parse keychain value as JSON or hex-encoded JSON")
-        keychainWasHexByService.set(serviceName, parsed.wasHex)
-        return parsed.credentials
-      } catch (err) {
-        claudeLog("token_refresh.keychain_read_failed", { service: serviceName, error: String(err) })
-        return null
+        listener({ key, operation, reason })
+      } catch {
+        claudeLog("token_refresh.keychain_diagnostic_failed", { service, operation })
       }
-    },
+    }
+  }
 
+  const cache = createMacosCredentialCache<KeychainCredential>({ async read() {
+    const result = await readMacosCredential(item, options)
+    const parsed = result.ok ? parseKeychainValue(result.value) : null
+    if (parsed) return { kind: "available", value: parsed }
+    const reason = result.ok ? "invalid-credentials" : result.kind
+    claudeLog("token_refresh.keychain_read_failed", { service, reason })
+    reportFailure("read", reason)
+    return { kind: "unavailable" }
+  } })
+
+  const encodingBySnapshot = new WeakMap<CredentialsFile, KeychainEncoding>()
+  let lastEncoding: KeychainEncoding = "json"
+  const encodingFor = (credentials: CredentialsFile) => encodingBySnapshot.get(credentials) ?? lastEncoding
+  const fitsWrite = (credentials: CredentialsFile) => macosCredentialValueFits(item,
+    encodeKeychainValue({ credentials, encoding: encodingFor(credentials) }))
+
+  async function readCached(authoritative: boolean, purpose?: "refresh"): Promise<CredentialsFile | null> {
+    const result = await (authoritative ? cache.readAuthoritative() : cache.read())
+    if (result.kind === "unavailable") return null
+    const { credentials, encoding } = result.value
+    encodingBySnapshot.set(credentials, encoding)
+    lastEncoding = encoding
+    if (purpose === "refresh" && !fitsWrite(credentials)) {
+      claudeLog("token_refresh.keychain_refresh_skipped", { service, reason: "value-too-large" })
+      reportFailure("refresh", "value-too-large")
+      return null
+    }
+    return credentials
+  }
+
+  const store = guardCredentialWrites({
+    refreshKey: key,
+    read: () => readCached(false),
+    readAuthoritative: (purpose) => readCached(true, purpose),
+    fitsWrite,
     async write(credentials) {
-      const json = serializeCredentials(credentials)
-      const wasHex = keychainWasHexByService.get(serviceName) ?? false
-      // Write back in the same encoding Claude Code expects — hex after `claude login`.
-      const value = wasHex ? Buffer.from(json).toString("hex") : json
-      try {
-        await execFile(
-          "/usr/bin/security",
-          ["add-generic-password", "-U", "-s", serviceName, "-a", userInfo().username, "-w", value],
-          { timeout: 5000 }
-        )
-        return true
-      } catch (err) {
-        // execFile errors include command arguments, including the credential
-        // passed to security's -w flag. Keep only non-secret failure metadata.
-        claudeLog("token_refresh.keychain_write_failed", {
-          service: serviceName,
-          reason: "command_failed",
-          exitCode: err instanceof Error && "code" in err && typeof err.code === "number"
-            ? err.code
-            : undefined,
-        })
+      const encoding = encodingFor(credentials)
+      const persisted = { credentials: structuredClone(credentials), encoding }
+      const result = await writeMacosCredential(item, encodeKeychainValue(persisted), options)
+      if (!result.ok) {
+        if (result.kind === "incompatible-owner" || result.kind === "precheck-failed") cache.markUnavailable()
+        claudeLog("token_refresh.keychain_write_failed", { service, reason: result.kind })
+        reportFailure("write", result.kind)
         return false
       }
+      lastEncoding = encoding
+      cache.markWritten(persisted)
+      return true
     },
   })
+  macosStores.set(service, store)
+  return store
 }
-
-const macosStore: CredentialStore = buildMacosStore(KEYCHAIN_SERVICE)
 
 // ---------------------------------------------------------------------------
 // Linux / file backend
@@ -277,13 +340,11 @@ export function usesMacosCredentialStore(): boolean {
 }
 
 export function createPlatformCredentialStore(opts?: { claudeConfigDir?: string }): CredentialStore {
-  if (opts?.claudeConfigDir) {
-    if (usesMacosCredentialStore()) {
-      return buildMacosStore(configDirToKeychainService(opts.claudeConfigDir))
-    }
-    return buildFileStore(configDirToCredentialsFile(opts.claudeConfigDir))
+  const configDir = opts?.claudeConfigDir
+  if (usesMacosCredentialStore()) {
+    return macosStoreFor(configDir ? configDirToKeychainService(configDir) : KEYCHAIN_SERVICE)
   }
-  return usesMacosCredentialStore() ? macosStore : fileStore
+  return configDir ? buildFileStore(configDirToCredentialsFile(configDir)) : fileStore
 }
 
 /** Look up the appropriate file path for a profile (Linux convention even on macOS for inspection). */
@@ -303,7 +364,7 @@ export function credentialsFilePathForProfile(claudeConfigDir?: string): string 
  */
 export type StoredCredentialPresence = "present" | "absent" | "unknown"
 
-/** Current, uncached facts about this store; deadlines do not establish auth. */
+/** Credential facts read through the store; deadlines do not establish auth. */
 export interface StoredCredentialSnapshot {
   presence: StoredCredentialPresence
   refreshTokenExpiresAt?: number
@@ -381,7 +442,7 @@ export async function refreshOAuthToken(store?: CredentialStore): Promise<boolea
  */
 async function recheckStoredPlan(store: CredentialStore): Promise<boolean> {
   const credentials = await store.read()
-  if (!credentials?.claudeAiOauth.accessToken) return false
+  if (!credentials?.claudeAiOauth?.accessToken) return false
   const update = await readPlanUpdate(credentials.claudeAiOauth, store)
   if (!update) return true
   // The slot does not cover the CLI, a re-login or another instance, any of
@@ -389,8 +450,8 @@ async function recheckStoredPlan(store: CredentialStore): Promise<boolean> {
   // on disk now, and only while it is still the token the plan was read with:
   // writing back the tokens read before the lookup could restore a spent
   // refresh token.
-  const current = await store.read()
-  if (current?.claudeAiOauth.accessToken !== credentials.claudeAiOauth.accessToken) return true
+  const current = await (store.readAuthoritative?.() ?? store.read())
+  if (current?.claudeAiOauth?.accessToken !== credentials.claudeAiOauth.accessToken) return true
   current.claudeAiOauth = { ...current.claudeAiOauth, ...update.fields, planCheckedAt: update.checkedAt }
   if (update.fields.seatTier === null) delete current.claudeAiOauth.seatTier
   if (!(await store.write(current))) return false
@@ -400,13 +461,13 @@ async function recheckStoredPlan(store: CredentialStore): Promise<boolean> {
 }
 
 async function doRefresh(store: CredentialStore): Promise<boolean> {
-  const credentials = await store.read()
+  const credentials = await (store.readAuthoritative?.("refresh") ?? store.read())
   if (!credentials) {
     claudeLog("token_refresh.no_credentials", {})
     return false
   }
 
-  const { refreshToken } = credentials.claudeAiOauth
+  const refreshToken = credentials.claudeAiOauth?.refreshToken
   if (!refreshToken) {
     claudeLog("token_refresh.no_refresh_token", {})
     return false
@@ -424,18 +485,18 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
       }),
       signal: AbortSignal.timeout(15_000),
     })
-  } catch (err) {
-    claudeLog("token_refresh.request_failed", { error: String(err) })
+  } catch {
+    claudeLog("token_refresh.request_failed", {})
     return false
   }
 
   if (!response.ok) {
     const body = await response.text().catch(() => "")
-    claudeLog("token_refresh.bad_response", { status: response.status, body })
     // Only RFC 6749 `invalid_grant` says the refresh token itself is no good.
     // `invalid_request`, `invalid_client`, a throttle or an outage says nothing
     // about whether the login is alive.
     const code = oauthErrorCode(body)
+    claudeLog("token_refresh.bad_response", { status: response.status, reason: code === "invalid_grant" ? code : "other" })
     if (code === "invalid_grant") recordInBackground(() => noteRefreshRefused(store, refreshToken, code))
     return false
   }
@@ -450,8 +511,8 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
   }
   try {
     tokenData = await response.json() as typeof tokenData
-  } catch (err) {
-    claudeLog("token_refresh.parse_failed", { error: String(err) })
+  } catch {
+    claudeLog("token_refresh.parse_failed", { reason: "invalid_json" })
     return false
   }
 
@@ -485,16 +546,18 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
     ...(refreshTokenExpiresAt ? { refreshTokenExpiresAt } : {}),
   }
 
-  // A plan can change while the login stays the same (Pro to Max, a Team seat
-  // moved to another tier), so a reading expires instead of being taken once.
-  // A due reading rides along with the rotation's single write; a fresh
-  // reported field wins over the stored one, and a field the reading omitted
-  // keeps its stored value.
-  const planUpdate = await readPlanUpdate(credentials.claudeAiOauth, store)
-  if (planUpdate) credentials.claudeAiOauth = {
-    ...credentials.claudeAiOauth, ...planUpdate.fields, planCheckedAt: planUpdate.checkedAt,
+  let planUpdate = await readPlanUpdate(credentials.claudeAiOauth, store)
+  if (planUpdate) {
+    const rotated = credentials.claudeAiOauth
+    credentials.claudeAiOauth = { ...rotated, ...planUpdate.fields, planCheckedAt: planUpdate.checkedAt }
+    if (planUpdate.fields.seatTier === null) delete credentials.claudeAiOauth.seatTier
+    // A grant can arrive larger than the old one. Never let optional fields
+    // push it over the transport limit, or retry after an uncertain write.
+    if (store.fitsWrite?.(credentials) === false) {
+      credentials.claudeAiOauth = rotated
+      planUpdate = null
+    }
   }
-  if (planUpdate?.fields.seatTier === null) delete credentials.claudeAiOauth.seatTier
 
   const written = await store.write(credentials)
   if (!written) return false
@@ -550,7 +613,7 @@ async function noteRefreshRefused(store: CredentialStore, sentRefreshToken: stri
   const stillStored = async (): Promise<boolean | undefined> => {
     let onDisk: CredentialsFile | null
     try {
-      onDisk = await store.read()
+      onDisk = await (store.readAuthoritative?.() ?? store.read())
     } catch {
       return undefined
     }
@@ -658,17 +721,6 @@ export interface AuthRenewalStatus {
  * field is not evidence of an imminent problem, and alerting on it would fire
  * on every deployment that predates the CLI writing it.
  */
-/**
- * How long a read of the stored credential facts stays fresh.
- *
- * `/health` is hot: the dashboard polls it every 10s per open page, plugin
- * health checks hit it, and external monitors poll it too. On macOS a
- * credential-store read spawns `/usr/bin/security find-generic-password`, so
- * reading per request means a subprocess per poll — for values that move on a
- * ~30-day cadence at best, and only at login for the plan. Five minutes is far
- * shorter than any meaningful change to either and still collapses ~97% of the
- * reads.
- */
 const CREDENTIAL_FACTS_TTL_MS = 5 * 60_000
 
 /**
@@ -709,16 +761,12 @@ export function resetAuthRenewalCache(): void {
 /**
  * Read the account-describing credential fields, cached per credential store.
  *
- * Keyed on `refreshKey`, which both real stores set (`keychain:` / `file:`).
- * A store WITHOUT one is not cached at all: its identity is unknown, so
- * caching could conflate genuinely different accounts — the same reasoning
- * that makes the key profile-scoped in the first place.
- *
- * A failed read is never cached. A keychain blip should retry on the next
- * poll, not suppress the renewal warning for the whole TTL.
+ * The Keychain store already bounds reads and knows when recovery is due.
+ * A second cache could mask that recovery or outlive a new ownership refusal.
+ * Other stores cache by `refreshKey`; stores without an identity are uncached.
  */
 async function readCredentialFacts(s: CredentialStore): Promise<StoredCredentialFacts> {
-  const key = s.refreshKey
+  const key = s.refreshKey?.startsWith("keychain:") ? undefined : s.refreshKey
   if (key) {
     const cached = credentialFactsCache.get(key)
     if (cached && Date.now() - cached.at < CREDENTIAL_FACTS_TTL_MS) return cached.value

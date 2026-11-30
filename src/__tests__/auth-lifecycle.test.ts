@@ -500,6 +500,18 @@ describe("refreshOAuthToken feeds the record", () => {
     expect(authLifecycleFor(store.refreshKey)).toBeUndefined()
   })
 
+  test("a stale positive read cannot confirm logout after an external rotation", async () => {
+    const { store, rotate } = keyedStore("rt-1")
+    const cached = { claudeAiOauth: { accessToken: "a", refreshToken: "rt-1", expiresAt: Date.now() } }
+    const cachedStore = { ...store, async read() { return cached }, readAuthoritative: store.read }
+    respond(400, JSON.stringify({ error: "invalid_grant" }), () => rotate("rt-rotated-by-claude-code"))
+
+    expect(await refreshOAuthToken(cachedStore)).toBe(false)
+    await settleAuthLifecycleWrites()
+
+    expect(authLifecycleFor(store.refreshKey)).toBeUndefined()
+  })
+
   test("nor is one whose rotation is written down only after the refusal arrives", async () => {
     const { store, rotate } = keyedStore("rt-1")
     respond(400, JSON.stringify({ error: "invalid_grant" }), () => { setTimeout(() => rotate("rt-written-late"), ROTATION_SETTLE_MS / 3) })

@@ -135,7 +135,7 @@ import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResults, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
-import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
+import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
 import { authCheckUncertain, legacyLoggedIn, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
 import { planAllowance } from "./planAllowance"
@@ -594,12 +594,20 @@ function credentialStoreForProfile(profile: ResolvedProfile): CredentialStore | 
   )
 }
 
-function profileIdsForCredentialKey(config: ProxyConfig, key: string): string[] {
+function usesDefaultCredentialFallback(profile: ResolvedProfile): boolean {
+  return Object.keys(profile.env).length === 0
+}
+
+function profileIdsForCredentialKey(config: ProxyConfig, key: string, purpose: "lifecycle" | "macos-access" = "lifecycle"): string[] {
   const profiles = getEffectiveProfiles(config.profiles)
   if (profiles.length === 0) return createPlatformCredentialStore().refreshKey === key ? ["default"] : []
+  const matchesMacosFallback = purpose === "macos-access" && createPlatformCredentialStore().refreshKey === key
   return profiles
     .map(profile => resolveProfile(config.profiles, config.defaultProfile, profile.id))
-    .filter(resolved => credentialStoreForProfile(resolved)?.refreshKey === key)
+    .filter(resolved => {
+      const store = credentialStoreForProfile(resolved)
+      return store ? store.refreshKey === key : matchesMacosFallback && usesDefaultCredentialFallback(resolved)
+    })
     .map(resolved => resolved.id)
 }
 
@@ -621,7 +629,7 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig): Promise<void> {
     if (store) {
       if (store.refreshKey !== undefined) macosMaintainedKeys?.add(store.refreshKey)
       await ensureFreshToken(store, undefined, !adopted.has(profile.id)).catch(() => false)
-    } else if (macosMaintainedKeys && Object.keys(resolved.env).length === 0) {
+    } else if (macosMaintainedKeys && usesDefaultCredentialFallback(resolved)) {
       needsDefaultFallback = true
     }
   }
@@ -15246,6 +15254,16 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   // activation env is cleared after consumption so spawned SDK subprocesses
   // don't inherit it.
   const fd = socketActivationFd()
+  const stopMacosCredentialAccessLog = usesMacosCredentialStore()
+    ? onMacosCredentialAccessFailure(({ key, operation, reason }) => {
+      const ids = profileIdsForCredentialKey(finalConfig, key, "macos-access")
+      if (ids.length === 0) return
+      const who = ids.map(id => JSON.stringify(id)).join(", ")
+      const message = `Profile ${who}: macOS Keychain credential ${operation} failed (${reason})`
+      plog(`[PROXY] ${message}`)
+      diagnosticLog.log({ level: "warn", category: "auth", message })
+    })
+    : undefined
   let server: Server
   try {
     if (fd !== undefined) {
@@ -15270,6 +15288,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     ) as Server
     }
   } catch (error) {
+    stopMacosCredentialAccessLog?.()
     if (sessionGcInterval) clearInterval(sessionGcInterval)
     await closeBackend?.()
     throw error
@@ -15380,6 +15399,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
         stopFollowUsagePolling()
         if (useDefaultRefreshScheduler) stopBackgroundRefresh()
         stopAuthLifecycleLog()
+        stopMacosCredentialAccessLog?.()
         stopUpdateCheck()
 
         let httpCloseError: unknown

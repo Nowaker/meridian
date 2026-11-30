@@ -58,6 +58,23 @@ afterEach(() => {
 })
 
 describe("periodic plan recheck", () => {
+  it("does not overwrite external rotation when ordinary reads still see cached credentials", async () => {
+    const f = fixture({ subscriptionType: "max", rateLimitTier: "default_claude_max_5x" })
+    const cached = structuredClone(f.credentials())
+    const store = { ...f.store, async read() { return cached }, readAuthoritative: f.store.read }
+    stubFetch(async (url) => {
+      if (String(url) !== PROFILE_URL) throw new Error("Plan recheck must not rotate a valid token")
+      await f.store.write({ claudeAiOauth: { ...cached.claudeAiOauth, accessToken: "external-access", refreshToken: "external-refresh" } })
+      return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_20x" } })
+    })
+
+    await ensureFreshToken(store)
+
+    expect(f.credentials().claudeAiOauth).toMatchObject({
+      accessToken: "external-access", refreshToken: "external-refresh", rateLimitTier: "default_claude_max_5x",
+    })
+  })
+
   it("never writes back tokens another writer rotated during the plan lookup", async () => {
     const f = fixture({ subscriptionType: "max", rateLimitTier: "default_claude_max_5x" })
     await getStoredPlanFields(f.store)
