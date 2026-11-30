@@ -1,7 +1,9 @@
+import { LRUMap } from "../utils/lruMap"
 import { authLifecycleLoggedOut, observeCredentialInBackground, type AuthLifecycleRecord } from "./authLifecycle"
 import type { ClaudeAuthStatus } from "./models"
+import { peekSuccessfulOAuthUsage } from "./oauthUsage"
 import type { ResolvedProfile } from "./profiles"
-import { createPlatformCredentialStore, readStoredCredentialSnapshot, type CredentialStore, type StoredCredentialPresence } from "./tokenRefresh"
+import { createPlatformCredentialStore, readStoredCredentialSnapshot, type CredentialStore, type StoredCredentialPresence, type StoredCredentialSnapshot } from "./tokenRefresh"
 
 export type ProfileLoginState = "authenticated" | "needs_login" | "unverified" | "provider_unreachable"
 
@@ -31,6 +33,63 @@ export function profileLoginState(input: {
   if (!input.checkFailed && input.loggedIn === false) return "needs_login"
   if (!input.checkFailed && input.loggedIn === true) return "authenticated"
   return input.egressUnreachable ? "provider_unreachable" : "unverified"
+}
+
+const PROFILE_AUTH_FRESHNESS_MS = 5 * 60_000
+
+function recentProfileAuth(at: number, now: number): boolean {
+  return at > 0 && at <= now && now - at < PROFILE_AUTH_FRESHNESS_MS
+}
+
+type VerifiedProfileAuth = {
+  readonly at: number
+  readonly storeKey: string
+  readonly stored: StoredCredentialSnapshot
+  readonly invalidated?: true
+}
+
+export class ClaudeProfileDisplayAuth {
+  private readonly cliPositive = new LRUMap<string, VerifiedProfileAuth>(256)
+
+  reconcile(input: {
+    readonly profileId: string
+    readonly state: ProfileLoginState
+    readonly cliLoggedIn: boolean | undefined
+    readonly lastCliSuccessAt: number
+    readonly storeKey: string | undefined
+    readonly stored: StoredCredentialSnapshot | undefined
+    readonly retainCliPositive: boolean
+    readonly now: number
+  }): ProfileLoginState {
+    const { profileId, state, cliLoggedIn, lastCliSuccessAt, storeKey, stored, retainCliPositive, now } = input
+    if (!stored) return state
+    const expiresAt = stored.accessTokenExpiresAt
+    const accessExpired = expiresAt !== undefined && expiresAt <= now
+    const previous = retainCliPositive ? this.cliPositive.get(profileId) : undefined
+    const credentialChanged = previous !== undefined && (storeKey !== previous.storeKey || (
+      stored.presence === "present" && (stored.accessTokenDigest !== previous.stored.accessTokenDigest ||
+        (stored.refreshTokenId !== undefined && previous.stored.refreshTokenId !== undefined && stored.refreshTokenId !== previous.stored.refreshTokenId))
+    ))
+    if (previous && (state === "needs_login" || credentialChanged || accessExpired)) {
+      this.cliPositive.set(profileId, { ...previous, invalidated: true })
+    }
+    if (retainCliPositive && storeKey !== undefined && state === "authenticated" && !accessExpired &&
+      recentProfileAuth(lastCliSuccessAt, now) && (previous === undefined || previous.at < lastCliSuccessAt)) {
+      this.cliPositive.set(profileId, { at: lastCliSuccessAt, storeKey, stored })
+    }
+    if (state !== "unverified" || cliLoggedIn === false) return state
+
+    if (stored.accessTokenDigest && expiresAt !== undefined && !accessExpired) {
+      const usage = peekSuccessfulOAuthUsage(profileId, stored.accessTokenDigest)
+      if (usage && recentProfileAuth(usage.fetchedAt, now)) return "authenticated"
+    }
+
+    const previousExpiry = previous?.stored.accessTokenExpiresAt
+    if (cliLoggedIn === true && previous && !previous.invalidated && !credentialChanged && !accessExpired &&
+      lastCliSuccessAt === previous.at && recentProfileAuth(previous.at, now) &&
+      (previousExpiry === undefined || previousExpiry > now)) return "authenticated"
+    return state
+  }
 }
 
 /**

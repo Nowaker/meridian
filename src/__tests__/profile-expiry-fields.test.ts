@@ -25,6 +25,8 @@ const scenarios = [
   "replacement",
   "single-snapshot",
   "provenance",
+  "provider-evidence",
+  "cli-grace",
   "history",
 ] as const
 type Scenario = (typeof scenarios)[number]
@@ -60,6 +62,7 @@ interface CacheState {
   lastSuccessAt: number
   isFailure: boolean
   providerUnreachable: boolean
+  revalidating?: true
 }
 
 interface FetchApp {
@@ -431,6 +434,132 @@ if (!isScenario(arg)) {
         )
         facts(item!, clock - HOUR, clock + HOUR)
       }
+    } else if (scenario === "provider-evidence") {
+      const { fetchOAuthUsage } = await import("../proxy/oauthUsage")
+      const { noteAuthLogin, noteRefreshRejected } = await import("../proxy/authLifecycle")
+      const defaults = { lastCheckedAt: clock, lastSuccessAt: clock, isFailure: true, providerUnreachable: false }
+      const { dir, state } = fixture("provider-evidence")
+      const profiles = [profile("provider-evidence", dir)]
+      const id = profiles[0]!.id
+      const app = open(profiles)
+      check(await fetchOAuthUsage({
+        profileId: id, store: state.store, force: true,
+        fetchImpl: async () => Response.json({ five_hour: { utilization: 10, resets_at: new Date(clock + HOUR).toISOString() } }),
+      }), "Synthetic provider did not accept the stored access token")
+
+      const afterCliCacheExpires = clock + 61_000
+      clockSpy.mockReturnValue(afterCliCacheExpires)
+      cacheById.set(id, { ...defaults, isFailure: false, revalidating: true })
+      await tokens.getStoredPlanFields(state.store)
+      const readsBefore = state.reads
+      const [pending] = await list(app, profiles)
+      equal(state.reads - readsBefore, 1, "Auth evidence caused another credential-store read")
+      equal([pending?.loginState, pending?.loggedIn, pending?.authProvenance], ["authenticated", true, "cached"],
+        "The active CLI recheck discarded fresh provider proof for the same credential")
+
+      cacheById.set(id, defaults)
+      statusById.set(id, null)
+      const [failed] = await list(app, profiles)
+      equal([failed?.loginState, failed?.loggedIn, failed?.authProvenance], ["authenticated", true, "never"],
+        "A failed CLI check without a previous answer hid current provider proof")
+
+      statusById.set(id, { loggedIn: false })
+      cacheById.set(id, { ...defaults, isFailure: false, lastCheckedAt: clock + 62_000 })
+      const [refused] = await list(app, profiles)
+      equal(refused?.loginState, "needs_login", "Older usage proof masked a definitive negative CLI answer")
+      cacheById.set(id, defaults)
+      const [rememberedNegative] = await list(app, profiles)
+      equal([rememberedNegative?.loginState, rememberedNegative?.loggedIn], ["unverified", null],
+        "Old usage proof overrode a remembered negative, or the negative became a logout again")
+
+      statusById.set(id, null)
+      cacheById.set(id, { ...defaults, providerUnreachable: true })
+      const [unreachable] = await list(app, profiles)
+      equal(unreachable?.loginState, "provider_unreachable", "Provider proof hid a classified connection failure")
+      cacheById.set(id, defaults)
+
+      state.value = credential(clock + 2 * DAY, clock + HOUR, "synthetic-access-replaced")
+      const [replaced] = await list(app, profiles)
+      equal(replaced?.loginState, "unverified", "A different access token inherited proof even though its expiry and grant stayed the same")
+      state.value = null
+      const [unreadable] = await list(app, profiles)
+      equal(unreadable?.loginState, "unverified", "Usage without a known current credential became live proof")
+      state.value = credential(clock + 2 * DAY, clock + HOUR, "")
+      const [cleared] = await list(app, profiles)
+      equal(cleared?.loginState, "needs_login", "Old usage hid confirmed credential absence")
+
+      state.value = credential(clock + 2 * DAY, clock + HOUR)
+      clockSpy.mockReturnValue(clock + 5 * 60_000)
+      const [stale] = await list(app, profiles)
+      equal(stale?.loginState, "unverified", "Historical usage proof outlived its freshness bound")
+      clockSpy.mockReturnValue(clock + 70_000)
+      await noteAuthLogin(state.store.refreshKey, { at: clock, refreshToken: "synthetic-refresh" })
+      await noteRefreshRejected(state.store.refreshKey, { at: clock + 62_000, refreshToken: "synthetic-refresh" })
+      state.value = credential(clock + 2 * DAY, clock + 65_000)
+      const [expired] = await list(app, profiles)
+      equal(expired?.loginState, "needs_login", "Provider proof hid a confirmed renewal rejection past access expiry")
+    } else if (scenario === "cli-grace") {
+      tokens.setCredentialStorePlatformForTests("darwin")
+      const id = "cli-grace"
+      const { dir, state } = fixture(id)
+      const profiles = [profile(id, dir)]
+      const app = open(profiles)
+      const answered = { lastCheckedAt: clock, lastSuccessAt: clock, isFailure: false, providerUnreachable: false }
+      cacheById.set(id, answered)
+      const [live] = await list(app, profiles)
+      equal(live?.loginState, "authenticated", "The initial positive CLI answer was not reported")
+
+      clockSpy.mockReturnValue(clock + 61_000)
+      cacheById.set(id, { ...answered, revalidating: true })
+      const [pending] = await list(app, profiles)
+      equal([pending?.loginState, pending?.authProvenance, pending?.lastSuccessAt], ["authenticated", "cached", clock],
+        "Starting a replacement CLI probe immediately discarded a recent verified login")
+
+      const failure = { ...answered, isFailure: true, lastCheckedAt: clock + 70_000 }
+      clockSpy.mockReturnValue(clock + 90_000)
+      cacheById.set(id, failure)
+      state.throws = true
+      const [genericFailure] = await list(app, profiles)
+      equal([genericFailure?.loginState, genericFailure?.authProvenance], ["authenticated", "cached"],
+        "An unreadable store and generic CLI failure discarded a recent verified login")
+      cacheById.set(id, { ...failure, providerUnreachable: true })
+      const [outage] = await list(app, profiles)
+      equal(outage?.loginState, "provider_unreachable", "Historical CLI proof hid a classified connection failure")
+      cacheById.set(id, failure)
+
+      clockSpy.mockReturnValue(clock + 5 * 60_000)
+      const [old] = await list(app, profiles)
+      equal(old?.loginState, "unverified", "Remembering a CLI positive extended its original freshness")
+      clockSpy.mockReturnValue(clock + 91_000)
+      state.throws = false
+      state.value = credential(clock + 2 * DAY, clock + HOUR, "synthetic-access-other")
+      const [changed] = await list(app, profiles)
+      equal(changed?.loginState, "unverified", "A known credential change inherited CLI grace")
+      state.throws = true
+      const [afterChange] = await list(app, profiles)
+      equal(afterChange?.loginState, "unverified", "An unreadable store brought invalidated CLI grace back")
+
+      state.throws = false
+      state.value = credential(clock + 2 * DAY, clock + 100_000)
+      const nextAnswer = { ...answered, lastCheckedAt: clock + 92_000, lastSuccessAt: clock + 92_000 }
+      clockSpy.mockReturnValue(clock + 92_000)
+      cacheById.set(id, nextAnswer)
+      const [newLive] = await list(app, profiles)
+      equal(newLive?.loginState, "authenticated", "A newer positive CLI answer did not supersede the old generation")
+      clockSpy.mockReturnValue(clock + 100_000)
+      cacheById.set(id, { ...nextAnswer, isFailure: true })
+      state.throws = true
+      const [expired] = await list(app, profiles)
+      equal(expired?.loginState, "unverified", "Historical CLI proof outlived the known access-token expiry")
+
+      statusById.set(id, { loggedIn: false })
+      cacheById.set(id, { ...nextAnswer, lastCheckedAt: clock + 101_000 })
+      const [negative] = await list(app, profiles)
+      equal(negative?.loginState, "needs_login", "A definitive CLI negative did not win")
+      cacheById.set(id, { ...nextAnswer, isFailure: true })
+      const [rememberedNegative] = await list(app, profiles)
+      equal([rememberedNegative?.loginState, rememberedNegative?.loggedIn], ["unverified", null],
+        "The CLI grace retained a remembered negative")
     } else if (scenario === "history") {
       const lifecycle = await import("../proxy/authLifecycle")
       const history = (item: Record<string, unknown>) => historyFields.map(field => item[field])

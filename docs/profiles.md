@@ -192,6 +192,8 @@ false without consulting the host's stored login. Failed credential reads also
 return unavailable expiry facts and preserve the existing authentication
 provenance. A changed or missing current deadline replaces the displayed value.
 
+When the CLI check gives no answer, the Profiles page can still show **Authenticated** on a successful local usage read less than five minutes old for the exact, unexpired access token. On macOS, it can also retain a recently verified CLI sign-in as cached for up to five minutes after the CLI answered, unless the credential has changed or its known access expiry has passed. Neither fallback hides a confirmed logout or an unreachable provider, or runs another check.
+
 ### Login history
 
 Claude Code wipes `.credentials.json` once a refresh is refused, and with it

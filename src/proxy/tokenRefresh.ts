@@ -369,6 +369,7 @@ export interface StoredCredentialSnapshot {
   presence: StoredCredentialPresence
   refreshTokenExpiresAt?: number
   accessTokenExpiresAt?: number
+  readonly accessTokenDigest?: string
   /** Which refresh token is stored, as authLifecycle identifies it; never the token. */
   refreshTokenId?: string
 }
@@ -393,6 +394,7 @@ export async function readStoredCredentialSnapshot(store: CredentialStore): Prom
     presence: accessToken ? "present" : "absent",
     refreshTokenExpiresAt: validStoredExpiry(oauth?.refreshTokenExpiresAt),
     accessTokenExpiresAt: validStoredExpiry(oauth?.expiresAt),
+    accessTokenDigest: accessToken ? createHash("sha256").update(accessToken).digest("hex") : undefined,
     refreshTokenId: refreshTokenId(typeof oauth?.refreshToken === "string" ? oauth.refreshToken : undefined),
   }
 }

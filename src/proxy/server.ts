@@ -137,7 +137,7 @@ import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, 
 import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
-import { authCheckUncertain, legacyLoggedIn, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
+import { authCheckUncertain, ClaudeProfileDisplayAuth, legacyLoggedIn, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
 import { planAllowance } from "./planAllowance"
 import { isCredentialsReadOnly, logCredentialsModeBanner } from "./credentialsMode"
 import { runtimeCancelWarning } from "./runtimeCancelWarning"
@@ -12382,6 +12382,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   // --- Profile management routes ---
 
+  const profileDisplayAuth = new ClaudeProfileDisplayAuth()
   app.get("/profiles/list", async (c) => {
     const listedProfiles = listProfiles(finalConfig.profiles, finalConfig.defaultProfile)
     // listProfiles marks an active profile with no knowledge of work
@@ -12415,7 +12416,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const currentAccounts = new Map<string, OrganizationRecord>()
     const expiryObservedAt = Date.now()
     const renewalWarnDays = resolveRenewalWarnDays(process.env.MERIDIAN_AUTH_RENEWAL_WARN_DAYS)
-    const egressUnreachable = claudeReachability.snapshot().state === "unreachable"
     // Enrich with live auth status
     const enriched = await Promise.all(profiles.map(async (p) => {
       const resolved = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, p.id)
@@ -12479,13 +12479,23 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const lifecycle = profileStore && stored
         ? observeCredentialInBackground(profileStore.refreshKey, stored)
         : undefined
-      const loginState = profileLoginState({
-        loggedIn: auth?.loggedIn,
-        presence,
-        loggedOut: storedLoginLoggedOut(lifecycle, stored, expiryObservedAt),
-        checkFailed: authCheckUncertain(cacheInfo) || !auth,
-        checkUnreachable: cacheInfo.providerUnreachable,
-        egressUnreachable,
+      const authObservedAt = Date.now()
+      const loginState = profileDisplayAuth.reconcile({
+        profileId: p.id,
+        state: profileLoginState({
+          loggedIn: auth?.loggedIn,
+          presence,
+          loggedOut: storedLoginLoggedOut(lifecycle, stored, authObservedAt),
+          checkFailed: authCheckUncertain(cacheInfo) || !auth,
+          checkUnreachable: cacheInfo.providerUnreachable,
+          egressUnreachable: claudeReachability.snapshot().state === "unreachable",
+        }),
+        cliLoggedIn: auth?.loggedIn,
+        lastCliSuccessAt: cacheInfo.lastSuccessAt,
+        storeKey: profileStore?.refreshKey,
+        stored,
+        retainCliPositive: usesMacosCredentialStore(),
+        now: authObservedAt,
       })
       return {
         ...p,
