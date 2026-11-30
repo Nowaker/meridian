@@ -121,15 +121,15 @@ jobs:
         shell: bash
 
       # Smoke-start: launch the bundled CLI in the background, hit /health,
-      # verify it responds with a body. We don't have Claude auth in CI, so
-      # the auth check inside /health may report loggedIn:false — that's
-      # fine; what we're verifying is the resolver finds the executable
-      # and the proxy boots without throwing.
+      # verify it responds with a body. Default-account preflight correctly
+      # refuses an unauthenticated CI account. Boot with a synthetic API
+      # profile and a loopback upstream; this smoke test sends no inference.
       - name: smoke start + /health probe
         shell: pwsh
         run: |
           $env:MERIDIAN_PORT = "3458"
           $env:MERIDIAN_HOST = "127.0.0.1"
+          $env:MERIDIAN_PROFILES = '[{"id":"ci-smoke","type":"api","apiKey":"synthetic-ci-placeholder","baseUrl":"http://127.0.0.1:1"}]'
           # Start meridian in the background.
           $proc = Start-Process -FilePath "node" -ArgumentList "dist/cli.js" -PassThru -RedirectStandardOutput "meridian.out.log" -RedirectStandardError "meridian.err.log" -WindowStyle Hidden
           try {
