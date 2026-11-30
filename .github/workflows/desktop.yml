@@ -65,21 +65,51 @@ jobs:
           MERIDIAN_NATIVE_PROOF_RUNNER: ${{ runner.environment }}
         run: |
           report="$RUNNER_TEMP/meridian-native-profile-store-proof.json"
-          if /usr/bin/env -i PATH="$PATH" HOME="$HOME" CI="$CI" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
-              GITHUB_JOB="$GITHUB_JOB" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
-              RUNNER_OS="$RUNNER_OS" RUNNER_ARCH="$RUNNER_ARCH" RUNNER_TEMP="$RUNNER_TEMP" \
-              MERIDIAN_NATIVE_PROOF_RUNNER="$MERIDIAN_NATIVE_PROOF_RUNNER" \
-              /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network-outbound (remote tcp) (remote udp))' \
-              "$(command -v bun)" --no-env-file scripts/e2e-profile-native-store.mjs --github-hosted-native >/dev/null 2>&1; then
-            jq -e '.result == "PASS"' "$report" >/dev/null
-            jq . "$report"
-          else
-            if [ ! -s "$report" ]; then
-              printf '%s\n' '{"result":"FAIL","failedStage":"runner-guard-or-network-sandbox"}' > "$report"
-            fi
+          umask 077
+          set -o noclobber
+          printf '%s\n' '{"result":"FAIL","failedStage":"workflow-not-started"}' > "$report"
+          fail() {
+            printf '{"result":"FAIL","failedStage":"%s"}\n' "$1" >| "$report"
             jq . "$report"
             exit 1
+          }
+          scratch=$(mktemp -d "$RUNNER_TEMP/meridian-native-receipt.XXXXXXXX") || fail workflow-scratch
+          trap 'rm -rf "$scratch"' EXIT
+          runner_user=$(/usr/bin/id -un 2>/dev/null) || fail workflow-os-account
+          bun_path=$(command -v bun) || fail workflow-bun-path
+          clean_env=(/usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "USER=$runner_user"
+            "CI=${CI-}" "GITHUB_ACTIONS=${GITHUB_ACTIONS-}" "GITHUB_JOB=${GITHUB_JOB-}"
+            "GITHUB_EVENT_NAME=${GITHUB_EVENT_NAME-}" "RUNNER_OS=${RUNNER_OS-}"
+            "RUNNER_ARCH=${RUNNER_ARCH-}" "RUNNER_TEMP=$RUNNER_TEMP"
+            "MERIDIAN_NATIVE_PROOF_RUNNER=$MERIDIAN_NATIVE_PROOF_RUNNER")
+          sandbox=(/usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network-outbound (remote tcp) (remote udp))')
+          "${clean_env[@]}" "${sandbox[@]}" /usr/bin/true >/dev/null 2>&1 || fail sandbox-launch
+          "${clean_env[@]}" "${sandbox[@]}" "$bun_path" --version >/dev/null 2>&1 || fail sandbox-bun-start
+          child_status=0
+          "${clean_env[@]}" "${sandbox[@]}" "$bun_path" --no-env-file \
+            scripts/e2e-profile-native-store.mjs --github-hosted-native \
+            3> "$scratch/receipt.jsonl" >/dev/null 2>&1 || child_status=$?
+          [ -s "$scratch/receipt.jsonl" ] || fail harness-no-receipt
+          [ "$(wc -c < "$scratch/receipt.jsonl")" -le 4096 ] || fail harness-invalid-receipt
+          if jq -es 'last | .result == "STARTED" and .stage == "harness-started"' "$scratch/receipt.jsonl" >/dev/null 2>&1; then
+            fail harness-interrupted-before-admission
           fi
+          if jq -es 'last | .result == "STARTED" and .stage == "fixture-admitted"' "$scratch/receipt.jsonl" >/dev/null 2>&1; then
+            fail harness-interrupted-after-admission
+          fi
+          jq -es 'select(length >= 2 and length <= 3) | last
+            | select((.result == "PASS" or .result == "FAIL") and .platform == "darwin"
+              and .transport == "synthetic" and .realAccount == false
+              and (.verified | type == "array" and length <= 8 and all(test("^(disposable-runner|sandbox-outbound-tcp|built-inspector|verify-isolated-fixture-scope|synthetic-profile-create|duplicate-create-control|update-fixture|sentinel-unchanged)$")))
+              and (.result == "PASS" or (.failedStage | test("^(fixture-admitted|fixture-scratch|fixture-cleanup|runner-(platform|os-arch|ci-context|os-account|bun-account|home|vm-sysctl|vm-not-virtualized|temp-path|temp-ownership)|sandbox-outbound-tcp|built-inspector|compile-metadata-witness|create-partitioned-fixture-keychain|unlock-fixture-keychain|verify-isolated-fixture-scope|synthetic-profile-create|duplicate-create-control|update-fixture|sentinel-unchanged)$"))))
+            | {result, platform, transport, realAccount, verified} + (if .result == "FAIL" then {failedStage} else {} end)' \
+            "$scratch/receipt.jsonl" > "$scratch/sanitized.json" 2>/dev/null || fail harness-invalid-receipt
+          if [ "$child_status" -ne 0 ] && jq -e '.result == "PASS"' "$scratch/sanitized.json" >/dev/null; then
+            fail harness-exit-mismatch
+          fi
+          cp "$scratch/sanitized.json" "$report"
+          jq . "$report"
+          [ "$child_status" -eq 0 ] && jq -e '.result == "PASS"' "$report" >/dev/null
       - uses: actions/upload-artifact@v4
         if: always() && (steps.native-proof.outcome == 'success' || steps.native-proof.outcome == 'failure')
         with:

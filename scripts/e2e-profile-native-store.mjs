@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
 // Actual OS credential store with synthetic OAuth transport. This is native
 // persistence/CLI-format evidence, not a real-account OAuth or model E2E claim.
-import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { createConnection } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -99,12 +100,10 @@ int main(int argc, const char **argv) {
 }
 `
 
-const account = userInfo()
 const proofMode = process.argv.length === 3 && process.argv[2] === '--github-hosted-native'
 const security = '/usr/bin/security'
-let stage = 'runner-guard'
+let stage = 'harness-started'
 let root
-let report
 let keychainDir
 let keychain
 let result = 'FAIL'
@@ -120,22 +119,61 @@ function command(file, args, input) {
   return output.stdout
 }
 
+function reportStage(state) {
+  const line = `${JSON.stringify({ result: state, platform: process.platform, transport: 'synthetic', realAccount: false,
+    verified, ...(state === 'FAIL' ? { failedStage: stage } : state === 'STARTED' ? { stage } : {}) })}\n`
+  if (!proofMode) return process.stdout.write(line)
+  const report = fstatSync(3)
+  check(report.isFile() && report.uid === process.getuid() && (report.mode & 0o077) === 0)
+  check(writeSync(3, line) === Buffer.byteLength(line))
+  fsyncSync(3)
+}
+
 function requireDisposableRunner() {
-  check(proofMode && process.platform === 'darwin' && process.arch === 'x64' && account.username === 'runner'
-    && account.homedir === '/Users/runner' && account.uid > 0 && process.env.GITHUB_ACTIONS === 'true'
-    && process.env.CI === 'true' && process.env.RUNNER_OS === 'macOS' && process.env.RUNNER_ARCH === 'X64'
-    && process.env.GITHUB_JOB === 'native-profile-store' && process.env.MERIDIAN_NATIVE_PROOF_RUNNER === 'github-hosted'
+  stage = 'runner-platform'
+  check(proofMode && process.platform === 'darwin' && process.arch === 'x64')
+  stage = 'runner-os-arch'
+  check(process.env.RUNNER_OS === 'macOS' && process.env.RUNNER_ARCH === 'X64')
+  stage = 'runner-ci-context'
+  check(process.env.GITHUB_ACTIONS === 'true' && process.env.CI === 'true' && process.env.GITHUB_JOB === 'native-profile-store'
+    && process.env.MERIDIAN_NATIVE_PROOF_RUNNER === 'github-hosted'
     && /^(pull_request|push)$/.test(process.env.GITHUB_EVENT_NAME ?? ''))
-  check(command('/usr/sbin/sysctl', ['-n', 'kern.hv_vmm_present']).toString().trim() === '1')
+  stage = 'runner-os-account'
+  const uid = process.getuid()
+  check(uid > 0 && uid === process.geteuid() && command('/usr/bin/id', ['-un']).toString().trim() === 'runner')
+  stage = 'runner-bun-account'
+  const account = userInfo()
+  check(account.username === 'runner' && account.uid === uid)
+  stage = 'runner-home'
+  check(account.homedir === '/Users/runner' && process.env.HOME === account.homedir)
+  const home = realpathSync(account.homedir)
+  const homeStat = lstatSync(home)
+  check(homeStat.isDirectory() && homeStat.uid === uid)
+  stage = 'runner-vm-sysctl'
+  const vm = command('/usr/sbin/sysctl', ['-n', 'kern.hv_vmm_present']).toString().trim()
+  stage = 'runner-vm-not-virtualized'
+  check(vm === '1')
+  stage = 'runner-temp-path'
   const temp = process.env.RUNNER_TEMP
   check(temp && isAbsolute(temp))
   const resolved = realpathSync(temp)
+  stage = 'runner-temp-ownership'
   const stat = lstatSync(resolved)
-  check(resolved.startsWith(`${account.homedir}/`) && stat.isDirectory() && stat.uid === account.uid)
-  return resolved
+  check(resolved.startsWith(`${home}/`) && stat.isDirectory() && stat.uid === uid)
+  return { temp: resolved, account }
 }
 
-function provisionFixture() {
+function outboundTcpDenied() {
+  return new Promise(resolve => {
+    const socket = createConnection({ host: '127.0.0.1', port: 1 })
+    socket.setTimeout(1500, () => socket.destroy())
+    socket.once('connect', () => socket.destroy())
+    socket.once('error', error => resolve(error.code === 'EPERM' || error.code === 'EACCES'))
+    socket.once('close', () => resolve(false))
+  })
+}
+
+function provisionFixture(account) {
   stage = 'compile-metadata-witness'
   const witness = join(root, 'keychain-metadata')
   command('/usr/bin/xcrun', ['--sdk', 'macosx', 'clang', '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
@@ -196,7 +234,7 @@ async function verifyNativeUpdate({ item, store, saved, snapshot }) {
   const { readMacosCredential, writeMacosCredential } = await import('../src/proxy/macosCredentialCommand.ts')
   const { inspectMacosCredential } = await import('../src/proxy/macosCredentialInspection.ts')
   const options = { inspect: inspectMacosCredential }
-  const sentinel = { service: `Meridian-native-proof-${randomUUID()}`, account: account.username }
+  const sentinel = { service: `Meridian-native-proof-${randomUUID()}`, account: item.account }
   const sentinelBytes = Buffer.from('unrelated-synthetic-fixture')
   stage = 'duplicate-create-control'
   let createdInRace = false
@@ -235,21 +273,27 @@ async function verifyNativeUpdate({ item, store, saved, snapshot }) {
 }
 
 try {
-  const native = process.platform === 'darwin' || proofMode
-  const temp = native ? requireDisposableRunner() : tmpdir()
-  if (native) {
-    report = join(temp, 'meridian-native-profile-store-proof.json')
+  if (proofMode) reportStage('STARTED')
+  const fixture = process.platform === 'darwin' || proofMode ? requireDisposableRunner() : null
+  if (fixture) {
+    verified.push('disposable-runner')
+    stage = 'sandbox-outbound-tcp'
+    check(await outboundTcpDenied())
+    verified.push(stage)
     stage = 'built-inspector'
     accessSync(new URL('../dist/native/meridian-macos-credential-inspection', import.meta.url), constants.X_OK)
-    verified.push('disposable-runner', stage)
+    verified.push(stage)
+    stage = 'fixture-admitted'
+    reportStage('STARTED')
   } else {
     check(process.argv.length === 2)
   }
-  root = realpathSync(mkdtempSync(join(temp, 'meridian-native-profile-store-')))
+  stage = 'fixture-scratch'
+  root = realpathSync(mkdtempSync(join(fixture?.temp ?? tmpdir(), 'meridian-native-profile-store-')))
   for (const key of Object.keys(process.env)) if (/^(MERIDIAN_|CLAUDE_|ANTHROPIC_|OPENAI_)/.test(key)) delete process.env[key]
   process.env.MERIDIAN_CONFIG_DIR = root
   globalThis.fetch = async () => { throw new Error('Unexpected outbound fetch in synthetic OAuth proof') }
-  const snapshot = native ? provisionFixture() : null
+  const snapshot = fixture ? provisionFixture(fixture.account) : null
   if (snapshot) verified.push(stage)
 
   stage = 'synthetic-profile-create'
@@ -259,10 +303,10 @@ try {
   const saved = await (store.readAuthoritative ? store.readAuthoritative() : store.read())
   check(saved?.claudeAiOauth?.accessToken === initial.accessToken && saved.claudeAiOauth.refreshToken === initial.refreshToken)
   verified.push(stage)
-  if (snapshot) {
+  if (fixture && snapshot) {
     const service = configDirToKeychainService(claudeConfigDir)
     check(/^Claude Code-credentials-[a-f0-9]{8}$/.test(service) && !existsSync(join(claudeConfigDir, '.credentials.json')))
-    await verifyNativeUpdate({ item: { service, account: account.username }, store, saved, snapshot })
+    await verifyNativeUpdate({ item: { service, account: fixture.account.username }, store, saved, snapshot })
   }
   result = 'PASS'
 } catch {
@@ -277,11 +321,8 @@ try {
     result = 'FAIL'
     process.exitCode = 1
   }
-  const summary = JSON.stringify({ result, platform: process.platform, transport: 'synthetic', realAccount: false,
-    verified, ...(result === 'FAIL' ? { failedStage: stage } : {}) })
   try {
-    if (report) writeFileSync(report, `${summary}\n`, { mode: 0o600, flag: 'wx' })
-    else console.log(summary)
+    reportStage(result)
   } catch {
     process.exitCode = 1
   }
