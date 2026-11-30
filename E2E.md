@@ -9487,16 +9487,14 @@ this live gate.
 
 Independent regressions require no live account:
 
-- `bun scripts/e2e-profile-native-store.mjs`: synthetic-grant round trip through
-  actual macOS Keychain or Linux credential-file storage; cleans its own item.
+- `bun scripts/e2e-profile-native-store.mjs`: synthetic-grant round trip through Linux credential-file storage. The `native-profile-store` job in `.github/workflows/desktop.yml` exercises the actual macOS Keychain in an isolated hosted runner. It verifies the packaged inspector, create and update, unchanged persistent item identity and ACL metadata, an unchanged sentinel, and a duplicate-create refusal. The macOS mode refuses to touch a normal host's login Keychain. It does not use a real account.
 - Build `src/proxy/profileCli.ts` for Node, set `E2E_PROFILE_CLI_BUNDLE` to that
   bundle, then run `node scripts/e2e-profile-creation-concurrent.mjs`. Repeat
   with `E2E_PROFILE_RACE_MODE=same`. Two independent processes must preserve
   both distinct accounts, and only one may create a shared name.
 - Build `src/proxy/tokenRefresh.ts` for Node, set
   `E2E_CREDENTIAL_STORE_BUNDLE` to that bundle, then run
-  `node scripts/e2e-keychain-write-log.mjs`. The controlled failed command must
-  report failure without logging its synthetic password arguments.
+  `node scripts/e2e-keychain-write-log.mjs`. The controlled failed command must use stdin for the synthetic credential, report failure, and omit credential bytes from arguments and logs.
 - `bun scripts/e2e-profile-login-page.mjs` serves the actual profile page with
   synthetic API replies for browser inspection, including valid IDs
   `__proto__` and `constructor`. `E2E_PAGE_ROOT` selects an older source tree

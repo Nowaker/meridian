@@ -1,49 +1,288 @@
 #!/usr/bin/env bun
 // Actual OS credential store with synthetic OAuth transport. This is native
 // persistence/CLI-format evidence, not a real-account OAuth or model E2E claim.
-import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { tmpdir, userInfo } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-const root = realpathSync(mkdtempSync(join(tmpdir(), 'meridian-native-profile-store-')))
-for (const key of Object.keys(process.env)) if (/^(MERIDIAN_|CLAUDE_|CLAUDE_PROXY_|ANTHROPIC_|OPENAI_)/.test(key)) delete process.env[key]
-process.env.MERIDIAN_CONFIG_DIR = root
-const { startProfileAdd, completeProfileAdd } = await import('../src/proxy/profileAdd.ts')
-const { createPlatformCredentialStore, configDirToKeychainService } = await import('../src/proxy/tokenRefresh.ts')
-let result
-try {
-  const started = startProfileAdd({ profiles: [], profileId: 'native-fixture' })
-  assert(started.ok, 'Native fixture did not start')
-  const state = new URL(started.authorizeUrl).searchParams.get('state')
-  const fetchFn = async (input, init) => {
-    if (String(input).endsWith('/oauth/token')) {
-      const body = JSON.parse(init.body)
-      assert.equal(body.state, state)
-      assert.equal(body.grant_type, 'authorization_code')
-      assert(body.code_verifier)
-      return Response.json({ access_token: 'fixture-access-no-real-auth', refresh_token: 'fixture-refresh-no-real-auth', expires_in: 3600 })
+import { isDeepStrictEqual } from 'node:util'
+
+const metadataWitness = String.raw`
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+
+static OSStatus findItem(SecKeychainRef keychain, const char *service, const char *account, SecKeychainItemRef *item) {
+  return SecKeychainFindGenericPassword(keychain, (UInt32)strlen(service), service,
+    (UInt32)strlen(account), account, NULL, NULL, item);
+}
+
+int main(int argc, const char **argv) {
+  @autoreleasepool {
+    if ((argc != 2 && argc != 4) || SecKeychainSetUserInteractionAllowed(false)) return 1;
+    SecKeychainRef keychain = NULL;
+    CFArrayRef searchRef = NULL;
+    CFArrayRef userSearchRef = NULL;
+    if (SecKeychainCopyDefault(&keychain) || SecKeychainCopySearchList(&searchRef) ||
+        SecKeychainCopyDomainSearchList(kSecPreferencesDomainUser, &userSearchRef)) return 1;
+    if (CFArrayGetCount(userSearchRef) != 1 || !CFEqual(keychain, CFArrayGetValueAtIndex(userSearchRef, 0))) return 1;
+    char path[PATH_MAX + 1] = {0};
+    UInt32 length = PATH_MAX;
+    SecKeychainStatus flags = 0;
+    SecKeychainStatus required = kSecUnlockStateStatus | kSecReadPermStatus | kSecWritePermStatus;
+    if (SecKeychainGetPath(keychain, &length, path) || strcmp(path, argv[1]) ||
+        SecKeychainGetStatus(keychain, &flags) || (flags & required) != required) return 1;
+    unsigned fixtureCount = 0, systemCount = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(searchRef); i++) {
+      SecKeychainRef candidate = (SecKeychainRef)CFArrayGetValueAtIndex(searchRef, i);
+      if (CFEqual(candidate, keychain)) {
+        fixtureCount++;
+      } else {
+        length = PATH_MAX;
+        if (++systemCount != 1 || SecKeychainGetPath(candidate, &length, path) ||
+            strcmp(path, "/Library/Keychains/System.keychain")) return 1;
+        SecKeychainItemRef nonFixtureItem = NULL;
+        if (argc == 4 && findItem(candidate, argv[2], argv[3], &nonFixtureItem) != errSecItemNotFound) return 1;
+      }
     }
+    if (fixtureCount != 1) return 1;
+    if (argc == 2) return 0;
+
+    SecKeychainItemRef item = NULL;
+    if (findItem(keychain, argv[2], argv[3], &item)) return 1;
+    CFDataRef persistentRef = NULL;
+    if (SecKeychainItemCreatePersistentReference(item, &persistentRef)) return 1;
+    NSData *reference = CFBridgingRelease(persistentRef);
+    SecKeychainAttribute attributes[] = {{kSecLabelItemAttr, 0, NULL}, {kSecCreationDateItemAttr, 0, NULL}};
+    SecKeychainAttributeList metadata = {2, attributes};
+    if (SecKeychainItemCopyContent(item, NULL, &metadata, NULL, NULL)) return 1;
+    if (!reference.length || !attributes[0].length || !attributes[1].length) return 1;
+    NSData *label = [NSData dataWithBytes:attributes[0].data length:attributes[0].length];
+    NSData *created = [NSData dataWithBytes:attributes[1].data length:attributes[1].length];
+    if (SecKeychainItemFreeContent(&metadata, NULL)) return 1;
+
+    SecAccessRef access = NULL;
+    CFArrayRef aclRef = NULL;
+    if (SecKeychainItemCopyAccess(item, &access) || SecAccessCopyACLList(access, &aclRef)) return 1;
+    NSArray *acls = CFBridgingRelease(aclRef);
+    NSMutableArray *policy = [NSMutableArray array];
+    for (id entry in acls) {
+      SecACLRef acl = (__bridge SecACLRef)entry;
+      NSArray *rights = CFBridgingRelease(SecACLCopyAuthorizations(acl));
+      if (!rights.count) return 1;
+      if (rights.count == 1 && [rights containsObject:(__bridge NSString *)kSecACLAuthorizationIntegrity]) continue;
+      CFArrayRef appsRef = NULL;
+      CFStringRef descriptionRef = NULL;
+      SecKeychainPromptSelector prompt = 0;
+      if (SecACLCopyContents(acl, &appsRef, &descriptionRef, &prompt)) return 1;
+      NSArray *apps = CFBridgingRelease(appsRef);
+      NSString *description = CFBridgingRelease(descriptionRef);
+      NSMutableArray *paths = [NSMutableArray array];
+      for (id app in apps) {
+        CFDataRef pathRef = NULL;
+        if (SecTrustedApplicationCopyData((__bridge SecTrustedApplicationRef)app, &pathRef)) return 1;
+        NSData *appPath = CFBridgingRelease(pathRef);
+        [paths addObject:[appPath base64EncodedStringWithOptions:0]];
+      }
+      NSArray *row = @[[rights sortedArrayUsingSelector:@selector(compare:)], @(prompt), description ?: NSNull.null,
+        apps ? [paths sortedArrayUsingSelector:@selector(compare:)] : NSNull.null];
+      NSData *encoded = [NSJSONSerialization dataWithJSONObject:row options:0 error:NULL];
+      if (!encoded) return 1;
+      [policy addObject:[encoded base64EncodedStringWithOptions:0]];
+    }
+    if (!policy.count) return 1;
+    NSArray *snapshot = @[[reference base64EncodedStringWithOptions:0], [label base64EncodedStringWithOptions:0],
+      [created base64EncodedStringWithOptions:0], [policy sortedArrayUsingSelector:@selector(compare:)]];
+    NSData *encoded = [NSJSONSerialization dataWithJSONObject:snapshot options:0 error:NULL];
+    return !encoded || fwrite(encoded.bytes, 1, encoded.length, stdout) != encoded.length;
+  }
+}
+`
+
+const account = userInfo()
+const proofMode = process.argv.length === 3 && process.argv[2] === '--github-hosted-native'
+const security = '/usr/bin/security'
+let stage = 'runner-guard'
+let root
+let report
+let keychainDir
+let keychain
+let result = 'FAIL'
+const verified = []
+
+function check(condition) {
+  if (!condition) throw new Error('Native profile store proof failed')
+}
+
+function command(file, args, input) {
+  const output = spawnSync(file, args, { input, timeout: 15_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 })
+  check(output.status === 0)
+  return output.stdout
+}
+
+function requireDisposableRunner() {
+  check(proofMode && process.platform === 'darwin' && process.arch === 'x64' && account.username === 'runner'
+    && account.homedir === '/Users/runner' && account.uid > 0 && process.env.GITHUB_ACTIONS === 'true'
+    && process.env.CI === 'true' && process.env.RUNNER_OS === 'macOS' && process.env.RUNNER_ARCH === 'X64'
+    && process.env.GITHUB_JOB === 'native-profile-store' && process.env.MERIDIAN_NATIVE_PROOF_RUNNER === 'github-hosted'
+    && /^(pull_request|push)$/.test(process.env.GITHUB_EVENT_NAME ?? ''))
+  check(command('/usr/sbin/sysctl', ['-n', 'kern.hv_vmm_present']).toString().trim() === '1')
+  const temp = process.env.RUNNER_TEMP
+  check(temp && isAbsolute(temp))
+  const resolved = realpathSync(temp)
+  const stat = lstatSync(resolved)
+  check(resolved.startsWith(`${account.homedir}/`) && stat.isDirectory() && stat.uid === account.uid)
+  return resolved
+}
+
+function provisionFixture() {
+  stage = 'compile-metadata-witness'
+  const witness = join(root, 'keychain-metadata')
+  command('/usr/bin/xcrun', ['--sdk', 'macosx', 'clang', '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
+    '-Wno-deprecated-declarations', '-framework', 'Foundation', '-framework', 'Security', '-x', 'objective-c', '-', '-o', witness], metadataWitness)
+  const libraryKeychains = join(account.homedir, 'Library', 'Keychains')
+  stage = 'create-partitioned-fixture-keychain'
+  const library = lstatSync(libraryKeychains)
+  check(library.isDirectory() && library.uid === account.uid && realpathSync(libraryKeychains) === libraryKeychains)
+  // Apple creates partitioned keychains only in a user's Library/Keychains.
+  keychainDir = mkdtempSync(join(libraryKeychains, 'meridian-native-proof-'))
+  const requestedPath = join(keychainDir, 'fixture.keychain')
+  const path = `${requestedPath}-db`
+  check(!existsSync(requestedPath) && !existsSync(path))
+  const password = randomBytes(32).toString('hex')
+  command(security, ['-i'], `create-keychain -p ${password} ${JSON.stringify(requestedPath)}\n`)
+  const stat = lstatSync(path)
+  check(stat.isFile() && stat.uid === account.uid && realpathSync(path) === path)
+  keychain = path
+  stage = 'unlock-fixture-keychain'
+  command(security, ['-i'], `unlock-keychain -p ${password} ${JSON.stringify(path)}\n`)
+  stage = 'verify-isolated-fixture-scope'
+  command(security, ['list-keychains', '-d', 'user', '-s', path])
+  command(security, ['default-keychain', '-d', 'user', '-s', path])
+  command(witness, [path])
+  return (item) => command(witness, [path, item.service, item.account])
+}
+
+const initial = { accessToken: 'fixture-access-no-real-auth', refreshToken: 'fixture-refresh-no-real-auth' }
+
+async function createFixtureProfile() {
+  const { startProfileAdd, completeProfileAdd } = await import('../src/proxy/profileAdd.ts')
+  const started = startProfileAdd({ profiles: [], profileId: 'native-fixture' })
+  check(started.ok)
+  const state = new URL(started.authorizeUrl).searchParams.get('state')
+  check(state)
+  let tokenRequests = 0
+  let profileRequests = 0
+  const fetchFn = async (input, init) => {
+    if (String(input) === 'https://platform.claude.com/v1/oauth/token') {
+      tokenRequests++
+      const body = JSON.parse(init.body)
+      check(init.method === 'POST' && body.state === state && body.grant_type === 'authorization_code' && body.code_verifier)
+      return Response.json({ access_token: initial.accessToken, refresh_token: initial.refreshToken, expires_in: 3600 })
+    }
+    check(String(input) === 'https://api.anthropic.com/api/oauth/profile' && (init.method ?? 'GET') === 'GET')
+    profileRequests++
     return Response.json({ account: { subscription_type: 'max' }, organization: { rate_limit_tier: 'default_claude_max_20x' } })
   }
-  result = await completeProfileAdd({ addId: started.addId, input: `fixture-code#${state}`, fetchFn })
-  assert(result.ok, 'Native fixture credential write failed')
+  const added = await completeProfileAdd({ addId: started.addId, input: `fixture-code#${state}`, fetchFn })
+  check(added.ok)
   const profiles = JSON.parse(readFileSync(join(root, 'profiles.json'), 'utf8'))
-  assert.equal(profiles.length, 1)
-  assert.equal(profiles[0].id, 'native-fixture')
-  assert.equal(profiles[0].claudeConfigDir, result.claudeConfigDir)
-  const store = createPlatformCredentialStore({ claudeConfigDir: result.claudeConfigDir })
-  const saved = await store.read()
-  assert.equal(saved?.claudeAiOauth?.accessToken, 'fixture-access-no-real-auth')
-  assert.equal(saved?.claudeAiOauth?.refreshToken, 'fixture-refresh-no-real-auth')
-  if (process.platform === 'darwin') assert.equal(existsSync(join(result.claudeConfigDir, '.credentials.json')), false)
-  console.log(JSON.stringify({ result: 'PASS', platform: process.platform, nativeStore: process.platform === 'darwin' ? 'Keychain' : 'file', profilePublished: true, tokensRoundTrip: true, transport: 'synthetic', realAccount: false }))
-} finally {
-  if (result?.ok && process.platform === 'darwin') {
-    const service = configDirToKeychainService(result.claudeConfigDir)
-    assert(service !== 'Claude Code-credentials')
-    const deleted = spawnSync('/usr/bin/security', ['delete-generic-password', '-s', service, '-a', userInfo().username], { encoding: 'utf8' })
-    assert.equal(deleted.status, 0, 'Could not remove the fixture-only Keychain item')
+  check(profiles.length === 1 && profiles[0].id === 'native-fixture'
+    && profiles[0].claudeConfigDir === added.claudeConfigDir && tokenRequests === 1 && profileRequests === 1)
+  return added.claudeConfigDir
+}
+
+async function verifyNativeUpdate({ item, store, saved, snapshot }) {
+  const { readMacosCredential, writeMacosCredential } = await import('../src/proxy/macosCredentialCommand.ts')
+  const { inspectMacosCredential } = await import('../src/proxy/macosCredentialInspection.ts')
+  const options = { inspect: inspectMacosCredential }
+  const sentinel = { service: `Meridian-native-proof-${randomUUID()}`, account: account.username }
+  const sentinelBytes = Buffer.from('unrelated-synthetic-fixture')
+  stage = 'duplicate-create-control'
+  let createdInRace = false
+  const rejected = await writeMacosCredential(sentinel, Buffer.from('rejected-synthetic-fixture'), {
+    timeoutMs: 15_000,
+    async inspect(target, signal) {
+      const before = await inspectMacosCredential(target, signal)
+      check(before === 'absent' && (await writeMacosCredential(target, sentinelBytes, options)).ok)
+      createdInRace = true
+      return before
+    },
+  })
+  check(createdInRace && !rejected.ok && rejected.kind === 'already-exists' && Reflect.ownKeys(rejected).length === 2)
+  const sentinelBefore = await readMacosCredential(sentinel, options)
+  check(sentinelBefore.ok && sentinelBefore.value.equals(sentinelBytes))
+  const sentinelMetadata = snapshot(sentinel)
+  verified.push(stage)
+
+  stage = 'update-fixture'
+  check(await inspectMacosCredential(item) === 'apple-tool')
+  const original = await readMacosCredential(item, options)
+  check(original.ok && isDeepStrictEqual(JSON.parse(original.value.toString()), saved))
+  const before = snapshot(item)
+  const updated = { ...saved, claudeAiOauth: { ...saved.claudeAiOauth, accessToken: 'rotated-"fixture"-\\-access',
+    refreshToken: 'rotated-fixture-refresh', expiresAt: saved.claudeAiOauth.expiresAt + 1000 } }
+  check(await store.write(updated))
+  const readback = await readMacosCredential(item, options)
+  check(readback.ok && !readback.value.equals(original.value) && readback.value.equals(Buffer.from(JSON.stringify(updated))))
+  check(await inspectMacosCredential(item) === 'apple-tool' && before.equals(snapshot(item)))
+  verified.push(stage)
+
+  stage = 'sentinel-unchanged'
+  const sentinelAfter = await readMacosCredential(sentinel, options)
+  check(sentinelAfter.ok && sentinelAfter.value.equals(sentinelBytes) && sentinelMetadata.equals(snapshot(sentinel)))
+  verified.push(stage)
+}
+
+try {
+  const native = process.platform === 'darwin' || proofMode
+  const temp = native ? requireDisposableRunner() : tmpdir()
+  if (native) {
+    report = join(temp, 'meridian-native-profile-store-proof.json')
+    stage = 'built-inspector'
+    accessSync(new URL('../dist/native/meridian-macos-credential-inspection', import.meta.url), constants.X_OK)
+    verified.push('disposable-runner', stage)
+  } else {
+    check(process.argv.length === 2)
   }
-  rmSync(root, { recursive: true, force: true })
+  root = realpathSync(mkdtempSync(join(temp, 'meridian-native-profile-store-')))
+  for (const key of Object.keys(process.env)) if (/^(MERIDIAN_|CLAUDE_|ANTHROPIC_|OPENAI_)/.test(key)) delete process.env[key]
+  process.env.MERIDIAN_CONFIG_DIR = root
+  globalThis.fetch = async () => { throw new Error('Unexpected outbound fetch in synthetic OAuth proof') }
+  const snapshot = native ? provisionFixture() : null
+  if (snapshot) verified.push(stage)
+
+  stage = 'synthetic-profile-create'
+  const claudeConfigDir = await createFixtureProfile()
+  const { createPlatformCredentialStore, configDirToKeychainService } = await import('../src/proxy/tokenRefresh.ts')
+  const store = createPlatformCredentialStore({ claudeConfigDir })
+  const saved = await (store.readAuthoritative ? store.readAuthoritative() : store.read())
+  check(saved?.claudeAiOauth?.accessToken === initial.accessToken && saved.claudeAiOauth.refreshToken === initial.refreshToken)
+  verified.push(stage)
+  if (snapshot) {
+    const service = configDirToKeychainService(claudeConfigDir)
+    check(/^Claude Code-credentials-[a-f0-9]{8}$/.test(service) && !existsSync(join(claudeConfigDir, '.credentials.json')))
+    await verifyNativeUpdate({ item: { service, account: account.username }, store, saved, snapshot })
+  }
+  result = 'PASS'
+} catch {
+  process.exitCode = 1
+} finally {
+  try {
+    if (keychain) command(security, ['delete-keychain', keychain])
+    if (keychainDir) rmSync(keychainDir, { recursive: true, force: true })
+    if (root) rmSync(root, { recursive: true, force: true })
+  } catch {
+    stage = result === 'PASS' ? 'fixture-cleanup' : stage
+    result = 'FAIL'
+    process.exitCode = 1
+  }
+  const summary = JSON.stringify({ result, platform: process.platform, transport: 'synthetic', realAccount: false,
+    verified, ...(result === 'FAIL' ? { failedStage: stage } : {}) })
+  try {
+    if (report) writeFileSync(report, `${summary}\n`, { mode: 0o600, flag: 'wx' })
+    else console.log(summary)
+  } catch {
+    process.exitCode = 1
+  }
 }

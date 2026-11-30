@@ -25,3 +25,65 @@ jobs:
         working-directory: apps/desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+  native-profile-store:
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.3'
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run build
+      - name: Inspect and install the development tarball
+        shell: bash
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/meridian-native-package.XXXXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          pack=$(npm pack --ignore-scripts --json --pack-destination "$scratch")
+          archive="$scratch/$(jq -er '.[0].filename' <<< "$pack")"
+          member=dist/native/meridian-macos-credential-inspection
+          tar -xOf "$archive" "package/$member" > "$scratch/packed-inspector"
+          cmp "$member" "$scratch/packed-inspector"
+          npm install --prefix "$scratch/install" --ignore-scripts --no-audit --no-fund --no-package-lock "$archive"
+          installed="$scratch/install/node_modules/@rynfar/meridian/$member"
+          test -x "$installed"
+          cmp "$member" "$installed"
+          lipo -verify_arch arm64 x86_64 "$installed"
+      - name: Prove disposable native credential transport
+        id: native-proof
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        env:
+          MERIDIAN_NATIVE_PROOF_RUNNER: ${{ runner.environment }}
+        run: |
+          report="$RUNNER_TEMP/meridian-native-profile-store-proof.json"
+          if /usr/bin/env -i PATH="$PATH" HOME="$HOME" CI="$CI" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+              GITHUB_JOB="$GITHUB_JOB" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+              RUNNER_OS="$RUNNER_OS" RUNNER_ARCH="$RUNNER_ARCH" RUNNER_TEMP="$RUNNER_TEMP" \
+              MERIDIAN_NATIVE_PROOF_RUNNER="$MERIDIAN_NATIVE_PROOF_RUNNER" \
+              /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network-outbound (remote tcp) (remote udp))' \
+              "$(command -v bun)" --no-env-file scripts/e2e-profile-native-store.mjs --github-hosted-native >/dev/null 2>&1; then
+            jq -e '.result == "PASS"' "$report" >/dev/null
+            jq . "$report"
+          else
+            if [ ! -s "$report" ]; then
+              printf '%s\n' '{"result":"FAIL","failedStage":"runner-guard-or-network-sandbox"}' > "$report"
+            fi
+            jq . "$report"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always() && (steps.native-proof.outcome == 'success' || steps.native-proof.outcome == 'failure')
+        with:
+          name: native-profile-store-proof
+          path: ${{ runner.temp }}/meridian-native-profile-store-proof.json
+          retention-days: 14
+          if-no-files-found: error
