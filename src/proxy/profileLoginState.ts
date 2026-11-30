@@ -36,9 +36,10 @@ export function profileLoginState(input: {
 }
 
 const PROFILE_AUTH_FRESHNESS_MS = 5 * 60_000
+const PENDING_CLI_POSITIVE_MAX_AGE_MS = 195_000
 
-function recentProfileAuth(at: number, now: number): boolean {
-  return at > 0 && at <= now && now - at < PROFILE_AUTH_FRESHNESS_MS
+function recentProfileAuth(at: number, now: number, maxAge = PROFILE_AUTH_FRESHNESS_MS): boolean {
+  return at > 0 && at <= now && now - at < maxAge
 }
 
 type VerifiedProfileAuth = {
@@ -55,17 +56,19 @@ export class ClaudeProfileDisplayAuth {
     readonly profileId: string
     readonly state: ProfileLoginState
     readonly cliLoggedIn: boolean | undefined
-    readonly lastCliSuccessAt: number
+    readonly check: { readonly lastSuccessAt: number; readonly isFailure: boolean; readonly revalidating?: boolean }
     readonly storeKey: string | undefined
     readonly stored: StoredCredentialSnapshot | undefined
-    readonly retainCliPositive: boolean
+    readonly refreshRejected: boolean
+    readonly allowMacosFailureFallback: boolean
     readonly now: number
   }): ProfileLoginState {
-    const { profileId, state, cliLoggedIn, lastCliSuccessAt, storeKey, stored, retainCliPositive, now } = input
+    const { profileId, state, cliLoggedIn, check, storeKey, stored, refreshRejected, allowMacosFailureFallback, now } = input
+    const lastCliSuccessAt = check.lastSuccessAt
     if (!stored) return state
     const expiresAt = stored.accessTokenExpiresAt
     const accessExpired = expiresAt !== undefined && expiresAt <= now
-    const previous = retainCliPositive ? this.cliPositive.get(profileId) : undefined
+    const previous = this.cliPositive.get(profileId)
     const credentialChanged = previous !== undefined && (storeKey !== previous.storeKey || (
       stored.presence === "present" && (stored.accessTokenDigest !== previous.stored.accessTokenDigest ||
         (stored.refreshTokenId !== undefined && previous.stored.refreshTokenId !== undefined && stored.refreshTokenId !== previous.stored.refreshTokenId))
@@ -73,7 +76,7 @@ export class ClaudeProfileDisplayAuth {
     if (previous && (state === "needs_login" || credentialChanged || accessExpired)) {
       this.cliPositive.set(profileId, { ...previous, invalidated: true })
     }
-    if (retainCliPositive && storeKey !== undefined && state === "authenticated" && !accessExpired &&
+    if (storeKey !== undefined && state === "authenticated" && !accessExpired &&
       recentProfileAuth(lastCliSuccessAt, now) && (previous === undefined || previous.at < lastCliSuccessAt)) {
       this.cliPositive.set(profileId, { at: lastCliSuccessAt, storeKey, stored })
     }
@@ -84,9 +87,13 @@ export class ClaudeProfileDisplayAuth {
       if (usage && recentProfileAuth(usage.fetchedAt, now)) return "authenticated"
     }
 
+    if (check.revalidating && refreshRejected) return state
+    const maxCliAge = check.isFailure
+      ? (allowMacosFailureFallback ? PROFILE_AUTH_FRESHNESS_MS : 0)
+      : (check.revalidating ? PENDING_CLI_POSITIVE_MAX_AGE_MS : 0)
     const previousExpiry = previous?.stored.accessTokenExpiresAt
     if (cliLoggedIn === true && previous && !previous.invalidated && !credentialChanged && !accessExpired &&
-      lastCliSuccessAt === previous.at && recentProfileAuth(previous.at, now) &&
+      lastCliSuccessAt === previous.at && recentProfileAuth(previous.at, now, maxCliAge) &&
       (previousExpiry === undefined || previousExpiry > now)) return "authenticated"
     return state
   }

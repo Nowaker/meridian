@@ -26,6 +26,8 @@ const scenarios = [
   "single-snapshot",
   "provenance",
   "provider-evidence",
+  "cli-pending",
+  "cli-pending-precedence",
   "cli-grace",
   "history",
 ] as const
@@ -498,6 +500,89 @@ if (!isScenario(arg)) {
       state.value = credential(clock + 2 * DAY, clock + 65_000)
       const [expired] = await list(app, profiles)
       equal(expired?.loginState, "needs_login", "Provider proof hid a confirmed renewal rejection past access expiry")
+    } else if (scenario === "cli-pending") {
+      tokens.setCredentialStorePlatformForTests("linux")
+      const id = "cli-pending"
+      const { dir } = fixture(id)
+      const profiles = [profile(id, dir)]
+      const app = open(profiles)
+      const answered = { lastCheckedAt: clock, lastSuccessAt: clock, isFailure: false, providerUnreachable: false }
+      const pending = { ...answered, revalidating: true } as const
+      cacheById.set(id, pending)
+      const [unobserved] = await list(app, profiles)
+      equal(unobserved?.loginState, "unverified", "A remembered answer without a verified display observation earned grace")
+      cacheById.set(id, answered)
+      await list(app, profiles)
+
+      clockSpy.mockReturnValue(clock + 104_999)
+      cacheById.set(id, pending)
+      const [refreshing] = await list(app, profiles)
+      equal([refreshing?.loginState, refreshing?.loggedIn, refreshing?.authProvenance, refreshing?.lastSuccessAt],
+        ["authenticated", true, "cached", clock], "A file-backed profile discarded the verified positive during a pending refresh")
+
+      const failure = { ...answered, isFailure: true, lastCheckedAt: clock + 105_000 }
+      clockSpy.mockReturnValue(clock + 105_000)
+      cacheById.set(id, failure)
+      const [failed] = await list(app, profiles)
+      equal([failed?.loginState, failed?.authProvenance], ["unverified", "cached"], "A completed generic failure kept pending-only grace")
+      clockSpy.mockReturnValue(clock + 110_000)
+      cacheById.set(id, { ...failure, revalidating: true })
+      const [retrying] = await list(app, profiles)
+      equal(retrying?.loginState, "unverified", "Starting a retry hid a completed generic failure")
+
+      const nextAnswer = { ...answered, lastCheckedAt: clock + 120_000, lastSuccessAt: clock + 120_000 }
+      clockSpy.mockReturnValue(nextAnswer.lastSuccessAt)
+      cacheById.set(id, nextAnswer)
+      await list(app, profiles)
+      cacheById.set(id, { ...nextAnswer, revalidating: true })
+      clockSpy.mockReturnValue(nextAnswer.lastSuccessAt + 194_999)
+      const [withinBound] = await list(app, profiles)
+      equal(withinBound?.loginState, "authenticated", "The pending hold did not cover the auth sweep and probe deadline")
+      clockSpy.mockReturnValue(nextAnswer.lastSuccessAt + 195_000)
+      const [pastBound] = await list(app, profiles)
+      equal(pastBound?.loginState, "unverified", "A repeated pending poll extended the original verification's fixed bound")
+    } else if (scenario === "cli-pending-precedence") {
+      tokens.setCredentialStorePlatformForTests("linux")
+      const { noteRefreshRejected } = await import("../proxy/authLifecycle")
+      const id = "cli-pending-precedence"
+      const expiry = clock + 100_000
+      const { dir, state } = fixture(id, credential(clock + 2 * DAY, expiry))
+      const profiles = [profile(id, dir)]
+      const app = open(profiles)
+      const answered = { lastCheckedAt: clock, lastSuccessAt: clock, isFailure: false, providerUnreachable: false }
+      cacheById.set(id, answered)
+      await list(app, profiles)
+      const pending = { ...answered, revalidating: true } as const
+      clockSpy.mockReturnValue(clock + 80_000)
+      cacheById.set(id, { ...pending, isFailure: true, providerUnreachable: true })
+      const [offline] = await list(app, profiles)
+      equal(offline?.loginState, "provider_unreachable", "A pending retry hid a classified transport failure")
+
+      cacheById.set(id, pending)
+      state.value = credential(clock + 2 * DAY, expiry, "synthetic-access-other")
+      const [replaced] = await list(app, profiles)
+      equal(replaced?.loginState, "unverified", "The pending check carried an earlier credential's positive")
+      state.throws = true
+      const [unknown] = await list(app, profiles)
+      equal(unknown?.loginState, "unverified", "An unreadable store resurrected the invalidated positive")
+      state.throws = false
+
+      const nextAnswer = { ...answered, lastCheckedAt: clock + 81_000, lastSuccessAt: clock + 81_000 }
+      clockSpy.mockReturnValue(nextAnswer.lastSuccessAt)
+      cacheById.set(id, nextAnswer)
+      await list(app, profiles)
+      cacheById.set(id, { ...nextAnswer, revalidating: true })
+      const [refreshing] = await list(app, profiles)
+      equal(refreshing?.loginState, "authenticated", "The invalidation fenced off a newer verified generation")
+
+      clockSpy.mockReturnValue(clock + 90_000)
+      await noteRefreshRejected(state.store.refreshKey, { at: clock + 90_000, refreshToken: "synthetic-refresh" })
+      const [refused] = await list(app, profiles)
+      equal([refused?.loginState, refused?.loggedIn, refused?.unauthedReason], ["unverified", true, "refresh_rejected"],
+        "Grace hid a refused renewal or turned it into a logout before access expiry")
+      clockSpy.mockReturnValue(expiry)
+      const [expired] = await list(app, profiles)
+      equal([expired?.loginState, expired?.loggedIn], ["needs_login", false], "A pending refresh hid the expired, rejected login")
     } else if (scenario === "cli-grace") {
       tokens.setCredentialStorePlatformForTests("darwin")
       const id = "cli-grace"

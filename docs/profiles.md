@@ -192,7 +192,9 @@ false without consulting the host's stored login. Failed credential reads also
 return unavailable expiry facts and preserve the existing authentication
 provenance. A changed or missing current deadline replaces the displayed value.
 
-When the CLI check gives no answer, the Profiles page can still show **Authenticated** on a successful local usage read less than five minutes old for the exact, unexpired access token. On macOS, it can also retain a recently verified CLI sign-in as cached for up to five minutes after the CLI answered, unless the credential has changed or its known access expiry has passed. Neither fallback hides a confirmed logout or an unreachable provider, or runs another check.
+While a CLI recheck is pending, the Profiles page can keep showing a previously verified Claude sign-in as **Authenticated (cached)** for up to 3 minutes 15 seconds from the original check. A completed failure ends this grace; on macOS a generic failure has its own five-minute fallback. A credential change, known access expiry, confirmed logout, or an unreachable provider overrides cached CLI evidence. A refused renewal is still shown during a recheck and does not count as a logout until the access token expires.
+
+When the CLI check gives no answer, a successful local usage read less than five minutes old for the exact, unexpired access token is separate evidence that the sign-in works. These are display rules only: they run no extra check and do not change health checks, routing, or activation.
 
 ### Login history
 

@@ -12505,10 +12505,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           egressUnreachable: claudeReachability.snapshot().state === "unreachable",
         }),
         cliLoggedIn: auth?.loggedIn,
-        lastCliSuccessAt: cacheInfo.lastSuccessAt,
+        check: cacheInfo,
         storeKey: profileStore?.refreshKey,
         stored,
-        retainCliPositive: usesMacosCredentialStore(),
+        refreshRejected: lifecycle?.unauthedReason === "refresh_rejected",
+        allowMacosFailureFallback: usesMacosCredentialStore(),
         now: authObservedAt,
       })
       return {
