@@ -5,6 +5,7 @@
  * settings and telemetry.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import type { Options } from "@anthropic-ai/claude-agent-sdk"
 import { rmSync, writeFileSync } from "node:fs"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
@@ -14,12 +15,21 @@ import { assistantMessage, resolveMockSdkSessionId } from "./helpers"
 
 let served: string[] = []
 let failTokens = new Set<string>()
+let pauseQuotaRefusal: ((token: string) => Promise<void> | undefined) | undefined
 
 installSdkMock(() => ({
-  query: (params: any) => {
+  query: (params: { options?: Options }) => {
     const token = params.options?.env?.CLAUDE_CODE_OAUTH_TOKEN ?? "none"
     served.push(token)
-    if (failTokens.has(token)) throw new Error("429 rate limit reached for this account")
+    if (failTokens.has(token)) {
+      const error = new Error("429 rate limit reached for this account")
+      const pause = pauseQuotaRefusal?.(token)
+      if (!pause) throw error
+      return (async function* () {
+        await pause
+        throw error
+      })()
+    }
     const sessionId = resolveMockSdkSessionId(params.options, "restricted-session")
     return (async function* () {
       yield { ...assistantMessage([{ type: "text", text: `ok from ${token}` }]), session_id: sessionId }
@@ -76,10 +86,13 @@ const OPUS_ONLY = [{ id: "claude-opus-5-5", badge: DEFENSE }, { id: "claude-sonn
 
 const realFetch = globalThis.fetch
 const savedEnv: Record<string, string | undefined> = {}
+let requestOwner: { readonly controller: AbortController; readonly pending: Set<Promise<Response>> }
 
-beforeEach(async () => {
+async function resetFixture() {
+  requestOwner = { controller: new AbortController(), pending: new Set() }
   served = []
   failTokens = new Set()
+  pauseQuotaRefusal = undefined
   rmSync(configPath("cvp-access.json"), { force: true })
   rmSync(configPath("organizations.json"), { force: true })
   resetCvpAccessCacheForTests()
@@ -95,8 +108,10 @@ beforeEach(async () => {
   __setFetchOAuthUsageOverride(async () => null)
   savedEnv.MERIDIAN_ROUTING = process.env.MERIDIAN_ROUTING
   savedEnv.MERIDIAN_PROFILE_ORDER = process.env.MERIDIAN_PROFILE_ORDER
+  savedEnv.MERIDIAN_RATE_LIMIT_BASE_DELAY_MS = process.env.MERIDIAN_RATE_LIMIT_BASE_DELAY_MS
   process.env.MERIDIAN_ROUTING = "active+priority"
   process.env.MERIDIAN_PROFILE_ORDER = "team,max,team2,solo"
+  process.env.MERIDIAN_RATE_LIMIT_BASE_DELAY_MS = "0"
   globalThis.fetch = Object.assign(
     async (...args: Parameters<typeof fetch>): Promise<Response> => {
       const url = String(args[0])
@@ -106,9 +121,12 @@ beforeEach(async () => {
     },
     { preconnect: realFetch.preconnect },
   )
-})
+}
 
-afterEach(() => {
+async function restoreFixture() {
+  // A Bun test timeout does not cancel its in-process HTTP requests.
+  requestOwner.controller.abort()
+  await Promise.allSettled(requestOwner.pending)
   globalThis.fetch = realFetch
   for (const [key, value] of Object.entries(savedEnv)) {
     if (value === undefined) delete process.env[key]
@@ -116,46 +134,58 @@ afterEach(() => {
   }
   __setFetchOAuthUsageOverride(null)
   resetActiveProfile()
-})
+}
 
-type TestApp = ReturnType<typeof createProxyServer>["app"]
+beforeEach(resetFixture)
+afterEach(restoreFixture)
+
+type TestApp = (url: string, init?: RequestInit) => Promise<Response>
 
 /** A server whose map shows team holding CVP access on opus (and none on sonnet). */
 async function app(): Promise<TestApp> {
   const server = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "team" }).app
-  expect((await postReading(server, "team", OPUS_ONLY)).status).toBe(200)
-  return server
+  const { controller: { signal }, pending } = requestOwner
+  const request: TestApp = (url, init) => {
+    signal.throwIfAborted()
+    const response = Promise.resolve(server.fetch(new Request(url, { ...init, signal })))
+    pending.add(response)
+    const forget = () => { pending.delete(response) }
+    void response.then(forget, forget)
+    return response
+  }
+  expect((await postReading(request, "team", OPUS_ONLY)).status).toBe(200)
+  return request
 }
 
 async function postReading(target: TestApp, profile: string, models: unknown) {
-  return target.fetch(new Request(`http://localhost/profiles/${profile}/cvp-access`, {
+  return target(`http://localhost/profiles/${profile}/cvp-access`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ models }),
-  }))
+  })
 }
 
 async function setActive(target: TestApp, profile: string) {
-  const response = await target.fetch(new Request("http://localhost/profiles/active", {
+  const response = await target("http://localhost/profiles/active", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ profile }),
-  }))
+  })
   expect(response.status).toBe(200)
 }
 
 const RESTRICTED = { "x-meridian-require": "restricted" }
 
-async function message(target: TestApp, headers: Record<string, string> = {}, model = "claude-sonnet-5-5") {
-  return target.fetch(new Request("http://localhost/v1/messages", {
+function message(target: TestApp, headers: Record<string, string> = {}, model = "claude-sonnet-5-5") {
+  return target("http://localhost/v1/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({ model, max_tokens: 64, messages: [{ role: "user", content: "say ok" }] }),
-  }))
+  })
 }
 
 async function models(target: TestApp, headers: Record<string, string>) {
-  const response = await target.fetch(new Request("http://localhost/v1/models", { headers }))
+  const response = await target("http://localhost/v1/models", { headers })
   const body = await response.json() as { data?: Array<Record<string, any>> }
   return { response, data: body.data ?? [] }
 }
@@ -176,7 +206,7 @@ interface RoutingSettings {
 }
 
 async function routingSettings(target: TestApp): Promise<RoutingSettings> {
-  const response = await target.fetch(new Request("http://localhost/settings/api/routing"))
+  const response = await target("http://localhost/settings/api/routing")
   expect(response.status).toBe(200)
   return await response.json() as RoutingSettings
 }
@@ -245,13 +275,12 @@ describe("unpinned restricted work", () => {
     failTokens = new Set(["token-max"])
 
     expect((await message(server, RESTRICTED)).status).toBe(200)
-    expect([...new Set(served)]).toEqual(["token-max", "token-team2"])
+    expect(served).toEqual(["token-max", "token-max", "token-max", "token-team2"])
   })
 
-  // Each spent account sits through the SDK's own rate-limit retries (~3s).
   it("answers the normal pool refusal, holders left out, when every restricted account is spent", async () => {
     const server = await app()
-    await postReading(server, "solo", OPUS_ONLY)
+    expect((await postReading(server, "solo", OPUS_ONLY)).status).toBe(200)
     failTokens = new Set(["token-max", "token-team2"])
 
     const response = await message(server, RESTRICTED)
@@ -263,7 +292,44 @@ describe("unpinned restricted work", () => {
     expect(body.error.profiles.map(p => [p.id, p.reason])).toEqual([["max", "spent"], ["team2", "spent"]])
     expect(body.error.reset_at).not.toBeNull()
     expect([...new Set(served)]).toEqual(["token-max", "token-team2"])
-  }, 20_000)
+  })
+
+  it("aborts and joins a paused quota refusal before reusing the fixture", async () => {
+    const server = await app()
+    expect((await postReading(server, "solo", OPUS_ONLY)).status).toBe(200)
+    failTokens = new Set(["token-max", "token-team2"])
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    pauseQuotaRefusal = token => {
+      if (token !== "token-team2") return
+      entered.resolve()
+      return release.promise
+    }
+    const events: string[] = []
+    const pending = message(server, RESTRICTED).then(response => {
+      events.push("request settled")
+      return response
+    })
+
+    try {
+      await Promise.race([entered.promise, pending.then(response => {
+        throw new Error(`Request returned ${response.status} before reaching the quota gate`)
+      })])
+      const reused = restoreFixture().then(() => {
+        events.push("fixture reused")
+        return resetFixture()
+      })
+      release.resolve()
+      await reused
+      const response = await pending
+
+      expect(served).toEqual([])
+      expect(events).toEqual(["request settled", "fixture reused"])
+      expect(response.status).toBe(499)
+    } finally {
+      release.resolve()
+    }
+  })
 
   it("answers the normal excluded refusal when the managed list takes out every restricted account", async () => {
     setSetting("routingManagedExcludedProfiles", ["max", "team2", "solo"])
@@ -385,7 +451,7 @@ describe("telemetry", () => {
 
     expect((await message(server, { "x-meridian-require": " Restricted " })).status).toBe(200)
 
-    const rows = await (await server.fetch(new Request(`http://localhost/telemetry/requests?limit=10&since=${since}`))).json() as Array<{ profileId?: string; routingRequire?: string[] }>
+    const rows = await (await server(`http://localhost/telemetry/requests?limit=10&since=${since}`)).json() as Array<{ profileId?: string; routingRequire?: string[] }>
     expect(rows.map(row => [row.profileId, row.routingRequire])).toEqual([["max", ["restricted"]]])
   })
 })
