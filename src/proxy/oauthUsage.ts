@@ -33,6 +33,7 @@ import { createPlatformCredentialStore, refreshOAuthToken, type CredentialStore 
 import { followedUsageSnapshot } from "./followUsage"
 import { bundledClaudeCodeVersion } from "./models"
 import { parseResetGrantMetadata, type OAuthBankedResetGrant, type OAuthBankedResets } from "./oauthResetGrants"
+import { classifyConnectionError } from "./upstreamReachability"
 
 export type { OAuthBankedResetGrant, OAuthBankedResets } from "./oauthResetGrants"
 
@@ -140,19 +141,11 @@ export interface OAuthUsageSnapshot {
 /**
  * Why a usage fetch produced no snapshot.
  *
- * Distinct values because they call for different things from a human: a
- * missing token needs `claude login`, and the rest need waiting. Keeping them
- * apart is the whole point of this type — every failure used to reach callers
- * as a bare `null`, so the quota routes labelled all of them `no_token`, and a
- * rate-limited read rendered as an account that had lost its credentials. A 429
- * and an empty credential file are not the same news, and only one of them is
- * the user's problem to fix.
- *
- * `rate_limited` is split out from `upstream_error` because it's the one the
- * backoff can keep returning for minutes at a stretch, so it's worth saying
- * plainly rather than as a generic upstream failure.
+ * `no_token` requires a successful credential read without an access token.
+ * `provider_unreachable` requires a classified connection error on a usage
+ * request, not an unclassified timeout or an unsuccessful credential refresh.
  */
-export type OAuthUsageError = "no_token" | "rate_limited" | "upstream_error"
+export type OAuthUsageError = "no_token" | "rate_limited" | "provider_unreachable" | "upstream_error"
 
 /** What a fetch produced, before provenance is attached. Internal: every
  *  public exit goes through `withProvenance`. */
@@ -429,21 +422,26 @@ function buildSnapshot(raw: RawOAuthUsageResponse): OAuthUsageSnapshot {
     ...(unreadable.size > 0 ? { unreadableWindowTypes: [...unreadable] } : {}) }
 }
 
-async function readAccessToken(store: CredentialStore): Promise<string | null> {
-  const creds = await store.read()
-  return creds?.claudeAiOauth?.accessToken ?? null
+type UsageCredential =
+  | { readonly token: string; readonly expiresAt: number | undefined }
+  | { readonly token: null; readonly error: "no_token" | "upstream_error" }
+
+async function readUsageCredential(store: CredentialStore): Promise<UsageCredential> {
+  const credentials = await store.read()
+  if (credentials === null) return { token: null, error: "upstream_error" }
+  const oauth = credentials.claudeAiOauth
+  const token = oauth?.accessToken
+  if (token == null || token === "") return { token: null, error: "no_token" }
+  if (typeof token !== "string") return { token: null, error: "upstream_error" }
+  return { token, expiresAt: oauth?.expiresAt }
 }
 
 type RefreshFn = (store: CredentialStore) => Promise<boolean>
 
-/** Refresh, then read back the new token. Null when either step fails. */
-async function refreshAndRead(store: CredentialStore, refresh: RefreshFn, cacheKey: string, trigger: string): Promise<string | null> {
-  if (await refresh(store)) {
-    const token = await readAccessToken(store)
-    if (token) return token
-  }
-  claudeLog("oauth_usage.refresh_failed", { profile: cacheKey, trigger })
-  return null
+async function refreshAndRead(store: CredentialStore, refresh: RefreshFn, cacheKey: string, trigger: string): Promise<UsageCredential> {
+  const renewed: UsageCredential = await refresh(store) ? await readUsageCredential(store) : { token: null, error: "upstream_error" }
+  if (renewed.token === null) claudeLog("oauth_usage.refresh_failed", { profile: cacheKey, trigger })
+  return renewed
 }
 
 /**
@@ -454,14 +452,13 @@ async function refreshAndRead(store: CredentialStore, refresh: RefreshFn, cacheK
  * Read-only instances skip this quietly, as `ensureFreshToken` does: it runs
  * on every check, and the instance that owns the credentials renews them.
  */
-async function tokenForCall(store: CredentialStore, refresh: RefreshFn, cacheKey: string): Promise<string | null> {
-  const oauth = (await store.read())?.claudeAiOauth
-  const token = oauth?.accessToken ?? null
-  const expiresAt = oauth?.expiresAt
-  if (!token || typeof expiresAt !== "number" || expiresAt - Date.now() > EXPIRY_REFRESH_MARGIN_MS) return token
-  if (isCredentialsReadOnly()) return token
+async function tokenForCall(store: CredentialStore, refresh: RefreshFn, cacheKey: string): Promise<UsageCredential> {
+  const credential = await readUsageCredential(store)
+  if (credential.token === null || typeof credential.expiresAt !== "number" || credential.expiresAt - Date.now() > EXPIRY_REFRESH_MARGIN_MS) return credential
+  if (isCredentialsReadOnly()) return credential
   claudeLog("oauth_usage.refresh_on_expiry", { profile: cacheKey })
-  return (await refreshAndRead(store, refresh, cacheKey, "expiry")) ?? token
+  const renewed = await refreshAndRead(store, refresh, cacheKey, "expiry")
+  return renewed.token !== null ? renewed : credential
 }
 
 /** Count a 429 against the token that drew it. A new token starts a new run. */
@@ -487,20 +484,28 @@ function claimRateLimitRefresh(cacheKey: string, runLength: number): boolean {
  *  `preconnect` property, which makes test casts unwieldy. */
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 
+class OAuthUsageConnectionError extends Error {
+  override readonly name = "OAuthUsageConnectionError"
+}
+
 async function callAnthropic(
   token: string,
   fetchImpl: FetchLike,
   signal?: AbortSignal,
 ): Promise<RawOAuthUsageResponse | { __status: number; retryAfterMs: number | null }> {
-  const res = await fetchImpl(OAUTH_USAGE_URL, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "anthropic-beta": OAUTH_BETA_HEADER,
-      Accept: "application/json",
-      "User-Agent": oauthUserAgent(),
-    },
-    signal: signal ?? AbortSignal.timeout(10_000),
-  })
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "anthropic-beta": OAUTH_BETA_HEADER,
+    Accept: "application/json",
+    "User-Agent": oauthUserAgent(),
+  }
+  let res: Response
+  try {
+    res = await fetchImpl(OAUTH_USAGE_URL, { headers, signal: signal ?? AbortSignal.timeout(10_000) })
+  } catch (err) {
+    if (classifyConnectionError(err)) throw new OAuthUsageConnectionError("OAuth usage provider is unreachable", { cause: err })
+    throw err
+  }
   if (!res.ok) {
     return {
       __status: res.status,
@@ -526,7 +531,7 @@ async function retryAfterRateLimitRun(
   const runLength = countRateLimited(ctx.cacheKey, ctx.token)
   if (!claimRateLimitRefresh(ctx.cacheKey, runLength)) return { result: limited, token: ctx.token }
   claudeLog("oauth_usage.refresh_on_429", { profile: ctx.cacheKey, runLength })
-  const newToken = await refreshAndRead(ctx.store, ctx.refresh, ctx.cacheKey, "rate_limited")
+  const { token: newToken } = await refreshAndRead(ctx.store, ctx.refresh, ctx.cacheKey, "rate_limited")
   if (!newToken || inflightByProfile.get(ctx.cacheKey) !== ctx.owner) return { result: limited, token: ctx.token }
   const retried = await callAnthropic(newToken, ctx.fetchImpl)
   if (inflightByProfile.get(ctx.cacheKey) !== ctx.owner) return { result: retried, token: newToken }
@@ -621,7 +626,7 @@ export async function redeemOAuthQuotaReset(
   const store = opts?.store ?? createPlatformCredentialStore({ claudeConfigDir: opts?.claudeConfigDir })
   let token: string | null
   try {
-    token = await tokenForCall(store, opts?.refreshImpl ?? refreshOAuthToken, opts?.profileId ?? DEFAULT_KEY)
+    token = (await tokenForCall(store, opts?.refreshImpl ?? refreshOAuthToken, opts?.profileId ?? DEFAULT_KEY)).token
   } catch {
     return fail(503, "no_token", "Could not read OAuth credentials")
   }
@@ -796,7 +801,7 @@ export async function fetchOAuthUsage(opts?: FetchOAuthUsageOpts): Promise<OAuth
  *  the fetch itself didn't report a reason. */
 function missingReason(cacheKey: string): OAuthUsageError {
   const until = rateLimitedUntilByProfile.get(cacheKey)
-  return until !== undefined && Date.now() < until ? "rate_limited" : "no_token"
+  return until !== undefined && Date.now() < until ? "rate_limited" : "upstream_error"
 }
 
 /**
@@ -814,10 +819,6 @@ export async function fetchOAuthUsageResult(opts?: FetchOAuthUsageOpts): Promise
       failureByProfile.delete(cacheKey)
       return withProvenance(cacheKey, { snapshot, error: null })
     }
-    // The override returns a bare snapshot-or-null, so the reason has to come
-    // from the one piece of real state that outlives it: the 429 cooldown.
-    // Defaulting to "no_token" here would make the override contradict the
-    // cooldown the same process just recorded.
     const error = missingReason(cacheKey)
     recordFailure(cacheKey, error)
     return withProvenance(cacheKey, { snapshot: null, error })
@@ -888,35 +889,24 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
 
   async function fetchAndCacheUsage(): Promise<RawUsageResult> {
     try {
-      let token = await tokenForCall(store, refresh, cacheKey)
+      const credential = await tokenForCall(store, refresh, cacheKey)
       if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
-      if (!token) {
-        // This read failing intermittently (e.g. a Keychain entry racing a
-        // token-refresh rewrite) was previously silent — log it so flapping
-        // usage displays are diagnosable.
-        claudeLog("oauth_usage.no_token", { profile: cacheKey })
-        return staleOr("no_token", "no_token")
+      if (credential.token === null) {
+        const reason = credential.error === "no_token" ? "no_token" : "credential_read_unknown"
+        claudeLog(`oauth_usage.${reason}`, { profile: cacheKey })
+        return staleOr(reason, credential.error)
       }
 
+      let token = credential.token
       let result = await callAnthropic(token, fetchImpl)
       if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
       if ("__status" in result && result.__status === 401) {
         claudeLog("oauth_usage.token_refresh_attempt", { profile: cacheKey })
-        const refreshed = await refresh(store)
-        if (!refreshed) {
-          claudeLog("oauth_usage.refresh_failed", { profile: cacheKey })
-          // Not `no_token`: the token is present, and a read-only instance
-          // declines to refresh it BY DESIGN (credentialsMode.ts). Reporting
-          // a missing login here would tell the operator to re-authenticate
-          // every account on the box, on the one instance that is forbidden
-          // from touching credentials.
-          return staleOr("refresh_failed", "upstream_error")
-        }
-        const newToken = await readAccessToken(store)
+        const renewed = await refreshAndRead(store, refresh, cacheKey, "unauthorized")
         if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
-        if (!newToken) return staleOr("no_token_after_refresh", "no_token")
-        token = newToken
-        result = await callAnthropic(newToken, fetchImpl)
+        if (renewed.token === null) return staleOr("refresh_failed", renewed.error)
+        token = renewed.token
+        result = await callAnthropic(token, fetchImpl)
       }
       if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
       if ("__status" in result && result.__status === 429) {
@@ -958,7 +948,8 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       return { snapshot, error: null }
     } catch (err) {
       claudeLog("oauth_usage.fetch_failed", { profile: cacheKey, error: err instanceof Error ? err.message : String(err) })
-      return staleOr("exception", "upstream_error")
+      const reason = err instanceof OAuthUsageConnectionError ? "provider_unreachable" : "upstream_error"
+      return staleOr(reason, reason)
     } finally {
       if (inflightByProfile.get(cacheKey) === promise) inflightByProfile.delete(cacheKey)
     }

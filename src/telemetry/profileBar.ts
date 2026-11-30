@@ -53,6 +53,7 @@ export const themeCss = `
     --green-rgb:  63,185,80;
     --yellow-rgb: 210,153,34;
     --red-rgb:    248,81,73;
+    --muted-rgb:  139,148,158;
     /* Telemetry-specific aliases (waterfall + lineage badges) */
     --blue:      #58a6ff;
     --purple:    #bc8cff;

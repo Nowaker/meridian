@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test"
 import { applyLogin, applyObservation, applyRefreshRejected, applyRefreshSucceeded, authLifecycleLoggedOut } from "../proxy/authLifecycle"
-import { profileLoginState } from "../proxy/profileLoginState"
+import { authCheckUncertain, legacyLoggedIn, profileLoginState, storedLoginLoggedOut } from "../proxy/profileLoginState"
 
 const START = 1_790_000_000_000
 const HOUR = 3_600_000
@@ -27,6 +27,53 @@ describe("one profile login state across surfaces", () => {
     expect(profileLoginState({ presence: "unknown" })).toBe("unverified")
     expect(profileLoginState({ loggedIn: true, presence: "absent" })).toBe("needs_login")
     expect(profileLoginState({ loggedIn: false, presence: "present" })).toBe("needs_login")
+  })
+
+  it("tells a provider Meridian cannot reach apart from an account that needs a login", () => {
+    // The check failed because it could not reach the provider: whatever it
+    // last said is no evidence about the login either way.
+    expect(profileLoginState({ loggedIn: true, presence: "present", checkFailed: true, checkUnreachable: true })).toBe("provider_unreachable")
+    expect(profileLoginState({ loggedIn: false, presence: "present", checkFailed: true, checkUnreachable: true })).toBe("provider_unreachable")
+    expect(profileLoginState({ presence: "unknown", checkFailed: true, checkUnreachable: true })).toBe("provider_unreachable")
+  })
+
+  it("lets Meridian's own logout evidence outrank an unreachable provider", () => {
+    expect(profileLoginState({ loggedIn: true, presence: "absent", checkFailed: true, checkUnreachable: true })).toBe("needs_login")
+    expect(profileLoginState({ loggedIn: true, presence: "present", loggedOut: true, checkFailed: true, checkUnreachable: true, egressUnreachable: true }))
+      .toBe("needs_login")
+  })
+
+  it("keeps a live answer over the instance's egress state, and a remembered one out of the classification", () => {
+    expect(profileLoginState({ loggedIn: true, presence: "present", egressUnreachable: true })).toBe("authenticated")
+    expect(profileLoginState({ loggedIn: false, presence: "present", egressUnreachable: true })).toBe("needs_login")
+    // A failed check serves the last known answer; it no longer says signed in.
+    expect(profileLoginState({ loggedIn: true, presence: "present", checkFailed: true })).toBe("unverified")
+    expect(profileLoginState({ loggedIn: true, presence: "present", checkFailed: true, egressUnreachable: true })).toBe("provider_unreachable")
+    expect(profileLoginState({ presence: "present" })).toBe("unverified")
+    expect(profileLoginState({ presence: "present", egressUnreachable: true })).toBe("provider_unreachable")
+  })
+
+  it("reports the legacy boolean only where the state is evidence for it", () => {
+    expect(legacyLoggedIn("authenticated", true)).toBe(true)
+    expect(legacyLoggedIn("needs_login", true)).toBe(false)
+    expect(legacyLoggedIn("unverified", true)).toBe(true)
+    expect(legacyLoggedIn("provider_unreachable", true)).toBe(true)
+    expect(legacyLoggedIn("unverified", undefined)).toBeNull()
+    expect(legacyLoggedIn("provider_unreachable", false)).toBeNull()
+  })
+
+  it("counts a pending revalidation as a remembered answer, never as an unreachable provider", () => {
+    expect(authCheckUncertain({ isFailure: false })).toBe(false)
+    expect(authCheckUncertain({ isFailure: true })).toBe(true)
+    expect(authCheckUncertain({ isFailure: false, revalidating: true })).toBe(true)
+    expect(profileLoginState({ loggedIn: true, presence: "present", checkFailed: authCheckUncertain({ isFailure: false, revalidating: true }) })).toBe("unverified")
+  })
+
+  it("takes no logout evidence from a credential store that could not be read", () => {
+    const cleared = applyObservation(undefined, { at: START, presence: "absent" }).record
+    expect(storedLoginLoggedOut(cleared, { presence: "unknown" }, START + 1)).toBe(false)
+    expect(storedLoginLoggedOut(cleared, { presence: "present", accessTokenExpiresAt: START + HOUR }, START + 1)).toBe(true)
+    expect(storedLoginLoggedOut(cleared, undefined, START + 1)).toBe(false)
   })
 
   it("clears a recorded refusal after a completed login or token refresh", () => {

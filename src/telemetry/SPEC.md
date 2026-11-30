@@ -67,13 +67,15 @@ Record what Meridian did and show it to the operator:
   from the provider chips), because a sign-in changes both under it. An
   updating card dims only its figures; its name row and active border never
   dim.
-- **Login-state chips use the pages' own rules** (`profileLoginStates.ts`).
-  Each account is in exactly one state: *Needs auth* is `isUnusable()`
-  (`profileSpent.ts`, the rule behind the red needs-login border), *Expires
-  soon* is a logged-in account with `renewalRequiredSoon` from
-  `/profiles/list`, and every other account is *Authenticated*. A spent or
-  unreachable account is not in *Needs auth*, and a ChatGPT seat, which states
-  no login deadline, never expires soon. `?login=` names the chips that are on
+- **Login-state chips follow the server's `loginState`** (`profileLoginStates.ts`).
+  Each account is in exactly one state, first match wins:
+  - *Needs auth*: `isUnusable()` (`profileSpent.ts`, the rule behind the red needs-login border). It is true only for `loginState: needs_login`. A legacy `loggedIn: false` or a quota `no_token` beside another state is not a second verdict.
+  - *Cannot reach the provider*: `loginState: provider_unreachable`, or a usage read that could not connect. That is the quota entry's `failure.reason` (else its `error`) equal to `provider_unreachable`.
+  - *Unverified*: `loginState: unverified`, or no `loginState` at all, which is what an instance too old to send one gives.
+  - *Expires soon*: an authenticated account with `renewalRequiredSoon` from `/profiles/list`.
+  - *Authenticated*: every other account.
+
+  A spent account is not in *Needs auth*, and neither is an unreachable or unverified one. A ChatGPT seat states no login deadline, so it never expires soon. The two uncertain states get no red border and no needs-login pill. An unreachable card carries a yellow "cannot reach the provider" badge instead. The card's login history says "Logged out" only when `loginState` is `needs_login`; otherwise it shows a recorded logout or a refused renewal as a warning. `?login=` names the chips that are on
   exactly as `?provider=` does (`profileFilterUrl.ts`): an absent or
   unknown-only parameter keeps the remembered choice, an empty one turns
   every chip off, and opening a link never saves a preference.

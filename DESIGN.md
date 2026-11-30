@@ -198,6 +198,8 @@ at its provider, so card CSS never names one.
   "release" link beside it. Yellow because it is an override, not a fault.
 - **Needs a login:** a red border, the same for every provider, and a
   needs-login badge. An active card keeps its brand ring outside the red.
+  Only `loginState: needs_login` earns it.
+- **Cannot reach the provider:** a yellow "cannot reach the provider" badge and no red border. The login could not be checked, which is not a sign-out. An unverified login gets no badge.
 - **Controls stay blue:** buttons, links, focus rings, drag handles and drop
   targets.
 
@@ -483,8 +485,8 @@ card moves only among its own provider's cards, because each provider's pool
 is ranked on its own.
 
 Beside them, login-state chips show or hide accounts by state: Authenticated
-(`--green`), Expires soon (`--yellow`) and Needs auth (`--red`), each with its
-count. They reuse the provider chips' shape and phone sizing, start on, are
+(`--green`), Expires soon (`--yellow`), Unverified (`--muted`), Cannot reach
+the provider (`--yellow`) and Needs auth (`--red`), each with its count. They reuse the provider chips' shape and phone sizing, start on, are
 remembered the same way, and appear while two or more accounts are listed. A
 card shows when its provider's chip and its state's chip are both on.
 

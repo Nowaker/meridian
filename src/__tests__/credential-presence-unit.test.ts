@@ -16,7 +16,7 @@ import { readStoredCredentialPresence, type CredentialStore } from "../proxy/tok
 
 function storeReading(value: unknown): CredentialStore {
   return {
-    async read() { return value as any },
+    async read() { return value as Awaited<ReturnType<CredentialStore["read"]>> },
     async write() { return true },
   }
 }
@@ -43,9 +43,9 @@ describe("readStoredCredentialPresence", () => {
     expect(await readStoredCredentialPresence(storeReading({}))).toBe("absent")
   })
 
-  test("a non-string access token is absent rather than trusted", async () => {
+  test("a non-string access token cannot establish credential absence", async () => {
     const store = storeReading({ claudeAiOauth: { accessToken: 12345, refreshToken: "rt", expiresAt: 1 } })
-    expect(await readStoredCredentialPresence(store)).toBe("absent")
+    expect(await readStoredCredentialPresence(store)).toBe("unknown")
   })
 
   // The read() contract cannot tell a missing credential from an unreadable

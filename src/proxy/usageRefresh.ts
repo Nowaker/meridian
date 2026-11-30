@@ -6,6 +6,7 @@
  *
  * Leaf module: no imports beyond types.
  */
+import type { OAuthUsageError } from "./oauthUsage"
 
 /** One explicit re-read per profile in this span, whoever clicks. */
 export const USAGE_REFRESH_MIN_INTERVAL_MS = 30_000
@@ -37,17 +38,18 @@ export function openedWindowTypes(windows: readonly { readonly type: string; rea
   return windows.filter(w => w.utilization !== null && w.utilization < 1).map(w => w.type)
 }
 
-type UsageReadError = "no_token" | "rate_limited" | "upstream_error"
+type UsageRead = {
+  readonly fresh: boolean
+  readonly error: OAuthUsageError | null
+  readonly failureReason: OAuthUsageError | null
+}
 
 /**
  * What the card says after a Claude refresh. A read turned away by the 429
  * cooldown inside the stale window answers the old snapshot with no error,
  * so the failure record is what says why it did not land.
  */
-export function claudeRefreshNote(read: {
-  readonly fresh: boolean
-  readonly error: UsageReadError | null
-  readonly failureReason: UsageReadError | null
+export function claudeRefreshNote(read: UsageRead & {
   /** Whether Meridian holds any earlier reading, which is all "the last reading" can mean. */
   readonly hadReading: boolean
 }): string {
@@ -59,13 +61,18 @@ export function claudeRefreshNote(read: {
       : "Anthropic is rate limiting usage reads for this account, and Meridian has no reading of it yet; try again once the cooldown ends."
   }
   if (why === "no_token") return "No usable login to read usage with; sign this profile in again."
+  if (why === "provider_unreachable") {
+    return read.hadReading
+      ? "Cannot reach the provider; the last reading stays."
+      : "Cannot reach the provider, and Meridian has no reading of this account yet."
+  }
   return read.hadReading
     ? "Anthropic did not answer with new figures; the last reading stays."
     : "Anthropic did not answer with figures, and Meridian has no reading of this account yet."
 }
 
 /** Whether a usage refresh landed, was turned away by a rate limit, or failed. */
-export function usageReadState(read: { readonly fresh: boolean; readonly error: UsageReadError | null; readonly failureReason: UsageReadError | null }): "fresh" | "rate_limited" | "failed" {
+export function usageReadState(read: UsageRead): "fresh" | "rate_limited" | "failed" {
   if (read.fresh) return "fresh"
   return (read.error ?? read.failureReason) === "rate_limited" ? "rate_limited" : "failed"
 }

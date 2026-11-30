@@ -95,7 +95,7 @@ describe("sorting on the shared spend classifier", () => {
   // them rather than with the fresh accounts.
   const quotaOf = (windows: Array<{ type: string; utilization: number }>, error?: string) => ({
     id: "",
-    spent: computeProfileSpend({ windows, error: error ?? null, loggedIn: error ? false : true }).fraction,
+    spent: computeProfileSpend({ windows, error: error ?? null, loggedIn: error ? false : true, loginState: error ? "needs_login" : "authenticated" }).fraction,
   })
 
   it("ranks a spent week alongside a spent five-hour window", () => {

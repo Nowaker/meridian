@@ -11,6 +11,7 @@ import { isCredentialsReadOnly } from "./credentialsMode"
 import { credentialsFilePathForProfile } from "./tokenRefresh"
 import { claudeLog } from "../logger"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery"
+import { readClaudeAuthStatus, type ClaudeAuthProbe } from "./claudeAuthProbe"
 import { startAuthStatusProcess, startOwnedClaudeProcess, AuthStatusProcessFailure, type AuthStatusProcess } from "./authStatusProcess"
 import { authStatusOwnerContext, type AuthStatusOwnerState, type AuthRefresh } from "./authStatusOwnership"
 import { DEFAULT_CLAUDE_EXECUTABLE_PREFERENCE, savedClaudeExecutablePreference, type ClaudeExecutablePreference } from "./claudeExecutablePreference"
@@ -166,6 +167,7 @@ let lastKnownGoodAuthStatus: ClaudeAuthStatus | null = null
 let cachedAuthStatusAt = 0
 let cachedAuthStatusLastSuccessAt = 0
 let cachedAuthStatusIsFailure = false
+let cachedAuthStatusProviderUnreachable = false
 let cachedAuthStatusFailures = 0
 let cachedAuthStatusPromise: Promise<ClaudeAuthStatus | null> | null = null
 let cachedAuthStatusCredMtimeMs = 0
@@ -583,6 +585,7 @@ interface AuthCache {
   lastKnownGood: ClaudeAuthStatus | null
   at: number
   isFailure: boolean
+  providerUnreachable: boolean
   /** Consecutive failed checks, for the retry backoff. 0 after a success. */
   failures: number
   promise: Promise<ClaudeAuthStatus | null> | null
@@ -593,6 +596,7 @@ const profileAuthCaches = new Map<string, AuthCache>()
 
 interface CachedAuthRefresh extends AuthRefresh {
   promise: Promise<ClaudeAuthStatus | null>
+  resultPending: boolean
 }
 const authRefreshes = new Map<string, CachedAuthRefresh>()
 let authCacheGeneration = 0
@@ -605,21 +609,23 @@ function attachAuthOwner(refresh: AuthRefresh, owner?: AuthStatusOwnerState): vo
   } else refresh.unowned = true
 }
 
-/** Get the last successful auth check timestamp for a profile.
+/** Report the last auth check, and whether a pending refresh is serving an older answer.
  * @param profileId - Profile ID to look up (uses default cache when omitted) */
-export function getAuthCacheInfo(profileId?: string): { lastCheckedAt: number; lastSuccessAt: number; isFailure: boolean } {
+export function getAuthCacheInfo(profileId?: string): { lastCheckedAt: number; lastSuccessAt: number; isFailure: boolean; providerUnreachable: boolean; readonly revalidating?: true } {
+  const refresh = authRefreshes.get(profileId ?? "")
+  const pending = refresh?.resultPending && !refresh.cancelled
   if (!profileId) {
-    return { lastCheckedAt: cachedAuthStatusAt, lastSuccessAt: cachedAuthStatusLastSuccessAt, isFailure: cachedAuthStatusIsFailure }
+    return { lastCheckedAt: cachedAuthStatusAt, lastSuccessAt: cachedAuthStatusLastSuccessAt, isFailure: cachedAuthStatusIsFailure, providerUnreachable: cachedAuthStatusProviderUnreachable, ...(pending && lastKnownGoodAuthStatus ? { revalidating: true } : {}) }
   }
   const cache = profileAuthCaches.get(profileId)
-  if (!cache) return { lastCheckedAt: 0, lastSuccessAt: 0, isFailure: false }
-  return { lastCheckedAt: cache.at, lastSuccessAt: cache.lastSuccessAt, isFailure: cache.isFailure }
+  if (!cache) return { lastCheckedAt: 0, lastSuccessAt: 0, isFailure: false, providerUnreachable: false }
+  return { lastCheckedAt: cache.at, lastSuccessAt: cache.lastSuccessAt, isFailure: cache.isFailure, providerUnreachable: cache.providerUnreachable, ...(pending && cache.lastKnownGood ? { revalidating: true } : {}) }
 }
 
 function getAuthCache(key: string): AuthCache {
   let cache = profileAuthCaches.get(key)
   if (!cache) {
-    cache = { status: null, lastKnownGood: null, at: 0, isFailure: false, failures: 0, promise: null, lastSuccessAt: 0, credMtimeMs: 0 }
+    cache = { status: null, lastKnownGood: null, at: 0, isFailure: false, providerUnreachable: false, failures: 0, promise: null, lastSuccessAt: 0, credMtimeMs: 0 }
     profileAuthCaches.set(key, cache)
   }
   return cache
@@ -691,15 +697,6 @@ const warnedAuthStatusFailures = new Map<string, string>()
 const authContextLabel = (profileId: string | undefined) => profileId ? `profile "${profileId}"` : "the default account"
 const formatSeconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`
 
-function reportedLoggedIn(stdout: unknown): boolean | undefined {
-  try {
-    const loggedIn: unknown = JSON.parse(String(stdout))?.loggedIn
-    return typeof loggedIn === "boolean" ? loggedIn : undefined
-  } catch {
-    return undefined
-  }
-}
-
 /**
  * Why a `claude auth status` run gave no answer, in terms an operator can act
  * on. Never quotes the CLI's output, which carries the account's email.
@@ -710,15 +707,11 @@ function describeAuthStatusFailure(err: unknown): string {
     if (err.reason === "cancelled") return "Claude auth-status check cancelled during instance shutdown"
     return `no answer within ${AUTH_STATUS_SPAWN_TIMEOUT_MS / 1000}s, so the check was killed`
   }
-  const e = err as { killed?: boolean; signal?: string | null; code?: unknown; stdout?: unknown } | null
+  const e = err as { killed?: boolean; signal?: string | null; code?: unknown } | null
   if (e?.killed) return `no answer within ${AUTH_STATUS_SPAWN_TIMEOUT_MS / 1000}s, so the check was killed`
-  if (typeof e?.code === "number") {
-    const loggedIn = reportedLoggedIn(e.stdout)
-    return `\`claude auth status\` exited with code ${e.code}${loggedIn === undefined ? "" : ` reporting loggedIn: ${loggedIn}`}`
-  }
   if (e?.signal) return `\`claude auth status\` was terminated by ${e.signal}`
+  if (typeof e?.code === "number") return `\`claude auth status\` exited with code ${e.code}`
   if (typeof e?.code === "string") return `could not run \`claude auth status\` (${e.code})`
-  if (err instanceof SyntaxError) return "`claude auth status` answered with output that is not JSON"
   return (err instanceof Error ? err.message : String(err)).split("\n")[0]!.slice(0, 200)
 }
 
@@ -756,13 +749,14 @@ function startAuthStatusRefresh(
   const generation = authCacheGeneration
   let resolveJoined!: () => void
   const state: CachedAuthRefresh = {
-    owners: new Set(), unowned: false, cancelled: false,
+    owners: new Set(), unowned: false, cancelled: false, resultPending: true,
     promise: Promise.resolve(null),
     joined: new Promise<void>(resolve => { resolveJoined = resolve }),
   }
   // Register before the first await, so a sibling adopts the same refresh.
   authRefreshes.set(profileId ?? "", state)
   const refresh = (async (): Promise<ClaudeAuthStatus | null> => {
+    let probe: ClaudeAuthProbe
     try {
       // Route through the resolver instead of relying on `claude` being
       // on PATH. Stefan's case (#478): bunx-installed meridian under
@@ -781,9 +775,18 @@ function startAuthStatusRefresh(
         ...(envOverrides ? { env: { ...process.env, ...envOverrides } } : {}),
       })
       void state.process.joined.then(resolveJoined)
-      const stdout = await state.process.result
-      const parsed = JSON.parse(stdout) as ClaudeAuthStatus
-      if (generation !== authCacheGeneration || state.cancelled) return cache ? cache.lastKnownGood : lastKnownGoodAuthStatus
+      probe = readClaudeAuthStatus(await state.process.result)
+    } catch (err) {
+      probe = { kind: "unverifiable", reason: describeAuthStatusFailure(err) }
+    } finally {
+      state.resultPending = false
+      if (!state.process) void state.resolver?.joined.then(resolveJoined)
+    }
+
+    const lastKnownGood = cache ? cache.lastKnownGood : lastKnownGoodAuthStatus
+    if (generation !== authCacheGeneration || state.cancelled) return lastKnownGood
+    const priorFailures = cache ? cache.failures : cachedAuthStatusFailures
+    if (probe.kind === "verified") {
       // The same payload the CLI path logs, from the reader every HTTP route
       // goes through. Both are logged because they can disagree: this one is
       // TTL-cached per profile and falls back to a last-known-good value, so a
@@ -791,73 +794,52 @@ function startAuthStatusRefresh(
       claudeLog("auth.status_discovered", {
         source: "cli_async",
         profile: profileId ?? "default",
-        fields: authFieldPaths(parsed),
-        payload: describeAuthFields(parsed),
+        fields: authFieldPaths(probe.payload),
+        payload: describeAuthFields(probe.payload),
       })
-      noteAuthStatusAnswered(
-        profileId,
-        cache ? cache.failures : cachedAuthStatusFailures,
-        Boolean(cache ? cache.lastKnownGood : lastKnownGoodAuthStatus),
-        Date.now() - startedAt,
-      )
-      if (cache) {
-        cache.status = parsed; cache.lastKnownGood = parsed
-        cache.at = Date.now(); cache.isFailure = false; cache.failures = 0; cache.lastSuccessAt = Date.now()
-        cache.credMtimeMs = credMtime
-      } else {
-        cachedAuthStatus = parsed; lastKnownGoodAuthStatus = parsed
-        cachedAuthStatusAt = Date.now(); cachedAuthStatusIsFailure = false; cachedAuthStatusFailures = 0
-        cachedAuthStatusLastSuccessAt = cachedAuthStatusAt
-        cachedAuthStatusCredMtimeMs = credMtime
-      }
-      return parsed
-    } catch (err) {
-      if (generation !== authCacheGeneration || state.cancelled) return cache ? cache.lastKnownGood : lastKnownGoodAuthStatus
-      // Exit 1 with a complete negative answer is a logout, not an unavailable
-      // probe. Keeping the last login here resurrects a credential the CLI has
-      // explicitly rejected. A killed/failed process still keeps its fallback.
-      if (err instanceof Error && "code" in err && err.code === 1
-        && !("killed" in err && err.killed === true)
-        && !("signal" in err && err.signal != null)
-        && "stdout" in err && reportedLoggedIn(err.stdout) === false) {
-        const status: ClaudeAuthStatus = { ...(cache ? cache.lastKnownGood : lastKnownGoodAuthStatus), loggedIn: false }
+      const status = probe.exitedWithLogout ? { ...lastKnownGood, loggedIn: false } : probe.status
+      if (probe.exitedWithLogout) {
+        warnedAuthStatusFailures.delete(profileId ?? "")
         console.warn(`[PROXY] Claude auth status for ${authContextLabel(profileId)} exited with code 1 reporting loggedIn: false; login required`)
-        if (cache) {
-          cache.status = status; cache.lastKnownGood = status
-          cache.at = Date.now(); cache.isFailure = false; cache.failures = 0
-          cache.credMtimeMs = credMtime
-        } else {
-          cachedAuthStatus = status; lastKnownGoodAuthStatus = status
-          cachedAuthStatusAt = Date.now(); cachedAuthStatusIsFailure = false; cachedAuthStatusFailures = 0
-          cachedAuthStatusCredMtimeMs = credMtime
-        }
-        return status
-      }
-      const failures = (cache ? cache.failures : cachedAuthStatusFailures) + 1
-      const everAnswered = Boolean(cache ? cache.lastKnownGood : lastKnownGoodAuthStatus)
-      const retryInMs = authStatusFailureTtlMs(failures)
-      claudeLog("auth.status_failed", {
-        source: "cli_async",
-        profile: profileId ?? "default",
-        error: String(err),
-        servingLastKnownGood: everAnswered,
-        consecutiveFailures: failures,
-        retryInMs,
-      })
-      warnAuthStatusFailure(profileId, describeAuthStatusFailure(err), failures, everAnswered, retryInMs)
-      if (cache) {
-        cache.isFailure = true; cache.failures = failures; cache.at = Date.now(); cache.status = null
-        cache.credMtimeMs = credMtime
-        return cache.lastKnownGood
       } else {
-        cachedAuthStatusIsFailure = true; cachedAuthStatusFailures = failures; cachedAuthStatusAt = Date.now()
-        cachedAuthStatus = null
-        cachedAuthStatusCredMtimeMs = credMtime
-        return lastKnownGoodAuthStatus
+        noteAuthStatusAnswered(profileId, priorFailures, Boolean(lastKnownGood), Date.now() - startedAt)
       }
-    } finally {
-      if (!state.process) void state.resolver?.joined.then(resolveJoined)
+      const checkedAt = Date.now()
+      if (cache) {
+        cache.status = status; cache.lastKnownGood = status
+        cache.at = checkedAt; cache.isFailure = false; cache.providerUnreachable = false; cache.failures = 0
+        if (!probe.exitedWithLogout) cache.lastSuccessAt = checkedAt
+        cache.credMtimeMs = credMtime
+      } else {
+        cachedAuthStatus = status; lastKnownGoodAuthStatus = status
+        cachedAuthStatusAt = checkedAt; cachedAuthStatusIsFailure = false; cachedAuthStatusProviderUnreachable = false; cachedAuthStatusFailures = 0
+        if (!probe.exitedWithLogout) cachedAuthStatusLastSuccessAt = checkedAt
+        cachedAuthStatusCredMtimeMs = credMtime
+      }
+      return status
     }
+
+    const providerUnreachable = probe.kind === "provider_unreachable"
+    const failures = priorFailures + 1
+    const retryInMs = authStatusFailureTtlMs(failures)
+    claudeLog("auth.status_failed", {
+      source: "cli_async",
+      profile: profileId ?? "default",
+      error: probe.reason,
+      providerUnreachable,
+      servingLastKnownGood: Boolean(lastKnownGood),
+      consecutiveFailures: failures,
+      retryInMs,
+    })
+    warnAuthStatusFailure(profileId, probe.reason, failures, Boolean(lastKnownGood), retryInMs)
+    if (cache) {
+      cache.isFailure = true; cache.providerUnreachable = providerUnreachable; cache.failures = failures
+      cache.at = Date.now(); cache.status = null; cache.credMtimeMs = credMtime
+    } else {
+      cachedAuthStatusIsFailure = true; cachedAuthStatusProviderUnreachable = providerUnreachable; cachedAuthStatusFailures = failures
+      cachedAuthStatusAt = Date.now(); cachedAuthStatus = null; cachedAuthStatusCredMtimeMs = credMtime
+    }
+    return lastKnownGood
   })()
 
   const release = () => {
@@ -1616,6 +1598,7 @@ export function resetCachedClaudeAuthStatus(): void {
   cachedAuthStatusAt = 0
   cachedAuthStatusLastSuccessAt = 0
   cachedAuthStatusIsFailure = false
+  cachedAuthStatusProviderUnreachable = false
   cachedAuthStatusFailures = 0
   cachedAuthStatusPromise = null
   cachedAuthStatusCredMtimeMs = 0

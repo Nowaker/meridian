@@ -2,9 +2,11 @@
 
 import { createRequire } from "module"
 import { startProxyServer } from "../src/proxy/server"
-import { exec as execCallback, execFile as execFileCallback } from "child_process"
+import { exec as execCallback } from "child_process"
 import { promisify } from "util"
 import { resolveClaudeExecutableAsync } from "../src/proxy/models"
+import { startAuthStatusProcess } from "../src/proxy/authStatusProcess"
+import { readClaudeAuthStatus } from "../src/proxy/claudeAuthProbe"
 
 const require = createRequire(import.meta.url)
 const { version } = require("../package.json")
@@ -311,7 +313,6 @@ if (args[0] === "test-error-report") {
 }
 
 const exec = promisify(execCallback)
-const execFile = promisify(execFileCallback)
 
 // Process error handlers (SDK subprocess crash recovery, socket EPIPE, etc.)
 // are installed by startProxyServer when `installProcessErrorHandlers: true`
@@ -376,17 +377,14 @@ try {
  * Run the CLI default action (start the proxy server).
  *
  * @param start  Server bootstrap (overridable for tests).
- * @param runAuthCheck  Pre-flight `claude auth status` runner. Default
- *   resolves the bundled/platform-package binary via
- *   `resolveClaudeExecutableAsync` and runs `<resolved> auth status` via
- *   `execFile` — does NOT depend on `claude` being on PATH (#478). Tests
- *   override this to simulate ENOENT / non-zero exit / malformed JSON.
+ * @param runAuthCheck Pre-flight runner, overridable for tests. The default uses
+ *   Meridian's resolved executable rather than depending on `claude` on PATH (#478).
  */
 export async function runCli(
   start = startProxyServer,
-  runAuthCheck: () => Promise<{ stdout: string }> = async () => {
+  runAuthCheck: () => Promise<{ stdout: string; stderr?: string; status?: number }> = async () => {
     const claudePath = await resolveClaudeExecutableAsync()
-    return execFile(claudePath, ["auth", "status"], { timeout: 5000 })
+    return startAuthStatusProcess(claudePath, { timeoutMs: 5000 }).result
   }
 ) {
   // First, so a failure anywhere in startup is reported too. Off unless an
@@ -429,18 +427,32 @@ export async function runCli(
     // Pre-flight auth check — runs the resolved Claude binary's auth-status
     // subcommand. Independent of whether `claude` is on PATH (#478).
     if (usesDefaultAuthContext(profiles, defaultProfile)) {
-      try {
-        const { stdout } = await runAuthCheck()
-        const auth = JSON.parse(stdout)
-        if (!auth.loggedIn) {
-          console.error("\x1b[31m✗ Not logged in to Claude.\x1b[0m Run: claude login")
-          process.exit(1)
+      let result: Awaited<ReturnType<typeof runAuthCheck>> | null
+      try { result = await runAuthCheck() } catch { result = null }
+      const probe = result && readClaudeAuthStatus({ status: result.status ?? 0, stdout: result.stdout, stderr: result.stderr ?? "" })
+      switch (probe?.kind) {
+        case "verified": {
+          const { loggedIn, subscriptionType } = probe.status
+          if (!loggedIn) {
+            console.error("\x1b[31m✗ Not logged in to Claude.\x1b[0m Run: claude login")
+            process.exit(1)
+          }
+          if (subscriptionType !== "max") {
+            console.error(`\x1b[33m⚠ Claude subscription: ${subscriptionType || "unknown"} (Max recommended)\x1b[0m`)
+          }
+          break
         }
-        if (auth.subscriptionType !== "max") {
-          console.error(`\x1b[33m⚠ Claude subscription: ${auth.subscriptionType || "unknown"} (Max recommended)\x1b[0m`)
+        case "provider_unreachable":
+          console.error("\x1b[33m⚠ Cannot reach Claude provider to verify auth status.\x1b[0m")
+          break
+        case "unverifiable":
+        case undefined:
+          console.error("\x1b[33m⚠ Could not verify Claude auth status.\x1b[0m")
+          break
+        default: {
+          const exhaustive: never = probe
+          throw new Error(`Unknown Claude auth probe result: ${exhaustive}`)
         }
-      } catch {
-        console.error("\x1b[33m⚠ Could not verify Claude auth status. If requests fail, run: claude login\x1b[0m")
       }
     }
     if (profiles) initializeConfiguredForcedActiveProfile(profiles)

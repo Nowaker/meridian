@@ -1,4 +1,5 @@
 import { exec, execFile, type ChildProcess } from 'child_process'
+import type { CompletedAuthStatusProcess } from './claudeAuthProbe'
 
 interface ProcessOptions {
   env?: NodeJS.ProcessEnv
@@ -15,12 +16,42 @@ export class AuthStatusProcessFailure extends Error {
   }
 }
 
-export interface AuthStatusProcess {
-  result: Promise<string>
+export interface AuthStatusProcess<T = string> {
+  result: Promise<T>
   /** Resolves only after observed process settlement and both captured pipes close. */
   joined: Promise<void>
   isJoined(): boolean
   cancel(): Promise<void>
+}
+
+type ProcessCompletion = {
+  readonly status: number | null
+  readonly signal: NodeJS.Signals | null
+  readonly stdout: string
+  readonly stderr: string
+  readonly error: Error | null
+}
+
+export function startAuthStatusProcess(file: string, options: ProcessOptions): AuthStatusProcess<CompletedAuthStatusProcess> {
+  return startClaudeProcess({ file, args: ['auth', 'status'] }, options, ({ error, status, signal, stdout, stderr }) => {
+    if (error && (!('code' in error) || error.code !== status
+      || ('killed' in error && error.killed === true) || ('signal' in error && error.signal != null))) throw error
+    if (status === null || signal !== null) throw processExitError(status, signal)
+    return { status, stdout, stderr }
+  })
+}
+
+/** Internal resolver subprocess leaf; shell lookup preserves Windows where semantics. */
+export function startOwnedClaudeProcess(command: { file: string; args: string[] } | { shell: string }, options: ProcessOptions): AuthStatusProcess {
+  return startClaudeProcess(command, options, ({ error, status, signal, stdout }) => {
+    if (error) throw Object.assign(error, { stdout })
+    if (status !== 0 || signal !== null) throw Object.assign(processExitError(status, signal), { stdout })
+    return stdout
+  })
+}
+
+function processExitError(code: number | null, signal: NodeJS.Signals | null) {
+  return Object.assign(new Error('Claude auth-status process did not exit successfully'), { code, signal })
 }
 
 /**
@@ -29,17 +60,17 @@ export interface AuthStatusProcess {
  * A missing witness rejects bounded cleanup; the live joined promise remains
  * pending so the caller cannot release its single-flight slot prematurely.
  */
-export function startAuthStatusProcess(file: string, options: ProcessOptions): AuthStatusProcess {
-  return startOwnedClaudeProcess({ file, args: ['auth', 'status'] }, options)
-}
-
-/** Internal resolver/auth subprocess leaf; shell lookup preserves Windows where semantics. */
-export function startOwnedClaudeProcess(command: { file: string; args: string[] } | { shell: string }, options: ProcessOptions): AuthStatusProcess {
+function startClaudeProcess<T>(
+  command: { file: string; args: string[] } | { shell: string },
+  options: ProcessOptions,
+  readResult: (output: ProcessCompletion) => T,
+): AuthStatusProcess<T> {
   let child: ChildProcess | undefined
   let ownedPid: number | undefined
   let callbackDone = false
   let callbackError: Error | null = null
   let stdout = ''
+  let stderr = ''
   let exitSeen = false
   let exitCode: number | null = null
   let exitSignal: NodeJS.Signals | null = null
@@ -54,10 +85,10 @@ export function startOwnedClaudeProcess(command: { file: string; args: string[] 
   let killTimer: ReturnType<typeof setTimeout> | undefined
   let joinTimer: ReturnType<typeof setTimeout> | undefined
   let resolveJoined!: () => void
-  let resolveResult!: (value: string) => void
+  let resolveResult!: (value: T) => void
   let rejectResult!: (error: unknown) => void
   const joined = new Promise<void>(resolve => { resolveJoined = resolve })
-  const result = new Promise<string>((resolve, reject) => { resolveResult = resolve; rejectResult = reject })
+  const result = new Promise<T>((resolve, reject) => { resolveResult = resolve; rejectResult = reject })
   // The owner attaches immediately, but a synchronous spawn failure must
   // still never create an unhandled rejection before that attachment.
   void result.catch(() => undefined)
@@ -68,13 +99,12 @@ export function startOwnedClaudeProcess(command: { file: string; args: string[] 
     settled = true
     clearTimeout(processTimer); clearTimeout(killTimer); clearTimeout(joinTimer)
     resolveJoined()
-    if (failure) rejectResult(failure)
-    // execFile's callback error omits stdout; promisify used to attach it.
-    // Keep the captured answer for numeric diagnostics without printing it.
-    else if (callbackError) rejectResult(Object.assign(callbackError, { stdout }))
-    else if (!exitSeen || exitCode !== 0 || exitSignal !== null) {
-      rejectResult(Object.assign(new Error('Claude auth-status process did not exit successfully'), { code: exitCode, signal: exitSignal, stdout }))
-    } else resolveResult(stdout)
+    if (failure) {
+      rejectResult(failure)
+    } else {
+      try { resolveResult(readResult({ status: exitCode, signal: exitSignal, stdout, stderr, error: callbackError })) }
+      catch (error) { rejectResult(error) }
+    }
   }
 
   const signalOwned = (signal: NodeJS.Signals) => {
@@ -114,8 +144,8 @@ export function startOwnedClaudeProcess(command: { file: string; args: string[] 
       ...(options.maxBuffer !== undefined ? { maxBuffer: options.maxBuffer } : {}),
       ...(options.env ? { env: options.env } : {}),
     }
-    const callback = (error: Error | null, output: string) => {
-      callbackDone = true; callbackError = error; stdout = output
+    const callback = (error: Error | null, output: string, diagnostics: string) => {
+      callbackDone = true; callbackError = error; stdout = output; stderr = diagnostics
       complete()
     }
     child = 'shell' in command

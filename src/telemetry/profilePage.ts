@@ -169,6 +169,7 @@ export const profilePageHtml = `<!DOCTYPE html>
   .badge-active { background: rgba(var(--brand-rgb, 88,166,255),0.15); color: var(--brand-bright, var(--accent)); }
   .badge-type { background: var(--bg); color: var(--muted); border: 1px solid var(--border); }
   .badge-needs-login { background: rgba(248,81,73,0.12); color: var(--red); border: 1px solid rgba(248,81,73,0.35); }
+  .badge-unreachable { background: rgba(var(--yellow-rgb),0.12); color: var(--yellow); border: 1px solid rgba(var(--yellow-rgb),0.35); }
   .badge-spent { background: rgba(248,81,73,0.15); color: var(--red); border: 1px solid rgba(248,81,73,0.35); }
   .spent-note { margin: 10px 0; padding: 10px 14px; border-radius: 8px; font-size: 12px; line-height: 1.5;
     background: rgba(248,81,73,0.08); border: 1px solid rgba(248,81,73,0.3); color: var(--text);
@@ -1358,7 +1359,7 @@ function render(data, quotaData, viewOnly) {
   loginStateById = Object.create(null);
   var loginStates = slots.map(function (s) {
     var p = s.item;
-    var state = meridianLoginStates.stateOf({ loggedIn: p.loggedIn, error: (quotaById[p.id] || {}).error, renewalRequiredSoon: !!p.renewalRequiredSoon });
+    var state = meridianLoginStates.stateOf({ loginState: p.loginState, error: meridianLoginStates.quotaError(quotaById[p.id]), renewalRequiredSoon: !!p.renewalRequiredSoon });
     loginStateById[p.id] = state;
     return state;
   });
@@ -1394,7 +1395,7 @@ function render(data, quotaData, viewOnly) {
     // Per profile rather than against data.activeProfile: an instance serving
     // both providers has an active Claude account AND an active ChatGPT seat.
     const isActive = !!p.isActive;
-    const needsLogin = isUnusable({ loggedIn: p.loggedIn, error: (quotaById[p.id] || {}).error });
+    const needsLogin = isUnusable(p);
     const update = meridianCardStatus.updateOf(p, lastProfilesRequestedAt);
     if (update && update.state === 'updating') anyUpdating = true;
     const nameLink = '<a class="profile-name" href="#' + attr(encodeURIComponent(p.id)) + '" title="Link to this profile">' + esc(p.id) + '</a>';
@@ -1436,7 +1437,7 @@ function render(data, quotaData, viewOnly) {
           + (editingProfile === p.id ? '<div class="profile-row-actions">' + renderProfileRename(p) + '</div>' : '')
           + feedback + loginHtml
           + tableDetails('account', p.id, 'Account details', '<div class="profile-details">' + factRows(profileFacts(p)) + '</div>'
-            + (p.loggedIn ? '' : renderAccessNote(p)) + renderLoginRows(p, true)
+            + (needsLogin ? renderAccessNote(p) : '') + renderLoginRows(p, true)
             + renderUsageSection(q, p)) + '</div>'
       });
       continue;
@@ -1459,6 +1460,8 @@ function render(data, quotaData, viewOnly) {
       if (needsLogin) {
         var access = profileAccessHelp(p);
         html += '<span class="profile-badge badge-needs-login" title="' + esc(access.summary) + '">' + esc(access.pill) + '</span>';
+      } else if (loginStateById[p.id] === 'provider-unreachable') {
+        html += '<span class="profile-badge badge-unreachable" title="' + esc(meridianLoginStates.unreachableTitle(p.loginState)) + '">cannot reach the provider</span>';
       }
       html += duplicate;
       html += renderSpentBadge((quotaById[p.id] || {}).spent, p);
@@ -1475,7 +1478,7 @@ function render(data, quotaData, viewOnly) {
 
     html += '<div class="profile-details">' + factRows(profileFacts(p)) + '</div>';
 
-    if (!p.loggedIn) html += renderAccessNote(p);
+    if (needsLogin) html += renderAccessNote(p);
 
     html += renderLoginRows(p);
 

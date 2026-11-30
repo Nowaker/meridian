@@ -125,6 +125,19 @@ export function classifyConnectionFailure(text: string | null | undefined): Conn
   return null
 }
 
+/** Native request errors carry codes directly (Bun) or on a cause (Node fetch). */
+export function classifyConnectionError(error: unknown): ConnectionFailureKind | null {
+  const seen = new Set<Error>()
+  for (let current = error; current instanceof Error && !seen.has(current); current = current.cause) {
+    seen.add(current)
+    if ("code" in current && typeof current.code === "string") {
+      const code = current.code.toLowerCase()
+      if (Object.hasOwn(CODE_KINDS, code)) return CODE_KINDS[code] ?? null
+    }
+  }
+  return null
+}
+
 const SDK_ASSISTANT_ERRORS: ReadonlySet<string> = new Set([
   "authentication_failed", "oauth_org_not_allowed", "billing_error", "rate_limit",
   "invalid_request", "server_error", "unknown", "max_output_tokens",

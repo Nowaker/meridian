@@ -41,15 +41,21 @@ describe("profileFacts", () => {
   })
 
   test("a logged-in account reads as authenticated, in the affirmative tone", () => {
-    const status = profileFacts({ loggedIn: true })[0]!
+    const status = profileFacts({ loggedIn: true, loginState: "authenticated" })[0]!
     expect(status.value).toBe("✓ Authenticated")
     expect(status.tone).toBe("ok")
   })
 
   test("a logged-out account reads as not logged in, in the error tone", () => {
-    const status = profileFacts({ loggedIn: false })[0]!
+    const status = profileFacts({ loggedIn: false, loginState: "needs_login" })[0]!
     expect(status.value).toBe("✗ Not logged in")
     expect(status.tone).toBe("err")
+  })
+
+  test("an unreachable provider and an unverified login are warnings, whatever the legacy boolean says", () => {
+    expect(profileFacts({ loggedIn: true, loginState: "provider_unreachable" })[0]).toMatchObject({ value: "Cannot reach the provider", tone: "warn" })
+    expect(profileFacts({ loggedIn: true, loginState: "unverified", authProvenance: "cached" })[0]).toMatchObject({ value: "Unverified", tone: "warn", cached: true })
+    expect(profileFacts({ loggedIn: false })[0]).toMatchObject({ value: "Unverified", tone: "warn" })
   })
 
   test("the organization is stated when known", () => {
@@ -119,7 +125,7 @@ describe("a ChatGPT seat's card", () => {
   const seat = (extra: Record<string, unknown> = {}) => ({
     id: "oferty-c487c4", type: "chatgpt", provider: "chatgpt", label: "oferty@nowaker.net · id:c487c4",
     email: "oferty@nowaker.net", accountType: "Personal", planName: "Pro", subscriptionType: "pro",
-    allowance: "20x", loggedIn: true, tokenState: "ok", unavailable: null, authProvenance: "live",
+    allowance: "20x", loggedIn: true, loginState: "authenticated", tokenState: "ok", unavailable: null, authProvenance: "live",
     resets: { available: 0, expiresAt: [] }, owner, ...extra,
   })
 
@@ -167,7 +173,7 @@ describe("a ChatGPT seat's card", () => {
   })
 
   test("says what is wrong with the token rather than 'not logged in'", () => {
-    const status = (tokenState: string) => valueOf(seat({ loggedIn: false, tokenState }), "Status")
+    const status = (tokenState: string) => valueOf(seat({ loggedIn: false, loginState: "needs_login", tokenState }), "Status")
     expect(status("expired")).toBe("✗ Access token expired")
     expect(status("refused")).toBe("✗ Token refused by chatgpt.com")
     expect(status("no_token")).toBe("✗ No access token")
@@ -332,7 +338,7 @@ describe("qualified current credential expiry facts", () => {
   ) as (p: Record<string, unknown>) => Fact[]
 
   test("future deadlines are actionable and explicitly separate from authentication", () => {
-    const facts = currentFacts({ loggedIn: true, refreshTokenExpiresAt: now + 2 * day + 4 * hour,
+    const facts = currentFacts({ loggedIn: true, loginState: "authenticated", refreshTokenExpiresAt: now + 2 * day + 4 * hour,
       accessTokenExpiresAt: now + 3 * hour, renewalRequiredSoon: true })
     expect(facts[0]!.value).toBe("✓ Authenticated")
     expect(facts[1]).toMatchObject({ label: "Refresh deadline", value: "in 2d 4h", tone: "warn" })
@@ -345,7 +351,7 @@ describe("qualified current credential expiry facts", () => {
   // Review finding 5 (#1260): a refused renewal while the access token works
   // is a countdown on a serving account, never "Logged out".
   test("a refused renewal on a serving account counts down to its access expiry and keeps every countdown", () => {
-    const facts = currentFacts({ loggedIn: true, refreshTokenExpiresAt: now - hour,
+    const facts = currentFacts({ loggedIn: true, loginState: "authenticated", refreshTokenExpiresAt: now - hour,
       accessTokenExpiresAt: now + 3 * hour, firstUnauthedAt: now - hour,
       unauthedReason: "refresh_rejected", authObtainedAt: now - day, authObtainedVia: "login" })
     expect(facts.map(f => [f.label, f.value, f.tone])).toEqual([
@@ -359,7 +365,7 @@ describe("qualified current credential expiry facts", () => {
   })
 
   test("once that access token has run out the account is logged out, with why and since when", () => {
-    const facts = currentFacts({ loggedIn: false, accessTokenExpiresAt: now - 1,
+    const facts = currentFacts({ loggedIn: false, loginState: "needs_login", accessTokenExpiresAt: now - 1,
       firstUnauthedAt: now - 2 * hour, unauthedReason: "refresh_rejected" })
     expect(facts[1]).toMatchObject({ label: "Logged out", value: "2h 0m ago", tone: "err" })
     expect(facts[1]!.title).toBe("Since " + new Date(now - 2 * hour).toLocaleString()
@@ -368,10 +374,25 @@ describe("qualified current credential expiry facts", () => {
   })
 
   test("a cleared credential is logged out whatever its stored access expiry says", () => {
-    const facts = currentFacts({ loggedIn: false, accessTokenExpiresAt: now + hour,
+    const facts = currentFacts({ loggedIn: false, loginState: "needs_login", accessTokenExpiresAt: now + hour,
       firstUnauthedAt: now - 5 * 60_000, unauthedReason: "credentials_cleared" })
     expect(facts[1]).toMatchObject({ label: "Logged out", value: "5m ago", tone: "err" })
     expect(facts[1]!.title).toContain("the stored credential has no access token")
+  })
+
+  test("a refused renewal whose access expiry is unknown keeps its history but claims no logout", () => {
+    const facts = currentFacts({ loggedIn: true, loginState: "unverified", accessTokenExpiresAt: null,
+      firstUnauthedAt: now - hour, unauthedReason: "refresh_rejected" })
+    expect(facts[1]).toMatchObject({ label: "Renewal refused", value: "access token expiry unknown", tone: "warn" })
+    expect(facts[1]!.title).toContain("Anthropic refused to renew the login at " + new Date(now - hour).toLocaleString())
+    expect(facts.map(f => f.label)).not.toContain("Logged out")
+  })
+
+  test("a recorded logout the current check does not confirm stays visible as a warning", () => {
+    const facts = currentFacts({ loggedIn: null, loginState: "provider_unreachable", accessTokenExpiresAt: now - hour,
+      firstUnauthedAt: now - 2 * hour, unauthedReason: "credentials_cleared" })
+    expect(facts[1]).toMatchObject({ label: "Logout recorded", value: "2h 0m ago", tone: "warn" })
+    expect(facts.map(f => f.label)).not.toContain("Logged out")
   })
 
   test("the login age says how it is known and when Meridian last renewed it", () => {
@@ -384,16 +405,16 @@ describe("qualified current credential expiry facts", () => {
   })
 
   test("past access metadata stays advisory and cached auth remains qualified", () => {
-    const facts = currentFacts({ loggedIn: true, authProvenance: "cached", accessTokenExpiresAt: now - hour })
-    expect(facts[0]).toMatchObject({ value: "✓ Authenticated", cached: true })
+    const facts = currentFacts({ loggedIn: true, loginState: "unverified", authProvenance: "cached", accessTokenExpiresAt: now - hour })
+    expect(facts[0]).toMatchObject({ value: "Unverified", cached: true })
     expect(facts[1]).toMatchObject({ label: "Stored access token", value: "expiry passed", tone: "warn" })
     expect(facts[1]!.title).toContain("Authentication is checked separately")
   })
 
   test("unknown metadata omits countdowns and never supplies authentication proof", () => {
-    expect(currentFacts({ loggedIn: false, authProvenance: "never", refreshTokenExpiresAt: null,
+    expect(currentFacts({ loggedIn: null, loginState: "unverified", authProvenance: "never", refreshTokenExpiresAt: null,
       accessTokenExpiresAt: null, renewalRequiredSoon: false })).toEqual([
-      { label: "Status", value: "never read", tone: "err", cached: false },
+      { label: "Status", value: "never read", tone: "warn", cached: false },
     ])
   })
 

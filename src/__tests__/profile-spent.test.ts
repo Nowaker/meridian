@@ -55,24 +55,33 @@ describe("generalUtilization", () => {
 })
 
 describe("isUnusable", () => {
-  it("is true for a profile with no token or a failed login", () => {
-    expect(isUnusable({ error: "no_token" })).toBe(true)
-    expect(isUnusable({ loggedIn: false })).toBe(true)
+  it("is true only when the server's login state says the account needs a login", () => {
+    expect(isUnusable({ loginState: "needs_login" })).toBe(true)
+    expect(isUnusable({ loginState: "needs_login", loggedIn: false, error: "provider_unreachable" })).toBe(true)
+  })
+
+  it("lets no legacy boolean or quota error outrank the login state", () => {
+    expect(isUnusable({ loginState: "provider_unreachable", loggedIn: false, error: "no_token" })).toBe(false)
+    expect(isUnusable({ loginState: "unverified", loggedIn: false, error: "no_token" })).toBe(false)
+    expect(isUnusable({ loginState: "authenticated", loggedIn: true, error: "provider_unreachable" })).toBe(false)
+  })
+
+  it("reads an instance too old to send a login state as unverified, not as signed out", () => {
+    expect(isUnusable({ loggedIn: false })).toBe(false)
+    expect(isUnusable({ error: "no_token" })).toBe(false)
+    expect(isUnusable({})).toBe(false)
   })
 
   it("is false for an API-key profile, which has no OAuth quota but works", () => {
-    expect(isUnusable({ error: "not_oauth", loggedIn: true })).toBe(false)
-  })
-
-  it("is false for a healthy profile", () => {
-    expect(isUnusable({ error: null, loggedIn: true, windows: [win("seven_day", 0.3)] })).toBe(false)
-    expect(isUnusable({})).toBe(false)
+    expect(isUnusable({ loginState: "authenticated", error: "not_oauth", loggedIn: true })).toBe(false)
   })
 
   it("is the same rule in the copy the pages embed", () => {
     const pageIsUnusable = new Function(`${isUnusableJs}; return isUnusable`)()
     for (const input of [{ error: "no_token" }, { loggedIn: false }, { error: "not_oauth", loggedIn: true },
-      { error: null, loggedIn: true }, {}, { loggedIn: false, error: "not_oauth" }]) {
+      { error: null, loggedIn: true }, {}, { loggedIn: false, error: "not_oauth" },
+      { loginState: "needs_login" }, { loginState: "unverified", loggedIn: null }, { loginState: "unverified", error: "no_token" },
+      { loginState: "provider_unreachable", error: "no_token" }, { loginState: "authenticated", error: "provider_unreachable" }]) {
       expect(pageIsUnusable(input)).toBe(isUnusable(input))
     }
   })
@@ -80,7 +89,7 @@ describe("isUnusable", () => {
 
 describe("computeProfileSpend", () => {
   it("reports a profile that needs a human as fully spent, with its own reason", () => {
-    const s = computeProfileSpend({ error: "no_token", windows: [] })
+    const s = computeProfileSpend({ loginState: "needs_login", error: "no_token", windows: [] })
     expect(s.fraction).toBe(1)
     expect(s.state).toBe("spent")
     expect(s.reason).toBe("unusable")
@@ -88,14 +97,14 @@ describe("computeProfileSpend", () => {
 
   it("does not fade a profile that needs a human, however spent it is", () => {
     // Fading says "come back later"; a missing login says "do something".
-    expect(computeProfileSpend({ error: "no_token", windows: [] }).fade).toBe(0)
-    expect(computeProfileSpend({ loggedIn: false, windows: [win("seven_day", 0.99)] }).fade).toBe(0)
+    expect(computeProfileSpend({ loginState: "needs_login", error: "no_token", windows: [] }).fade).toBe(0)
+    expect(computeProfileSpend({ loginState: "needs_login", loggedIn: false, windows: [win("seven_day", 0.99)] }).fade).toBe(0)
   })
 
   it("does not confuse an unusable profile with a pristine one", () => {
     // No windows at all is what a broken profile reports — it must not read
     // as 0% used.
-    const broken = computeProfileSpend({ error: "no_token", windows: [] })
+    const broken = computeProfileSpend({ loginState: "needs_login", error: "no_token", windows: [] })
     const fresh = computeProfileSpend({ windows: [win("five_hour", 0), win("seven_day", 0)] })
     expect(broken.fraction).toBe(1)
     expect(fresh.fraction).toBe(0)

@@ -110,6 +110,8 @@ export const landingHtml = `<!DOCTYPE html>
     border-radius: 10px; padding: 1px 8px; }
   .spend-pill.needs-login { color: var(--red); background: rgba(248,81,73,0.12);
     border-color: rgba(248,81,73,0.35); }
+  .spend-pill.unreachable { color: var(--yellow); background: rgba(var(--yellow-rgb),0.12);
+    border-color: rgba(var(--yellow-rgb),0.35); }
   a.spend-pill { text-decoration: none; }
   a.spend-pill:hover { border-color: var(--red); }
   ${reorderCss}
@@ -606,7 +608,7 @@ function profileSection(q,s,pl,h){
     // counts in the totals strip but doesn't render as a fake account.
     // The whole entry rides along so the details overlay reads it directly —
     // a copied field list here would have to grow every time profileFacts does.
-    for(var i=0;i<configured.length;i++){var p=configured[i];profs.push({id:p.id,label:p.id,type:p.type,isActive:!!p.isActive,loggedIn:p.loggedIn,configured:true,allowance:p.allowance,planLabel:p.planLabel,rateLimitTier:p.rateLimitTier,entry:p});seen[p.id]=1}
+    for(var i=0;i<configured.length;i++){var p=configured[i];profs.push({id:p.id,label:p.id,type:p.type,isActive:!!p.isActive,loggedIn:p.loggedIn,loginState:p.loginState,configured:true,allowance:p.allowance,planLabel:p.planLabel,rateLimitTier:p.rateLimitTier,entry:p});seen[p.id]=1}
   }else if(servesClaude(h,pl)){
     // Single-account setup: the ambient Claude login is the one account,
     // labeled with its email. Any other id in telemetry is past usage.
@@ -623,7 +625,7 @@ function profileSection(q,s,pl,h){
   profs=meridianReorder.sortProfiles(profs);
   function spentOf(p){
     var quota=quotaByProfile[p.id]||{};
-    return computeProfileSpend({windows:quota.windows,error:quota.error,loggedIn:p.loggedIn,provider:p.entry&&p.entry.provider}).fraction;
+    return computeProfileSpend({windows:quota.windows,error:quota.error,loggedIn:p.loggedIn,loginState:p.loginState,provider:p.entry&&p.entry.provider}).fraction;
   }
   var tableMode=meridianProfileTable.isTable();
   if(!tableMode)profs=sortProfilesForView(profs,viewSort,spentOf);
@@ -640,7 +642,7 @@ function profileSection(q,s,pl,h){
   }
   var loginStates=slots.map(function(s){
     var p=s.item;
-    return meridianLoginStates.stateOf({loggedIn:p.loggedIn,error:(quotaByProfile[p.id]||{}).error,renewalRequiredSoon:!!(p.entry&&p.entry.renewalRequiredSoon)});
+    return meridianLoginStates.stateOf({loginState:p.loginState,error:meridianLoginStates.quotaError(quotaByProfile[p.id]),renewalRequiredSoon:!!(p.entry&&p.entry.renewalRequiredSoon)});
   });
   loginTotal=slots.length;
   var groupShown={};var anyCardShown=false;
@@ -660,7 +662,7 @@ function profileSection(q,s,pl,h){
     var chat=isChatGptProfile(p.entry);
     var quota=quotaByProfile[p.id]||{};
     var wins=(quota.windows||[]).filter(function(w){return w.utilization!=null});
-    var spend=computeProfileSpend({windows:quota.windows,error:quota.error,loggedIn:p.loggedIn,provider:p.entry&&p.entry.provider});
+    var spend=computeProfileSpend({windows:quota.windows,error:quota.error,loggedIn:p.loggedIn,loginState:p.loginState,provider:p.entry&&p.entry.provider});
     if(!p.configured&&wins.length===0&&!cost)continue;
     shown.push(p);
     var isPriority=pl&&pl.routing==='priority';
@@ -790,6 +792,7 @@ function profileSection(q,s,pl,h){
     if(access)badge+=' '+(p.configured
       ?'<a class="spend-pill needs-login" href="'+esc(profileHref(p.id))+'" title="'+esc(chat?access.summary:'Open this profile to log in again')+'">'+esc(access.pill)+'</a>'
       :'<span class="spend-pill needs-login">'+esc(access.pill)+'</span>');
+    else if(p.configured&&loginStates[i]==='provider-unreachable')badge+=' <span class="spend-pill unreachable" title="'+esc(meridianLoginStates.unreachableTitle(p.loginState))+'">cannot reach the provider</span>';
     else if(spend.state==='spent')badge+=' <span class="spend-pill">spent</span>';
     // A free-plan seat serves unpinned work after the paid ones even while it
     // is the active seat, which the active badge alone would hide.

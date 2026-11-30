@@ -64,6 +64,13 @@ export function claudeLoginPart(input: {
         : "Claude Code says this profile is not signed in. Sign this profile in again.",
     }
   }
+  if (input.state === "provider_unreachable") {
+    return {
+      state: "failed",
+      note: "Cannot reach the provider, so the login could not be checked; this is not a sign-out."
+        + (input.everAnswered ? " Claude Code's last answer stays." : ""),
+    }
+  }
   if (input.checkFailed || input.state === "unverified") {
     return {
       state: "failed",
@@ -82,7 +89,7 @@ export function claudeLoginPart(input: {
 }
 
 /** A ChatGPT seat's login, as the usage read that just ran found its token. */
-export function seatLoginPart(input: { readonly loggedIn: boolean; readonly tokenState: ChatGptTokenState; readonly email: string | null }): RefreshPart {
+export function seatLoginPart(input: { readonly loggedIn: boolean | null; readonly tokenState: ChatGptTokenState; readonly email: string | null }): RefreshPart {
   if (input.loggedIn) return { state: "fresh", note: input.email ? `Signed in as ${input.email}.` : "Signed in." }
   switch (input.tokenState) {
     case "refused": return { state: "failed", note: "ChatGPT refused this seat's token. Sign the seat in again." }

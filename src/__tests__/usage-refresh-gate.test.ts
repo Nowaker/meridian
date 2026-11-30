@@ -54,6 +54,17 @@ describe("claudeRefreshNote", () => {
     expect(claudeRefreshNote({ fresh: false, error: "no_token", failureReason: "no_token", hadReading: false })).toContain("sign this profile in")
   })
 
+  it.each([
+    ["keeps the last reading", null, true],
+    ["has no reading yet", "provider_unreachable", false],
+  ] as const)("reports that it cannot reach the provider and %s", (_case, error, hadReading) => {
+    const note = claudeRefreshNote({ fresh: false, error, failureReason: "provider_unreachable", hadReading })
+
+    expect(note).toContain("Cannot reach the provider")
+    expect(note).toContain(hadReading ? "last reading stays" : "has no reading")
+    expect(note).not.toContain("sign this profile in")
+  })
+
   it("says the figures are new when they are", () => {
     expect(claudeRefreshNote({ fresh: true, error: null, failureReason: null, hadReading: true })).toBe("Usage re-read just now.")
   })

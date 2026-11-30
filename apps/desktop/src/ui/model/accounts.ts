@@ -181,6 +181,24 @@ function benchedLimit(mark: Record<string, unknown> | undefined, now: number): A
   return { window: 'benched', label: 'Benched', short: 'benched', resetsAt: until, stale: false, source: 'benched', rationale: text(mark.reason) || undefined }
 }
 
+type LoginState = 'authenticated' | 'needs_login' | 'unverified' | 'provider_unreachable'
+const LOGIN_NOTES: Record<LoginState, string> = {
+  authenticated: '', needs_login: 'Sign-in required', unverified: 'Login not verified', provider_unreachable: 'Cannot reach the provider',
+}
+
+/**
+ * The account's login as /profiles/list `loginState` states it, the only
+ * evidence of a logout: a usage failure can predate it, and a service that
+ * sends no state is unverified, never signed out. A usage read that could not
+ * reach the provider (`failure.reason`, else `error`) shows through any state
+ * but a confirmed logout.
+ */
+function loginState(profile: Record<string, unknown>, usageTransport: string): LoginState {
+  const stated = text(profile.loginState)
+  const listed: LoginState = Object.keys(LOGIN_NOTES).includes(stated) ? stated as LoginState : 'unverified'
+  return listed !== 'needs_login' && usageTransport === 'provider_unreachable' ? 'provider_unreachable' : listed
+}
+
 type Inputs = Pick<DesktopState, 'profiles' | 'quota' | 'providers' | 'routesSummary' | 'summary' | 'settings'>
 
 export function buildAccounts(state: Inputs, now: number): AccountsModel {
@@ -210,7 +228,8 @@ export function buildAccounts(state: Inputs, now: number): AccountsModel {
     const failure = text(object(quota.failure).reason)
     const staleReading = quota.stale === true || fetchedAt === null || now - fetchedAt > STALE_MS
     const windows = limitWindows(quota.windows, now, staleReading)
-    const needsLogin = profile.loggedIn === false || quota.error === 'no_token' || failure === 'auth_failure'
+    const login = loginState(profile, failure || text(quota.error))
+    const needsLogin = login === 'needs_login'
     const isActive = typeof activeProfiles[provider] === 'string' ? activeProfiles[provider] === id
       : profile.isActive === true || quota.isActive === true || (provider === 'claude' && profilesBody.activeProfile === id)
     if (isActive && !active[provider]) active[provider] = id
@@ -220,7 +239,7 @@ export function buildAccounts(state: Inputs, now: number): AccountsModel {
     // A refusal counts while its `until` is ahead; spentLimit drops it after.
     const spent = spentLimit(object(quota.spent), now) ?? spentLimit(spentList.find(item => text(item.profileId) === id) ?? {}, now)
     const limited: AccountLimit | null = spent ?? usageLimit(full) ?? benchedLimit(benchedList.find(item => text(item.id) === id), now)
-    const usageNote = needsLogin ? 'Sign-in required'
+    const usageNote = LOGIN_NOTES[login] ? LOGIN_NOTES[login]
       : !windows.length && quota.error ? 'Usage unavailable'
       : staleReading && windows.length ? failure === 'rate_limited' ? 'Last reading (usage reads are rate limited)' : 'Last reading'
       : ''
@@ -230,7 +249,7 @@ export function buildAccounts(state: Inputs, now: number): AccountsModel {
       id, provider, label: text(profile.label) || id,
       email: text(profile.email), organization: text(profile.organizationName),
       plan: planWord(profile), planDetail: text(profile.planName) || text(profile.planLabel),
-      active: isActive, loggedIn: profile.loggedIn !== false, needsLogin,
+      active: isActive, loggedIn: !needsLogin, needsLogin,
       usageNote, fetchedAt, windows, fiveHour, weekly, ...peak, limited,
       extraUsage: extraUsage(quota.extraUsage),
       duplicateOf,

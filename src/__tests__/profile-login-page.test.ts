@@ -138,10 +138,12 @@ function renderCards(profiles: Array<Record<string, unknown>>, quota: Array<Reco
 test("a profile that cannot serve gets the needs-login border and badge, as on /, Claude and ChatGPT alike", () => {
   const owner = { name: "meridian", webSignIn: true }
   const cards = renderCards(
-    [{ id: "lapsed", type: "claude-max", loggedIn: false }, { id: "tokenless", type: "claude-max", loggedIn: true },
-      { id: "healthy", type: "claude-max", loggedIn: true, isActive: true }, { id: "api", type: "api", loggedIn: true },
-      { id: "seat-out", provider: "chatgpt", type: "chatgpt", loggedIn: false, isActive: true, owner },
-      { id: "seat-ok", provider: "chatgpt", type: "chatgpt", loggedIn: true, owner }],
+    [{ id: "lapsed", type: "claude-max", loggedIn: false, loginState: "needs_login" },
+      { id: "tokenless", type: "claude-max", loggedIn: false, loginState: "needs_login" },
+      { id: "healthy", type: "claude-max", loggedIn: true, loginState: "authenticated", isActive: true },
+      { id: "api", type: "api", loggedIn: true, loginState: "authenticated" },
+      { id: "seat-out", provider: "chatgpt", type: "chatgpt", loggedIn: false, loginState: "needs_login", isActive: true, owner },
+      { id: "seat-ok", provider: "chatgpt", type: "chatgpt", loggedIn: true, loginState: "authenticated", owner }],
     [{ id: "tokenless", error: "no_token" }, { id: "api", error: "not_oauth" }],
   )
   for (const id of ["lapsed", "tokenless", "seat-out"]) {

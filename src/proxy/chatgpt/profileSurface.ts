@@ -379,7 +379,8 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
           freeSeatDeferred: ahead.length > 0
             ? { servedFirstBy: ahead.map(other => other.id), freeSeatOrder }
             : null,
-          loggedIn: state === "authenticated",
+          loginState: state,
+          loggedIn: state === "authenticated" ? true : state === "needs_login" ? false : null,
           tokenState,
           unavailable: profile.unavailable,
           resets: chatGptResetsView(reading?.resetCredits),

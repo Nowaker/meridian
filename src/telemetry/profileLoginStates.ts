@@ -3,7 +3,8 @@
  * each state.
  *
  * Beside the provider chips (profileProviders.ts), `/` and `/profiles` carry a
- * second group: Authenticated, Expires soon, Needs auth. A card shows when its
+ * second group: Authenticated, Expires soon, Unverified, Cannot reach the
+ * provider, Needs auth. A card shows when its
  * provider's chip is on AND its state's chip is on. Every chip is on until
  * someone turns it off; what is hidden is remembered in localStorage, shared
  * by both pages, as the provider chips are; a link can name the chips that are
@@ -11,14 +12,20 @@
  * (profileFilterUrl.ts). The group exists only while two or more accounts are
  * listed, because with one account a chip could do nothing but empty the page.
  *
- * Each account is in exactly one state, decided by rules the pages already
- * apply rather than a second copy of them:
- *  - Needs auth: isUnusable() (profileSpent.ts), the needs-login decision
- *    behind the red border and pill. The page interpolates isUnusableJs
- *    before this module, which calls it.
- *  - Expires soon: logged in, and `renewalRequiredSoon` from /profiles/list,
- *    the flag that turns the card's "Refresh deadline" fact amber
- *    (profileFacts.ts). The server sets it once the login deadline
+ * Each account is in exactly one state, decided from the server's `loginState`
+ * (profileLoginState.ts) rather than a second verdict of the page's own, in
+ * this order:
+ *  - Needs auth: isUnusable() (profileSpent.ts), `loginState: needs_login`,
+ *    the decision behind the red border and pill. The page interpolates
+ *    isUnusableJs before this module, which calls it.
+ *  - Cannot reach the provider: `loginState: provider_unreachable`, or a
+ *    usage read that could not connect (the quota entry's
+ *    `failure.reason`, else its `error`, is `provider_unreachable`).
+ *  - Unverified: `loginState: unverified`, or no `loginState` at all (an
+ *    instance too old to send one).
+ *  - Expires soon: authenticated, and `renewalRequiredSoon` from
+ *    /profiles/list, the flag that turns the card's "Refresh deadline" fact
+ *    amber (profileFacts.ts). The server sets it once the login deadline
  *    (refreshTokenExpiresAt) is MERIDIAN_AUTH_RENEWAL_WARN_DAYS away or less,
  *    3 days by default. A ChatGPT seat states no login deadline, so it is
  *    never in this state.
@@ -39,6 +46,8 @@ export interface LoginState {
 export const LOGIN_STATES: readonly LoginState[] = [
   { id: "authenticated", label: "Authenticated" },
   { id: "expires-soon", label: "Expires soon" },
+  { id: "unverified", label: "Unverified" },
+  { id: "provider-unreachable", label: "Cannot reach the provider" },
   { id: "needs-auth", label: "Needs auth" },
 ]
 
@@ -55,6 +64,8 @@ export const LOGIN_STATES_NONE_SHOWN_HTML = 'No account is in a login state show
 const STATE_COLOURS: Record<string, string> = {
   "authenticated": "green",
   "expires-soon": "yellow",
+  "unverified": "muted",
+  "provider-unreachable": "yellow",
   "needs-auth": "red",
 }
 
@@ -87,11 +98,28 @@ var meridianLoginStates = (function () {
     });
   }
 
-  // p: { loggedIn, error (the quota entry's), renewalRequiredSoon }.
+  // p: { loginState, error (the quota entry's failure.reason, else its error), renewalRequiredSoon }.
   function stateOf(p) {
-    if (isUnusable(p || {})) return 'needs-auth';
-    if (p && p.renewalRequiredSoon === true) return 'expires-soon';
+    p = p || {};
+    if (isUnusable(p)) return 'needs-auth';
+    if (p.loginState === 'provider_unreachable' || p.error === 'provider_unreachable') return 'provider-unreachable';
+    if (p.loginState !== 'authenticated') return 'unverified';
+    if (p.renewalRequiredSoon === true) return 'expires-soon';
     return 'authenticated';
+  }
+
+  // The quota entry's reason for that profile, as stateOf reads it: a stale
+  // reading keeps \`error\` null and names its failure in \`failure\`.
+  function quotaError(q) {
+    return (q && q.failure && q.failure.reason) || (q && q.error) || null;
+  }
+
+  // The provider-unreachable badge's tooltip: a login that was verified and
+  // only its usage read could not connect must not read as an unchecked login.
+  function unreachableTitle(loginState) {
+    return loginState === 'authenticated'
+      ? 'The login is verified, but Meridian cannot reach the provider to read this account\\u2019s usage. Figures shown are the last reading.'
+      : 'Meridian cannot reach the provider, so this login could not be checked. This is not a sign-out.';
   }
 
   function counts(states) {
@@ -200,6 +228,8 @@ var meridianLoginStates = (function () {
 
   return {
     stateOf: stateOf,
+    quotaError: quotaError,
+    unreachableTitle: unreachableTitle,
     counts: counts,
     readHidden: readHidden,
     isHidden: isHidden,

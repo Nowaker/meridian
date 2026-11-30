@@ -137,7 +137,7 @@ import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, 
 import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
-import { profileLoginState, reconcileClaudeProfileAuth } from "./profileLoginState"
+import { authCheckUncertain, legacyLoggedIn, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
 import { planAllowance } from "./planAllowance"
 import { isCredentialsReadOnly, logCredentialsModeBanner } from "./credentialsMode"
 import { runtimeCancelWarning } from "./runtimeCancelWarning"
@@ -12255,24 +12255,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const healthStore = healthProfile.type === "claude-max"
         ? createPlatformCredentialStore(profileEnvOverrides?.CLAUDE_CONFIG_DIR ? { claudeConfigDir: profileEnvOverrides.CLAUDE_CONFIG_DIR } : undefined)
         : undefined
-      const auth = await reconcileClaudeProfileAuth(await getInstanceAuthStatus(
-          healthProfile.id !== "default" ? healthProfile.id : undefined,
-          profileEnvOverrides
-        ), healthProfile, healthStore)
+      const healthAuthKey = healthProfile.id !== "default" ? healthProfile.id : undefined
+      const { auth, state: loginState } = await reconcileClaudeProfileAuth(
+        await getInstanceAuthStatus(healthAuthKey, profileEnvOverrides),
+        healthProfile,
+        { check: getAuthCacheInfo(healthAuthKey), egressUnreachable: upstreamSnapshot().claude.state === "unreachable", store: healthStore },
+      )
       if (!servesClaude(auth)) return replyHealth(c, null, 200)
-      if (!auth) {
-        return replyHealth(c, {
-          status: "degraded",
-          version: serverVersion,
-          backend: finalConfig.backend ?? "claude",
-          ...healthHostname(),
-          upstream: upstreamSnapshot(),
-          build: currentBuild(),
-          error: "Could not verify auth status",
-          mode: envBool("PASSTHROUGH") ? "passthrough" : "internal",
-        }, 200)
-      }
-      if (!auth.loggedIn) {
+      if (loginState === "needs_login") {
         return replyHealth(c, {
           status: "unhealthy",
           version: serverVersion,
@@ -12281,8 +12271,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           upstream: upstreamSnapshot(),
           build: currentBuild(),
           error: "Not logged in. Run: claude login",
-          auth: { loggedIn: false }
+          auth: { loggedIn: false, loginState },
         }, 503)
+      }
+      // A remembered negative answer the latest check could not confirm is
+      // no logout: degraded, like no answer at all, never 503.
+      if (auth?.loggedIn !== true) {
+        return replyHealth(c, {
+          status: "degraded",
+          version: serverVersion,
+          backend: finalConfig.backend ?? "claude",
+          ...healthHostname(),
+          upstream: upstreamSnapshot(),
+          build: currentBuild(),
+          error: loginState === "provider_unreachable"
+            ? "Cannot reach the provider, so the login could not be checked"
+            : "Could not verify auth status",
+          auth: { loggedIn: null, loginState },
+          mode: envBool("PASSTHROUGH") ? "passthrough" : "internal",
+        }, 200)
       }
       // Resolved Claude executable + which step produced it. Diagnostic
       // surface for "the SDK is spawning the wrong claude" issues (#478).
@@ -12329,6 +12336,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         build: currentBuild(),
         auth: {
           loggedIn: true,
+          loginState,
           email: auth.email,
           subscriptionType: auth.subscriptionType,
           organizationName: organizationNames()[healthProfile.id]?.name ?? null,
@@ -12399,6 +12407,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const currentAccounts = new Map<string, OrganizationRecord>()
     const expiryObservedAt = Date.now()
     const renewalWarnDays = resolveRenewalWarnDays(process.env.MERIDIAN_AUTH_RENEWAL_WARN_DAYS)
+    const egressUnreachable = claudeReachability.snapshot().state === "unreachable"
     // Enrich with live auth status
     const enriched = await Promise.all(profiles.map(async (p) => {
       const resolved = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, p.id)
@@ -12462,7 +12471,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const lifecycle = profileStore && stored
         ? observeCredentialInBackground(profileStore.refreshKey, stored)
         : undefined
-      const loggedOut = authLifecycleLoggedOut(lifecycle, stored?.accessTokenExpiresAt, expiryObservedAt)
+      const loginState = profileLoginState({
+        loggedIn: auth?.loggedIn,
+        presence,
+        loggedOut: storedLoginLoggedOut(lifecycle, stored, expiryObservedAt),
+        checkFailed: authCheckUncertain(cacheInfo) || !auth,
+        checkUnreachable: cacheInfo.providerUnreachable,
+        egressUnreachable,
+      })
       return {
         ...p,
         email,
@@ -12478,7 +12494,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         planLabel: allowance.label,
         accountType: allowance.accountType,
         planName: allowance.planName,
-        loggedIn: presence === "absent" || loggedOut ? false : (auth?.loggedIn ?? false),
+        // Additive: the one login state (profileLoginState.ts). `loggedIn` is
+        // its legacy boolean, null when nothing is known either way.
+        loginState,
+        loggedIn: legacyLoggedIn(loginState, auth?.loggedIn),
         lastCheckedAt: cacheInfo.lastCheckedAt || null,
         lastSuccessAt: cacheInfo.lastSuccessAt || null,
         // Additive: which reading the three fields above came from. A failed
@@ -12488,7 +12507,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // with nothing to fall back on or a first check is still running past
         // the caller's wait — is a different fact from "cached" and must not
         // render as the same blank, nor as a live "not logged in".
-        authProvenance: !auth ? "never" : cacheInfo.isFailure ? "cached" : "live",
+        authProvenance: !auth ? "never" : authCheckUncertain(cacheInfo) ? "cached" : "live",
         // Additive: the login's lifetime. `refreshTokenExpiresAt` and the two
         // renewal fields mean what they mean in /health; past the deadline the
         // account keeps working until `accessTokenExpiresAt`. The rest is the
@@ -12774,11 +12793,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const beforeAuth = checkActivation()
     if ("response" in beforeAuth) return beforeAuth.response
     const target = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, requested)
-    const auth = await reconcileClaudeProfileAuth(await getInstanceAuthStatus(target.id, target.env), target)
+    const activationAuthKey = target.id !== "default" ? target.id : undefined
+    const { state: activationLoginState } = await reconcileClaudeProfileAuth(
+      await getInstanceAuthStatus(activationAuthKey, target.env),
+      target,
+      { check: getAuthCacheInfo(activationAuthKey), egressUnreachable: claudeReachability.snapshot().state === "unreachable" },
+    )
     const decision = checkActivation()
     if ("response" in decision) return decision.response
     const { forced, forcePast } = decision
-    if (auth?.loggedIn === false) {
+    if (activationLoginState === "needs_login") {
       const error = `Profile "${target.id}" needs a login before it can be activated`
       return c.json({ error, code: "needs_login", refusal: activationRefusal("needs_login", target.id, { detail: error, forced }) }, 409)
     }
@@ -12897,8 +12921,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const stored = store ? await readStoredCredentialSnapshot(store) : undefined
     const presence = stored?.presence ?? "unknown"
     const lifecycle = store && stored ? observeCredentialInBackground(store.refreshKey, stored) : undefined
-    const loggedOut = authLifecycleLoggedOut(lifecycle, stored?.accessTokenExpiresAt, Date.now())
-    const state = profileLoginState({ loggedIn: auth?.loggedIn, presence, loggedOut })
+    const check = getAuthCacheInfo(authKey)
+    const state = profileLoginState({
+      loggedIn: auth?.loggedIn,
+      presence,
+      loggedOut: storedLoginLoggedOut(lifecycle, stored, Date.now()),
+      checkFailed: authCheckUncertain(check) || !auth,
+      checkUnreachable: check.providerUnreachable,
+      egressUnreachable: claudeReachability.snapshot().state === "unreachable",
+    })
     let email = auth?.email ?? null
     let changed = false
     if (state === "authenticated" && account.type === "claude-max") {
@@ -12910,9 +12941,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     claudeLog("profile.login_rechecked", { profile: target.id, state, accountChanged: changed })
     return {
-      needsLogin: state === "needs_login",
+      state,
       accountChanged: changed,
-      part: claudeLoginPart({ state, checkFailed: getAuthCacheInfo(authKey).isFailure, everAnswered: auth !== null, presence, email, accountChanged: changed }),
+      part: claudeLoginPart({ state, checkFailed: authCheckUncertain(check), everAnswered: auth !== null, presence, email, accountChanged: changed }),
     }
   }
 
@@ -13489,18 +13520,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (target instanceof Response) return target
     const subscription = target.account.type === "claude-max"
     let login: RefreshPart
-    let needsLogin = false
+    let loginState = undefined as ProfileLoginState | undefined
     let accountMoved = false
     if (target.account.type === "api") {
       login = { state: "unavailable", note: "This profile uses an API key; there is no login to re-read." }
     } else {
       login = await gated(`login:${target.id}`, "The login", async () => {
         const rechecked = await recheckClaudeLogin(target)
-        needsLogin = rechecked.needsLogin
+        loginState = rechecked.state
         accountMoved = rechecked.accountChanged
         return rechecked.part
       })
     }
+    const needsLogin = loginState === "needs_login"
     const [usage, models] = await Promise.all([
       !subscription
         ? Promise.resolve<RefreshPart>({ state: "unavailable", note: "This profile signs in with an API key or a fixed token; Meridian reads usage only for a subscription login." })
@@ -13513,7 +13545,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     ])
     const cvp = subscription ? cvpPart({ lastClaudeAiReadingAt: lastClaudeAiReadingAt(target.id), forgotten: accountMoved }, Date.now()) : undefined
     claudeLog("profile.refreshed", { profile: target.id, login: login.state, usage: usage.state, models: models.state })
-    return c.json({ profile: target.id, parts: { login, usage, models, ...(cvp ? { cvp } : {}) } })
+    return c.json({ profile: target.id, ...(loginState ? { loginState } : {}), parts: { login, usage, models, ...(cvp ? { cvp } : {}) } })
   })
 
   // A Claude profile is removed the way `meridian profile remove` removes it

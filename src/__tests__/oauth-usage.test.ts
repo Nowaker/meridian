@@ -40,10 +40,9 @@ const SAMPLE_RESPONSE = {
 function makeStore(token: string | null): CredentialStore {
   return {
     async read() {
-      if (!token) return null
       // An hour out, well clear of the refresh-before-expiry margin, so these
       // tests never reach the real token endpoint.
-      return { claudeAiOauth: { accessToken: token, refreshToken: "rt", expiresAt: Date.now() + 3_600_000 } } as any
+      return { claudeAiOauth: { accessToken: token ?? "", refreshToken: "rt", expiresAt: Date.now() + 3_600_000 } }
     },
     async write() { return true },
   }
@@ -668,9 +667,9 @@ describe("oauthUsage", () => {
     const first = await fetchOAuthUsage({ force: true, store, profileId: "keyblip", fetchImpl })
     expect(first).not.toBeNull()
     token = null // Keychain read blip
-    const second = await fetchOAuthUsage({ force: true, store, profileId: "keyblip", fetchImpl })
-    expect(second).not.toBeNull()
-    expect(second!.stale).toBe(true)
+    const second = await fetchOAuthUsageResult({ force: true, store, profileId: "keyblip", fetchImpl })
+    expect(second.snapshot?.stale).toBe(true)
+    expect(second.failure?.reason).toBe("upstream_error")
   })
 
   test("stale fallback is bounded by staleMaxMs", async () => {
@@ -724,12 +723,38 @@ describe("fetchOAuthUsageResult", () => {
   })
 
   test("reports no_token only when the store holds no token", async () => {
-    const fetchImpl = fixedFetch(() => new Response(JSON.stringify(SAMPLE_RESPONSE), { status: 200 }))
-    const { snapshot, error } = await fetchOAuthUsageResult({
+    const { fetchImpl, getCalls } = countingFetch(() => Response.json(SAMPLE_RESPONSE))
+    const { snapshot, error, failure } = await fetchOAuthUsageResult({
       force: true, store: makeStore(null), profileId: "reason-empty", fetchImpl,
     })
     expect(snapshot).toBeNull()
     expect(error).toBe("no_token")
+    expect(failure?.reason).toBe("no_token")
+    expect(getCalls()).toBe(0)
+  })
+
+  test("an unknown credential read is not a missing token", async () => {
+    const { fetchImpl, getCalls } = countingFetch(() => Response.json(SAMPLE_RESPONSE))
+    const store: CredentialStore = { ...makeStore(null), read: async () => null }
+
+    const result = await fetchOAuthUsageResult({ force: true, store, fetchImpl })
+
+    expect(result).toMatchObject({ snapshot: null, error: "upstream_error", failure: { reason: "upstream_error" } })
+    expect(getCalls()).toBe(0)
+  })
+
+  test.each([
+    ["ENOTFOUND", Object.assign(new Error("getaddrinfo ENOTFOUND api.anthropic.com"), { code: "ENOTFOUND" }), "provider_unreachable"],
+    ["EAI_AGAIN in a fetch cause", new TypeError("fetch failed", {
+      cause: Object.assign(new Error("getaddrinfo EAI_AGAIN api.anthropic.com"), { code: "EAI_AGAIN" }),
+    }), "provider_unreachable"],
+    ["request timeout with no connection evidence", new DOMException("The operation timed out", "TimeoutError"), "upstream_error"],
+  ] as const)("classifies quota request failure: %s", async (_case, error, reason) => {
+    const result = await fetchOAuthUsageResult({
+      force: true, store: makeStore("t"), fetchImpl: async () => { throw error },
+    })
+
+    expect(result).toMatchObject({ snapshot: null, error: reason, failure: { reason } })
   })
 
   // Narrowed from the original `upstream_error`: a 429 is the one failure the
@@ -1122,7 +1147,7 @@ describe("token refresh outside the 401 path", () => {
     expect(result.error).toBeNull()
   })
 
-  test("a 401 whose refresh fails reports upstream_error", async () => {
+  test("a 401 whose refresh returns false without a reason reports upstream_error", async () => {
     const { store, refreshImpl } = rotatingStore({ refreshOk: false })
     const { fetchImpl, seen } = tokenFetch(() => new Response("unauthorized", { status: 401 }))
 
@@ -1130,6 +1155,39 @@ describe("token refresh outside the 401 path", () => {
 
     expect(seen).toEqual(["old"])
     expect(result.error).toBe("upstream_error")
+  })
+
+  test.each([
+    ["the re-read gives no answer", null, "upstream_error"],
+    ["the re-read finds no access token", { claudeAiOauth: { accessToken: "", refreshToken: "rt", expiresAt: 0 } }, "no_token"],
+  ] as const)("classifies a 401 after successful renewal when %s", async (_case, reread, reason) => {
+    let refreshed = false
+    const original = makeStore("old")
+    const store: CredentialStore = { ...original, read: async () => refreshed ? reread : original.read() }
+    const { fetchImpl, getCalls } = countingFetch(() => new Response(null, { status: 401 }))
+
+    const result = await fetchOAuthUsageResult({
+      force: true, store, fetchImpl, refreshImpl: async () => { refreshed = true; return true },
+    })
+
+    expect(result).toMatchObject({ snapshot: null, error: reason, failure: { reason } })
+    expect(getCalls()).toBe(1)
+  })
+
+  test("a transport failure on the 401 retry preserves stale quota and its own reason", async () => {
+    const { store, refreshImpl } = rotatingStore()
+    const { snapshot: good } = await fetchOAuthUsageResult({ force: true, store, fetchImpl: fixedFetch(ok) })
+    if (good === null) throw new Error("Expected successful quota fixture")
+    const { fetchImpl } = tokenFetch(token => {
+      if (token === "old") return new Response(null, { status: 401 })
+      throw Object.assign(new Error("getaddrinfo EAI_AGAIN api.anthropic.com"), { code: "EAI_AGAIN" })
+    })
+
+    const result = await fetchOAuthUsageResult({ force: true, store, refreshImpl, fetchImpl })
+
+    expect(result.snapshot).toEqual({ ...good, stale: true })
+    expect(result.error).toBeNull()
+    expect(result.failure?.reason).toBe("provider_unreachable")
   })
 
   test("clearOAuthUsageForProfile drops cached snapshot and 429 cooldown for only the target profile", async () => {

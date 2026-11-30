@@ -717,10 +717,10 @@ describe("ChatGPT seats on the profile surface", () => {
     writePool([account(0, { planType: "pro" }), account(1, { planType: "self_serve_business_prolite" }), account(2, { expiresAt: NOW - 1 })])
     const { app } = await server("follow-external")
     const list = await get<ListBody>(app, "/profiles/list")
-    expect(list.profiles.map(p => [p.id, p.type, p.provider, p.allowanceWeight, p.loggedIn, p.isActive])).toEqual([
-      ["seat0-pace-0", "chatgpt", "chatgpt", 20, true, true],
-      ["seat1-pace-1", "chatgpt", "chatgpt", 5, true, false],
-      ["seat2-pace-2", "chatgpt", "chatgpt", null, false, false],
+    expect(list.profiles.map(p => [p.id, p.type, p.provider, p.allowanceWeight, p.loginState, p.loggedIn, p.isActive])).toEqual([
+      ["seat0-pace-0", "chatgpt", "chatgpt", 20, "authenticated", true, true],
+      ["seat1-pace-1", "chatgpt", "chatgpt", 5, "authenticated", true, false],
+      ["seat2-pace-2", "chatgpt", "chatgpt", null, "unverified", null, false],
     ])
     expect(list.profiles[0]).toMatchObject({ subscriptionType: "pro", planLabel: "Personal Pro", seat: "user-0__workspace-0", label: "seat0@example.test · id:pace-0" })
     expect(list.activeProfile).toBe("seat0-pace-0")
@@ -919,7 +919,7 @@ describe("ChatGPT seats on the profile surface", () => {
     expect(JSON.stringify(list)).not.toContain(expired)
     expect(list.profiles[0]).toMatchObject({ id: "seat0-pace-0", loggedIn: true, tokenState: "ok", organizationName: "Acme Workspace", resets: { available: 2, expiresAt: [soon, later] } })
     // No valid token, so nothing was asked: the card says "unknown".
-    expect(list.profiles[1]).toMatchObject({ id: "seat1-pace-1", loggedIn: false, tokenState: "expired", organizationName: null, resets: null })
+    expect(list.profiles[1]).toMatchObject({ id: "seat1-pace-1", loginState: "unverified", loggedIn: null, tokenState: "expired", organizationName: null, resets: null })
     expect(whamCalls.map(c => c.url.slice(WHAM_PREFIX.length)).sort()).toEqual(["accounts/check", "rate-limit-reset-credits", "usage"])
     expect(whamCalls.every(c => c.method === "GET" && c.authorization === `Bearer ${live}`)).toBe(true)
     expect(tokenCalls).toBe(0)
@@ -1768,7 +1768,7 @@ describe("owned mode signs its own seats in", () => {
         }
         return list.profiles.find(p => p.seat === "user-7__workspace-7")!
       }
-      expect(await idle()).toMatchObject({ loggedIn: false, tokenState: "expired" })
+      expect(await idle()).toMatchObject({ loginState: "unverified", loggedIn: null, tokenState: "expired" })
 
       expect(await proxy.chatGpt!.renewDue()).toBe(true)
       expect(refreshes).toBe(1)

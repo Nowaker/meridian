@@ -182,6 +182,7 @@ its login:
 | `daysUntilRenewal` | `Math.ceil((refreshTokenExpiresAt - now) / 86400000)`, or `null`; zero includes a deadline less than one day past |
 | `renewalRequiredSoon` | Rounded days are at or below `MERIDIAN_AUTH_RENEWAL_WARN_DAYS` (default 3), matching `/health`; false with a null deadline means unknown/not applicable |
 | `accessTokenExpiresAt` | Current stored access-token expiry in epoch milliseconds, or `null`; advisory and possibly estimated |
+| `loginState` | `authenticated`, `needs_login`, `unverified` or `provider_unreachable`. A failed check can retain last-known login metadata without confirming the current login. |
 | `authObtainedAt`, `authObtainedVia` | When the login happened: `login` when Meridian performed it, `observed` when a new login was found on disk, `token` when it is the sign-in a ChatGPT seat's access token states |
 | `lastRefreshAt` | Last token refresh Meridian performed (one done by a Claude Code process is not seen) |
 | `firstUnauthedAt`, `unauthedReason` | When the account was first found logged out (`refresh_rejected` or `credentials_cleared`); cleared by the next login |
@@ -289,7 +290,7 @@ You can also switch profiles from the web UI — click an account card on the ho
 
 ### Filter accounts by login state
 
-With two or more accounts, `/` and `/profiles` show login-state chips beside the provider chips: **Authenticated**, **Expires soon** and **Needs auth**, each with its count. Every account is in exactly one state. **Needs auth** is an account with the red needs-login border (logged out, or no token); **Expires soon** is a logged-in Claude account whose refresh deadline is within `MERIDIAN_AUTH_RENEWAL_WARN_DAYS` (3 days by default); every other account is **Authenticated**. All chips start on; turn one off to hide its accounts. The browser remembers the choice for both pages, and **Show all states** turns every chip back on.
+With two or more accounts, `/` and `/profiles` show login-state chips beside the provider chips. **Needs auth** means Meridian has evidence the account needs sign-in. **Cannot reach the provider** means a connection failure prevented verification; **Unverified** means Meridian has no answer for another reason. Neither asks you to sign in. **Expires soon** is a signed-in Claude account whose refresh deadline is within `MERIDIAN_AUTH_RENEWAL_WARN_DAYS` (3 days by default); other confirmed logins are **Authenticated**. All chips start on; turn one off to hide its accounts. The browser remembers the choice for both pages, and **Show all states** turns every chip back on.
 
 A link can open either page on given states without changing that remembered choice, alone or with `?provider=`:
 

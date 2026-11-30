@@ -36,6 +36,8 @@ export interface SpendInput {
   error?: string | null
   /** `loggedIn` for this profile from /profiles/list. */
   loggedIn?: boolean | null
+  /** `loginState` for this profile from /profiles/list. */
+  loginState?: string | null
   /** `provider` from /profiles/list; absent for a Claude profile. */
   provider?: string | null
 }
@@ -58,17 +60,15 @@ export interface ProfileSpend {
 }
 
 /**
- * A profile that cannot serve a request at all, measured rather than
- * assumed: a request carrying `x-meridian-profile` for a profile whose
- * quota entry reports `no_token` comes back 401.
- *
- * `not_oauth` is explicitly NOT this. It is how /v1/usage/quota/all reports
- * an API-key profile, which has no OAuth quota to report and works fine —
- * treating that error like the others would grey out a healthy account.
+ * A profile that needs someone to sign it in again: the server's `loginState`
+ * says `needs_login`, and nothing else does. The server already weighs the
+ * stored credential, the login history and Claude Code's answer, and keeps a
+ * provider it cannot reach apart from a signed-out account; a legacy
+ * `loggedIn: false` or a quota `no_token` beside another state is not a
+ * second verdict. An instance too old to send `loginState` is unverified.
  */
 export function isUnusable(input: SpendInput): boolean {
-  if (input.loggedIn === false) return true
-  return input.error === "no_token"
+  return input.loginState === "needs_login"
 }
 
 /**
@@ -76,7 +76,7 @@ export function isUnusable(input: SpendInput): boolean {
  * /profiles embed this one string, so the two pages flag the same accounts;
  * profile-spent.test.ts holds it to the function above.
  */
-export const isUnusableJs = "function isUnusable(p){if(p.loggedIn===false)return true;return p.error==='no_token'}"
+export const isUnusableJs = "function isUnusable(p){return p.loginState==='needs_login'}"
 
 /**
  * The worse of the general windows, or null when none of them carries a

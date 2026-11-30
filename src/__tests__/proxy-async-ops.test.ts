@@ -109,35 +109,44 @@ describe("proxy async ops", () => {
   // proxy-health-degraded.test.ts — needs mock.module before server import
 
   it("keeps CLI missing-binary warning behavior", async () => {
-    const errors: string[] = []
-    const originalError = console.error
-    console.error = (...args: any[]) => {
-      errors.push(args.join(" "))
-    }
-
+    const warn = spyOn(console, "error").mockImplementation(() => {})
     let startCalled = 0
     try {
-      await runCli(
-        async () => {
-          startCalled += 1
-          const { EventEmitter } = await import("events")
-          return { server: new EventEmitter(), config: {}, close: async () => {} } as any
-        },
-        // Simulate the auth-status check throwing — same scenario as before
-        // (binary missing / spawn error). The injection point moved from
-        // `runExec` to `runAuthCheck` after #478, but the assertion is the
-        // same: when the check fails, the warning fires and the proxy still
-        // starts. Test name kept stable.
-        (async () => {
-          throw new Error("spawn ENOENT")
-        }) as any
-      )
+      await runCli(stubStart(() => { startCalled++ }), async () => { throw new Error("spawn ENOENT") })
+      expect(startCalled).toBe(1)
+      const stderr = warn.mock.calls.flat().join("\n")
+      expect(stderr).toContain("Could not verify Claude auth status")
+      expect(stderr).not.toContain("claude login")
     } finally {
-      console.error = originalError
+      warn.mockRestore()
     }
+  })
 
-    expect(startCalled).toBe(1)
-    expect(errors.some((line) => line.includes("Could not verify Claude auth status"))).toBe(true)
+  it.skipIf(process.platform === "win32").each([
+    ["offline with a negative JSON answer", '{"loggedIn":false}', "API Error: Can't reach the API server (ENOTFOUND)", 1, "Cannot reach Claude provider", false],
+    ["invalid status payload", '{"loggedIn":"false","subscriptionType":"max"}', "", 0, "Could not verify Claude auth status", false],
+    ["explicit logout", '{"loggedIn":false}', "", 1, "Not logged in to Claude", true],
+  ] as const)("handles CLI startup preflight for %s", async (_case, stdout, stderr, code, message, needsLogin) => {
+    const executable = join(configDir, "fixture-claude")
+    writeFileSync(executable, `#!/bin/sh\nprintf '%s\\n' '${stdout}'\nprintf '%s\\n' "${stderr}" >&2\nexit ${code}\n`, { mode: 0o700 })
+    const resolver = spyOn(models, "resolveClaudeExecutableAsync").mockResolvedValue(executable)
+    const warn = spyOn(console, "error").mockImplementation(() => {})
+    const stopped = new Error("CLI chose to exit")
+    const exit = spyOn(process, "exit").mockImplementation(() => { throw stopped })
+    let started = false
+    try {
+      await runCli(stubStart(() => { started = true })).catch(error => { if (error !== stopped) throw error })
+      const warning = warn.mock.calls.flat().join("\n")
+      expect(warning).toContain(message)
+      expect(warning.includes("claude login")).toBe(needsLogin)
+      expect(warning).not.toContain("ENOTFOUND")
+      expect(exit.mock.calls).toEqual(needsLogin ? [[1]] : [])
+      expect(started).toBe(!needsLogin)
+    } finally {
+      exit.mockRestore()
+      warn.mockRestore()
+      resolver.mockRestore()
+    }
   })
 
   it("skips the CLI pre-flight auth check when profiles are configured", async () => {

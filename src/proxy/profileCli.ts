@@ -9,7 +9,7 @@
  * This is a leaf module — no imports from server.ts or session/.
  */
 
-import { execFileSync, spawnSync } from "node:child_process"
+import { spawnSync } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs"
 import { homedir } from "node:os"
@@ -18,6 +18,7 @@ import { configPath } from "../configDir"
 import { envBool } from "../env"
 import { claudeLog } from "../logger"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery"
+import { readClaudeAuthStatus, type ClaudeAuthProbe } from "./claudeAuthProbe"
 import { resolveClaudeExecutableSync } from "./models"
 import { fetchOAuthPlanFields, type OAuthPlanFields } from "./oauthPlan"
 import type { ProfileConfig } from "./profiles"
@@ -245,41 +246,47 @@ function saveProfileConfig(profiles: ProfileConfig[]): void {
   publishProfileConfig(profilesConfigFile(), profiles)
 }
 
-function getAuthStatus(configDir: string, resolved = resolveClaudeExecutableSync()): { loggedIn: boolean; email?: string; subscriptionType?: string } {
+function getAuthStatus(configDir: string, resolved = resolveClaudeExecutableSync()): ClaudeAuthProbe {
   // Route through the synchronous resolver instead of relying on `claude`
   // being on PATH (#478). The CLI command runs in whatever environment
   // the user invokes it — under systemd or bunx-without-global-claude,
   // PATH won't have a claude binary even when meridian's own bundled or
   // platform-package binary is right there in node_modules.
-  if (!resolved) {
-    console.warn(`[meridian] Could not resolve a Claude executable for auth check (set MERIDIAN_CLAUDE_PATH or install @anthropic-ai/claude-code)`)
-    return { loggedIn: false }
+  const probe: ClaudeAuthProbe = resolved ? checkProfileAuthStatus(resolved.path, configDir) : {
+    kind: "unverifiable", reason: "no Claude executable (set MERIDIAN_CLAUDE_PATH or install @anthropic-ai/claude-code)",
   }
-  try {
-    // execFileSync (vs execSync) avoids quoting issues with spaces in the
-    // resolved path and bypasses the shell entirely — no PATH lookup.
-    const result = execFileSync(resolved.path, ["auth", "status"], {
-      timeout: 5000,
-      windowsHide: true,
-      env: { ...process.env, CLAUDE_CONFIG_DIR: configDir },
-      stdio: ["pipe", "pipe", "pipe"],
-    })
-    const status = JSON.parse(result.toString())
+  if (probe.kind === "verified") {
     // The third payload, and the one every UI actually reads. It is also the
     // narrowest: it reports the plan family and no tier, so a log that shows
     // its full key list is what proves the missing field was never offered
     // here rather than dropped by Meridian.
     claudeLog("auth.status_discovered", {
       source: "cli_sync",
-      fields: authFieldPaths(status),
-      payload: describeAuthFields(status),
+      fields: authFieldPaths(probe.payload),
+      payload: describeAuthFields(probe.payload),
     })
-    return status
-  } catch (err) {
-    claudeLog("auth.status_failed", { source: "cli_sync", error: String(err) })
-    console.warn(`[meridian] Auth check failed for ${configDir}: ${err instanceof Error ? err.message : err}`)
-    return { loggedIn: false }
+  } else {
+    claudeLog("auth.status_failed", { source: "cli_sync", error: probe.reason })
   }
+  return probe
+}
+
+function checkProfileAuthStatus(executable: string, configDir: string): ClaudeAuthProbe {
+  const result = spawnSync(executable, ["auth", "status"], {
+    encoding: "utf8",
+    timeout: 5000,
+    windowsHide: true,
+    env: { ...process.env, CLAUDE_CONFIG_DIR: configDir },
+  })
+  if (result.error || result.signal !== null || result.status === null) {
+    const code = result.error && "code" in result.error && typeof result.error.code === "string" ? result.error.code : undefined
+    return { kind: "unverifiable", reason: `Claude auth check did not complete (${code ?? result.signal ?? "no exit status"})` }
+  }
+  return readClaudeAuthStatus({ status: result.status, stdout: result.stdout, stderr: result.stderr })
+}
+
+function authCheckProblem(probe: Extract<ClaudeAuthProbe, { kind: "provider_unreachable" | "unverifiable" }>): string {
+  return probe.kind === "provider_unreachable" ? "cannot reach provider" : "could not verify auth status"
 }
 
 type CompleteOAuthTokenResponse = OAuthTokenResponse & { refresh_token: string }
@@ -588,8 +595,9 @@ export async function profileAdd(id: string, options: AuthLoginOptions = {}): Pr
   const defaultClaudeDir = join(homedir(), ".claude")
   const alreadyImported = profiles.some(p => p.claudeConfigDir === defaultClaudeDir)
   if (!alreadyImported) {
-    const defaultAuth = getAuthStatus(defaultClaudeDir)
-    if (defaultAuth.loggedIn) {
+    const defaultProbe = getAuthStatus(defaultClaudeDir)
+    const defaultAuth = defaultProbe.kind === "verified" ? defaultProbe.status : null
+    if (defaultAuth?.loggedIn) {
       console.log(`\x1b[32m✓ Found existing Claude credentials (${defaultAuth.email}, ${defaultAuth.subscriptionType || "unknown"})\x1b[0m`)
       const answer = promptYesNo(`  Import as profile "${id}"?`)
       if (answer) {
@@ -615,9 +623,9 @@ export async function profileAdd(id: string, options: AuthLoginOptions = {}): Pr
   console.log()
 
   // Check if already logged in from a previous attempt
-  const existingAuth = getAuthStatus(configDir)
-  if (existingAuth.loggedIn) {
-    console.log(`\x1b[32m✓ Already authenticated as ${existingAuth.email}\x1b[0m`)
+  const existingProbe = getAuthStatus(configDir)
+  if (existingProbe.kind === "verified" && existingProbe.status.loggedIn) {
+    console.log(`\x1b[32m✓ Already authenticated as ${existingProbe.status.email}\x1b[0m`)
     printEnvHint(createProfileSlotOrExit(id))
     return
   }
@@ -662,7 +670,12 @@ export async function profileAdd(id: string, options: AuthLoginOptions = {}): Pr
   }
 
   // Verify auth succeeded
-  const auth = getAuthStatus(configDir)
+  const probe = getAuthStatus(configDir)
+  if (probe.kind !== "verified") {
+    console.error(red(`✗ ${authCheckProblem(probe)} after login (${probe.reason}).`))
+    process.exit(1)
+  }
+  const auth = probe.status
   if (!auth.loggedIn) {
     console.error(`\x1b[31m✗ Login did not complete. Try again: meridian profile add ${id}\x1b[0m`)
     process.exit(1)
@@ -745,10 +758,15 @@ export async function profileList(deps: ProfileListDeps = {
     if (p.oauthToken || p.type === "oauth-token") {
       status = "\x1b[32m✓ OAuth token\x1b[0m"
     } else {
-      const auth = deps.authStatus(p.claudeConfigDir ?? "", resolvedForAuth)
-      status = auth.loggedIn
-        ? `\x1b[32m✓ ${auth.email} (${auth.subscriptionType || "unknown"})\x1b[0m`
-        : "\x1b[31m✗ not logged in\x1b[0m"
+      const probe = deps.authStatus(p.claudeConfigDir ?? "", resolvedForAuth)
+      if (probe.kind !== "verified") {
+        status = `\x1b[33m⚠ ${authCheckProblem(probe)}\x1b[0m`
+      } else {
+        const { loggedIn, email, subscriptionType } = probe.status
+        status = loggedIn
+          ? `\x1b[32m✓ ${email} (${subscriptionType || "unknown"})\x1b[0m`
+          : "\x1b[31m✗ not logged in\x1b[0m"
+      }
     }
     console.log(`  ${p.id.padEnd(20)} ${status}`)
     if (p.aliases && p.aliases.length > 0) {
@@ -942,10 +960,12 @@ export async function profileLogin(id: string, options: AuthLoginOptions = {}): 
     }
   }
 
-  const auth = getAuthStatus(profile.claudeConfigDir ?? "")
-  if (auth.loggedIn) {
+  const probe = getAuthStatus(profile.claudeConfigDir ?? "")
+  if (probe.kind !== "verified") {
+    console.warn(`[meridian] ${authCheckProblem(probe)} after login (${probe.reason}).`)
+  } else if (probe.status.loggedIn) {
     if (!options.headless) await recordCliLogin(profile.claudeConfigDir)
-    console.log(`\x1b[32m✓ Profile "${id}" authenticated as ${auth.email}\x1b[0m`)
+    console.log(`\x1b[32m✓ Profile "${id}" authenticated as ${probe.status.email}\x1b[0m`)
   }
 }
 

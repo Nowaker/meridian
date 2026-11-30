@@ -459,6 +459,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   "Renewal refused, stops in …" next to the access-token countdown. Only
   after that expiry, or for a cleared credential, is the account logged out
   (`loggedIn: false`, "Logged out … ago").
+- **A failed check is not a logout.** `/profiles/list` reports `loginState` separately from cached account metadata and probe provenance. An authoritative negative CLI answer, confirmed credential absence, or a confirmed refused renewal whose access-token expiry is known and past can establish `needs_login`. With no current answer, the state is `unverified`, or `provider_unreachable` for a classified connection failure or known provider outage. These two states never synthesize `loggedIn: false` and do not exclude a profile from routing.
 - **Duplicate badges are informational.** `duplicateOf` /
   `duplicateBasis` on `/profiles/list` name profiles holding one account: a
   Claude account is account UUID **and** organization UUID (email **and**
@@ -541,6 +542,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   type `oauth-token` / `not_oauth` instead of reading the host's on-disk OAuth
   account under its id, and `/v1/usage/quota` returns `oauth: null` for any
   non-`claude-max` target.
+- **Quota transport errors are not credential evidence.** A classified connection failure reports `provider_unreachable`; ambiguous read or renewal failures report `upstream_error`. A retained last-good quota reading carries the failure in `failure.reason` rather than top-level `error`. `no_token` requires affirmative absence, not a store read that could not tell whether a credential was present.
 - **A follower reads usage from the instance it follows.** Under
   `MERIDIAN_FOLLOW_ACTIVE`, unforced usage reads serve the followed
   instance's `/v1/usage/quota/all` figures (matched by profile id, polled every

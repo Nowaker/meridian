@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { AuthStatusProcessFailure, type AuthStatusProcess } from './authStatusProcess'
+import type { CompletedAuthStatusProcess } from './claudeAuthProbe'
 
 export interface AuthStatusOwnerState {
   closed: boolean
@@ -9,7 +10,7 @@ export interface AuthRefresh {
   owners: Set<AuthStatusOwnerState>
   unowned: boolean
   cancelled: boolean
-  process?: AuthStatusProcess
+  process?: AuthStatusProcess<CompletedAuthStatusProcess>
   resolver?: AuthStatusProcess
   joined: Promise<void>
 }

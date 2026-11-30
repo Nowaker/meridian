@@ -34,7 +34,7 @@ import { join } from "node:path"
  * "hang" models a spawn stalled on a loaded host: the callback is parked in
  * `hungSpawns` until the test settles it with `releaseHungSpawns`.
  */
-let authBehavior: "success" | "fail" | "hang" | "timeout" | "exit1" | "exit2" | "logout-killed" | "logout-signal" | "logout-truncated" | "logout-exit2" = "success"
+let authBehavior: "success" | "fail" | "hang" | "timeout" | "exit1" | "exit2" | "logout-killed" | "logout-signal" | "logout-truncated" | "logout-exit2" | "unreachable-stderr" | "unreachable-stdout" | "invalid-status" = "success"
 let execFileCalls = 0
 /** Options the probe passed to execFile, so spawn flags can be asserted. */
 let execFileOptions: realChildProcess.ExecFileOptions | undefined
@@ -110,12 +110,23 @@ const syntheticChildProcess = {
     fakeAuthChildren.push(fixture)
     const complete = (error: Error | null, output: { stdout: string; stderr: string }) => {
       fixture.callback(error, output)
-      fixture.witnesses(error ? 1 : 0)
+      fixture.witnesses(error && "code" in error && typeof error.code === "number" ? error.code : error ? 1 : 0)
     }
     queueMicrotask(() => {
       if (authBehavior === "hang") { hungSpawns.push(complete); return }
       if (authBehavior === "fail") { complete(new Error("claude auth status failed"), { stdout: "", stderr: "" }); return }
       if (authBehavior === "timeout") { complete(timeoutError(), { stdout: "", stderr: "" }); return }
+      if (authBehavior === "unreachable-stderr") {
+        complete(Object.assign(new Error("Command failed"), { code: 1 }), {
+          stdout: '{"loggedIn":false}', stderr: "API Error: Can't reach the API server (ENOTFOUND)",
+        }); return
+      }
+      if (authBehavior === "unreachable-stdout") {
+        complete(null, { stdout: "API Error: Connection refused (ECONNREFUSED)", stderr: "" }); return
+      }
+      if (authBehavior === "invalid-status") {
+        complete(null, { stdout: '{"loggedIn":"false"}', stderr: "" }); return
+      }
       if (authBehavior === "exit1") {
         const stdout = JSON.stringify({ loggedIn: false, email: "private@test.com" })
         // Node's callback error does not carry stdout: only promisify adds it.
@@ -308,23 +319,31 @@ describe("getClaudeAuthStatusAsync — real implementation", () => {
     expect(execFileCalls).toBe(3)
   })
 
-  it("does not wait on the auth-status spawn once the cache has expired", async () => {
+  it.each([["named", "revalidation-test", false], ["default", undefined, true]] as const)("marks stale %s auth while refreshing without waiting on the child", async (_context, profileId, priorLogin) => {
     // The /health freeze: a load balancer probing with a 2 s timeout marked the
     // proxy down whenever the expired cache made the probe wait on a spawn
     // that a loaded host stretched past it.
-    const p = nextProfile()
-    const previous = await getClaudeAuthStatusAsync(p)
-    expireAuthStatusCache()
+    const now = Date.parse("2026-01-01T00:00:00Z")
+    setSystemTime(now)
+    currentPayload = { ...currentPayload, loggedIn: priorLogin }
+    const previous = await getClaudeAuthStatusAsync(profileId)
+    expect(previous?.loggedIn).toBe(priorLogin)
+    expect(getAuthCacheInfo(profileId)).not.toHaveProperty("revalidating")
+    setSystemTime(now + 60_001)
     authBehavior = "hang"
 
-    expect(await settledWithin(getClaudeAuthStatusAsync(p), 200)).toEqual(previous!)
+    expect(await settledWithin(getClaudeAuthStatusAsync(profileId), 200)).toEqual(previous)
+    const duringRefresh = getAuthCacheInfo(profileId)
     await tick()
     expect(hungSpawns).toHaveLength(1)
 
-    currentPayload = { loggedIn: true, email: "later@test.com", subscriptionType: "max" }
+    currentPayload = { loggedIn: !priorLogin, email: "later@test.com", subscriptionType: "max" }
     releaseHungSpawns()
-    await pendingAuthStatusRefresh(p)
-    expect(await getClaudeAuthStatusAsync(p)).toEqual(currentPayload)
+    await pendingAuthStatusRefresh(profileId)
+
+    expect(duringRefresh).toMatchObject({ revalidating: true, isFailure: false, providerUnreachable: false, lastCheckedAt: now })
+    expect((await getClaudeAuthStatusAsync(profileId))?.loggedIn).toBe(!priorLogin)
+    expect(getAuthCacheInfo(profileId)).not.toHaveProperty("revalidating")
   })
 
   it("starts a single background refresh for concurrent callers after expiry", async () => {
@@ -371,7 +390,7 @@ describe("getClaudeAuthStatusAsync — real implementation", () => {
     expect(await settledWithin(getClaudeAuthStatusAsync(p), 1_000)).toBeNull()
     expect(hungSpawns).toHaveLength(1)
     // Still running, not failed: nothing to back off from.
-    expect(getAuthCacheInfo(p)).toEqual({ lastCheckedAt: 0, lastSuccessAt: 0, isFailure: false })
+    expect(getAuthCacheInfo(p)).toEqual({ lastCheckedAt: 0, lastSuccessAt: 0, isFailure: false, providerUnreachable: false })
 
     releaseHungSpawns()
     await pendingAuthStatusRefresh(p)
@@ -389,6 +408,41 @@ describe("getClaudeAuthStatusAsync — real implementation", () => {
     authBehavior = "fail"
     expireAuthStatusCache()
     expect(await getClaudeAuthStatusAsync(p)).toEqual(currentPayload)
+  })
+
+  it("keeps the cached login and marks it stale when transport stderr accompanies a logout", async () => {
+    const p = nextProfile()
+    const prior = await getClaudeAuthStatusAsync(p)
+    const { lastSuccessAt } = getAuthCacheInfo(p)
+    authBehavior = "unreachable-stderr"
+
+    expect(await recheckClaudeAuthStatus(p)).toEqual(prior)
+    expect(getAuthCacheInfo(p)).toMatchObject({ isFailure: true, providerUnreachable: true, lastSuccessAt })
+  })
+
+  it("uses failure backoff for a cold transport failure and clears it when the CLI answers", async () => {
+    const now = Date.parse("2026-01-01T00:00:00Z")
+    setSystemTime(now)
+    authBehavior = "unreachable-stdout"
+    expect(await getClaudeAuthStatusAsync()).toBeNull()
+    expect(getAuthCacheInfo()).toMatchObject({ isFailure: true, providerUnreachable: true, lastSuccessAt: 0 })
+
+    authBehavior = "success"
+    setSystemTime(now + 4_000)
+    expect(await getClaudeAuthStatusAsync()).toBeNull()
+
+    setSystemTime(now + 5_001)
+    expect(await getClaudeAuthStatusAsync()).toEqual(currentPayload)
+    expect(getAuthCacheInfo()).toMatchObject({ isFailure: false, providerUnreachable: false })
+  })
+
+  it("keeps the cached login when a completed CLI returns JSON without a boolean login answer", async () => {
+    const p = nextProfile()
+    const prior = await getClaudeAuthStatusAsync(p)
+    authBehavior = "invalid-status"
+
+    expect(await recheckClaudeAuthStatus(p)).toEqual(prior)
+    expect(getAuthCacheInfo(p)).toMatchObject({ isFailure: true, providerUnreachable: false })
   })
 
   it("returns null when the first check fails and there is no last-known-good", async () => {
@@ -518,6 +572,7 @@ describe("getClaudeAuthStatusAsync — real implementation", () => {
       lastCheckedAt: 0,
       lastSuccessAt: 0,
       isFailure: false,
+      providerUnreachable: false,
     })
   })
 })
@@ -543,7 +598,7 @@ describe("auth refresh process ownership", () => {
     fake.child.emit("close", 0, null)
     expect(await settledWithin(process.joined, 20)).toBe(NOT_SETTLED)
     fake.child.stderr?.emit("close")
-    expect(await process.result).toBe("{}")
+    expect(await process.result).toEqual({ status: 0, stdout: "{}", stderr: "" })
     await process.joined
     expect(fake.signals).toEqual([])
     hungSpawns = []
@@ -590,7 +645,7 @@ describe("auth refresh process ownership", () => {
     expect(await settledWithin(closing, 20)).toBe(NOT_SETTLED)
     fake.child.emit("close", null, "SIGTERM")
     await closing
-    expect(getAuthCacheInfo(profile)).toEqual({ lastCheckedAt: 0, lastSuccessAt: 0, isFailure: false })
+    expect(getAuthCacheInfo(profile)).toEqual({ lastCheckedAt: 0, lastSuccessAt: 0, isFailure: false, providerUnreachable: false })
     expect(await owner.run(() => getClaudeAuthStatusAsync(profile))).toBeNull()
     expect(execFileCalls).toBe(1)
     hungSpawns = []
@@ -1062,12 +1117,12 @@ describe("HTTP surfaces during a slow first auth check", () => {
     })
     const listed = async () => {
       const body = await (await app.fetch(new Request("http://localhost/profiles/list"))).json() as {
-        profiles: Array<{ loggedIn: boolean; authProvenance: string }>
+        profiles: Array<{ loggedIn: boolean | null; authProvenance: string; loginState: string }>
       }
       return body.profiles[0]!
     }
 
-    expect(await listed()).toMatchObject({ loggedIn: false, authProvenance: "never" })
+    expect(await listed()).toMatchObject({ loggedIn: null, authProvenance: "never", loginState: "unverified" })
 
     releaseHungSpawns()
     await pendingAuthStatusRefresh("slow-first")

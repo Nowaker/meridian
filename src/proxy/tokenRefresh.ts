@@ -327,8 +327,9 @@ export async function readStoredCredentialSnapshot(store: CredentialStore): Prom
   if (!credentials) return { presence: "unknown" }
   const oauth = credentials.claudeAiOauth
   const accessToken = oauth?.accessToken
+  if (accessToken !== undefined && typeof accessToken !== "string") return { presence: "unknown" }
   return {
-    presence: typeof accessToken === "string" && accessToken.length > 0 ? "present" : "absent",
+    presence: accessToken ? "present" : "absent",
     refreshTokenExpiresAt: validStoredExpiry(oauth?.refreshTokenExpiresAt),
     accessTokenExpiresAt: validStoredExpiry(oauth?.expiresAt),
     refreshTokenId: refreshTokenId(typeof oauth?.refreshToken === "string" ? oauth.refreshToken : undefined),

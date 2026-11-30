@@ -88,8 +88,9 @@ function address(href: string): Address {
   return { location, history, replaced }
 }
 
-const claude = (id: string, extra: Record<string, unknown> = {}) => ({ id, type: "claude-max", loggedIn: true, ...extra })
-const seat = (id: string, extra: Record<string, unknown> = {}) => ({ id, provider: "chatgpt", type: "chatgpt", seat: `seat-${id}`, loggedIn: true, ...extra })
+const claude = (id: string, extra: Record<string, unknown> = {}) => ({ id, type: "claude-max", loggedIn: true, loginState: "authenticated", ...extra })
+const seat = (id: string, extra: Record<string, unknown> = {}) => ({ id, provider: "chatgpt", type: "chatgpt", seat: `seat-${id}`, loggedIn: true, loginState: "authenticated", ...extra })
+const signedOut = { loggedIn: false, loginState: "needs_login" }
 /** The saved order interleaves the providers on purpose: the pages must group it anyway. */
 const mixed = () => [seat("g1"), claude("c1", { isActive: true }), seat("g2", { isActive: true }), claude("c2")]
 
@@ -587,7 +588,7 @@ describe("the landing page marks activation with a strip across a card's top", (
   })
 
   test("an active card that needs a login keeps its strip beside the needs-login flag", () => {
-    const html = render(null, { profiles: [claude("c1", { isActive: true, loggedIn: false }), claude("c2")], routing: "active" })
+    const html = render(null, { profiles: [claude("c1", { isActive: true, ...signedOut }), claude("c2")], routing: "active" })
     expect(strips(html)[0]).toEqual(["c1", "card-strip", "Active"])
     expect(html).toMatch(/<div class="profile-card provider-claude active needs-login"/)
   })
@@ -765,10 +766,10 @@ function loadLoginStates(storage?: unknown, at?: Address): LoginStates {
 /** Two of each state, split across the providers; the saved order interleaves them. */
 const byState = () => [
   claude("c-ok", { isActive: true }),
-  seat("g-out", { loggedIn: false }),
+  seat("g-out", signedOut),
   claude("c-soon", { renewalRequiredSoon: true }),
   seat("g-ok", { isActive: true }),
-  claude("c-out", { loggedIn: false, renewalRequiredSoon: true }),
+  claude("c-out", { ...signedOut, renewalRequiredSoon: true }),
   seat("g-ok2"),
 ]
 const STATE_OF: Record<string, string> = {
@@ -780,24 +781,38 @@ const STATE_OF: Record<string, string> = {
 describe("login states", () => {
   const s = loadLoginStates()
 
-  test("each account is in exactly one state, from the shared needs-login rule and renewalRequiredSoon", () => {
-    expect(s.stateOf({ loggedIn: true })).toBe("authenticated")
-    expect(s.stateOf({ loggedIn: true, renewalRequiredSoon: true })).toBe("expires-soon")
-    expect(s.stateOf({ loggedIn: false })).toBe("needs-auth")
-    // Needs auth outranks an expiring deadline, and a missing token is a needed login.
-    expect(s.stateOf({ loggedIn: false, renewalRequiredSoon: true })).toBe("needs-auth")
-    expect(s.stateOf({ loggedIn: true, error: "no_token", renewalRequiredSoon: true })).toBe("needs-auth")
+  test("each account is in exactly one state, from the server's login state and renewalRequiredSoon", () => {
+    expect(s.stateOf({ loginState: "authenticated", loggedIn: true })).toBe("authenticated")
+    expect(s.stateOf({ loginState: "authenticated", loggedIn: true, renewalRequiredSoon: true })).toBe("expires-soon")
+    expect(s.stateOf({ loginState: "needs_login", loggedIn: false })).toBe("needs-auth")
+    // Needs auth outranks an expiring deadline and an unreachable provider.
+    expect(s.stateOf({ loginState: "needs_login", renewalRequiredSoon: true })).toBe("needs-auth")
+    expect(s.stateOf({ loginState: "needs_login", error: "provider_unreachable" })).toBe("needs-auth")
     // A seat states no login deadline: logged in is authenticated.
-    expect(s.stateOf({ loggedIn: true, renewalRequiredSoon: false })).toBe("authenticated")
+    expect(s.stateOf({ loginState: "authenticated", renewalRequiredSoon: false })).toBe("authenticated")
+  })
+
+  test("a provider Meridian cannot reach and an unverified login are states of their own, never needs auth", () => {
+    expect(s.stateOf({ loginState: "provider_unreachable", loggedIn: true })).toBe("provider-unreachable")
+    expect(s.stateOf({ loginState: "provider_unreachable", loggedIn: false, error: "no_token" })).toBe("provider-unreachable")
+    // A usage read that could not connect says the same of a verified login.
+    expect(s.stateOf({ loginState: "authenticated", loggedIn: true, error: "provider_unreachable" })).toBe("provider-unreachable")
+    expect(s.stateOf({ loginState: "unverified", loggedIn: null, renewalRequiredSoon: true })).toBe("unverified")
+    expect(s.stateOf({ loginState: "unverified", loggedIn: false, error: "no_token" })).toBe("unverified")
+    expect(s.stateOf({ loginState: "unverified", error: "provider_unreachable" })).toBe("provider-unreachable")
+    // An instance too old to send loginState proves nothing either way.
+    expect(s.stateOf({ loggedIn: false })).toBe("unverified")
+    expect(s.stateOf({ loggedIn: true })).toBe("unverified")
   })
 
   test("every chip is on by default, with a count per state", () => {
-    const html = s.chipsHtml(s.counts(["authenticated", "needs-auth", "authenticated"]), 3)
+    const html = s.chipsHtml(s.counts(["authenticated", "needs-auth", "authenticated", "provider-unreachable"]), 4)
     expect([...html.matchAll(/data-login-chip="([\w-]+)" aria-pressed="(\w+)"/g)].map(m => [m[1], m[2]]))
-      .toEqual([["authenticated", "true"], ["expires-soon", "true"], ["needs-auth", "true"]])
+      .toEqual([["authenticated", "true"], ["expires-soon", "true"], ["unverified", "true"], ["provider-unreachable", "true"], ["needs-auth", "true"]])
     expect([...html.matchAll(/>([^<>]+)<span class="provider-chip-count">(\d+)</g)].map(m => [m[1], m[2]]))
-      .toEqual([["Authenticated", "2"], ["Expires soon", "0"], ["Needs auth", "1"]])
+      .toEqual([["Authenticated", "2"], ["Expires soon", "0"], ["Unverified", "0"], ["Cannot reach the provider", "1"], ["Needs auth", "1"]])
     expect(html).toContain('class="provider-chip login-needs-auth"')
+    expect(html).toContain('class="provider-chip login-provider-unreachable"')
   })
 
   test("one account draws no chips and hides nothing", () => {
@@ -816,7 +831,7 @@ describe("login states", () => {
     expect(storage.getItem(HIDDEN_LOGIN_STATES_KEY)).toBe('["needs-auth"]')
     expect(loadLoginStates(storage).isHidden("needs-auth")).toBe(true)
     storage.setItem(HIDDEN_LOGIN_STATES_KEY, '["bogus","expires-soon","expires-soon"]')
-    expect(LOGIN_STATES.map(x => loadLoginStates(storage).isHidden(x.id))).toEqual([false, true, false])
+    expect(LOGIN_STATES.map(x => loadLoginStates(storage).isHidden(x.id))).toEqual([false, true, false, false, false])
     storage.setItem(HIDDEN_LOGIN_STATES_KEY, "{not json")
     expect(LOGIN_STATES.some(x => loadLoginStates(storage).isHidden(x.id))).toBe(false)
   })
@@ -861,7 +876,7 @@ describe("the landing page filters by login state", () => {
     expect(visible(html)).toEqual(Object.keys(STATE_OF).sort())
     expect(html).toMatch(/<div class="chip-row"><div class="provider-chips" [^>]*>.*<\/div><div class="provider-chips login-chips"/)
     expect([...html.matchAll(/data-login-chip="([\w-]+)" aria-pressed="(\w+)"[^>]*>.*?<span class="provider-chip-count">(\d+)</g)].map(m => [m[1], m[2], m[3]]))
-      .toEqual([["authenticated", "true", "3"], ["expires-soon", "true", "1"], ["needs-auth", "true", "2"]])
+      .toEqual([["authenticated", "true", "3"], ["expires-soon", "true", "1"], ["unverified", "true", "0"], ["provider-unreachable", "true", "0"], ["needs-auth", "true", "2"]])
     expect(html).toContain('<div class="provider-none login-none" hidden>')
   })
 
@@ -933,7 +948,7 @@ describe("the profiles page filters by login state", () => {
     const { html, chips } = rendered(new MemoryStorage())
     expect(Object.fromEntries(cardsOf(html).map(c => [c.id, c.loginState]))).toEqual(STATE_OF)
     expect([...chips.matchAll(/data-login-chip="([\w-]+)" aria-pressed="(\w+)"[^>]*>.*?<span class="provider-chip-count">(\d+)</g)].map(m => [m[1], m[2], m[3]]))
-      .toEqual([["authenticated", "true", "3"], ["expires-soon", "true", "1"], ["needs-auth", "true", "2"]])
+      .toEqual([["authenticated", "true", "3"], ["expires-soon", "true", "1"], ["unverified", "true", "0"], ["provider-unreachable", "true", "0"], ["needs-auth", "true", "2"]])
     expect(profilePageHtml).toContain('<div class="chip-row"><div id="profiles-provider-chips"></div><div id="profiles-login-chips"></div></div>')
   })
 
@@ -982,6 +997,58 @@ describe("the profiles page filters by login state", () => {
     expect(shown()).toContain("c-out")
     page.run("meridianProviders.setHidden('claude', true); applyProfileFilter()")
     expect(shown()).toEqual(["g-ok", "g-ok2"])
+  })
+})
+
+describe("a provider Meridian cannot reach is not a needed login, on either page", () => {
+  const fleet = () => [
+    claude("c-ok"),
+    claude("c-offline", { loginState: "provider_unreachable", loggedIn: true }),
+    claude("c-unverified", { loginState: "unverified", loggedIn: null }),
+    claude("c-out", signedOut),
+    claude("c-quota-down"),
+  ]
+  const transport = { reason: "provider_unreachable", consecutiveFailures: 3, lastFailureAt: 1 }
+  // A stale reading keeps `error` null and names the failure in `failure`.
+  const quota = { profiles: [
+    { id: "c-offline", windows: [], error: "provider_unreachable", failure: transport },
+    { id: "c-quota-down", windows: [{ type: "seven_day", utilization: 0.2, resetsAt: null }], stale: true, error: null, failure: transport },
+    { id: "c-unverified", windows: [], error: "no_token", failure: null },
+    { id: "c-out", windows: [], error: "no_token", failure: null },
+  ] }
+  const EXPECTED = {
+    "c-ok": "authenticated", "c-offline": "provider-unreachable", "c-unverified": "unverified",
+    "c-out": "needs-auth", "c-quota-down": "provider-unreachable",
+  }
+  const chipCounts = (html: string) => Object.fromEntries([...html.matchAll(/data-login-chip="([\w-]+)"[^>]*>.*?<span class="provider-chip-count">(\d+)</g)].map(m => [m[1], Number(m[2])]))
+
+  test("/ files each card under its own state, and only the signed-out one is red", () => {
+    const html = loadPage(landingHtml, new MemoryStorage()).run<{ html: string }>(
+      `profileSection(${JSON.stringify(quota)}, {}, ${JSON.stringify({ profiles: fleet(), routing: "active" })}, { auth: { loggedIn: true } })`,
+    ).html
+    const cards = cardsOf(html)
+    expect(Object.fromEntries(cards.map(c => [c.id, c.loginState]))).toEqual(EXPECTED)
+    expect(cards.filter(c => c.classes.includes("needs-login")).map(c => c.id)).toEqual(["c-out"])
+    expect(html.split('class="spend-pill unreachable"').length - 1).toBe(2)
+    expect(html.split("this login could not be checked").length - 1).toBe(1)
+    expect(html.split("The login is verified").length - 1).toBe(1)
+    expect(html.split('spend-pill needs-login').length - 1).toBe(1)
+    expect(chipCounts(html)).toEqual({ authenticated: 1, "expires-soon": 0, unverified: 1, "provider-unreachable": 2, "needs-auth": 1 })
+  })
+
+  test("/profiles does the same, and asks for re-authentication only on the signed-out card", () => {
+    const page = loadPage(profilePageHtml, new MemoryStorage())
+    page.run(`lastProfiles = ${JSON.stringify({ profiles: fleet() })}; render(lastProfiles, ${JSON.stringify(quota)})`)
+    const html = page.element("content").innerHTML
+    const cards = cardsOf(html)
+    expect(Object.fromEntries(cards.map(c => [c.id, c.loginState]))).toEqual(EXPECTED)
+    expect(cards.filter(c => c.classes.includes("needs-login")).map(c => c.id)).toEqual(["c-out"])
+    expect(html.split('profile-badge badge-unreachable').length - 1).toBe(2)
+    expect(html.split("this login could not be checked").length - 1).toBe(1)
+    expect(html.split("The login is verified").length - 1).toBe(1)
+    expect(html.split("Needs re-authentication").length - 1).toBe(1)
+    expect(chipCounts(page.element("profiles-login-chips").innerHTML))
+      .toEqual({ authenticated: 1, "expires-soon": 0, unverified: 1, "provider-unreachable": 2, "needs-auth": 1 })
   })
 })
 
@@ -1171,17 +1238,17 @@ describe("?login= names the login-state chips that are on", () => {
     expect(shownBy("?login=needs-auth")).toEqual(["needs-auth"])
     expect(shownBy("?login=needs-auth,authenticated")).toEqual(["authenticated", "needs-auth"])
     expect(shownBy("?login=needs-auth,spent,constructor")).toEqual(["needs-auth"])
-    expect(shownBy("?login=spent")).toEqual(["authenticated", "expires-soon"])
+    expect(shownBy("?login=spent")).toEqual(["authenticated", "expires-soon", "unverified", "provider-unreachable"])
     expect(shownBy("?login=")).toEqual([])
-    expect(shownBy("?provider=claude")).toEqual(["authenticated", "expires-soon"])
+    expect(shownBy("?provider=claude")).toEqual(["authenticated", "expires-soon", "unverified", "provider-unreachable"])
   })
 
   test("Needs auth is the needs-login rule only: a spent or unreachable account is not in it", () => {
     const s = loadLoginStates()
-    expect(s.stateOf({ loggedIn: true, error: "rate_limited" })).toBe("authenticated")
-    expect(s.stateOf({ loggedIn: true, error: "unreachable" })).toBe("authenticated")
-    expect(s.stateOf({ loggedIn: true, error: "no_token" })).toBe("needs-auth")
-    expect(s.stateOf({ loggedIn: false })).toBe("needs-auth")
+    expect(s.stateOf({ loginState: "authenticated", error: "rate_limited" })).toBe("authenticated")
+    expect(s.stateOf({ loginState: "authenticated", error: "provider_unreachable" })).toBe("provider-unreachable")
+    expect(s.stateOf({ loginState: "authenticated", error: "no_token" })).toBe("authenticated")
+    expect(s.stateOf({ loginState: "needs_login" })).toBe("needs-auth")
   })
 
   test("opening a link writes nothing; a click rewrites ?login= and keeps ?provider= and the anchor", () => {
@@ -1192,7 +1259,7 @@ describe("?login= names the login-state chips that are on", () => {
     s.setHidden("expires-soon", false)
     expect(at.location.href).toBe("http://127.0.0.1:3459/profiles?login=expires-soon,needs-auth&provider=claude#d-dh-c2")
     s.showAll()
-    expect(at.location.href).toBe("http://127.0.0.1:3459/profiles?login=authenticated,expires-soon,needs-auth&provider=claude#d-dh-c2")
+    expect(at.location.href).toBe("http://127.0.0.1:3459/profiles?login=authenticated,expires-soon,unverified,provider-unreachable,needs-auth&provider=claude#d-dh-c2")
     expect(storage.writes).toBe(0)
     expect(storage.getItem(HIDDEN_LOGIN_STATES_KEY)).toBe('["needs-auth"]')
   })

@@ -323,7 +323,7 @@ export function authLifecycleLoggedOut(
 ): boolean {
   if (!record?.firstUnauthedAt) return false
   if (record.unauthedReason !== "refresh_rejected") return true
-  return !accessTokenExpiresAt || accessTokenExpiresAt <= now
+  return accessTokenExpiresAt !== undefined && accessTokenExpiresAt <= now
 }
 
 // --- Describing -------------------------------------------------------------

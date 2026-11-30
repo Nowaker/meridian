@@ -29,9 +29,11 @@ installMcpToolsMock(() => ({
 
 let authAnswer: ClaudeAuthStatus = { loggedIn: true, email: "a@example.com", subscriptionType: "max" }
 let rechecks: Array<string | undefined> = []
+let authCheck: { lastCheckedAt: number; lastSuccessAt: number; isFailure: boolean; providerUnreachable?: boolean } = { lastCheckedAt: 0, lastSuccessAt: 0, isFailure: false }
 installModelsMock(() => ({
   getClaudeAuthStatusAsync: async () => authAnswer,
   recheckClaudeAuthStatus: async (profileId?: string) => { rechecks.push(profileId); return authAnswer },
+  getAuthCacheInfo: () => authCheck,
 }))
 
 const { __setFetchOAuthUsageOverride, resetOAuthUsageCache } = await import("../proxy/oauthUsage")
@@ -77,6 +79,7 @@ async function refresh(target: ReturnType<typeof app>, id: string): Promise<Body
 
 beforeEach(() => {
   authAnswer = { loggedIn: true, email: "a@example.com", subscriptionType: "max" }
+  authCheck = { lastCheckedAt: 0, lastSuccessAt: 0, isFailure: false }
   rechecks = []
   usageCalls = []
   modelCalls = []
@@ -159,6 +162,29 @@ describe("POST /profiles/:id/refresh", () => {
     expect(body.parts.usage?.state).toBe("skipped")
     expect(body.parts.models?.state).toBe("skipped")
     expect(usageCalls).toHaveLength(0)
+  })
+
+  it("says the provider could not be reached rather than asking for a login, and still reads usage", async () => {
+    authAnswer = { loggedIn: false }
+    authCheck = { lastCheckedAt: 2, lastSuccessAt: 1, isFailure: true, providerUnreachable: true }
+
+    const body = await refresh(app(), "work") as Body & { loginState?: string }
+
+    expect(body.loginState).toBe("provider_unreachable")
+    expect(body.parts.login?.state).toBe("failed")
+    expect(body.parts.login?.note).toContain("Cannot reach the provider")
+    expect(body.parts.login?.note).not.toContain("Sign this profile in again")
+    expect(body.parts.usage?.state).not.toBe("skipped")
+    expect(usageCalls).toHaveLength(1)
+  })
+
+  it("says a check that failed for another reason is unverified", async () => {
+    authCheck = { lastCheckedAt: 2, lastSuccessAt: 1, isFailure: true }
+
+    const body = await refresh(app(), "work") as Body & { loginState?: string }
+
+    expect(body.loginState).toBe("unverified")
+    expect(body.parts.login?.note).toContain("did not answer the login check")
   })
 
   it("names the age of the last claude.ai CVP reading", async () => {

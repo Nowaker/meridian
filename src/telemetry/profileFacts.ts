@@ -69,24 +69,34 @@ var LOGIN_SOURCE = {
   token: ' (the sign-in its access token states)'
 };
 
-// Meridian's login history for the stored credential. A refused renewal is a
-// countdown while the access token it left behind still works; only after
-// that, or when the credential has no access token, is the account logged out.
+// Meridian's login history for the stored credential. It says "Logged out"
+// only when the server's login state agrees. Otherwise a refused renewal is a
+// countdown while its access token still works, a refusal with an unknown
+// access expiry stays a warning, and any other recorded logout is a warning.
 function loginFacts(p, now) {
   var facts = [];
-  if (p.firstUnauthedAt) {
-    var since = new Date(p.firstUnauthedAt).toLocaleString();
-    var refused = p.unauthedReason === 'refresh_rejected';
-    var accessLeft = p.accessTokenExpiresAt ? p.accessTokenExpiresAt - now : 0;
-    if (refused && accessLeft > 0) {
-      facts.push({ label: 'Renewal refused', value: 'stops in ' + expirySpan(accessLeft), tone: 'warn',
-        title: 'Anthropic refused to renew the login at ' + since + '. It keeps serving until its access token expires at '
-          + new Date(p.accessTokenExpiresAt).toLocaleString() + '; log in again before then.' });
-    } else {
-      facts.push({ label: 'Logged out', value: expirySpan(now - p.firstUnauthedAt) + ' ago', tone: 'err',
-        title: 'Since ' + since + (refused ? ': Anthropic refused to renew the login, and its access token has expired.'
-          : ': the stored credential has no access token.') });
-    }
+  if (!p.firstUnauthedAt) return facts;
+  var since = new Date(p.firstUnauthedAt).toLocaleString();
+  var refused = p.unauthedReason === 'refresh_rejected';
+  var accessLeft = p.accessTokenExpiresAt ? p.accessTokenExpiresAt - now : null;
+  var ago = expirySpan(now - p.firstUnauthedAt) + ' ago';
+  if (p.loginState === 'needs_login') {
+    facts.push({ label: 'Logged out', value: ago, tone: 'err',
+      title: 'Since ' + since + (!refused ? ': the stored credential has no access token.'
+        : accessLeft !== null ? ': Anthropic refused to renew the login, and its access token has expired.'
+        : ': Anthropic refused to renew the login.') });
+  } else if (refused && accessLeft !== null && accessLeft > 0) {
+    facts.push({ label: 'Renewal refused', value: 'stops in ' + expirySpan(accessLeft), tone: 'warn',
+      title: 'Anthropic refused to renew the login at ' + since + '. It keeps serving until its access token expires at '
+        + new Date(p.accessTokenExpiresAt).toLocaleString() + '; log in again before then.' });
+  } else if (refused && accessLeft === null) {
+    facts.push({ label: 'Renewal refused', value: 'access token expiry unknown', tone: 'warn',
+      title: 'Anthropic refused to renew the login at ' + since + '. When its access token expires is unknown, so the account counts as logged out only once a login check says so.' });
+  } else {
+    facts.push({ label: 'Logout recorded', value: ago, tone: 'warn',
+      title: 'Meridian recorded this login as logged out at ' + since
+        + (refused ? ' (Anthropic refused to renew it)' : ' (the stored credential had no access token)')
+        + '. The current login check does not confirm it.' });
   }
   return facts;
 }
@@ -196,13 +206,14 @@ function profileFacts(p) {
   var facts = [];
   var chatgpt = isChatGptProfile(p);
   var authStale = p.authProvenance && p.authProvenance !== 'live';
-  var statusValue = p.authProvenance === 'never' ? 'never read'
-    : p.loggedIn ? '\\u2713 Authenticated'
-    : (chatgpt && CHATGPT_TOKEN_STATUS[p.tokenState]) || '\\u2717 Not logged in';
+  var status = p.loginState === 'authenticated' ? { value: '\\u2713 Authenticated', tone: 'ok' }
+    : p.loginState === 'needs_login' ? { value: (chatgpt && CHATGPT_TOKEN_STATUS[p.tokenState]) || '\\u2717 Not logged in', tone: 'err' }
+    : p.loginState === 'provider_unreachable' ? { value: 'Cannot reach the provider', tone: 'warn' }
+    : { value: p.authProvenance === 'never' ? 'never read' : 'Unverified', tone: 'warn' };
   facts.push({
     label: 'Status',
-    value: statusValue,
-    tone: p.loggedIn ? 'ok' : 'err',
+    value: status.value,
+    tone: status.tone,
     cached: authStale && p.authProvenance !== 'never'
   });
   if (chatgpt && !p.loggedIn && typeof p.renewalRetryAt === 'number') {

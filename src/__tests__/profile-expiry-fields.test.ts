@@ -59,6 +59,7 @@ interface CacheState {
   lastCheckedAt: number
   lastSuccessAt: number
   isFailure: boolean
+  providerUnreachable: boolean
 }
 
 interface FetchApp {
@@ -168,7 +169,7 @@ if (!isScenario(arg)) {
     const authSpy = spyOn(models, "getClaudeAuthStatusAsync").mockImplementation(async (id?: string) =>
       statusById.has(id ?? "default") ? statusById.get(id ?? "default") ?? null : { loggedIn: true })
     const cacheSpy = spyOn(models, "getAuthCacheInfo").mockImplementation((id?: string) =>
-      cacheById.get(id ?? "default") ?? { lastCheckedAt: clock - 1000, lastSuccessAt: clock - 1000, isFailure: false })
+      cacheById.get(id ?? "default") ?? { lastCheckedAt: clock - 1000, lastSuccessAt: clock - 1000, isFailure: false, providerUnreachable: false })
     const storeSpy = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(options => {
       const dir = options?.claudeConfigDir ?? "default"
       requestedStores.push(dir)
@@ -192,7 +193,7 @@ if (!isScenario(arg)) {
     const statusFields = ["duplicateOf", "duplicateBasis", "factsRefresh", "forced"] as const
     const baseFields = [
       "id", "type", "isActive", "email", "subscriptionType", "organizationName", "cvpAccess", "rateLimitTier",
-      "seatTier", "allowance", "allowanceWeight", "planLabel", "accountType", "planName", "loggedIn",
+      "seatTier", "allowance", "allowanceWeight", "planLabel", "accountType", "planName", "loggedIn", "loginState",
       "lastCheckedAt", "lastSuccessAt", "authProvenance", "credentialDir",
     ]
     const credential = (
@@ -411,18 +412,18 @@ if (!isScenario(arg)) {
       facts(item!, clock + 2 * DAY, clock + HOUR)
       equal(item!.loggedIn, true, "A second store read demoted the first available snapshot")
     } else if (scenario === "provenance") {
-      const cases: Array<[string, ClaudeAuthStatus | null, CacheState, boolean, string]> = [
-        ["live-out", { loggedIn: false }, { lastCheckedAt: clock, lastSuccessAt: 0, isFailure: false }, false, "live"],
-        ["cached", { loggedIn: true }, { lastCheckedAt: clock, lastSuccessAt: clock - HOUR, isFailure: true }, true, "cached"],
-        ["never", null, { lastCheckedAt: clock, lastSuccessAt: 0, isFailure: true }, false, "never"],
+      const cases: Array<[string, ClaudeAuthStatus | null, CacheState, boolean | null, string, string]> = [
+        ["live-out", { loggedIn: false }, { lastCheckedAt: clock, lastSuccessAt: 0, isFailure: false, providerUnreachable: false }, false, "live", "needs_login"],
+        ["cached", { loggedIn: true }, { lastCheckedAt: clock, lastSuccessAt: clock - HOUR, isFailure: true, providerUnreachable: false }, true, "cached", "unverified"],
+        ["never", null, { lastCheckedAt: clock, lastSuccessAt: 0, isFailure: true, providerUnreachable: false }, null, "never", "unverified"],
       ]
-      for (const [name, auth, cache, loggedIn, provenance] of cases) {
+      for (const [name, auth, cache, loggedIn, provenance, loginState] of cases) {
         const { dir } = fixture(name, credential(clock - HOUR, clock + HOUR))
         statusById.set(name, auth)
         cacheById.set(name, cache)
         const profiles = [profile(name, dir)]
         const [item] = await list(open(profiles), profiles)
-        equal([item!.loggedIn, item!.authProvenance], [loggedIn, provenance], "Expiry fields replaced existing auth evidence")
+        equal([item!.loggedIn, item!.authProvenance, item!.loginState], [loggedIn, provenance, loginState], "Expiry fields replaced existing auth evidence")
         equal(
           [item!.lastCheckedAt, item!.lastSuccessAt],
           [cache.lastCheckedAt, cache.lastSuccessAt || null],
