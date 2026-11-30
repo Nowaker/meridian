@@ -284,6 +284,12 @@ Timeseries covers `start` (inclusive) to `end` (exclusive, default now) in bucke
 
 The CLI writes logs to stderr. The supervisor/service may redirect them to `~/.cache/meridian/proxy.err`; this is not a universal CLI log file. Use `docker logs <container>` or `journalctl --user -u meridian` for those deployments.
 
+### ChatGPT dispatch errors
+
+The ChatGPT turn summary and `/telemetry/requests` distinguish `cancelled` (the inbound signal was aborted when fetch rejected), `upstream_unreachable` (fetch rejected without that signal being aborted), and `response_normalization_failed` (Meridian received a response but threw while labeling its stream). These are diagnostic reasons; the backend still returns its generic HTTP 502 and existing fallback rules still apply.
+
+The stderr journal adds `error_stage=fetch` or `error_stage=response_normalization` to the turn summary. Optional `error_name` and `error_code` fields contain only recognized runtime values. For fetch failures, `error_code` can come from the immediate cause when the error itself has no recognized code. These fields are not stored in request telemetry. Error messages, URLs, abort reasons and raw causes are never serialized into the diagnostics.
+
 ## Prompt-Cache Keepalive
 
 When the operator turns on [prompt-cache keepalive](docs/configuration.md#prompt-cache-keepalive), its background requests are recorded with `requestSource: "cache-keepalive"`. They answer no client, so the request, error, cache-hit, route and cost figures leave them out; the dashboard's **Cache Keepalive** section, `cacheKeepalive` in `/telemetry/summary` (beats, reached, not reached, tokens, `estimatedUsd`) and `meridian_cache_keepalive_beats_total{outcome}` in `/metrics` report them separately. A beat that never reached upstream was skipped and is not an error.

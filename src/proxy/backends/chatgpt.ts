@@ -29,6 +29,7 @@ import { meridianWarmAttribution, readClientAttribution } from "../clientIdentit
 import { AssignmentStore, type ProfileExhaustion } from "../routing"
 import { isImageEndpoint, type UpstreamBackend, type UpstreamRequest } from "../upstream/backend"
 import { adaptResponsesBody, type BodyAdaptation, type ReasoningSummaryLevel } from "../chatgpt/body"
+import { chatGptDispatchDiagnostics, type ChatGptDispatchDiagnostics } from "../chatgpt/dispatchDiagnostics"
 import { buildCodexImagesRequest, buildCodexRequest } from "../chatgpt/request"
 import { isModelRefusal, sniffChatGptFailure, type ChatGptFailureKind } from "../chatgpt/stream"
 import { aggregateResponsesStream, tapResponsesStream, type ChatGptUsage, type TapSummary } from "../chatgpt/tap"
@@ -67,7 +68,7 @@ export interface ChatGptAttempt {
 }
 
 /** One per client turn, success or failure. Carries no credential. */
-export interface ChatGptTurnEvent extends RequestAttribution {
+export interface ChatGptTurnEvent extends RequestAttribution, Partial<ChatGptDispatchDiagnostics> {
   requestId: string
   startedAt: number
   requestModel: string | null
@@ -544,6 +545,14 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         settled = true
         hooks?.onRefusalsSettled?.({ requestId, refused: refusals, servedBy })
       }
+      const dispatchFailed = (stage: ChatGptDispatchDiagnostics["errorStage"], cause: unknown) => {
+        settle(null)
+        const error = stage === "response_normalization" ? "response_normalization_failed"
+          : inbound.signal.aborted ? "cancelled" : "upstream_unreachable"
+        const response = errorResponse(502, "api_error", "The ChatGPT upstream could not be reached.")
+        report({ status: response.status, error, ...chatGptDispatchDiagnostics(stage, cause) })
+        return response
+      }
 
       // The reserve tier: seats under the `reserve` policy whose plan quota is
       // spent but whose credits can still pay, offered only once every seat
@@ -592,11 +601,15 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           let upstream: Response
           try {
             upstream = await dispatch(url, { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal })
-            if (!imageOperation) upstream = asEventStream(upstream)
-          } catch {
-            // Unreachable for one seat is unreachable for all; report the shape only.
-            settle(null)
-            return fail(errorResponse(502, "api_error", "The ChatGPT upstream could not be reached."), "upstream_unreachable")
+          } catch (error) {
+            return dispatchFailed("fetch", error)
+          }
+          if (!imageOperation) {
+            try {
+              upstream = asEventStream(upstream)
+            } catch (error) {
+              return dispatchFailed("response_normalization", error)
+            }
           }
 
           const sniffed = await sniffChatGptFailure(upstream)
