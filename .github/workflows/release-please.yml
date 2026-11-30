@@ -63,7 +63,7 @@ jobs:
     # actually cut a release. publish_only is a real boolean from
     # workflow_dispatch input, so it can stay as-is.
     if: ${{ always() && (needs.release-please.outputs.release_created == 'true' || (inputs.publish_only == true && !inputs.desktop_rehearsal)) }}
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -84,7 +84,42 @@ jobs:
       - run: bun install
       - run: npm test
       - run: bun run build
-      - run: npm publish --provenance --access public
+      - name: Pack and verify the npm release
+        id: archive
+        shell: bash
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/meridian-npm.XXXXXXXX")
+          filename=$(npm pack --ignore-scripts --loglevel=error --pack-destination "$scratch")
+          archive="$scratch/$filename"
+          tar -xzpf "$archive" -C "$scratch" package/dist
+
+          packed_dist="$scratch/package/dist"
+          inspector="$packed_dist/native/meridian-macos-credential-inspection"
+          if [[ ! -f "$inspector" || -L "$inspector" || ! -x "$inspector" ]]; then
+            printf '%s\n' 'The npm tarball must contain an executable macOS credential inspector.' >&2
+            exit 1
+          fi
+          slices=$(lipo -archs "$inspector")
+          read -r first second extra <<< "$slices"
+          if [[ -n "$extra" || ( "$first $second" != 'arm64 x86_64' && "$first $second" != 'x86_64 arm64' ) ]]; then
+            printf 'The npm inspector must contain arm64 and x86_64 slices; found: %s\n' "$slices" >&2
+            exit 1
+          fi
+
+          cmp dist/build-provenance.json "$packed_dist/build-provenance.json"
+          bun -e '
+            import assert from "node:assert/strict"
+            import { artifactInventory, readCertifiedBuild } from "./src/proxy/buildArtifacts.ts"
+            const manifest = readCertifiedBuild(process.cwd())
+            assert.equal(manifest.build.sha, process.env.GITHUB_SHA, "Unexpected release build commit")
+            assert.equal(manifest.build.dirty, false, "Release build inputs must be clean")
+            assert.deepEqual(artifactInventory(process.argv[1]), manifest.artifacts, "Packed dist differs from the certified build")
+          ' -- "$packed_dist"
+          printf 'path=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+      - name: Publish the verified npm tarball
+        env:
+          NPM_TARBALL: ${{ steps.archive.outputs.path }}
+        run: npm publish "$NPM_TARBALL" --provenance --access public
 
   # Publish the semver-tagged Docker image on release.
   #
