@@ -6,6 +6,7 @@
   makeWrapper,
   nodejs_22,
   self,
+  stdenv,
   stdenvNoCC,
   versionCheckHook,
 }:
@@ -15,15 +16,20 @@ let
   inherit (lib.strings) escapeShellArgs;
   inherit (lib.trivial) importJSON;
   inherit (stdenvNoCC) hostPlatform;
+  buildStdenv = if hostPlatform.isDarwin then stdenv else stdenvNoCC;
   package = importJSON "${self}/package.json";
 in
-stdenvNoCC.mkDerivation (finalAttrs: {
+buildStdenv.mkDerivation (finalAttrs: {
   inherit (package) version;
   pname = "meridian";
 
   src = cleanSource self;
 
   strictDeps = true;
+
+  env = lib.optionalAttrs hostPlatform.isDarwin {
+    MERIDIAN_MACOS_INSPECTOR_CC = lib.getExe' stdenv.cc "${stdenv.cc.targetPrefix}cc";
+  };
 
   nativeBuildInputs = [
     bun
