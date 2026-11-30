@@ -56,7 +56,7 @@ jobs:
           installed="$scratch/install/node_modules/@rynfar/meridian/$member"
           test -x "$installed"
           cmp "$member" "$installed"
-          lipo -verify_arch arm64 x86_64 "$installed"
+          lipo "$installed" -verify_arch arm64 x86_64
       - name: Prove disposable native credential transport
         id: native-proof
         if: runner.environment == 'github-hosted'
