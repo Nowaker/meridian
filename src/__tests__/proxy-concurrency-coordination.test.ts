@@ -765,6 +765,7 @@ describe("SDK and Session concurrency coordination", () => {
     // stream=true) immediately before the first real working turn (msgCount=2).
     const titleP = app.fetch(claudeCodeSessionTitleRequest(sessionId, "Use the Agent tool to launch two subagents"))
     const titleControl = await waitForControl(0)
+    expect(processSessionTurns.isActive(`session:${sessionId}`)).toBe(false)
     const turn1P = app.fetch(claudeCodeRequest(turn1, sessionId))
     const turn1Control = await waitForControl(1)
 
@@ -780,8 +781,7 @@ describe("SDK and Session concurrency coordination", () => {
     turn1Control.release()
     expect((await turn1P).status).toBe(200)
     expect(readSessionStoreSnapshot()[sessionId]?.messageCount).toBe(2)
-    expect(telemetryStore.getRecent().find(m => m.sessionQueueWaitMs !== undefined && m.sessionQueueWaitMs > 50))
-      .toBeUndefined()
+    expect(telemetryStore.getRecent().find(m => m.clientSessionId === sessionId && m.mode === "stream")?.sessionQueueWaitMs).toBe(0)
 
     const turn2P = app.fetch(claudeCodeRequest([
       ...turn1,

@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import * as models from "../proxy/models"
+import { enableOrganizationLookup, resetOrganizationLookupForTesting } from "../proxy/organizationName"
 import { resetPendingAdds } from "../proxy/profileAdd"
 import type { ProfileConfig } from "../proxy/profiles"
 import { createProxyServer } from "../proxy/server"
@@ -22,6 +24,7 @@ describe("profile add routes", () => {
   let configDir: string
   let savedConfigDir: string | undefined
   let app: ReturnType<typeof createProxyServer>["app"]
+  let restoreAuthStatus: () => void
 
   function post(path: string, body: unknown, headers: Record<string, string> = {}) {
     return app.fetch(new Request(`http://localhost${path}`, {
@@ -54,6 +57,8 @@ describe("profile add routes", () => {
     resetPendingAdds()
     delete process.env.MERIDIAN_CREDENTIALS_READONLY
     delete process.env.MERIDIAN_API_KEY
+    const authStatus = spyOn(models, "getClaudeAuthStatusAsync").mockResolvedValue({ loggedIn: true, subscriptionType: "max" })
+    restoreAuthStatus = () => authStatus.mockRestore()
 
     app = createProxyServer({
       port: 0,
@@ -65,6 +70,7 @@ describe("profile add routes", () => {
   })
 
   afterEach(() => {
+    restoreAuthStatus()
     globalThis.fetch = originalFetch
     stopBackgroundRefresh()
     resetPendingAdds()
@@ -192,26 +198,52 @@ describe("profile add routes", () => {
       accessToken: "personal-access-token", refreshToken: "personal-refresh",
       expiresAt: Date.now() + 3_600_000, scopes: ["user:inference", "user:profile"], subscriptionType: "max",
     } }))
-    const { addId } = await startAdd("work")
-    const accountReads: string[] = []
+    const profile = "work-account"
+    const { addId } = await startAdd(profile)
+    const accountRead = Promise.withResolvers<string | null>()
+    const oauthReads: Array<string | null> = []
+    const unexpectedRequests: string[] = []
     globalThis.fetch = Object.assign(
       async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         const url = String(input)
-        if (url.startsWith("https://api.anthropic.com/api/oauth/")) {
-          accountReads.push(new Headers(init?.headers).get("authorization") ?? "")
-          return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+        const bearer = new Headers(init?.headers).get("authorization")
+        switch (url) {
+          case "https://platform.claude.com/v1/oauth/token":
+            return Response.json(TOKEN_RESPONSE)
+          case "https://api.anthropic.com/api/oauth/profile":
+            oauthReads.push(bearer)
+            // The exchange also calls this endpoint, before the profile exists.
+            if (existsSync(join(configDir, "profiles.json")) && profilesJson().some(entry => entry.id === profile)) {
+              accountRead.resolve(bearer)
+            }
+            return Response.json({ organization: { name: "Work account", organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+          case "https://api.anthropic.com/api/oauth/usage?cedar_ember=1":
+            oauthReads.push(bearer)
+            return Response.json({ five_hour: { utilization: 0 } })
+          default:
+            unexpectedRequests.push(url)
+            throw new Error(`Unexpected profile-add request: ${url}`)
         }
-        return new Response(JSON.stringify(TOKEN_RESPONSE), { status: 200, headers: { "Content-Type": "application/json" } })
       },
       { preconnect: originalFetch.preconnect },
     )
 
-    const res = await post("/profiles/add/complete", { addId, code: "abc123" })
-    expect(res.status).toBe(200)
-    for (let waited = 0; waited < 2_000 && accountReads.length === 0; waited += 50) await Bun.sleep(50)
-
-    expect(accountReads.length).toBeGreaterThan(0)
-    expect(accountReads.every(header => header === "Bearer add-route-access-token")).toBe(true)
+    enableOrganizationLookup()
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    try {
+      const res = await post("/profiles/add/complete", { addId, code: "abc123" })
+      expect(res.status).toBe(200)
+      const missingAccountRead = new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error("No account lookup after profile publication")), 2_000)
+      })
+      const expectedBearer = `Bearer ${TOKEN_RESPONSE.access_token}`
+      expect(await Promise.race([accountRead.promise, missingAccountRead])).toBe(expectedBearer)
+      expect(oauthReads.every(header => header === expectedBearer)).toBe(true)
+      expect(unexpectedRequests).toEqual([])
+    } finally {
+      clearTimeout(deadline)
+      resetOrganizationLookupForTesting()
+    }
   })
 
   it.skipIf(skipOnDarwin)("creates the profile from the pasted callback URL", async () => {
