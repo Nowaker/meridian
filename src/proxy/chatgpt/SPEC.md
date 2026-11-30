@@ -65,6 +65,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   imports them**.
 - Reuses only `session` durability primitives (durable file writes, process
   incarnation, recovery claims) — never session lineage or caches.
+- A fetch rejection stops dispatch without trying or benching another seat and keeps the existing generic HTTP 502 response. Turn telemetry records `cancelled` when the request signal is aborted and `upstream_unreachable` otherwise; an exception name is not evidence of cancellation. The turn event and operational log record the fetch stage and only allowlisted exception names and codes (direct code, then one cause). Raw errors, messages, URLs and abort reasons are never included; unreadable metadata must not break the response.
 
 User-facing behavior: `docs/configuration.md` → *ChatGPT subscriptions*,
 *ChatGPT migration*, *Moving ChatGPT seats between instances*.

@@ -6,7 +6,7 @@
  * happen and the same spy sees it; the no-plugin assertions against the
  * Claude path, where the same plugin does run.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -393,6 +393,74 @@ describe("ChatGPT image generation", () => {
     expect(body.error.message).toContain("/v1/images/generations")
     expect(sdkCalls).toBe(0)
     expect(upstreamCalls).toHaveLength(0)
+  })
+})
+
+describe("ChatGPT dispatch diagnostics", () => {
+  const message = "private-fixture-message https://example.test/?token=fixture-query-value"
+  const unknownName = "PrivateFixtureError"
+  const unknownCode = "PRIVATE_FIXTURE_CODE"
+
+  it.each([
+    {
+      scenario: "the request aborts with a generic fetch rejection",
+      abort: true, failure: new Error(message),
+      reason: "cancelled", name: "Error", code: undefined,
+    },
+    {
+      scenario: "fetch throws AbortError without aborting the request",
+      abort: false, failure: new DOMException(message, "AbortError"),
+      reason: "upstream_unreachable", name: "AbortError", code: undefined,
+    },
+    {
+      scenario: "fetch wraps a network cause",
+      abort: false, failure: new TypeError(message, { cause: Object.assign(new Error(message), { code: "ECONNREFUSED" }) }),
+      reason: "upstream_unreachable", name: "TypeError", code: "ECONNREFUSED",
+    },
+    {
+      scenario: "Bun fetch reports a direct network code",
+      abort: false, failure: Object.assign(new Error(message), { code: "ConnectionRefused" }),
+      reason: "upstream_unreachable", name: "Error", code: "ConnectionRefused",
+    },
+    {
+      scenario: "fetch rejects with unrecognized metadata",
+      abort: false, failure: Object.assign(new Error(message), { name: unknownName, code: unknownCode }),
+      reason: "upstream_unreachable", name: undefined, code: undefined,
+    },
+  ])("records only safe diagnostics when $scenario", async ({ abort, failure, reason, name, code }) => {
+    writePool([account(0), account(1)])
+    const { app } = await server("follow-external")
+    const controller = new AbortController()
+    respond = async () => {
+      if (abort) controller.abort(new Error("private-fixture-abort-reason"))
+      throw failure
+    }
+    const stderr = spyOn(console, "error").mockImplementation(() => undefined)
+
+    try {
+      const response = await app.fetch(new Request(responses(LUNA), { signal: controller.signal }))
+      expect(response.status).toBe(502)
+      expect(upstreamCalls).toHaveLength(1)
+      const body = await response.text()
+      if (abort) expect(body).toBe("")
+      else expect(JSON.parse(body)).toMatchObject({ error: { type: "api_error", code: null } })
+      const [metric] = telemetryStore.getRecent({ limit: 1 })
+      expect(metric).toMatchObject({ adapter: "chatgpt", status: 502, error: reason })
+
+      const logs = stderr.mock.calls.map(call => call.join("\n"))
+      const turnLogs = logs.filter(line => line.includes(` ${metric?.requestId} chatgpt `))
+      expect(turnLogs).toHaveLength(1)
+      const fields = [...(turnLogs[0]?.match(/\berror(?:_stage|_name|_code)?=\S+/g) ?? [])]
+      expect(fields.sort()).toEqual([
+        `error=${reason}`, "error_stage=fetch", ...(name ? [`error_name=${name}`] : []), ...(code ? [`error_code=${code}`] : []),
+      ].sort())
+      const diagnostics = JSON.stringify({ body, metric, logs })
+      for (const privateValue of [message, "fixture-query-value", "private-fixture-abort-reason", unknownName, unknownCode]) {
+        expect(diagnostics).not.toContain(privateValue)
+      }
+    } finally {
+      stderr.mockRestore()
+    }
   })
 })
 
