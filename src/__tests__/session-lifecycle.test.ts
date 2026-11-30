@@ -46,6 +46,7 @@ import {
   getRecoveryClaimPath,
   getRecoveryClaimTombstonePath,
 } from "../proxy/session/recoveryClaim"
+import { dropLockToken, holdLockToken, lockRegistryId } from "../proxy/session/liveLockTokens"
 import { commitRawLifecycleRows, committedLifecycleKeys } from "./storeDatabaseHelpers"
 
 interface StoredResource {
@@ -908,14 +909,19 @@ describe("session transcript lifecycle", () => {
       utimesSync(lock, stale, stale)
       const claim = getRecoveryClaimPath(lock, contents)
       writeLifecycleRecoveryClaim(claim, contents, `blocked-${claimHostname}`, claimPid, claimHostname)
+      if (claimPid === process.pid) holdLockToken(`blocked-${claimHostname}`)
 
-      await expect(prepareFork(locator(`blocked-${claimHostname}`), {
-        ...options,
-        lockWaitMs: 5,
-        lockRetryMs: 1,
-        lockStaleMs: 10,
-      })).rejects.toBeInstanceOf(SessionLifecycleLockError)
-      expect(readFileSync(join(claim, "owner.json"), "utf8")).toContain(`blocked-${claimHostname}`)
+      try {
+        await expect(prepareFork(locator(`blocked-${claimHostname}`), {
+          ...options,
+          lockWaitMs: 5,
+          lockRetryMs: 1,
+          lockStaleMs: 10,
+        })).rejects.toBeInstanceOf(SessionLifecycleLockError)
+        expect(readFileSync(join(claim, "owner.json"), "utf8")).toContain(`blocked-${claimHostname}`)
+      } finally {
+        dropLockToken(`blocked-${claimHostname}`)
+      }
 
       rmSync(claim, { recursive: true, force: true })
       rmSync(lock, { force: true })
@@ -1279,6 +1285,7 @@ function writeLifecycleRecoveryClaim(
     token,
     pid,
     hostname: ownerHostname,
+    ...(pid === process.pid && ownerHostname === hostname() ? { lockRegistryId } : {}),
     createdAt: 1,
     incarnation,
   }), { mode: 0o600 })
