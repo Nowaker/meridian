@@ -13,6 +13,8 @@ import { join } from "node:path"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { assistantMessage, resolveMockSdkSessionId } from "./helpers"
+import { fakeHookCommand } from "./fakeHookCommand"
+import { hookDispatcherTestOverrides } from "../proxy/hooks"
 import { CHATGPT_MODELS } from "../proxy/upstream/provider"
 
 let sdkCalls = 0
@@ -1357,49 +1359,84 @@ describe("owned mode signs its own seats in", () => {
   })
 
   it("announces the redirect listener to a command hook and finishes the sign-in through /callback/<id>", async () => {
-    const events = join(dir, "hook-events.jsonl")
-    process.env.MERIDIAN_HOOK_COMMAND = `cat >> '${events}'; echo >> '${events}'; echo 'laptop: forwarding 127.0.0.1:1455'`
+    const commandInputs: string[] = []
+    const hookLogs: string[] = []
+    const closedCommand = Promise.withResolvers<string>()
+    const releaseClosedCommand = Promise.withResolvers<void>()
+    process.env.MERIDIAN_HOOK_COMMAND = "test-oauth-relay"
     process.env.MERIDIAN_PUBLIC_URL = "https://meridian.example/"
-    const proxy = await server("owned")
+    const proxy = await hookDispatcherTestOverrides.run({
+      spawnImpl: (_command, { env }) => fakeHookCommand("\u001b[32mlaptop:\u001b[0m\tforwarding 127.0.0.1:1455\nextra line\n", stdin => {
+        commandInputs.push(stdin)
+        if (env?.MERIDIAN_HOOK_EVENT === "oauth.callback.closed") closedCommand.resolve(stdin)
+      }, env?.MERIDIAN_HOOK_EVENT === "oauth.callback.closed" ? releaseClosedCommand.promise : undefined),
+      log: line => { hookLogs.push(line) },
+    }, () => server("owned"))
     await proxy.chatGpt!.acquire()
     try {
       const startedRes = await post(proxy.app, "/profiles/chatgpt/connect/start", {})
-      const started = await startedRes.json() as { connectId: string; authorizeUrl: string; announcements: unknown[] }
+      expect(startedRes.status).toBe(200)
+      const started = await startedRes.json() as { connectId: string; authorizeUrl: string; announcements: unknown[]; expiresAt: number }
       // What the command printed stays in the log; the response carries its status.
       expect(started.announcements).toEqual([{ target: "command MERIDIAN_HOOK_COMMAND", ok: true, detail: "exit 0" }])
       expect(JSON.stringify(started)).not.toContain("laptop")
-      const listening = JSON.parse(readFileSync(events, "utf8").trim()) as { event: string; callback: { id: string; url: string; redirect: { port: number } } }
-      expect(listening).toMatchObject({ event: "oauth.callback.listening", callback: { redirect: { port: 1455 } } })
-      expect(listening.callback.url).toBe(`https://meridian.example/callback/${listening.callback.id}`)
-      const state = new URL(started.authorizeUrl).searchParams.get("state")!
-      expect(readFileSync(events, "utf8")).not.toContain(state)
+      expect(hookLogs[0]).toContain("(said: laptop: forwarding 127.0.0.1:1455)")
+      expect(commandInputs).toHaveLength(1)
+      const [listeningInput = ""] = commandInputs
+      const listening = JSON.parse(listeningInput) as { callback: { id: string } }
+      const redirect = { host: "127.0.0.1", port: 1455, path: "/auth/callback", url: "http://127.0.0.1:1455/auth/callback" }
+      expect(listening).toMatchObject({
+        version: 1, event: "oauth.callback.listening",
+        callback: { provider: "chatgpt", redirect, localListener: false, expiresAtMs: started.expiresAt, expiresAt: new Date(started.expiresAt).toISOString() },
+      })
+      const id = listening.callback.id
+      expect(typeof id).toBe("string")
+      const callback = { id, provider: "chatgpt", redirect, url: `https://meridian.example/callback/${id}` }
+      expect(listening).toHaveProperty("callback.url", callback.url)
+      const state = new URL(started.authorizeUrl).searchParams.get("state")
+      if (!state) throw new Error("The authorization URL has no state")
+      expect(listeningInput).not.toContain(state)
 
-      const unknown = await proxy.app.fetch(new Request(`http://localhost/callback/not-an-id/auth/callback?code=one-time&state=${state}`))
+      const code = "one-time"
+      const callbackRequest = (id: string, code: string) => {
+        const url = new URL(`/callback/${id}${redirect.path}`, "http://localhost")
+        url.search = new URLSearchParams({ code, state }).toString()
+        return new Request(url.toString())
+      }
+      const unknown = await proxy.app.fetch(callbackRequest("not-an-id", code))
       expect(unknown.status).toBe(404)
       expect(codeExchanges).toBe(0)
 
-      const relayed = await proxy.app.fetch(new Request(`http://localhost/callback/${listening.callback.id}/auth/callback?code=one-time&state=${state}`))
+      const relayed = await awaitGatewayEvent(
+        Promise.resolve(proxy.app.fetch(callbackRequest(callback.id, code))),
+        "the relayed response while the closure command is still running",
+      )
       expect(relayed.status).toBe(200)
       expect(relayed.headers.get("cache-control")).toBe("no-store")
       expect(await relayed.text()).toContain("is connected to Meridian")
       expect(codeExchanges).toBe(1)
+      expect(commandInputs).toHaveLength(1)
+      releaseClosedCommand.resolve()
+      const closedInput = await awaitGatewayEvent(closedCommand.promise, "the oauth.callback.closed command to finish")
+      expect(commandInputs).toHaveLength(2)
+      expect(JSON.parse(closedInput)).toMatchObject({ version: 1, event: "oauth.callback.closed", callback: { ...callback, reason: "completed" } })
+      expect(closedInput).not.toContain(state)
+      expect(closedInput).not.toContain(code)
+
       const status = await (await proxy.app.fetch(new Request(`http://localhost/profiles/chatgpt/connect/status?connectId=${started.connectId}`))).json()
       expect(status).toMatchObject({ status: "completed", accountUserId: "user-9__workspace-9" })
 
-      const deadline = Date.now() + 5_000
-      while (readFileSync(events, "utf8").trim().split("\n").length < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50))
-      const closed = JSON.parse(readFileSync(events, "utf8").trim().split("\n")[1]!) as { event: string; callback: { id: string; reason: string } }
-      expect(closed).toMatchObject({ event: "oauth.callback.closed", callback: { id: listening.callback.id, reason: "completed" } })
-
-      const replay = await proxy.app.fetch(new Request(`http://localhost/callback/${listening.callback.id}/auth/callback?code=again&state=${state}`))
+      const replay = await proxy.app.fetch(callbackRequest(callback.id, "again"))
       expect(replay.status).toBe(404)
       expect(codeExchanges).toBe(1)
     } finally {
+      releaseClosedCommand.resolve()
+      proxy.beginDrain?.()
       proxy.chatGpt!.release()
       delete process.env.MERIDIAN_HOOK_COMMAND
       delete process.env.MERIDIAN_PUBLIC_URL
     }
-  })
+  }, 30_000)
 
   it("keeps hook settings behind validation and names every target by a fixed label only", async () => {
     process.env.MERIDIAN_HOOK_COMMAND = "TOKEN=secret-value /opt/bin/vibeterm-oauth-relay --flag"

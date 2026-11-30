@@ -47,7 +47,8 @@
  * Leaf module: node builtins and the settings type only.
  */
 
-import { spawn, type ChildProcess } from "node:child_process"
+import { AsyncLocalStorage } from "node:async_hooks"
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import type { MeridianHookSettings } from "../settings"
 
@@ -125,11 +126,13 @@ export interface HookDispatcherOptions {
   log?: (line: string) => void
   now?: () => number
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>
-  spawnImpl?: typeof spawn
+  spawnImpl?: (command: string, options: SpawnOptions) => ChildProcess
   webhookTimeoutMs?: number
   commandTimeoutMs?: number
   maxInFlight?: number
 }
+
+export const hookDispatcherTestOverrides = new AsyncLocalStorage<Readonly<Pick<HookDispatcherOptions, "spawnImpl" | "log">>>()
 
 function isHookEventName(value: unknown): value is HookEventName {
   return typeof value === "string" && (HOOK_EVENTS as readonly string[]).includes(value)
@@ -284,10 +287,11 @@ function errorCode(error: unknown): string {
 }
 
 export function createHookDispatcher(options: HookDispatcherOptions): HookDispatcher {
+  const overrides = hookDispatcherTestOverrides.getStore()
   const now = options.now ?? Date.now
-  const log = options.log ?? ((line: string) => console.error(line))
+  const log = overrides?.log ?? options.log ?? ((line: string) => console.error(line))
   const fetchImpl = options.fetchImpl ?? ((url: string, init: RequestInit) => fetch(url, init))
-  const spawnImpl = options.spawnImpl ?? spawn
+  const spawnImpl = overrides?.spawnImpl ?? options.spawnImpl ?? spawn
   const webhookTimeoutMs = options.webhookTimeoutMs ?? WEBHOOK_TIMEOUT_MS
   const commandTimeoutMs = options.commandTimeoutMs ?? COMMAND_TIMEOUT_MS
   const maxInFlight = options.maxInFlight ?? MAX_IN_FLIGHT
