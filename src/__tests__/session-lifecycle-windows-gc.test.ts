@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { spawn } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
+import { promisify } from "node:util"
 import {
   abandonFork,
   getSessionGcNodeExecutable,
@@ -47,7 +48,16 @@ const tempRoots: string[] = []
 afterEach(async () => {
   await Promise.all(tempRoots.splice(0).map(async (path) => {
     await releaseStoreDatabase(join(path, "store"))
-    await rm(path, { recursive: true, force: true })
+    if (process.platform === "win32") {
+      // Use Node's recursive removal retries after libSQL close/finalization;
+      // Bun's single removal can still report EBUSY on Windows.
+      await promisify(execFile)(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", `
+        import { rm } from "node:fs/promises";
+        await rm(process.argv[1], { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      `, "--", path], { timeout: 4_000, windowsHide: true })
+    } else {
+      await rm(path, { recursive: true, force: true })
+    }
   }))
 })
 
