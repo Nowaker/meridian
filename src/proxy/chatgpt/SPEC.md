@@ -33,6 +33,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   response streams back byte for byte. A GPT model is never answered by Claude
   (`/v1/messages` returns 404 when ChatGPT is configured).
 - **Client attribution stays local.** Turn events retain the optional client and purpose for request telemetry, including retries and Images requests. Codex request headers are assembled separately and never contain a Meridian header.
+- **Dispatch failure telemetry separates cancellation, transport, and normalization.** A fetch rejection is `cancelled` when the inbound signal is aborted, otherwise `upstream_unreachable`. A throw while labeling an already-received Responses stream is `response_normalization_failed`. These paths keep the generic 502, record no seat refusal or additional completed attempt, and leave existing model fallback unchanged. See [monitoring](../../../MONITORING.md#chatgpt-dispatch-errors) for the journal fields.
 - **Exactly one program refreshes a seat.** ChatGPT refresh tokens are
   single-use: exchanging one invalidates every other copy and breaks the account
   (`refresh_token_reused`). Hence:

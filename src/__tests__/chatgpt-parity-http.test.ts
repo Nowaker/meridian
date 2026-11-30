@@ -6,7 +6,7 @@
  * below crosses dispatch, the parity wrapper, the pass-through backend and
  * the stream tap exactly as a live one would.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -146,11 +146,12 @@ function makeServer(options: Parameters<typeof createProxyServer>[0] = {}) {
   return createProxyServer({ port: 0, host: "127.0.0.1", silent: true, ...options })
 }
 
-async function post(app: { fetch: (req: Request) => Response | Promise<Response> }, body: unknown, headers: Record<string, string> = {}) {
+async function post(app: { fetch: (req: Request) => Response | Promise<Response> }, body: unknown, headers: Record<string, string> = {}, signal?: AbortSignal) {
   return app.fetch(new Request("http://localhost/v1/responses", {
     method: "POST",
     headers: { "content-type": "application/json", ...OPENCODE_HEADERS, ...headers },
     body: JSON.stringify(body),
+    signal,
   }))
 }
 
@@ -352,6 +353,96 @@ describe("telemetry", () => {
   })
 })
 
+describe("ChatGPT dispatch diagnostics", () => {
+  const hostile = "synthetic-private-value"
+  const hostileMessage = `https://example.test/private?token=${hostile}\nerror_stage=spoofed`
+  const transportError = new TypeError(hostileMessage, {
+    cause: Object.assign(new Error(hostileMessage), { code: "ECONNRESET", address: hostile }),
+  })
+  const cases: readonly {
+    readonly label: string
+    readonly dispatch: (abort: AbortController, call: UpstreamCall) => Response | Promise<Response>
+    readonly seats: readonly string[]
+    readonly fields: Readonly<Record<string, string>>
+  }[] = [
+    {
+      label: "classifies an inbound abort during fetch as cancelled",
+      dispatch: (abort, call) => {
+        abort.abort(new DOMException(hostileMessage, "AbortError"))
+        call.signal?.throwIfAborted()
+        throw new Error("expected the inbound abort to reach the dispatched request")
+      },
+      seats: ["acct-a"],
+      fields: { attempts: "0", error: "cancelled", error_stage: "fetch", error_name: "AbortError" },
+    },
+    {
+      label: "classifies a response normalization throw after fetch resolved",
+      dispatch: async () => {
+        const response = new Response("disturbed", { headers: { "content-type": "text/plain" } })
+        await response.text()
+        return response
+      },
+      seats: ["acct-a"],
+      fields: { attempts: "0", error: "response_normalization_failed", error_stage: "response_normalization", error_name: "TypeError" },
+    },
+    {
+      label: "journals a native-style fetch cause without losing prior seat attempts",
+      dispatch: (_abort, call) => {
+        if (call.headers.get("chatgpt-account-id") === "acct-a") {
+          return Response.json({ error: { type: "usage_limit_reached" } }, { status: 429 })
+        }
+        throw transportError
+      },
+      seats: ["acct-a", "acct-b"],
+      fields: { attempts: "1", error: "upstream_unreachable", error_stage: "fetch", error_name: "TypeError", error_code: "ECONNRESET" },
+    },
+    {
+      label: "does not infer cancellation from an AbortError name alone",
+      dispatch: () => { throw new DOMException(hostileMessage, "AbortError") },
+      seats: ["acct-a"],
+      fields: { attempts: "0", error: "upstream_unreachable", error_stage: "fetch", error_name: "AbortError" },
+    },
+    {
+      label: "does not record arbitrary error names or codes even when they look like identifiers",
+      dispatch: () => {
+        throw Object.assign(new Error(hostileMessage, { cause: { code: "SyntheticPrivateCause", message: hostileMessage } }), {
+          name: "SyntheticPrivateName", code: "SyntheticPrivateCode",
+        })
+      },
+      seats: ["acct-a"],
+      fields: { attempts: "0", error: "upstream_unreachable", error_stage: "fetch" },
+    },
+  ]
+
+  for (const { label, dispatch, seats, fields } of cases) {
+    it(label, async () => {
+      const { app } = makeServer({ silent: false })
+      const abort = new AbortController()
+      upstream = call => dispatch(abort, call)
+      const stderr = spyOn(console, "error").mockImplementation(() => {})
+      try {
+        const res = await post(app, codexBody("gpt-5.6-sol"), {}, abort.signal)
+        expect(res.status).toBe(502)
+        if (!abort.signal.aborted) {
+          expect(await res.json()).toMatchObject({ error: { type: "api_error", code: null } })
+        }
+        expect(calls.map(call => [new URL(call.url).pathname, call.headers.get("chatgpt-account-id")]))
+          .toEqual(seats.map(seat => ["/backend-api/codex/responses", seat]))
+
+        const output = stderr.mock.calls.map(args => args.map(String).join(" "))
+        const summaries = output.filter(line => line.startsWith("[PROXY]") && line.includes(" chatgpt model=") && line.includes(" attempts="))
+        expect(summaries).toHaveLength(1)
+        expect(output.join("\n")).not.toMatch(/synthetic-private-value|SyntheticPrivate|error_stage=spoofed/)
+        expect(Object.fromEntries((summaries[0] ?? "").matchAll(/\b(attempts|error(?:_stage|_name|_code)?)=(\S+)/g).map(match => [match[1], match[2]])))
+          .toEqual(fields)
+        expect(telemetryStore.getRecent({ limit: 5 })).toMatchObject([{ adapter: "chatgpt", status: 502, error: fields.error }])
+      } finally {
+        stderr.mockRestore()
+      }
+    })
+  }
+})
+
 describe("Max Budget", () => {
   it("refuses a turn whose input is over budget without contacting ChatGPT", async () => {
     setPricingOverride("gpt-5.6-sol", { inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.4, cacheWritePerMTok: 0 })
@@ -380,6 +471,21 @@ describe("Max Budget", () => {
 })
 
 describe("Fallback Model", () => {
+  it("keeps the configured model fallback after a dispatch 502", async () => {
+    updateChatGptFeatures({ fallbackModel: "gpt-5.4" })
+    const { app } = makeServer()
+    upstream = call => {
+      if (call.body.model === "gpt-5.4") return streamResponse(completedStream("gpt-5.4"))
+      throw new TypeError("synthetic fetch failure")
+    }
+    const res = await post(app, codexBody("gpt-5.6-sol"))
+    expect(res.status).toBe(200)
+    expect(res.headers.get("x-meridian-fallback-model")).toBe("gpt-5.4")
+    await res.text()
+    expect(calls.map(call => [call.body.model, call.headers.get("chatgpt-account-id")]))
+      .toEqual([["gpt-5.6-sol", "acct-a"], ["gpt-5.4", "acct-a"]])
+  })
+
   it("retries once on the configured ChatGPT model after a provider error, changing only `model`", async () => {
     updateChatGptFeatures({ fallbackModel: "gpt-5.4" })
     const { app } = makeServer()
