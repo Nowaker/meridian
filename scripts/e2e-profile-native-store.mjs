@@ -3,7 +3,6 @@
 // persistence/CLI-format evidence, not a real-account OAuth or model E2E claim.
 import { accessSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { createConnection } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -163,14 +162,47 @@ function requireDisposableRunner() {
   return { temp: resolved, account }
 }
 
-function outboundTcpDenied() {
-  return new Promise(resolve => {
-    const socket = createConnection({ host: '127.0.0.1', port: 1 })
-    socket.setTimeout(1500, () => socket.destroy())
-    socket.once('connect', () => socket.destroy())
-    socket.once('error', error => resolve(error.code === 'EPERM' || error.code === 'EACCES'))
-    socket.once('close', () => resolve(false))
+// Bun's TCP layer can replace the native EPERM with ECONNREFUSED.
+const networkWitness = `
+require 'socket'
+def probe(kind, family, type, address)
+  listener = Socket.new(family, type, 0)
+  listener.bind(Socket.sockaddr_in(0, address))
+  listener.listen(1) if type == Socket::SOCK_STREAM
+  client = Socket.new(family, type, 0)
+  begin
+    client.connect(listener.getsockname)
+    client.send('x', 0) if type == Socket::SOCK_DGRAM
+  rescue Errno::EPERM, Errno::EACCES
+    return
+  rescue Errno::ECONNREFUSED
+    abort "#{kind}-connection-refused"
+  rescue SystemCallError
+    abort "#{kind}-unexpected-errno"
+  end
+  abort "#{kind}-allowed"
+rescue SystemCallError
+  abort "#{kind}-setup"
+ensure
+  client.close if client
+  listener.close if listener
+end
+probe('tcp4', Socket::AF_INET, Socket::SOCK_STREAM, '127.0.0.1')
+probe('udp4', Socket::AF_INET, Socket::SOCK_DGRAM, '127.0.0.1')
+probe('tcp6', Socket::AF_INET6, Socket::SOCK_STREAM, '::1')
+probe('udp6', Socket::AF_INET6, Socket::SOCK_DGRAM, '::1')
+puts 'denied'
+`
+
+function verifyNetworkSandbox() {
+  const probe = spawnSync('/usr/bin/ruby', ['-'], {
+    input: networkWitness, encoding: 'utf8', timeout: 5_000, killSignal: 'SIGKILL', maxBuffer: 1024,
   })
+  if (probe.status === 0 && probe.stdout === 'denied\n' && probe.stderr === '') return
+  const reason = probe.stderr?.trim()
+  stage = probe.status === 1 && /^(tcp[46]|udp[46])-(setup|allowed|connection-refused|unexpected-errno)$/.test(reason ?? '')
+    ? `sandbox-network-${reason}` : 'sandbox-network-witness-failed'
+  check(false)
 }
 
 function provisionFixture(account) {
@@ -277,8 +309,8 @@ try {
   const fixture = process.platform === 'darwin' || proofMode ? requireDisposableRunner() : null
   if (fixture) {
     verified.push('disposable-runner')
-    stage = 'sandbox-outbound-tcp'
-    check(await outboundTcpDenied())
+    stage = 'sandbox-network-denied'
+    verifyNetworkSandbox()
     verified.push(stage)
     stage = 'built-inspector'
     accessSync(new URL('../dist/native/meridian-macos-credential-inspection', import.meta.url), constants.X_OK)
