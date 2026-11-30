@@ -702,8 +702,8 @@ function deletePriorityRecord(field: PriorityRecordField): string {
 }
 
 /** The database of the current store directory, with any legacy file taken in. */
-function storeDatabase(): StoreDatabase {
-  const database = openStoreDatabase(getSessionStoreDir(), getStoreLockWaitMs())
+function storeDatabase(directory: string = getSessionStoreDir()): StoreDatabase {
+  const database = openStoreDatabase(directory, getStoreLockWaitMs())
   if (!legacyChecked.has(database)) {
     checkLegacyStore(database)
     legacyChecked.add(database)
@@ -843,15 +843,17 @@ function freshStoreCache(database: StoreDatabase): StoreCache {
 }
 
 /** The current store. Callers must treat it as immutable. */
-function currentDocument(): SessionStoreDocument {
-  const database = storeDatabase()
+function currentDocument(directory?: string): SessionStoreDocument {
+  const database = storeDatabase(directory)
   return pendingImports.get(database)?.view ?? freshStoreCache(database).document
 }
 
 /** Read a strict, coherent snapshot for maintenance tasks such as session GC.
- *  Unlike lookup helpers, a corrupt store and I/O errors are propagated. */
-export function readSessionStoreSnapshot(): Record<string, StoredSession> {
-  const sessions = currentDocument().sessions
+ *  Unlike lookup helpers, a corrupt store and I/O errors are propagated.
+ *  `directory` pins the store a long-running task started in; it defaults to
+ *  the current one. */
+export function readSessionStoreSnapshot(directory?: string): Record<string, StoredSession> {
+  const sessions = currentDocument(directory).sessions
   for (const session of Object.values(sessions)) freezeSessionForRead(session)
   return Object.freeze(sessions)
 }

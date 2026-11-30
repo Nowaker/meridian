@@ -23,6 +23,7 @@ External plugins depend on these interfaces. **Changes require project owner app
 | Generic OpenAI `x-session-id` on `/v1/chat/completions` | `adapters/openai.ts`, `server.ts` | Owner-approved #1441: distinct conversation identity after the existing OpenCode/session-affinity keys and agent scoping; blank values keep the headerless path |
 | Request header `x-meridian-system-prompt-reset: 1` (`1`, `true` or `yes`) and `POST /v1/sessions/:key/system-prompt-reset` answering `{session, pending: true}` | `server.ts`, `systemPromptReset.ts` | Owner-approved 2026-11-18 (qst_1ed9ade84001LMCKfukbbmorRD). A conversation with a stored SDK session replays its client history into a fresh one (`replay=system-prompt-reset`), so Claude Code renders the client's current system prompt instead of the one its transcript recorded. The endpoint arms the reset for a raw client session key (OpenCode's `x-opencode-session`) until a turn of that key publishes; it is process-local and gated by `/v1/*` auth. Additive: requests without either are unchanged |
 | `x-meridian-profile` header | `server.ts`, `profiles.ts` | Per-request profile selection. A name matching no profile, alias or ChatGPT seat is answered `400 unknown_profile`; `default` keeps its old resolution (owner-approved 2026-11-16, #1529) |
+| `x-meridian-cache-ttl` header | `cacheTtl.ts`, `server.ts` | Owner-approved in [#1618](https://github.com/rynfar/meridian/issues/1618). On Claude Messages, Chat Completions and Responses, `5m` (case-insensitive) sets `FORCE_PROMPT_CACHING_5M=1` on that request's Claude Code subprocess. An absent or blank value preserves the CLI default. Other values receive `400 invalid_request_error` before generation |
 | `GET /health` response shape | `server.ts` | Plugin health checks |
 | `/health` `backend` field | `server.ts` / `backends/antigravity.ts` | Desktop provider compatibility check (#1073) |
 | Antigravity `/v1/responses` and `/v1/responses/:id` | `backends/antigravityOpenai.ts`, `backends/antigravityResponses.ts` | OpenAI clients; bounded continuation/retrieval/deletion, optional durable state, background cancellation/event replay/input listing and input-token estimates (#1073) |
@@ -140,6 +141,32 @@ of Anthropic numeric thinking budgets to Gemini effort variants. Response header
 and health expose adaptation; effective model IDs appear in responses and telemetry.
 Strict rejection remains the default; this does not provide native token limits.
 
+Antigravity token counts are planning estimates. `estimation.method` now
+identifies the ASCII byte/4 estimate plus a conservative non-ASCII UTF-8 byte
+allowance. Dense Unicode input can return a higher estimate and hit the per-step
+guard at a lower byte count than under the previous byte-only policy. The
+estimate does not include hidden CLI context or establish an exact tokenizer.
+Owner-approved 2026-11-22 (#1567), together with cold replay dropping whole older
+completed turns by default (with a note to the model) when history exceeds the
+budget, and one default 480,000-token context budget (`MERIDIAN_AGY_MAX_CONTEXT_TOKENS`) for every model until it is
+sized per model.
+
+When Antigravity Messages (`/v1/messages`, `/v1/messages/count_tokens`) drops
+unsupported hosted server tools without `input_schema` (`web_search_*`,
+`web_fetch_*`, `code_execution_*`), the response exposes the comma-separated
+`x-meridian-dropped-tools` header (the first 16 names) and total in
+`x-meridian-dropped-tools-count` (and emits one bounded warning per request) without
+changing `contractKey` or prompt rendering. Owner-approved 2026-11-22 (#1562),
+together with accepting and ignoring numeric `temperature`, `top_p` and `top_k`
+on the Antigravity path rather than rejecting them as #1074 did.
+
+`antigravity.turnMaxDurationMs` (environment `MERIDIAN_AGY_TURN_MAX_DURATION_MS`,
+default 7,200,000 ms) is an absolute per-turn deadline that includes client tool
+waits and is passed to agy as `--print-timeout`; `turnTimeoutMs` now bounds each
+model phase and pauses while client tools run. An agy process orphaned by a
+Meridian crash may therefore survive up to this cap (previously 300 s).
+Owner-approved 2026-11-22 (#1560).
+
 Antigravity Messages exact tool-result retries may return a bounded saved terminal
 text answer with `x-meridian-response-replayed: true`, preserving message ID and
 usage without a new model invocation. This cache is separate from OpenAI Responses
@@ -150,6 +177,19 @@ results prohibit redelivery of the old call. IDs are bounded and snapshots share
 the existing answer budget. Native-grant requests are excluded. This is bounded
 request idempotency, not an exactly-once client-tool execution contract; see the
 backend guide and integrations for supported retry boundaries (#1073).
+
+Antigravity intentionally relaxes #1074's changed-delivered-history/batch rule:
+a validated complete client history may retire and join its single idle owner
+before cold replay, with matching model/session/execution controls and native
+grants disabled. Known completed IDs without live owners may be included; active
+responses and mixed live owners still conflict. This recovers production Claude
+Code dropped-stream histories without re-executing the old pending call.
+Exact consumed-result continuations can retry after joined 401/408/429/499/5xx
+failures, before another client tool was delivered. Other deterministic failures
+remain 409; failed fingerprint persistence logs an error and preserves the
+original status and Retry-After. This is not exactly-once external execution. Owner-approved
+2026-11-22 (#1561), on the condition that the recovery never re-executes a client
+tool.
 
 Identified Antigravity Messages requests may set `x-meridian-replay-only: true`
 to recover a saved response without starting generation. The same fingerprint,

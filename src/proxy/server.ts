@@ -202,6 +202,7 @@ import { getAdapterTransforms } from "./transforms/registry"
 import { loadPlugins, getActiveTransforms } from "./plugins/loader"
 import type { LoadedPlugin } from "./plugins/types"
 import { authKeepaliveTargets, findProfileByIdOrAlias, resolveProfile, unknownPinnedProfile, unknownProfileResponse, listProfiles, setActiveProfile, getActiveProfileId, resolveActiveProfileId, getEffectiveProfiles, hasProfiles, restoreActiveProfile, invalidateDiskProfileCache, shareableCredentialDir, resetActiveProfile, type ProfileConfig, type ResolvedProfile } from "./profiles"
+import { CACHE_TTL_HEADER, cacheTtlFromHeader, invalidCacheTtlResponse } from "./cacheTtl"
 import { applyProfileRemove } from "./profileRemove"
 import { adoptedProfiles, followStatus, isFollowEnabled, startFollowPolling, stopFollowPolling, logFollowBanner, FOLLOW_POLL_INTERVAL_MS } from "./followActive"
 import { startFollowUsagePolling, stopFollowUsagePolling } from "./followUsage"
@@ -1024,8 +1025,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // Meridian deployments run one proxy per terminal, so the same OpenCode
   // session must also be serialized through the shared session directory.
   const crossProcessTurnStaleMs = Math.max(1_000, envInt("SESSION_TURN_STALE_MS", 30_000))
+  // Turn locks and transcript bookkeeping stay in the store this instance was
+  // created for. Work a response leaves running (fork abandonment, the sweep
+  // after it) must not follow a later setSessionStoreDir into another store.
+  const sessionStoreDir = getSessionStoreDir()
   const crossProcessSessionTurns = new CrossProcessTurnCoordinator(
-    join(getSessionStoreDir(), "turn-locks"),
+    join(sessionStoreDir, "turn-locks"),
     {
       acquireTimeoutMs: Math.max(
         1_000,
@@ -1042,6 +1047,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // retirement below the deletion rate (sessionGcLimits.ts).
   const sessionGcLimits = resolveSessionGcLimits(envInt, SESSION_TURN_MAX_HOLD_MS)
   const sessionGcOptions: SessionLifecycleOptions = {
+    storeDir: sessionStoreDir,
     maxPending: sessionGcLimits.maxPending,
     maxDeletesPerRun: sessionGcLimits.maxDeletesPerRun,
     // Also reaches a sweep already running when beginDrain flips the state.
@@ -1103,7 +1109,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   const collectSessionGcPins = (): TranscriptLocator[] => {
     const pins: TranscriptLocator[] = [...activeSessionGcPins.values()].map((entry) => entry.locator)
-    for (const session of Object.values(readSessionStoreSnapshot())) {
+    // The mappings of the store this instance was created for: a sweep that
+    // outlives a setSessionStoreDir keeps judging pins in its own store.
+    for (const session of Object.values(readSessionStoreSnapshot(sessionStoreDir))) {
       if (session.currentTranscript?.sessionId === session.claudeSessionId) {
         pins.push(session.currentTranscript)
       }
@@ -2085,7 +2093,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       sdk: rateLimitStore.getAll(profileId),
       oauth: oauth && {
         fetchedAt: oauth.fetchedAt,
-        extraUsageEnabled: oauth.extraUsage?.isEnabled === true,
         windows: oauth.windows,
       },
     }, Date.now())
@@ -3318,6 +3325,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           claudeLog("profile.pin_unknown", { requestId: requestMeta.requestId, profile: unknownPin })
           return unknownProfileResponse(unknownPin)
         }
+        const cacheTtl = cacheTtlFromHeader(c.req.header(CACHE_TTL_HEADER))
+        if (!cacheTtl.ok) {
+          claudeLog("cache_ttl.invalid", { requestId: requestMeta.requestId })
+          return invalidCacheTtlResponse()
+        }
         const body = options.body
         // #874: `max_tokens` is required on /v1/messages and is a hard cap on
         // output, but nothing on this path ever read it. Honour it through the
@@ -4104,9 +4116,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // the lineage and also covers an auxiliary fork: the fork still reads
         // the conversation's cache (TTL is not part of a cache hit), and the
         // tail only it writes, which no later turn of the conversation reads,
-        // is written at the cheaper 5-minute rate.
-        const envOverrides = requestMeta.auxiliaryRequest
-          ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" }
+        // is written at the cheaper 5-minute rate. Other requests may also
+        // opt in to the same pin with x-meridian-cache-ttl.
+        const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : cacheTtl.env
+        const envOverrides = cacheTtlEnv
+          ? { ...explicitModelPin(requestedModel), ...cacheTtlEnv }
           : explicitModelPin(requestedModel)
         // workingDirectory = SDK subprocess cwd (must exist on the proxy host).
         // clientWorkingDirectory = the client's local path (may not exist here);
@@ -14128,6 +14142,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const requestedProfile = c.req.header("x-meridian-profile")
     if (requestedProfile) internalHeaders["x-meridian-profile"] = requestedProfile
+    const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
+    if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
     const xApiKey = c.req.header("x-api-key")
     if (xApiKey) internalHeaders["x-api-key"] = xApiKey
     const authz = c.req.header("authorization")
@@ -14291,6 +14307,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (authz) internalHeaders["authorization"] = authz
     const xProfile = c.req.header("x-meridian-profile")
     if (xProfile) internalHeaders["x-meridian-profile"] = xProfile
+    const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
+    if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
 
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token

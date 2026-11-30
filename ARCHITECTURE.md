@@ -58,13 +58,22 @@ plugins or background maintenance start. Claude remains the default. The
 existing `AgentAdapter` describes incoming clients and is not reused as a
 backend selector.
 
-`backends/antigravityProtocol.ts` owns pure validation, history identity and
-prompt rendering. Its opt-in numeric thinking-budget normalization maps to Gemini
+`backends/antigravityProtocol.ts` owns pure request normalization, validation, history identity and
+prompt rendering. Before strict schema validation, it renders non-empty `role: "system"`
+messages in-place as `[system]`-tagged `role: "user"` content (coalescing into an immediately
+following `user` message when needed to preserve `tool_use`/`tool_result` pairing, without
+changing `system` or `contractKey`), drops historical `thinking`/`redacted_thinking` blocks (along
+with `assistant` and historical `user` messages left empty afterward, while rejecting final `user` messages empty after coalescing),
+renders unknown content blocks as text (preserving strict malformed known-block rejection), drops
+valid hosted server tools without `input_schema` (converting matching `tool_choice` to serial-constraint-preserving `auto`, exposed by
+`antigravity.ts` via `x-meridian-dropped-tools` and one warning log per request), and ignores
+numeric `temperature`/`top_p`/`top_k`.
+Its opt-in numeric thinking-budget normalization maps to Gemini
 effort variants before continuation identity is calculated; runtime model discovery
 checks availability, and responses expose the effective model.
 `antigravityRuntime.ts` owns the official CLI subprocesses and loopback MCP transport.
 Its bounded interrupted-continuation fingerprints permit only exact completed-result
-replay after cancellation joins the old process, before any subsequent client
+replay after cancellation, a retryable failed response (401/408/429/499/5xx) or a deadline joins the old process, before any subsequent client
 call was emitted and with native actions disabled. Exact concurrent retries wait
 for joining and use the existing result-ID claim; successful replay removes the
 exception without clearing consumed IDs. Optional SQLite preserves only the
@@ -173,7 +182,10 @@ tool validates a whole batch before delivery; reverse-order results remain corre
 may change between responses without changing the remaining pending contract.
 Client plugin changes to system instructions or tool definitions use completed-
 history replay after claiming all results and joining the old pending process.
-Model, session, execution controls and delivered history must still match. The
+Model, session and execution controls must still match. With native grants
+disabled, a complete changed delivered history or batch can also retire and join
+its single idle owner before cold replay; mixed owners and active responses
+remain conflicts. The
 new process installs its own tool catalog and deny hook; telemetry records
 `client-context-replay`. Failed preflight releases the replay claim for retry.
 Native schema mode permits `finish`, withholds prose and emits only the final
