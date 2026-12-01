@@ -815,10 +815,7 @@ HTTP requests before requesting a graceful shutdown:
   included.
 - Meridian's own background work (token refresh, usage polling, session
   cleanup) is never counted.
-- Only a loopback peer (`127.0.0.0/8`, `::1`) gets an answer, and not through a
-  proxy: a request with `Forwarded`, `X-Forwarded-For` or `X-Real-IP` gets
-  `403`, as does any other address. No API key is needed. The response holds
-  counts only: no session ids, prompts, profiles or accounts.
+- Only a loopback peer (`127.0.0.0/8`, `::1`) gets an answer. A request with `Forwarded`, `X-Real-IP`, or any header whose name starts with `X-Forwarded-` gets `403`, as does any other peer address. Header names are matched case-insensitively; even an empty value is refused. No API key is needed. The response holds counts only: no session ids, prompts, profiles or accounts.
 
 A request arriving between a probe and the restart is not covered by the
 probe. Use the [graceful shutdown](#graceful-shutdown) drain; this endpoint
@@ -860,10 +857,7 @@ background work can still prevent idle; a supervisor must give up or retry.
   128 retained held reservations, additional requests proceed normally;
   saturation does not increment `admittedAtCap`. This bounds held reservations,
   timers and listeners, not all HTTP payloads or total server memory.
-- POST/DELETE require the actual loopback peer, no Forwarded/X-Forwarded-For/
-  X-Real-IP headers, and no Origin header, including empty or `null`. If
-  `MERIDIAN_API_KEY` is configured, the matching `x-api-key` or Bearer key is
-  also required. GET `/inflight` keeps its existing keyless read-only policy.
+- POST/DELETE require the actual loopback peer, no [forwarding headers](#restarting-when-idle), and no `Origin` header, including empty or `null`. If `MERIDIAN_API_KEY` is configured, the matching `x-api-key` or Bearer key is also required. GET `/inflight` keeps its existing keyless read-only policy.
 - Same-key and declared subtree cancellation reaches live, parsed held
   requests without remembering a cancellation for later requests. Socket
   abort removes its waiter before any SDK/session-store work. A body-only
@@ -1486,7 +1480,7 @@ Meridian can tell other programs when something happens. Targets are re-read for
 - **Webhooks** are edited on `/settings` -> **Event Hooks** (saved as `hooks.webhooks` in `settings.json`), or one more is given with `MERIDIAN_HOOK_URL`.
 - **Commands** are local operator configuration only: `hooks.commands` in `settings.json`, edited on the machine, or `MERIDIAN_HOOK_COMMAND`. No HTTP request can create, edit, enable or remove one (a request naming `commands` is refused with 403; one that omits them keeps them), and `/settings` lists them read-only as `command #<n>` (their position in `hooks.commands`) or `command MERIDIAN_HOOK_COMMAND`.
 - A command runs only for the events Meridian raises itself as a ChatGPT browser sign-in opens and closes its redirect listener (`oauth.callback.listening`, `oauth.callback.closed`). It never runs for `hooks.test`, so **Send test event** reaches webhooks only.
-- The hook settings routes answer only a management client: one of Meridian's own pages (or a client without an `Origin`), and either `MERIDIAN_API_KEY` when one is configured or, without a key, a request from Meridian's own machine to its loopback address (`http://127.0.0.1:<port>`, not through a reverse proxy: a request carrying `Forwarded`, `X-Forwarded-For` or `X-Real-IP`, or a `Host` other than exactly `localhost`, `127.x.y.z` or `[::1]` with an optional port, is refused). A reverse proxy on the same machine that strips its forwarding headers and rewrites `Host` to a loopback address cannot be told apart from a local client, so do not configure one that way in front of an instance without `MERIDIAN_API_KEY`. Elsewhere `/settings` shows why the card is unavailable.
+- The hook settings routes answer only a management client: one of Meridian's own pages (or a client without an `Origin`), and either `MERIDIAN_API_KEY` when one is configured or, without a key, a request from Meridian's own machine to its loopback address (`http://127.0.0.1:<port>`). When no API key is configured, requests carrying [forwarding headers](#restarting-when-idle) or a `Host` other than exactly `localhost`, `127.x.y.z` or `[::1]` with an optional port are refused. A reverse proxy on the same machine that strips its forwarding headers and rewrites `Host` to a loopback address cannot be told apart from a local client, so do not configure one that way in front of an instance without `MERIDIAN_API_KEY`. Elsewhere `/settings` shows why the card is unavailable.
 
 | Target | Delivery |
 | --- | --- |

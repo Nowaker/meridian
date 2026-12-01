@@ -105,7 +105,10 @@ export class InflightRegistry {
  * relaying somebody else, so it is refused even from a loopback peer.
  */
 export function isLoopbackPeer(remoteAddress: string | undefined, headers: Headers): boolean {
-  if (headers.has("forwarded") || headers.has("x-forwarded-for") || headers.has("x-real-ip")) return false
+  if (headers.has("forwarded") || headers.has("x-real-ip")) return false
+  for (const name of headers.keys()) {
+    if (name.startsWith("x-forwarded-")) return false
+  }
   if (!remoteAddress) return false
   const address = remoteAddress.startsWith("::ffff:") ? remoteAddress.slice("::ffff:".length) : remoteAddress
   return address === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(address)
