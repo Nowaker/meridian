@@ -17,7 +17,7 @@ const HOUR = 3_600_000
 const DAY = 24 * HOUR
 const NOW = Date.UTC(2026, 10, 28, 12)
 const SEAT = "user-1__workspace-1"
-const SETTINGS: ResetAutoRedeemSettings = { enabled: true, nearEmptyPoints: 0.5, safetyMarginHours: 2, askAheadHours: 6 }
+const SETTINGS: ResetAutoRedeemSettings = { enabled: true, nearEmptyPoints: 0.5, safetyMarginHours: 2, askAheadHours: 6, renewalWaitHours: 24 }
 
 const weekly = (utilization: number, resetsIn: number): CodexUsageWindow => ({ type: "7d", utilization, resetsAt: NOW + resetsIn, limitWindowSeconds: 604_800 })
 const fiveHour = (utilization: number): CodexUsageWindow => ({ type: "5h", utilization, resetsAt: NOW + HOUR, limitWindowSeconds: 18_000 })
@@ -45,7 +45,7 @@ describe("planSeatReset", () => {
     expect(planSeatReset(input({ windows: [weekly(0.99, 4 * DAY)] })).due).toBe(false)
   })
 
-  it("waits for the deadline when the seat renews before it, however empty it is", () => {
+  it("waits for the deadline when the seat renews before it and within a day, however empty it is", () => {
     const plan = planSeatReset(input({ windows: [weekly(1, 5 * HOUR)] }))
     expect(plan).toMatchObject({ trigger: "deadline", due: false, earliestRedeemAt: NOW + 2 * DAY - 2 * HOUR })
     expect(plan.reason).toContain("before the reset's deadline")
@@ -107,6 +107,48 @@ describe("planSeatReset", () => {
     expect(planSeatReset(input({ credits: null }))).toMatchObject({ listed: false, available: 0, next: null })
     expect(planSeatReset(input({ credits: [] }))).toMatchObject({ listed: true, available: 0, next: null })
     expect(planSeatReset(input())).toMatchObject({ listed: true, available: 1 })
+  })
+})
+
+describe("a seat that renews before the reset's deadline", () => {
+  const DEADLINE = NOW + 11 * DAY - 2 * HOUR
+  const renewingBefore = (window: CodexUsageWindow, renewalWaitHours = SETTINGS.renewalWaitHours) =>
+    planSeatReset(input({ windows: [window], credits: [credit("c-1", 11 * DAY)], settings: { ...SETTINGS, renewalWaitHours } }))
+
+  it("redeems at once when it is spent and renews more than a day away", () => {
+    // d-n-vk5-gpt on 2026-12-01: 100% used, renewing in about 6 days, its next reset expiring in about 11.
+    expect(renewingBefore(weekly(1, 6 * DAY))).toMatchObject({ trigger: "usage", due: true, earliestRedeemAt: NOW, deadlineAt: DEADLINE })
+  })
+
+  it("waits for the deadline when it is spent and renews in 5 hours", () => {
+    expect(renewingBefore(weekly(1, 5 * HOUR))).toMatchObject({ trigger: "deadline", due: false, earliestRedeemAt: DEADLINE })
+  })
+
+  it("plans the usage trigger at the projected run-out when it renews more than a day after it", () => {
+    // Started 2 days ago and half used: at that pace it runs out in about 2 days, 3 days before it renews.
+    const plan = renewingBefore(weekly(0.5, 5 * DAY))
+    expect(plan).toMatchObject({ trigger: "usage", due: false, deadlineAt: DEADLINE })
+    expect(plan.earliestRedeemAt).toBeGreaterThan(NOW + 1.9 * DAY)
+    expect(plan.earliestRedeemAt).toBeLessThan(NOW + 2 * DAY)
+  })
+
+  it("waits for the deadline when it renews within a day of the projected run-out", () => {
+    // Started 5.5 days ago and 90% used: it runs out in about 14 hours and renews 22 hours after that, 36 hours from now.
+    expect(renewingBefore(weekly(0.9, 1.5 * DAY))).toMatchObject({ trigger: "deadline", due: false, earliestRedeemAt: DEADLINE })
+  })
+
+  it("waits as long as renewalWaitHours says, and only a renewal further away than that redeems", () => {
+    expect(renewingBefore(weekly(1, 6 * DAY), 7 * 24)).toMatchObject({ trigger: "deadline", due: false })
+    expect(renewingBefore(weekly(1, 24 * HOUR))).toMatchObject({ trigger: "deadline", due: false })
+    expect(renewingBefore(weekly(1, 24 * HOUR + 60_000))).toMatchObject({ trigger: "usage", due: true })
+  })
+
+  it("still keeps a held seat and a refused reset as they were", () => {
+    const spent = weekly(1, 6 * DAY)
+    const held = planSeatReset(input({ windows: [spent], credits: [credit("c-1", 11 * DAY)], holds: { [SEAT]: NOW + 6 * DAY } }))
+    expect(held).toMatchObject({ trigger: "none", due: false, heldUntil: NOW + 6 * DAY })
+    const refused = planSeatReset(input({ windows: [spent], credits: [credit("c-1", 11 * DAY)], attempts: [attempt("c-1", "not_applicable", NOW - 10 * 60_000)] }))
+    expect(refused).toMatchObject({ trigger: "usage", due: false, earliestRedeemAt: NOW - 10 * 60_000 + RESET_RETRY_AFTER_REFUSAL_MS })
   })
 })
 

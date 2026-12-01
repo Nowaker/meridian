@@ -227,6 +227,7 @@ export type ChatGptFeatureSettings = {
   resetNearEmptyPoints?: number
   resetSafetyMarginHours?: number
   resetAskAheadHours?: number
+  resetRenewalWaitHours?: number
 }
 
 /**

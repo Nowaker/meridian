@@ -46,13 +46,16 @@ export interface ChatGptFeatures {
   resetSafetyMarginHours: number
   /** Hours before a redemption at which a supervisor (Vibeterm) asks about it; Meridian only reports it. */
   resetAskAheadHours: number
+  /** Hours a seat that renews before a reset's deadline may sit spent waiting for its renewal; a longer wait redeems the reset as the seat runs out. */
+  resetRenewalWaitHours: number
 }
 
-/** The range each reset auto-redeem number may take. */
+/** The range each reset auto-redeem number may take. 720 hours, a free plan's 30-day window, never redeems before a renewal. */
 export const CHATGPT_RESET_LIMITS = {
   resetNearEmptyPoints: { min: 0, max: 50 },
   resetSafetyMarginHours: { min: 0, max: 72 },
   resetAskAheadHours: { min: 0, max: 72 },
+  resetRenewalWaitHours: { min: 0, max: 720 },
 } as const
 type ResetNumberKey = keyof typeof CHATGPT_RESET_LIMITS
 
@@ -68,6 +71,7 @@ export function resetAutoRedeemSettings(features: ChatGptFeatures): ResetAutoRed
     nearEmptyPoints: features.resetNearEmptyPoints,
     safetyMarginHours: features.resetSafetyMarginHours,
     askAheadHours: features.resetAskAheadHours,
+    renewalWaitHours: features.resetRenewalWaitHours,
   }
 }
 
@@ -175,6 +179,7 @@ export const CHATGPT_FEATURE_DEFAULTS: Readonly<ChatGptFeatures> = {
   resetNearEmptyPoints: 0.5,
   resetSafetyMarginHours: 2,
   resetAskAheadHours: 6,
+  resetRenewalWaitHours: 24,
 }
 
 /**
@@ -205,6 +210,7 @@ export function getChatGptFeatures(): ChatGptFeatures {
     resetNearEmptyPoints: isResetNumber("resetNearEmptyPoints", saved.resetNearEmptyPoints) ? saved.resetNearEmptyPoints : CHATGPT_FEATURE_DEFAULTS.resetNearEmptyPoints,
     resetSafetyMarginHours: isResetNumber("resetSafetyMarginHours", saved.resetSafetyMarginHours) ? saved.resetSafetyMarginHours : CHATGPT_FEATURE_DEFAULTS.resetSafetyMarginHours,
     resetAskAheadHours: isResetNumber("resetAskAheadHours", saved.resetAskAheadHours) ? saved.resetAskAheadHours : CHATGPT_FEATURE_DEFAULTS.resetAskAheadHours,
+    resetRenewalWaitHours: isResetNumber("resetRenewalWaitHours", saved.resetRenewalWaitHours) ? saved.resetRenewalWaitHours : CHATGPT_FEATURE_DEFAULTS.resetRenewalWaitHours,
   }
 }
 
@@ -293,7 +299,7 @@ export function validateChatGptFeatureUpdate(
     } else if (key === "resetAutoRedeem") {
       if (typeof value !== "boolean") throw new Error("resetAutoRedeem must be a boolean")
       result.resetAutoRedeem = value
-    } else if (key === "resetNearEmptyPoints" || key === "resetSafetyMarginHours" || key === "resetAskAheadHours") {
+    } else if (key === "resetNearEmptyPoints" || key === "resetSafetyMarginHours" || key === "resetAskAheadHours" || key === "resetRenewalWaitHours") {
       if (!isResetNumber(key, value)) throw new Error(`${key} must be a number from ${CHATGPT_RESET_LIMITS[key].min} to ${CHATGPT_RESET_LIMITS[key].max}`)
       result[key] = value
     } else if (key === "freeSeatOrder") {
@@ -341,7 +347,7 @@ export function chatGptFeatureCapabilities(features: ChatGptFeatures): Array<{ n
       name: "Reset Auto-Redeem",
       status: features.resetAutoRedeem ? "on" : "off",
       detail: features.resetAutoRedeem
-        ? `A seat's soonest-expiring banked reset is redeemed once its weekly window has ${features.resetNearEmptyPoints} points left and renews after the reset's deadline, or ${features.resetSafetyMarginHours}h before the reset expires.`
+        ? `A seat's soonest-expiring banked reset is redeemed ${features.resetSafetyMarginHours}h before it expires, or as soon as its weekly window has ${features.resetNearEmptyPoints} points left, unless that window renews within ${features.resetRenewalWaitHours}h of then and before the reset's deadline.`
         : "Banked resets are redeemed only from a seat's card.",
     },
     {
