@@ -42,6 +42,14 @@ export function renderLoginCallbackPage(params: LoginCallbackPageParams): string
     ? `Profile <strong>${escapeHtml(params.profileId ?? "")}</strong> is authenticated. You can close this tab — the Profiles page has already updated.`
     : escapeHtml(params.message ?? "The login could not be completed.")
 
+  return renderLoginPage(title, detail, params.backHref ?? "/profiles", params.ok ? "ok" : "err")
+}
+
+export function renderLoginConfirmationPage(): string {
+  return renderLoginPage("Continue to Claude", "Continue only if you want to sign in to Claude for Meridian.", "/profiles")
+}
+
+function renderLoginPage(title: string, detail: string, backHref: string, outcome?: "ok" | "err"): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -66,14 +74,18 @@ export function renderLoginCallbackPage(params: LoginCallbackPageParams): string
   a { color: var(--accent); text-decoration: none; font-size: 13px; }
   a:hover { text-decoration: underline; }
   .back { margin-top: 18px; display: inline-block; }
+  button { margin-top: 18px; min-height: 44px; padding: 0 16px; font: inherit; font-weight: 600;
+           color: var(--accent); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+  button:hover, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>
 </head>
 <body>
 <div class="card">
-  <div class="mark ${params.ok ? "ok" : "err"}">${params.ok ? "\u2713" : "\u2717"}</div>
+  ${outcome ? `<div class="mark ${outcome}">${outcome === "ok" ? "\u2713" : "\u2717"}</div>` : ""}
   <h1>${escapeHtml(title)}</h1>
   <p>${detail}</p>
-  <a class="back" href="${escapeHtml(params.backHref ?? "/profiles")}">Back to Profiles</a>
+  ${outcome ? "" : '<form method="post"><button type="submit">Continue to Claude</button></form>'}
+  <a class="back" href="${escapeHtml(backHref)}">Back to Profiles</a>
 </div>
 </body>
 </html>`

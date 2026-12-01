@@ -25,6 +25,7 @@ import { authFieldPaths, describeAuthFields } from "./authDiscovery"
  * the `user:profile` scope, which every login already requests.
  */
 const OAUTH_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+export const OAUTH_PLAN_TIMEOUT_MS = 10_000
 
 interface OAuthProfileResponse {
   organization?: {
@@ -111,7 +112,7 @@ export async function fetchOAuthPlanFields(accessToken: string, fetchFn: typeof 
         "Content-Type": "application/json",
         "Cache-Control": "no-cache",
       },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(OAUTH_PLAN_TIMEOUT_MS),
     })
   } catch (err) {
     claudeLog("auth.profile_request_failed", { error: String(err) })

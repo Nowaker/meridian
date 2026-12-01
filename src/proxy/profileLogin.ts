@@ -38,6 +38,8 @@ import {
   OAUTH_REDIRECT_URI,
 } from "./profileCli"
 import { getEffectiveProfiles, resolveProfile, type ProfileConfig } from "./profiles"
+import { ClaudeSignIn, claudeSignInExpired } from "./claudeSignIn"
+import { signInFenced, type SignInFence } from "./signInFence"
 
 /**
  * How long a started login stays completable.
@@ -71,12 +73,15 @@ interface PendingLogin {
   claudeConfigDir: string
   codeVerifier: string
   state: string
-  expiresAt: number
+  signIn: ClaudeSignIn
+  pasteAuthorizeUrl: string
+  loopbackAuthorizeUrl?: string
   /** Present only when this login was started with a usable loopback origin. */
   loopbackRedirectUri?: string
 }
 
 interface FinishedLogin {
+  owner?: SignInFence
   profileId: string
   status: "completed" | "failed"
   expiresAt: number
@@ -92,7 +97,7 @@ interface FinishedLogin {
  * interfere — each carries its own verifier, state and target directory.
  */
 const pendingLogins = new Map<string, PendingLogin>()
-const exchangingLogins = new Map<string, string>()
+const exchangingLogins = new Map<string, PendingLogin>()
 
 /**
  * `state` → login id.
@@ -118,6 +123,7 @@ export type LoginErrorCode =
   | "no_code"
   | "state_mismatch"
   | "login_denied"
+  | "sign_in_fenced"
   | "exchange_failed"
   | "write_failed"
 
@@ -197,6 +203,7 @@ export interface StartLoginParams {
    *  `hostHeader` is some other name. */
   serverPort?: number
   now?: number
+  signInFence?: SignInFence
 }
 
 export interface CompleteLoginParams {
@@ -204,6 +211,7 @@ export interface CompleteLoginParams {
   input: string
   now?: number
   fetchFn?: typeof fetch
+  signInFence?: SignInFence
 }
 
 export interface CallbackParams {
@@ -214,6 +222,7 @@ export interface CallbackParams {
   errorDescription?: string
   now?: number
   fetchFn?: typeof fetch
+  signInFence?: SignInFence
 }
 
 export interface LoginStatusReport {
@@ -225,7 +234,8 @@ export interface LoginStatusReport {
 
 function prune(now: number): void {
   for (const [id, login] of pendingLogins) {
-    if (login.expiresAt <= now) {
+    if (login.signIn.expiresAt <= now) {
+      login.signIn.release()
       pendingLogins.delete(id)
       loginIdByState.delete(login.state)
     }
@@ -241,7 +251,7 @@ function consume(loginId: string): PendingLogin | undefined {
   if (!pending) return undefined
   pendingLogins.delete(loginId)
   loginIdByState.delete(pending.state)
-  exchangingLogins.set(loginId, pending.profileId)
+  exchangingLogins.set(loginId, pending)
   return pending
 }
 
@@ -251,10 +261,12 @@ function restore(loginId: string, pending: PendingLogin): void {
   loginIdByState.set(pending.state, loginId)
 }
 
-function finish(loginId: string, profileId: string, now: number, failure?: LoginFailure): void {
+function finish(loginId: string, login: PendingLogin, now: number, failure?: LoginFailure): void {
   exchangingLogins.delete(loginId)
+  login.signIn.release()
   finishedLogins.set(loginId, {
-    profileId,
+    owner: login.signIn.owner,
+    profileId: login.profileId,
     status: failure ? "failed" : "completed",
     expiresAt: now + LOGIN_RESULT_TTL_MS,
     ...(failure ? { failure: { code: failure.code, message: failure.message } } : {}),
@@ -512,7 +524,7 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
         redirectUri: loopbackRedirectUri,
       })
     : undefined
-  const authorizeUrl = certainLoopbackUri ? loopbackAuthorizeUrl! : pasteAuthorizeUrl
+  const authorizeUrl = certainLoopbackUri ? loopbackAuthorizeUrl ?? pasteAuthorizeUrl : pasteAuthorizeUrl
 
   const loginId = randomBytes(16).toString("base64url")
   const expiresAt = now + LOGIN_TTL_MS
@@ -522,7 +534,9 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
     claudeConfigDir,
     codeVerifier: pkce.codeVerifier,
     state: pkce.state,
-    expiresAt,
+    signIn: new ClaudeSignIn(expiresAt, params.signInFence),
+    pasteAuthorizeUrl,
+    loopbackAuthorizeUrl,
     loopbackRedirectUri,
   })
 
@@ -541,6 +555,14 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
   }
 }
 
+export function profileLoginAuthorization(loginId: string, mode: LoginMode, owner: SignInFence, now = Date.now()) {
+  prune(now)
+  const pending = pendingLogins.get(loginId)
+  if (!pending || pending.signIn.owner !== owner) return undefined
+  const authorizeUrl = mode === "redirect" ? pending.loopbackAuthorizeUrl : pending.pasteAuthorizeUrl
+  return authorizeUrl ? { authorizeUrl, signIn: pending.signIn } : undefined
+}
+
 /**
  * Finish a login from what the user pasted — a bare code, or the whole callback
  * URL from the browser's address bar.
@@ -550,14 +572,7 @@ export async function completeProfileLogin(params: CompleteLoginParams): Promise
   prune(now)
 
   const pending = pendingLogins.get(params.loginId)
-  if (!pending) {
-    return {
-      ok: false,
-      code: "expired_login",
-      status: 410,
-      message: "This login is no longer open — it expired, or it was already completed. Start it again.",
-    }
-  }
+  if (!pending || pending.signIn.owner !== params.signInFence) return claudeSignInExpired
 
   // Parsed before the session is consumed: a mistyped paste should not force
   // the user back through Anthropic's sign-in. The session is single-use from
@@ -573,10 +588,16 @@ export async function completeProfileLogin(params: CompleteLoginParams): Promise
     }
   }
 
-  // Consumed BEFORE the exchange, not after: taking it out of both indexes
-  // first is what makes single-use hold against two completions racing the
-  // same login id.
-  consume(params.loginId)
+  if (parsed.state && parsed.state !== pending.state) {
+    return {
+      ok: false,
+      code: "state_mismatch",
+      status: 400,
+      retryable: true,
+      message: "OAuth state did not match this login. Paste the code from the tab this login opened.",
+    }
+  }
+  if (!pending.signIn.beginExchange(now)) return signInFenced
 
   // Which sign-in this code came from decides the redirect_uri the grant must
   // name. A paste is USUALLY the code-display page, but not always: a user sent
@@ -589,38 +610,9 @@ export async function completeProfileLogin(params: CompleteLoginParams): Promise
     ? pending.loopbackRedirectUri
     : OAUTH_REDIRECT_URI
 
-  const result = await exchangeAuthorizationCodeForCredentials({
-    code: parsed.code,
-    returnedState: parsed.state,
-    sessionState: pending.state,
-    codeVerifier: pending.codeVerifier,
-    claudeConfigDir: pending.claudeConfigDir,
-    redirectUri,
-    fetchFn: params.fetchFn,
+  return exchangeProfileLogin(params.loginId, pending, {
+    code: parsed.code, redirectUri, fetchFn: params.fetchFn, now: params.now,
   })
-
-  if (result.ok) {
-    finish(params.loginId, pending.profileId, now)
-    return { ok: true, profileId: pending.profileId }
-  }
-
-  if (result.reason === "state_mismatch") {
-    // Rejected locally — the code never reached Anthropic, so nothing was
-    // spent and this login is still good. Put it back: pasting the wrong
-    // browser tab should cost a second paste, not a second sign-in.
-    restore(params.loginId, pending)
-    return {
-      ok: false,
-      code: "state_mismatch",
-      status: 400,
-      retryable: true,
-      message: "OAuth state did not match this login. Paste the code from the tab this login opened.",
-    }
-  }
-
-  const failure = exchangeFailure(result, pending.profileId)
-  finish(params.loginId, pending.profileId, now, failure)
-  return failure
 }
 
 /**
@@ -639,14 +631,7 @@ export async function completeProfileLoginFromCallback(
 
   const loginId = params.state ? loginIdByState.get(params.state) : undefined
   const pending = loginId ? pendingLogins.get(loginId) : undefined
-  if (!loginId || !pending) {
-    return {
-      ok: false,
-      code: "expired_login",
-      status: 410,
-      message: "No login is waiting for this sign-in — it expired, or it was already completed. Start it again from the Profiles page.",
-    }
-  }
+  if (!loginId || !pending || pending.signIn.owner !== params.signInFence) return claudeSignInExpired
 
   if (params.error) {
     const failure: LoginFailure = {
@@ -656,7 +641,7 @@ export async function completeProfileLoginFromCallback(
       message: `Claude did not authorize this login (${params.error}${params.errorDescription ? `: ${params.errorDescription}` : ""}).`,
     }
     consume(loginId)
-    finish(loginId, pending.profileId, now, failure)
+    finish(loginId, pending, now, failure)
     return failure
   }
 
@@ -670,30 +655,39 @@ export async function completeProfileLoginFromCallback(
       message: "That sign-in came back without an authorization code. Start the login again.",
     }
     consume(loginId)
-    finish(loginId, pending.profileId, now, failure)
+    finish(loginId, pending, now, failure)
     return failure
   }
 
-  consume(loginId)
-
-  const result = await exchangeAuthorizationCodeForCredentials({
-    code: params.code,
-    returnedState: params.state,
-    sessionState: pending.state,
-    codeVerifier: pending.codeVerifier,
-    claudeConfigDir: pending.claudeConfigDir,
-    redirectUri: pending.loopbackRedirectUri,
-    fetchFn: params.fetchFn,
+  if (!pending.signIn.beginExchange(now)) return signInFenced
+  return exchangeProfileLogin(loginId, pending, {
+    code: params.code, redirectUri: pending.loopbackRedirectUri, fetchFn: params.fetchFn, now: params.now,
   })
+}
 
-  if (result.ok) {
-    finish(loginId, pending.profileId, now)
-    return { ok: true, profileId: pending.profileId }
+async function exchangeProfileLogin(loginId: string, pending: PendingLogin, grant: {
+  code: string; redirectUri: string; fetchFn?: typeof fetch; now?: number
+}): Promise<CompleteLoginSuccess | LoginFailure> {
+  consume(loginId)
+  let failure: LoginFailure | undefined
+  try {
+    const result = await exchangeAuthorizationCodeForCredentials({
+      code: grant.code,
+      sessionState: pending.state,
+      codeVerifier: pending.codeVerifier,
+      claudeConfigDir: pending.claudeConfigDir,
+      redirectUri: grant.redirectUri,
+      fetchFn: grant.fetchFn,
+    })
+    if (result.ok) return { ok: true, profileId: pending.profileId }
+    failure = exchangeFailure(result, pending.profileId)
+    return failure
+  } catch (error) {
+    failure = exchangeFailure({ ok: false, reason: "write_failed" }, pending.profileId)
+    throw error
+  } finally {
+    finish(loginId, pending, grant.now ?? Date.now(), failure)
   }
-
-  const failure = exchangeFailure(result, pending.profileId)
-  finish(loginId, pending.profileId, now, failure)
-  return failure
 }
 
 function exchangeFailure(
@@ -732,14 +726,12 @@ function exchangeFailure(
  * What became of a login. `null` once nothing is known about the id — either it
  * was never issued, or both its TTLs have passed.
  */
-export function getProfileLoginStatus(loginId: string, now: number = Date.now()): LoginStatusReport | null {
+export function getProfileLoginStatus(loginId: string, now: number = Date.now(), owner?: SignInFence): LoginStatusReport | null {
   prune(now)
-  const pending = pendingLogins.get(loginId)
-  if (pending) return { status: "waiting", profileId: pending.profileId }
-  const exchangingProfile = exchangingLogins.get(loginId)
-  if (exchangingProfile) return { status: "waiting", profileId: exchangingProfile }
+  const pending = pendingLogins.get(loginId) ?? exchangingLogins.get(loginId)
+  if (pending) return pending.signIn.owner === owner ? { status: "waiting", profileId: pending.profileId } : null
   const finished = finishedLogins.get(loginId)
-  if (!finished) return null
+  if (!finished || finished.owner !== owner) return null
   if (finished.status === "completed") return { status: "completed", profileId: finished.profileId }
   return {
     status: "failed",
@@ -755,6 +747,8 @@ export function pendingLoginCount(): number {
 
 /** Drop all pending logins — for testing only. */
 export function resetPendingLogins(): void {
+  for (const login of pendingLogins.values()) login.signIn.release()
+  for (const login of exchangingLogins.values()) login.signIn.release()
   pendingLogins.clear()
   exchangingLogins.clear()
   loginIdByState.clear()

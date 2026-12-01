@@ -34,13 +34,16 @@ import {
 } from "./profileCli"
 import { LOGIN_TTL_MS } from "./profileLogin"
 import { getEffectiveProfiles, type ProfileConfig } from "./profiles"
+import { ClaudeSignIn, claudeSignInExpired } from "./claudeSignIn"
+import { signInFenced, type SignInFence } from "./signInFence"
 
 interface PendingAdd {
   profileId: string
   claudeConfigDir: string
   codeVerifier: string
   state: string
-  expiresAt: number
+  signIn: ClaudeSignIn
+  authorizeUrl: string
 }
 
 /**
@@ -49,8 +52,8 @@ interface PendingAdd {
  * verifier is half of the proof and must not travel to the browser holding
  * the other half.
  *
- * At most one entry per profile id: starting a second sign-in for the same name
- * SUPERSEDES the first (see `startProfileAdd`). Nothing is on disk between
+ * Minting a second draft supersedes an earlier draft for the same name, but
+ * leaves active sign-ins alone. Nothing is on disk between
  * `/start` and `/complete`. In-flight exchanges no longer have a reservation;
  * isolated credential stores keep a later rejected completion from changing
  * the credentials of whichever creation published the slot first.
@@ -68,6 +71,7 @@ export type AddErrorCode =
   | "exchange_failed"
   | "write_failed"
   | "create_failed"
+  | "sign_in_fenced"
 
 export interface AddFailure {
   ok: false
@@ -101,6 +105,7 @@ export interface StartAddParams {
   profiles: ProfileConfig[] | undefined
   profileId: string
   now?: number
+  signInFence?: SignInFence
 }
 
 export interface CompleteAddParams {
@@ -108,11 +113,15 @@ export interface CompleteAddParams {
   input: string
   now?: number
   fetchFn?: typeof fetch
+  signInFence?: SignInFence
 }
 
 function prune(now: number): void {
   for (const [id, add] of pendingAdds) {
-    if (add.expiresAt <= now) pendingAdds.delete(id)
+    if (add.signIn.expiresAt <= now) {
+      add.signIn.release()
+      pendingAdds.delete(id)
+    }
   }
 }
 
@@ -187,14 +196,8 @@ export function startProfileAdd(params: StartAddParams): StartAddSuccess | AddFa
   }
 
   prune(now)
-  // A second sign-in for the same name REPLACES the first rather than being
-  // refused. Cancelling the panel, reloading the page or closing the tab all
-  // abandon a sign-in without telling the server, so refusing here would lock
-  // the name out for the full TTL with no way for the user to release it. One
-  // pending entry per name still holds; an already in-flight exchange instead
-  // competes at slot creation without sharing a credential store.
   for (const [id, pending] of pendingAdds) {
-    if (pending.profileId === profileId) pendingAdds.delete(id)
+    if (pending.profileId === profileId && pending.signIn.owner === params.signInFence && !pending.signIn.active) pendingAdds.delete(id)
   }
 
   const session = createManualOAuthSession()
@@ -205,10 +208,18 @@ export function startProfileAdd(params: StartAddParams): StartAddSuccess | AddFa
     claudeConfigDir: profileConfigDirFor(profileId),
     codeVerifier: session.codeVerifier,
     state: session.state,
-    expiresAt,
+    signIn: new ClaudeSignIn(expiresAt, params.signInFence),
+    authorizeUrl: session.authorizeUrl,
   })
 
   return { ok: true, profileId, addId, authorizeUrl: session.authorizeUrl, expiresAt }
+}
+
+export function profileAddAuthorization(id: string, owner: SignInFence, now = Date.now()) {
+  prune(now)
+  const pending = pendingAdds.get(id)
+  if (!pending || pending.signIn.owner !== owner) return undefined
+  return { authorizeUrl: pending.authorizeUrl, signIn: pending.signIn }
 }
 
 /**
@@ -225,14 +236,7 @@ export async function completeProfileAdd(params: CompleteAddParams): Promise<Com
   prune(now)
 
   const pending = pendingAdds.get(params.addId)
-  if (!pending) {
-    return {
-      ok: false,
-      code: "expired_add",
-      status: 410,
-      message: "This sign-in is no longer open — it expired, or it was already completed. Start it again.",
-    }
-  }
+  if (!pending || pending.signIn.owner !== params.signInFence) return { ...claudeSignInExpired, code: "expired_add" }
 
   // Parsed before the pending entry is consumed: a mistyped paste should not
   // force the user back through Anthropic's sign-in.
@@ -247,10 +251,22 @@ export async function completeProfileAdd(params: CompleteAddParams): Promise<Com
     }
   }
 
-  // Consumed BEFORE the exchange: deleting first is what makes single-use hold
-  // against two completions racing the same id.
+  if (parsed.state && parsed.state !== pending.state) {
+    return {
+      ok: false, code: "state_mismatch", status: 400, retryable: true,
+      message: "OAuth state did not match this sign-in. Paste the code from the tab this sign-in opened.",
+    }
+  }
+  if (!pending.signIn.beginExchange(now)) return signInFenced
   pendingAdds.delete(params.addId)
+  try {
+    return await createSignedInProfile(pending, parsed.code, params.fetchFn)
+  } finally {
+    pending.signIn.release()
+  }
+}
 
+async function createSignedInProfile(pending: PendingAdd, code: string, fetchFn?: typeof fetch): Promise<CompleteAddSuccess | AddFailure> {
   let claudeConfigDir: string
   try {
     const parent = dirname(pending.claudeConfigDir)
@@ -266,28 +282,15 @@ export async function completeProfileAdd(params: CompleteAddParams): Promise<Com
   }
 
   const exchange = await exchangeAuthorizationCodeForCredentials({
-    code: parsed.code,
-    returnedState: parsed.state,
+    code,
     sessionState: pending.state,
     codeVerifier: pending.codeVerifier,
     claudeConfigDir,
-    fetchFn: params.fetchFn,
+    fetchFn,
   })
 
   if (!exchange.ok) {
     rmSync(claudeConfigDir, { recursive: true, force: true })
-    if (exchange.reason === "state_mismatch") {
-      // Rejected locally — nothing was spent, so put the reservation back and
-      // let the user paste from the right tab.
-      pendingAdds.set(params.addId, pending)
-      return {
-        ok: false,
-        code: "state_mismatch",
-        status: 400,
-        message: "OAuth state did not match this sign-in. Paste the code from the tab this sign-in opened.",
-        retryable: true,
-      }
-    }
     if (exchange.reason === "write_failed") {
       return {
         ok: false,
@@ -340,5 +343,6 @@ export function pendingAddCount(): number {
 
 /** Drop all pending creations — for testing only. */
 export function resetPendingAdds(): void {
+  for (const add of pendingAdds.values()) add.signIn.release()
   pendingAdds.clear()
 }

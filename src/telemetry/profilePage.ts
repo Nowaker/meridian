@@ -2149,7 +2149,7 @@ function restorePendingAdd() {
       || typeof add.expiresAt !== 'number' || !Number.isFinite(add.expiresAt)
       || add.expiresAt <= Date.now()) throw new Error('Invalid pending sign-in');
     var url = new URL(add.authorizeUrl);
-    if (url.origin !== 'https://claude.com' || url.pathname !== '/cai/oauth/authorize')
+    if (url.origin !== window.location.origin || url.pathname !== '/sign-in/claude/add/' + encodeURIComponent(add.addId))
       throw new Error('Invalid authorization URL');
     if (!addSlot()) return false;
     resetAddForm(add.profile);

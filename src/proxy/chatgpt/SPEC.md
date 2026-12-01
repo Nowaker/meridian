@@ -59,6 +59,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
     failure leaves; an attempt that never reached the provider records
     nothing. The history is never a credential, so a malformed entry is
     dropped on read rather than failing the store. Owner approval pending.
+- An explicit device or browser-redirect sign-in claims the current instance's [restart fence](../../../docs/configuration.md#fencing-sign-ins-before-a-restart) before the first provider request or listener operation. Waiting uses the existing 15-minute device and 10-minute redirect TTLs. An exchange already admitted stays counted through persistence; a fenced start never contacts the provider or binds a listener.
 - **Banked resets are spent only by the owner, once each.** Only `owned` mode
   holding the writer lease redeems (`resetRedeem.ts`); the consume lives in
   `chatgpt/resetCredits.ts` because `codex/` only ever reads. A credit is

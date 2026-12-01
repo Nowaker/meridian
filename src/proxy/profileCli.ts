@@ -367,6 +367,8 @@ export interface OAuthExchangeParams {
   fetchFn?: typeof fetch
 }
 
+export const OAUTH_CODE_EXCHANGE_TIMEOUT_MS = 30_000
+
 /**
  * Validate `state`, exchange an authorization code for OAuth credentials, and
  * write them to a profile's credential store.
@@ -402,7 +404,7 @@ export async function exchangeAuthorizationCodeForCredentials(params: OAuthExcha
         code_verifier: params.codeVerifier,
         state: params.returnedState ?? params.sessionState,
       }),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(OAUTH_CODE_EXCHANGE_TIMEOUT_MS),
     })
   } catch (err) {
     return { ok: false, reason: "request_failed", detail: err instanceof Error ? err.message : String(err) }

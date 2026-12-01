@@ -3755,7 +3755,11 @@ describe("re-authenticated profile unbenching (#1385)", () => {
       body: JSON.stringify({ profile: "work" }),
     }))
     const { authorizeUrl } = await started.json() as { authorizeUrl: string }
-    const state = new URL(authorizeUrl).searchParams.get("state") ?? ""
+    const activation = await app.fetch(new Request(authorizeUrl, { method: "POST" }))
+    expect(activation.status).toBe(303)
+    const providerUrl = activation.headers.get("location")
+    if (!providerUrl) throw new Error("Claude activation did not return an authorization redirect")
+    const state = new URL(providerUrl).searchParams.get("state") ?? ""
 
     stubOAuthEndpoints(200)
     const callbackRes = await app.fetch(

@@ -376,6 +376,7 @@ adapter lets the subprocess run the built-in WebFetch at all.
 | `PUT /upstream-reachability` | Force or clear the upstream reachability state, to test a load balancer; loopback clients only |
 | `GET /inflight` | Client requests in flight per upstream; loopback clients only. See [Restarting when idle](#restarting-when-idle) |
 | `POST /drain`, `DELETE /drain` | Best-effort bounded generation hold for local supervisors; configured API key required. See [Draining for a restart](#draining-for-a-restart) |
+| `POST`, `GET`, `DELETE /drain/sign-ins` | Owner-scoped, local-only sign-in admission fence and aggregate active count. See [Fencing sign-ins before a restart](#fencing-sign-ins-before-a-restart) |
 | `POST /auth/refresh` | Manually refresh the OAuth token |
 | `GET /telemetry` | Performance dashboard |
 | `GET /telemetry/requests` | Recent request metrics (JSON) |
@@ -896,6 +897,14 @@ A supervisor that gives up calls idempotent `DELETE /drain`. During shutdown,
 held clients receive the existing route-appropriate 503/Retry-After response;
 their client must retry if appropriate. A replacement process has no previous
 hold or accepted connection ownership.
+
+### Fencing sign-ins before a restart
+
+Use the separate sign-in fence before acquiring the short generation hold. `POST /drain/sign-ins` takes exactly `{"fenceId":"<worker-generated UUID>"}` and denies new sign-in activation on that instance for 16 minutes. Retry with the same UUID after an ambiguous response; a live fence with that ID is returned unchanged. Another live owner gets HTTP 409. An older build returns 404. A 404 or any other unrecognized response is not evidence that no sign-ins are active.
+
+`POST` and `GET /drain/sign-ins` return HTTP 200 with `{"activeSignIns":0,"earliestExpiryAt":null,"fence":{"id":"<UUID>","expiresAt":1790000000000}}`. The count and expiry cover admitted sign-ins only, not passive links, status polls or background credential maintenance. `earliestExpiryAt` is an epoch-millisecond deadline hint, not authority to restart: an admitted exchange stays counted until it settles, including persistence. Confirm `activeSignIns` is zero while the same fence is still present and unexpired. These controls do not stop the process or alter the generation hold.
+
+On abandonment, send `DELETE /drain/sign-ins` with the same JSON body. It returns the aggregate with `fence: null` if released or already absent, and 409 if another live owner holds it. All methods require the same actual loopback, no forwarding headers, no Origin, and configured API-key checks as `/drain`. POST/DELETE use the same 1 KiB body limit and two-second read deadline. Successful responses are not cached. The fence and sign-in state are not transferred to a replacement process.
 
 ## Graceful shutdown
 

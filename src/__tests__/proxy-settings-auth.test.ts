@@ -248,7 +248,10 @@ describe("auth audit: every registered prefix is protected when MERIDIAN_API_KEY
   //                   a 404 otherwise; behind it the provider's `state` must
   //                   match a waiting sign-in and the code needs the PKCE
   //                   verifier held in this process.
-  const PUBLIC_PREFIXES = new Set(["/", "/health", "/livez", "/readyz", "/inflight", "/callback", "/callback/x/*"])
+  // The Claude confirmation relay carries no API key because copied/native-tab links must work.
+  // Its unguessable flow handle was minted by a gated start route and belongs to this instance.
+  // GET only serves a confirmation; same-origin POST can activate that flow, never mint another.
+  const PUBLIC_PREFIXES = new Set(["/", "/health", "/livez", "/readyz", "/inflight", "/callback", "/callback/x/*", "/sign-in/claude/x/x"])
 
   it("rejects unauthenticated requests to every non-public route prefix", async () => {
     const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })

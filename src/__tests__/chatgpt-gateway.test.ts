@@ -1358,6 +1358,44 @@ describe("owned mode signs its own seats in", () => {
     }
   })
 
+  it("fences both ChatGPT starts and keeps a redirect active before its listener is ready", async () => {
+    const listening = Promise.withResolvers<void>()
+    const listener = Promise.withResolvers<null>()
+    __setChatGptLoginListenOverride(() => { listening.resolve(); return listener.promise })
+    const proxy = await server("owned")
+    const signInFence = (method: "GET" | "POST" = "GET") => proxy.app.fetch(new Request("http://localhost/drain/sign-ins", {
+      method,
+      body: method === "POST" ? JSON.stringify({ fenceId: crypto.randomUUID() }) : undefined,
+    }), { incoming: { socket: { remoteAddress: "127.0.0.1" } } })
+    const starting = post(proxy.app, "/profiles/chatgpt/connect/start", {})
+    try {
+      await awaitGatewayEvent(listening.promise, "redirect sign-in reaching its listener")
+      const fence = await signInFence("POST")
+      expect(fence.status).toBe(200)
+      expect(await fence.json()).toMatchObject({ activeSignIns: 1 })
+      for (const mode of ["start", "device"]) {
+        const denied = await post(proxy.app, `/profiles/chatgpt/connect/${mode}`, {})
+        expect(denied.status).toBe(409)
+        expect(await denied.json()).toMatchObject({ code: "sign_in_fenced" })
+      }
+      listener.resolve(null)
+      const { connectId } = await (await starting).json() as { connectId: string }
+      expect(await (await post(proxy.app, "/profiles/chatgpt/connect/cancel", { connectId })).json()).toEqual({ cancelled: true })
+      expect(await (await signInFence()).json()).toMatchObject({ activeSignIns: 0, earliestExpiryAt: null })
+      for (const lost of [
+        await proxy.app.fetch(new Request("http://localhost/profiles/chatgpt/connect/status?connectId=lost")),
+        await post(proxy.app, "/profiles/chatgpt/connect/complete", { connectId: "lost", url: "code=c&state=s" }),
+      ]) {
+        expect(lost.status).toBe(410)
+        expect(await lost.json()).toMatchObject({ code: "expired_login", error: expect.stringContaining("Profiles") })
+      }
+    } finally {
+      listener.resolve(null)
+      await starting
+      proxy.beginDrain?.()
+    }
+  })
+
   it("announces the redirect listener to a command hook and finishes the sign-in through /callback/<id>", async () => {
     const commandInputs: string[] = []
     const hookLogs: string[] = []
@@ -1404,7 +1442,8 @@ describe("owned mode signs its own seats in", () => {
         return new Request(url.toString())
       }
       const unknown = await proxy.app.fetch(callbackRequest("not-an-id", code))
-      expect(unknown.status).toBe(404)
+      expect(unknown.status).toBe(410)
+      expect(await unknown.text()).toContain("Profiles")
       expect(codeExchanges).toBe(0)
 
       const relayed = await awaitGatewayEvent(
@@ -1427,7 +1466,7 @@ describe("owned mode signs its own seats in", () => {
       expect(status).toMatchObject({ status: "completed", accountUserId: "user-9__workspace-9" })
 
       const replay = await proxy.app.fetch(callbackRequest(callback.id, "again"))
-      expect(replay.status).toBe(404)
+      expect(replay.status).toBe(410)
       expect(codeExchanges).toBe(1)
     } finally {
       releaseClosedCommand.resolve()
@@ -1532,14 +1571,19 @@ describe("owned mode signs its own seats in", () => {
 
   it("signs a seat in by device code under the name typed for it, keeping the derived id as an alias", async () => {
     const seatId = "user-9__workspace-9"
+    const deviceRequested = Promise.withResolvers<void>()
+    const deviceReply = Promise.withResolvers<Response>()
     const firstPoll = Promise.withResolvers<void>()
     const nextPollReply = Promise.withResolvers<Response>()
+    const exchangeRequested = Promise.withResolvers<void>()
+    const releaseExchange = Promise.withResolvers<void>()
     let devicePolls = 0
     const serve = globalThis.fetch
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
       if (url === "https://auth.openai.com/api/accounts/deviceauth/usercode") {
-        return Response.json({ device_auth_id: "dev-9", user_code: "WXYZ-0001", interval: "0" })
+        deviceRequested.resolve()
+        return deviceReply.promise
       }
       if (url === "https://auth.openai.com/api/accounts/deviceauth/token") {
         if (++devicePolls === 1) {
@@ -1548,6 +1592,10 @@ describe("owned mode signs its own seats in", () => {
         }
         return nextPollReply.promise
       }
+      if (url === TOKEN_URL && new URLSearchParams(String(init?.body)).get("grant_type") === "authorization_code") {
+        exchangeRequested.resolve()
+        await releaseExchange.promise
+      }
       return serve(input, init)
     }) as typeof fetch
 
@@ -1555,6 +1603,10 @@ describe("owned mode signs its own seats in", () => {
     const { chatGpt } = proxy
     if (!chatGpt) throw new Error("Expected the owned ChatGPT gateway")
     await chatGpt.acquire()
+    const signInFence = (method: "GET" | "POST" = "GET") => proxy.app.fetch(new Request("http://localhost/drain/sign-ins", {
+      method,
+      body: method === "POST" ? JSON.stringify({ fenceId: crypto.randomUUID() }) : undefined,
+    }), { incoming: { socket: { remoteAddress: "127.0.0.1" } } })
     const signInCompleted = Promise.withResolvers<void>()
     const reportError = console.error.bind(console)
     const signInLog = spyOn(console, "error").mockImplementation((...args) => {
@@ -1571,7 +1623,11 @@ describe("owned mode signs its own seats in", () => {
       expect(refused.status).toBe(400)
       expect(await refused.json()).toMatchObject({ code: "invalid_profile_id" })
 
-      const startedRes = await post(proxy.app, "/profiles/chatgpt/connect/device", { name: "work-pro" })
+      const starting = post(proxy.app, "/profiles/chatgpt/connect/device", { name: "work-pro" })
+      await awaitGatewayEvent(deviceRequested.promise, "device-code request to start")
+      expect(await (await signInFence("POST")).json()).toMatchObject({ activeSignIns: 1 })
+      deviceReply.resolve(Response.json({ device_auth_id: "dev-9", user_code: "WXYZ-0001", interval: "0" }))
+      const startedRes = await starting
       expect(startedRes.status).toBe(200)
       const started = await startedRes.json() as { connectId: string; userCode: string; verificationUrl: string }
       pendingConnectId = started.connectId
@@ -1584,10 +1640,14 @@ describe("owned mode signs its own seats in", () => {
       const pending = await getStatus()
       expect(pending.status).toBe(200)
       expect(await pending.json()).toMatchObject({ status: "waiting" })
+      expect(await (await signInFence()).json()).toMatchObject({ activeSignIns: 1 })
       expect(codeExchanges).toBe(0)
       expect(existsSync(storePath)).toBe(false)
 
       nextPollReply.resolve(Response.json({ authorization_code: "auth-9", code_challenge: "c", code_verifier: "v" }))
+      await awaitGatewayEvent(exchangeRequested.promise, "device authorization-code exchange")
+      expect(await (await signInFence()).json()).toMatchObject({ activeSignIns: 1 })
+      releaseExchange.resolve()
       await awaitGatewayEvent(signInCompleted.promise, "device sign-in to settle")
       pendingConnectId = undefined
       const status = await getStatus()
@@ -1599,12 +1659,15 @@ describe("owned mode signs its own seats in", () => {
       expect(stored.accounts).toEqual([expect.objectContaining({
         accountUserId: seatId, accessToken: signedIn, refreshToken: "rt-signed-in", exchangeStartedAt: null,
       })])
+      expect(await (await signInFence()).json()).toMatchObject({ activeSignIns: 0, earliestExpiryAt: null })
 
       const list = await (await proxy.app.fetch(new Request("http://localhost/profiles/list"))).json() as { profiles: Array<{ id: string; seat?: string; aliases?: string[] }> }
       const seat = list.profiles.find(p => p.seat === seatId)
       expect(seat?.id).toBe("work-pro")
       expect(seat?.aliases).toContain("fresh-pace-9")
     } finally {
+      deviceReply.resolve(new Response(null, { status: 404 }))
+      releaseExchange.resolve()
       signInLog.mockRestore()
       try {
         if (pendingConnectId) await post(proxy.app, "/profiles/chatgpt/connect/cancel", { connectId: pendingConnectId })

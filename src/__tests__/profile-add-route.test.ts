@@ -38,9 +38,15 @@ describe("profile add routes", () => {
     const res = await post("/profiles/add/start", { profile })
     if (res.status !== 200) throw new Error(`start failed with ${res.status}`)
     const body = await res.json() as { addId: string; authorizeUrl: string }
-    const state = new URL(body.authorizeUrl).searchParams.get("state")
+    const state = (await openAddLink(body.authorizeUrl)).searchParams.get("state")
     if (!state) throw new Error("authorize URL carried no state")
     return { addId: body.addId, state }
+  }
+
+  async function openAddLink(link: string): Promise<URL> {
+    const response = await app.fetch(new Request(link, { method: "POST" }))
+    expect(response.status).toBe(303)
+    return new URL(response.headers.get("location") ?? "")
   }
 
   function profilesJson(): ProfileConfig[] {
@@ -116,7 +122,7 @@ describe("profile add routes", () => {
     expect(body.profile).toBe("work")
     expect(body.addId).toBeTruthy()
     expect(body.expiresAt).toBeGreaterThan(Date.now())
-    expect(new URL(body.authorizeUrl).searchParams.get("code_challenge")).toBeTruthy()
+    expect((await openAddLink(body.authorizeUrl)).searchParams.get("code_challenge")).toBeTruthy()
 
     // Starting is not creating: nothing exists until a code comes back.
     expect(existsSync(join(configDir, "profiles.json"))).toBe(false)

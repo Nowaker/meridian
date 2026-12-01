@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
+import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -34,6 +35,22 @@ describe("profile login routes", () => {
     return app.fetch(new Request(`http://localhost${path}`, { headers }))
   }
 
+  function signInFence(method: "GET" | "POST" | "DELETE" = "GET", body?: unknown, headers?: RequestInit["headers"], peer = "127.0.0.1") {
+    return app.fetch(new Request("http://localhost/drain/sign-ins", {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    }), { incoming: { socket: { remoteAddress: peer } } })
+  }
+
+  async function followLoginLink(link: string): Promise<URL> {
+    expect(new URL(link).origin).toBe("http://localhost")
+    const relay = await app.fetch(new Request(link, { method: "POST" }))
+    expect(relay.status).toBe(303)
+    expect(relay.headers.get("cache-control")).toBe("no-store")
+    const location = relay.headers.get("location")
+    if (!location) throw new Error("Expected Claude authorization redirect")
+    return new URL(location)
+  }
+
   beforeEach(() => {
     originalFetch = globalThis.fetch
     tempDir = mkdtempSync(join(tmpdir(), "meridian-login-route-"))
@@ -67,7 +84,7 @@ describe("profile login routes", () => {
     rmSync(tempDir, { recursive: true, force: true })
   })
 
-  function stubTokenEndpoint(makeResponse: () => Response) {
+  function stubTokenEndpoint(makeResponse: () => Response | Promise<Response>) {
     const requests: Array<Record<string, unknown>> = []
     globalThis.fetch = Object.assign(
       async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
@@ -95,7 +112,131 @@ describe("profile login routes", () => {
     expect(body.profile).toBe("personal")
     expect(body.loginId).toBeTruthy()
     expect(body.expiresAt).toBeGreaterThan(Date.now())
-    expect(new URL(body.authorizeUrl).searchParams.get("code_challenge")).toBeTruthy()
+    const providerUrl = await followLoginLink(body.authorizeUrl)
+    expect(providerUrl.searchParams.get("code_challenge")).toBeTruthy()
+    expect(providerUrl.searchParams.has("code_verifier")).toBe(false)
+  })
+
+  it("claims and releases only the owner's non-renewable sign-in fence, separately from generation drain", async () => {
+    const at = Date.now()
+    const clock = spyOn(Date, "now").mockReturnValue(at)
+    try {
+      const fenceId = randomUUID()
+      const otherId = randomUUID()
+      process.env.MERIDIAN_API_KEY = "operator-fixture"
+      const headers = { "x-api-key": "operator-fixture" }
+      for (const method of ["GET", "POST", "DELETE"] as const) {
+        const body = method === "GET" ? undefined : { fenceId }
+        expect((await signInFence(method, body)).status).toBe(401)
+        expect((await signInFence(method, body, { ...headers, origin: "http://localhost" })).status).toBe(403)
+        expect((await signInFence(method, body, { ...headers, "x-forwarded-for": "127.0.0.1" })).status).toBe(403)
+        expect((await signInFence(method, body, headers, "192.0.2.5")).status).toBe(403)
+      }
+      expect((await signInFence("POST", { fenceId: "not-a-uuid" }, headers)).status).toBe(400)
+      const acquired = await signInFence("POST", { fenceId }, headers)
+      expect(acquired.status).toBe(200)
+      expect(acquired.headers.get("cache-control")).toBe("no-store")
+      const expiresAt = at + 16 * 60_000
+      expect(await acquired.json()).toEqual({ activeSignIns: 0, earliestExpiryAt: null, fence: { id: fenceId, expiresAt } })
+      clock.mockReturnValue(expiresAt - 1)
+      expect(await (await signInFence("POST", { fenceId }, headers)).json()).toMatchObject({ fence: { id: fenceId, expiresAt } })
+      expect((await signInFence("POST", { fenceId: otherId }, headers)).status).toBe(409)
+      expect((await signInFence("DELETE", { fenceId: otherId }, headers)).status).toBe(409)
+      expect((await signInFence("DELETE", { fenceId, extra: true }, headers)).status).toBe(400)
+      const peer = { incoming: { socket: { remoteAddress: "127.0.0.1" } } }
+      const inflight = await app.fetch(new Request("http://localhost/inflight"), peer)
+      expect(await inflight.json()).toMatchObject({ draining: false })
+      expect((await app.fetch(new Request("http://localhost/drain", { method: "DELETE", headers }), peer)).status).toBe(200)
+      expect(await (await signInFence("GET", undefined, headers)).json()).toMatchObject({ fence: { id: fenceId, expiresAt } })
+      clock.mockReturnValue(expiresAt)
+      expect(await (await signInFence("GET", undefined, headers)).json()).toMatchObject({ fence: null })
+      expect((await signInFence("POST", { fenceId: otherId }, headers)).status).toBe(200)
+      expect(await (await signInFence("DELETE", { fenceId: otherId }, headers)).json()).toEqual({ activeSignIns: 0, earliestExpiryAt: null, fence: null })
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("ignores minted and polled Claude links until one is opened; the other variant shares its claim", async () => {
+    const started = await post("/profiles/login/start", { profile: "personal" }, { host: "127.0.0.1:3457" })
+    const active = await started.json() as { loginId: string; pasteAuthorizeUrl: string; loopbackAuthorizeUrl: string; expiresAt: number }
+    const draft = await (await post("/profiles/login/start", { profile: "personal" })).json() as { authorizeUrl: string }
+    expect((await get(`/profiles/login/status?loginId=${active.loginId}`)).status).toBe(200)
+    const preview = await app.fetch(new Request(active.pasteAuthorizeUrl))
+    expect(preview.status).toBe(200)
+    expect(preview.headers.get("location")).toBeNull()
+    expect((await app.fetch(new Request(active.pasteAuthorizeUrl, { method: "POST", headers: { origin: "https://foreign.example" } }))).status).toBe(403)
+    expect(await (await signInFence()).json()).toEqual({ activeSignIns: 0, earliestExpiryAt: null, fence: null })
+
+    await followLoginLink(active.pasteAuthorizeUrl)
+    const fenceId = randomUUID()
+    expect(await (await signInFence("POST", { fenceId })).json()).toMatchObject({ activeSignIns: 1, earliestExpiryAt: active.expiresAt })
+    const redirect = await followLoginLink(active.loopbackAuthorizeUrl)
+    expect(new URL(redirect).searchParams.get("redirect_uri")).toBe("http://localhost:3457/callback")
+    expect((await app.fetch(new Request(draft.authorizeUrl, { method: "POST" }))).status).toBe(409)
+    const declined = new URL("/callback", "http://localhost")
+    declined.searchParams.set("state", redirect.searchParams.get("state") ?? "")
+    declined.searchParams.set("error", "access_denied")
+    expect((await app.fetch(new Request(declined.toString()))).status).toBe(400)
+    expect(await (await signInFence()).json()).toMatchObject({ activeSignIns: 0, earliestExpiryAt: null })
+    const stale = await app.fetch(new Request(active.pasteAuthorizeUrl))
+    expect(stale.status).toBe(410)
+    expect(await stale.text()).toContain("Profiles")
+  })
+
+  it("claims a valid paste before exchange and does not release an active exchange at its waiting TTL", async () => {
+    const at = Date.now()
+    const clock = spyOn(Date, "now").mockReturnValue(at)
+    const entered = Promise.withResolvers<void>()
+    const reply = Promise.withResolvers<Response>()
+    let completing: ReturnType<typeof post> | undefined
+    try {
+      const { loginId, expiresAt } = await (await post("/profiles/login/start", { profile: "personal" })).json() as { loginId: string; expiresAt: number }
+      const { loginId: draft } = await (await post("/profiles/login/start", { profile: "personal" })).json() as { loginId: string }
+      const requests = stubTokenEndpoint(() => { entered.resolve(); return reply.promise })
+      clock.mockReturnValue(expiresAt - 1)
+      completing = post("/profiles/login/complete", { loginId, code: "synthetic-paste" })
+      await Promise.race([entered.promise, Promise.resolve(completing).then(() => { throw new Error("Paste did not reach the mock exchange") })])
+      clock.mockReturnValue(expiresAt)
+      const { loginId: fresh } = await (await post("/profiles/login/start", { profile: "personal" })).json() as { loginId: string }
+      const fence = await signInFence("POST", { fenceId: randomUUID() })
+      expect(await fence.json()).toMatchObject({ activeSignIns: 1 })
+      expect((await post("/profiles/login/complete", { loginId: fresh, code: "fenced-paste" })).status).toBe(409)
+      expect((await get(`/profiles/login/status?loginId=${draft}`)).status).toBe(410)
+      expect(requests).toHaveLength(1)
+      reply.resolve(new Response(null, { status: 400 }))
+      expect((await completing).status).toBe(502)
+      expect(await (await signInFence()).json()).toMatchObject({ activeSignIns: 0, earliestExpiryAt: null })
+    } finally {
+      reply.resolve(new Response(null, { status: 400 }))
+      await completing
+      clock.mockRestore()
+    }
+  })
+
+  it("expires an abandoned active link at the original login deadline and tells a returning browser to start again", async () => {
+    const clock = spyOn(Date, "now").mockReturnValue(Date.now())
+    try {
+      const response = await post("/profiles/login/start", { profile: "personal" }, { host: "localhost:3456" })
+      const { loginId, authorizeUrl, expiresAt } = await response.json() as { loginId: string; authorizeUrl: string; expiresAt: number }
+      const redirect = await followLoginLink(authorizeUrl)
+      expect(await (await signInFence("POST", { fenceId: randomUUID() })).json()).toMatchObject({ activeSignIns: 1, earliestExpiryAt: expiresAt })
+      clock.mockReturnValue(expiresAt)
+      expect(await (await signInFence()).json()).toMatchObject({ activeSignIns: 0, earliestExpiryAt: null })
+
+      const state = redirect.searchParams.get("state") ?? ""
+      for (const stale of [
+        await app.fetch(new Request(authorizeUrl, { method: "POST" })),
+        await get(`/profiles/login/status?loginId=${loginId}`),
+        await post("/profiles/login/complete", { loginId, code: "expired-code" }),
+        await get(`/callback?state=${encodeURIComponent(state)}&code=expired-code`),
+      ]) {
+        expect(stale.status).toBe(410)
+        expect(await stale.text()).toContain("Profiles")
+      }
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   it("rejects malformed OAuth request shapes without entering the login flow", async () => {
@@ -170,7 +311,7 @@ describe("profile login routes", () => {
   it.skipIf(skipOnDarwin)("completes a login from the pasted callback URL", async () => {
     const started = await post("/profiles/login/start", { profile: "personal" })
     const { loginId, authorizeUrl } = await started.json() as { loginId: string; authorizeUrl: string }
-    const state = new URL(authorizeUrl).searchParams.get("state")
+    const state = (await followLoginLink(authorizeUrl)).searchParams.get("state")
 
     stubTokenEndpoint(() => new Response(JSON.stringify(TOKEN_RESPONSE), {
       status: 200,
@@ -312,8 +453,8 @@ describe("profile login routes", () => {
       const local = await post("/profiles/login/start", { profile: "personal" }, { host: "127.0.0.1:3457" })
       const localBody = await local.json() as { mode: string; authorizeUrl: string; pasteAuthorizeUrl: string }
       expect(localBody.mode).toBe("redirect")
-      expect(new URL(localBody.authorizeUrl).searchParams.get("redirect_uri")).toBe("http://localhost:3457/callback")
-      expect(new URL(localBody.pasteAuthorizeUrl).searchParams.get("redirect_uri"))
+      expect((await followLoginLink(localBody.authorizeUrl)).searchParams.get("redirect_uri")).toBe("http://localhost:3457/callback")
+      expect((await followLoginLink(localBody.pasteAuthorizeUrl)).searchParams.get("redirect_uri"))
         .toBe("https://platform.claude.com/oauth/code/callback")
 
       const remote = await post("/profiles/login/start", { profile: "personal" }, { host: "meridian.example.com" })
@@ -337,7 +478,7 @@ describe("profile login routes", () => {
         loginId: string
         loopbackAuthorizeUrl: string
       }
-      const state = new URL(loopbackAuthorizeUrl).searchParams.get("state") ?? ""
+      const state = (await followLoginLink(loopbackAuthorizeUrl)).searchParams.get("state") ?? ""
 
       const requests = stubTokenEndpoint(() => new Response(JSON.stringify(TOKEN_RESPONSE), {
         status: 200,
@@ -384,7 +525,9 @@ describe("profile login routes", () => {
 
       expect(body.mode).toBe("paste")
       expect(body.authorizeUrl).toBe(body.pasteAuthorizeUrl)
-      expect(new URL(body.loopbackAuthorizeUrl ?? "").searchParams.get("redirect_uri"))
+      const relay = await ported.fetch(new Request(body.loopbackAuthorizeUrl ?? "", { method: "POST" }))
+      expect(relay.status).toBe(303)
+      expect(new URL(relay.headers.get("location") ?? "").searchParams.get("redirect_uri"))
         .toBe("http://localhost:3999/callback")
       // The probe is this login's own status URL on the loopback origin, so a
       // 200 from it proves the responder is this very instance.
@@ -395,7 +538,7 @@ describe("profile login routes", () => {
     it.skipIf(skipOnDarwin)("completes the login when Claude redirects back, and says so on the page", async () => {
       const started = await post("/profiles/login/start", { profile: "personal" }, { host: "127.0.0.1:3457" })
       const { loginId, authorizeUrl } = await started.json() as { loginId: string; authorizeUrl: string }
-      const state = new URL(authorizeUrl).searchParams.get("state") ?? ""
+      const state = (await followLoginLink(authorizeUrl)).searchParams.get("state") ?? ""
 
       const requests = stubTokenEndpoint(() => new Response(JSON.stringify(TOKEN_RESPONSE), {
         status: 200,
@@ -422,7 +565,7 @@ describe("profile login routes", () => {
     it("renders an error page, not a success one, when the redirect brings a refusal", async () => {
       const started = await post("/profiles/login/start", { profile: "personal" }, { host: "127.0.0.1:3457" })
       const { loginId, authorizeUrl } = await started.json() as { loginId: string; authorizeUrl: string }
-      const state = new URL(authorizeUrl).searchParams.get("state") ?? ""
+      const state = (await followLoginLink(authorizeUrl)).searchParams.get("state") ?? ""
 
       const requests = stubTokenEndpoint(() => new Response("{}", { status: 200 }))
       const res = await get(`/callback?error=access_denied&state=${encodeURIComponent(state)}`)

@@ -119,15 +119,23 @@ export interface CredentialStore {
  * write-failed path it already handles (`doRefresh` returns false, the CLI
  * prints its failure, callers fall back to the token on disk).
  */
-function guardCredentialWrites(store: CredentialStore): CredentialStore {
+function guardCredentialWrites(store: CredentialStore, backend: "file" | "keychain"): CredentialStore {
   return {
     ...store,
     async write(credentials) {
       if (isCredentialsReadOnly()) {
-        return refuseCredentialWrite("credential-store", store.refreshKey ?? "unknown-store")
+        return refuseCredentialWrite("credential-store", backend)
       }
+      const grant = credentials.claudeAiOauth?.refreshToken
       const written = await store.write(credentials)
-      if (written) invalidateCredentialFacts(store.refreshKey)
+      if (written) {
+        invalidateCredentialFacts(store.refreshKey)
+        claudeLog("token_refresh.store_written", {
+          backend,
+          ...(backend === "file" ? { writerKind: "meridian", writerPid: process.pid } : { writerKind: "apple-security" }),
+          refreshTokenId: refreshTokenId(typeof grant === "string" ? grant : undefined),
+        })
+      }
       return written
     },
   }
@@ -279,7 +287,7 @@ function macosStoreFor(service: string): CredentialStore {
       cache.markWritten(persisted)
       return true
     },
-  })
+  }, "keychain")
   macosStores.set(service, store)
   return store
 }
@@ -297,8 +305,8 @@ function buildFileStore(filePath: string): CredentialStore {
       try {
         if (!existsSync(absPath)) return null
         return JSON.parse(readFileSync(absPath, "utf-8")) as CredentialsFile
-      } catch (err) {
-        claudeLog("token_refresh.file_read_failed", { path: absPath, error: String(err) })
+      } catch (error) {
+        claudeLog("token_refresh.file_read_failed", { reason: error instanceof SyntaxError ? "invalid-json" : "read-failed" })
         return null
       }
     },
@@ -309,12 +317,12 @@ function buildFileStore(filePath: string): CredentialStore {
         mkdirSync(dirname(absPath), { recursive: true })
         writeFileSync(absPath, serializeCredentials(credentials), "utf-8")
         return true
-      } catch (err) {
-        claudeLog("token_refresh.file_write_failed", { path: absPath, error: String(err) })
+      } catch {
+        claudeLog("token_refresh.file_write_failed", { reason: "write-failed" })
         return false
       }
     },
-  })
+  }, "file")
 }
 
 
@@ -430,7 +438,7 @@ export async function refreshOAuthToken(store?: CredentialStore): Promise<boolea
   // only safe behaviour, so the refusal has to sit above the network round
   // trip rather than at the store.
   if (isCredentialsReadOnly()) {
-    return refuseCredentialWrite("oauth-refresh", s.refreshKey ?? "unknown-store")
+    return refuseCredentialWrite("oauth-refresh", "claude-credential-store")
   }
 
   return runCredentialMaintenance(s, { kind: "token", run: () => doRefresh(s) })
@@ -470,11 +478,12 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
   }
 
   const refreshToken = credentials.claudeAiOauth?.refreshToken
-  if (!refreshToken) {
+  if (typeof refreshToken !== "string" || !refreshToken) {
     claudeLog("token_refresh.no_refresh_token", {})
     return false
   }
 
+  const sentRefreshTokenId = refreshTokenId(refreshToken)
   let response: Response
   try {
     response = await fetch(OAUTH_TOKEN_URL, {
@@ -498,14 +507,16 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
     // `invalid_request`, `invalid_client`, a throttle or an outage says nothing
     // about whether the login is alive.
     const code = oauthErrorCode(body)
-    claudeLog("token_refresh.bad_response", { status: response.status, reason: code === "invalid_grant" ? code : "other" })
-    if (code === "invalid_grant") recordInBackground(() => noteRefreshRefused(store, refreshToken, code))
+    claudeLog("token_refresh.bad_response", {
+      pid: process.pid, status: response.status, reason: code === "invalid_grant" ? code : "other", refreshTokenId: sentRefreshTokenId,
+    })
+    if (code === "invalid_grant") recordInBackground(() => noteRefreshRefused(store, refreshToken))
     return false
   }
 
   let tokenData: {
     access_token: string
-    refresh_token?: string
+    refresh_token?: unknown
     expires_in?: number
     expires_at?: number
     refresh_token_expires_at?: number
@@ -519,6 +530,7 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
   }
 
   const now = Date.now()
+  const renewedToken = typeof tokenData.refresh_token === "string" ? tokenData.refresh_token : refreshToken
   const expiresAt =
     tokenData.expires_at ??
     (tokenData.expires_in ? now + tokenData.expires_in * 1000 : now + 8 * 60 * 60 * 1000)
@@ -538,12 +550,12 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
   // -than-ms value would land in 1970 and read downstream as "login already
   // expired", turning a healthy proxy into a permanent alert.
   const refreshTokenExpiresAt =
-    refreshTokenExpiresAtRaw && refreshTokenExpiresAtRaw > now ? refreshTokenExpiresAtRaw : undefined
+    typeof refreshTokenExpiresAtRaw === "number" && refreshTokenExpiresAtRaw > now ? refreshTokenExpiresAtRaw : undefined
 
   credentials.claudeAiOauth = {
     ...credentials.claudeAiOauth,
     accessToken: tokenData.access_token,
-    refreshToken: tokenData.refresh_token ?? refreshToken,
+    refreshToken: renewedToken,
     expiresAt,
     ...(refreshTokenExpiresAt ? { refreshTokenExpiresAt } : {}),
   }
@@ -569,11 +581,14 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
   // window — undefined here means the renewal countdown stays anchored to the
   // last interactive login.
   claudeLog("token_refresh.success", {
-    expiresAt,
+    pid: process.pid,
+    sentRefreshTokenId,
+    refreshTokenId: refreshTokenId(renewedToken),
+    expiresAt: typeof expiresAt === "number" ? expiresAt : undefined,
     refreshTokenExpiresAt,
     backfilledPlan: Object.keys(planUpdate?.fields ?? {}),
   })
-  const { refreshTokenExpiresAt: renewedDeadline, refreshToken: renewedToken } = credentials.claudeAiOauth
+  const { refreshTokenExpiresAt: renewedDeadline } = credentials.claudeAiOauth
   recordInBackground(() => noteRefreshSucceeded(store.refreshKey, { refreshTokenExpiresAt: renewedDeadline, refreshToken: renewedToken }))
   return true
 }
@@ -610,7 +625,7 @@ export const ROTATION_SETTLE_MS = 750
  * or returns nothing proves nothing, so it records nothing: unknown stays
  * unknown.
  */
-async function noteRefreshRefused(store: CredentialStore, sentRefreshToken: string, detail: string): Promise<void> {
+async function noteRefreshRefused(store: CredentialStore, sentRefreshToken: string): Promise<void> {
   if (!store.refreshKey || authLifecycleFor(store.refreshKey)?.firstUnauthedAt) return
   const stillStored = async (): Promise<boolean | undefined> => {
     let onDisk: CredentialsFile | null
@@ -628,10 +643,12 @@ async function noteRefreshRefused(store: CredentialStore, sentRefreshToken: stri
     verdict = await stillStored()
   }
   if (verdict === true) {
-    await noteRefreshRejected(store.refreshKey, { detail, refreshToken: sentRefreshToken })
+    await noteRefreshRejected(store.refreshKey, { detail: "invalid_grant", refreshToken: sentRefreshToken })
     return
   }
-  claudeLog(verdict === false ? "token_refresh.rotated_elsewhere" : "token_refresh.refusal_unverified", { detail })
+  claudeLog(verdict === false ? "token_refresh.rotated_elsewhere" : "token_refresh.refusal_unverified", {
+    detail: "invalid_grant", refreshTokenId: refreshTokenId(sentRefreshToken),
+  })
 }
 
 /**

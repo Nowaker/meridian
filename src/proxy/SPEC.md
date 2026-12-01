@@ -38,6 +38,7 @@ The server and the default Claude request path:
 
 - `server.ts` **orchestrates**; route handlers stay thin and delegate to
   extracted modules. New pure logic becomes a new leaf module with unit tests.
+- `signInFence.ts` owns the process-local sign-in barrier independently of the generation hold. The worker acquires it before observing sign-in idleness so a new claim cannot slip between observation and restart. The aggregate contains no provider, flow or account identity; see the [operator protocol](../../docs/configuration.md#fencing-sign-ins-before-a-restart).
 - Leaf modules (`errors`, `retryAfter`, `toolInputJson`, `models`, `tools`,
   `messages`, `profiles`, `profileCli`, `buildInfo`, `updateCheck`,
   `pluginUpdateCheck`, `sseFailureSniff`) never import `server.ts`, `session/` or `adapter.ts`;

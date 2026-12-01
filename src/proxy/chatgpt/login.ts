@@ -45,6 +45,7 @@ import type { OAuthCallbackCloseReason, OAuthCallbackHandle, OAuthCallbackRegist
 import { noteAuthLogin } from "../authLifecycle"
 import { CHATGPT_OAUTH_CLIENT_ID, CHATGPT_TOKEN_URL, chatGptAuthLifecycleKey, type TokenExchangeFetch } from "./refresh"
 import type { ChatGptConnectedAccount } from "./source"
+import { SignInFencedError, signInFenced, type SignInClaim, type SignInFence } from "../signInFence"
 
 const ISSUER = "https://auth.openai.com"
 const AUTHORIZE_URL = `${ISSUER}/oauth/authorize`
@@ -63,6 +64,7 @@ const DEVICE_MIN_INTERVAL_MS = 1_000
 const DEVICE_DEFAULT_INTERVAL_MS = 5_000
 const MAX_OPEN_LOGINS = 4
 const EXCHANGE_TIMEOUT_MS = 15_000
+export const CHATGPT_LOGIN_EXPIRED = "This sign-in is no longer open. Start a new sign-in from Profiles on this Meridian instance."
 
 export type ChatGptLoginState =
   | { status: "waiting"; expiresAt: number }
@@ -86,7 +88,7 @@ export interface ChatGptLoginStart {
 
 export type ChatGptDeviceStart =
   | { ok: true; connectId: string; userCode: string; verificationUrl: string; expiresAt: number }
-  | { ok: false; status: number; code: string; message: string }
+  | { ok: false; status: 409 | 502; code: string; message: string }
 
 /** A started loopback listener. */
 export interface LoopbackListener {
@@ -128,6 +130,7 @@ export interface ChatGptLoginOptions {
   log?: (line: string) => void
   /** Publishes the redirect listener at `/callback/<id>/...` and announces it to hooks. */
   callbacks?: OAuthCallbackRegistry
+  signInFence?: SignInFence
 }
 
 export interface ChatGptLogin {
@@ -158,6 +161,7 @@ interface PendingLogin {
   expect: ChatGptExpectedSeat | null
   outcome: ChatGptLoginState
   stopPolling?: () => void
+  claim?: SignInClaim
 }
 
 function base64url(bytes: Buffer): string {
@@ -271,6 +275,7 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
   // callback gives when it closes with nothing left to wait for.
   let lastRedirectEnd: OAuthCallbackCloseReason = "expired"
   let sweepTimer: ReturnType<typeof setTimeout> | undefined
+  let closed = false
 
   const waiting = (login: PendingLogin) => login.outcome.status === "waiting" || login.outcome.status === "exchanging"
   const redirectWaiting = () => [...logins.values()].filter(login => login.kind === "redirect" && waiting(login))
@@ -279,6 +284,7 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
     login.outcome = outcome
     login.stopPolling?.()
     login.stopPolling = undefined
+    login.claim?.release()
     if (login.kind === "redirect") lastRedirectEnd = end ?? (outcome.status === "completed" ? "completed" : "failed")
   }
 
@@ -287,7 +293,8 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
   const armSweep = () => {
     if (sweepTimer) clearTimeout(sweepTimer)
     sweepTimer = undefined
-    const earliest = Math.min(...redirectWaiting().map(login => login.expiresAt))
+    if (closed) return
+    const earliest = Math.min(...[...logins.values()].filter(login => login.outcome.status === "waiting").map(login => login.expiresAt))
     if (!Number.isFinite(earliest)) return
     sweepTimer = setTimeout(sweep, Math.min(MAX_TIMER_MS, Math.max(0, earliest - now()) + 1_000))
     sweepTimer.unref?.()
@@ -296,7 +303,7 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
   const sweep = () => {
     const at = now()
     for (const [id, login] of logins) {
-      if (waiting(login) && login.expiresAt <= at) settle(login, { status: "failed", message: "This sign-in expired. Start it again." }, "expired")
+      if (login.outcome.status === "waiting" && login.expiresAt <= at) settle(login, { status: "failed", message: "This sign-in expired. Start it again." }, "expired")
       // A finished login is kept long enough for the page's poll to read it.
       if (!waiting(login) && login.expiresAt + LOGIN_TTL_MS <= at) logins.delete(id)
     }
@@ -304,7 +311,7 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
     if (listener && !stillWaiting) {
       const closing = listener
       listener = undefined
-      void closing.then(open => open?.close())
+      void closing.then(open => open?.close(), () => undefined)
     }
     if (callback && !stillWaiting) {
       const closing = callback
@@ -314,17 +321,23 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
     armSweep()
   }
 
-  const exchanges = new Set<Promise<ChatGptLoginCompletion>>()
-  const exchange = (login: PendingLogin, code: string, grant: { redirectUri: string; verifier: string }): Promise<ChatGptLoginCompletion> => {
-    const running = exchangeCode(login, code, grant)
-    exchanges.add(running)
-    const done = () => { exchanges.delete(running) }
+  const credentialOperations = new Set<Promise<unknown>>()
+  const track = <T>(running: Promise<T>): Promise<T> => {
+    credentialOperations.add(running)
+    const done = () => { credentialOperations.delete(running) }
     running.then(done, done)
     return running
+  }
+  const exchange = (login: PendingLogin, code: string, grant: { redirectUri: string; verifier: string }): Promise<ChatGptLoginCompletion> => {
+    return track(exchangeCode(login, code, grant).finally(() => {
+      login.claim?.release()
+      sweep()
+    }))
   }
 
   const exchangeCode = async (login: PendingLogin, code: string, grant: { redirectUri: string; verifier: string }): Promise<ChatGptLoginCompletion> => {
     login.outcome = { status: "exchanging", expiresAt: login.expiresAt }
+    login.claim?.beginExchange(now() + EXCHANGE_TIMEOUT_MS)
     const fail = (status: number, codeName: string, message: string): ChatGptLoginCompletion => {
       settle(login, { status: "failed", message })
       log(`[chatgpt] sign-in failed: ${codeName}`)
@@ -407,7 +420,7 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
     const state = query.get("state")
     const login = state ? [...logins.values()].find(entry => entry.kind === "redirect" && entry.state === state) : undefined
     if (!login) {
-      return { status: 400, html: options.renderPage({ ok: false, message: "This sign-in is not open any more. Start it again from Meridian's Profiles page.", returnTo: null }) }
+      return { status: 410, html: options.renderPage({ ok: false, message: CHATGPT_LOGIN_EXPIRED, returnTo: null }) }
     }
     const result = await finish(login, query)
     sweep()
@@ -437,7 +450,8 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
 
   const retireOldest = () => {
     const open = [...logins.values()].filter(waiting)
-    for (const stale of open.slice(0, Math.max(0, open.length - MAX_OPEN_LOGINS + 1))) {
+    const replaceable = open.filter(login => login.outcome.status === "waiting")
+    for (const stale of replaceable.slice(0, Math.max(0, open.length - MAX_OPEN_LOGINS + 1))) {
       settle(stale, { status: "failed", message: "A newer sign-in replaced this one." }, "replaced")
     }
   }
@@ -450,6 +464,7 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
     if (login.outcome.status !== "waiting") return
     if (login.expiresAt <= now()) { sweep(); return }
     const again = () => {
+      if (login.expiresAt <= now()) { sweep(); return }
       if (login.outcome.status === "waiting") login.stopPolling = schedule(() => { void pollDevice(login, deviceAuthId, userCode, intervalMs) }, intervalMs).cancel
     }
     let response: Response
@@ -459,7 +474,7 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ device_auth_id: deviceAuthId, user_code: userCode }),
         redirect: "error",
-        signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
+        signal: AbortSignal.timeout(Math.min(EXCHANGE_TIMEOUT_MS, Math.max(0, login.expiresAt - now()))),
       })
     } catch {
       // A transport failure spends nothing: the code is still unredeemed.
@@ -473,6 +488,8 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
       return
     }
     const body = await readJsonObject(response)
+    if (login.outcome.status !== "waiting") return
+    if (login.expiresAt <= now()) { sweep(); return }
     if (!response.ok) {
       settle(login, { status: "failed", message: `ChatGPT ended the device sign-in (HTTP ${response.status}). Start it again.` })
       log(`[chatgpt] device sign-in failed: HTTP ${response.status}`)
@@ -490,10 +507,16 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
 
   return {
     async start(startOptions) {
+      const startedAt = now()
+      const expiresAt = startedAt + LOGIN_TTL_MS
+      const claim = options.signInFence?.claim(expiresAt, startedAt)
+      if (closed || claim === null) {
+        claim?.release()
+        throw new SignInFencedError()
+      }
       sweep()
       retireOldest()
       const verifier = base64url(randomBytes(64))
-      const expiresAt = now() + LOGIN_TTL_MS
       const login: PendingLogin = {
         id: base64url(randomBytes(16)),
         kind: "redirect",
@@ -504,13 +527,25 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
         name: startOptions?.name ?? null,
         expect: startOptions?.expect ?? null,
         outcome: { status: "waiting", expiresAt },
+        claim,
       }
       logins.set(login.id, login)
-      listener ??= listen(handleCallback)
-      const loopback = (await listener) !== null
-      if (!loopback) listener = undefined
-      const announced = await announce(expiresAt, loopback, startOptions?.publicBaseUrl ?? null)
       armSweep()
+      const stopped = () => closed || login.outcome.status !== "waiting" || expiresAt <= now()
+      let loopback: boolean
+      let announced: HookDelivery[]
+      try {
+        const binding = listener ??= listen(handleCallback)
+        loopback = (await binding) !== null
+        if (!loopback && listener === binding) listener = undefined
+        if (stopped()) throw new SignInFencedError()
+        announced = await announce(expiresAt, loopback, startOptions?.publicBaseUrl ?? null)
+        if (stopped()) throw new SignInFencedError()
+      } catch (error) {
+        if (login.outcome.status === "waiting") settle(login, { status: "failed", message: CHATGPT_LOGIN_EXPIRED })
+        sweep()
+        throw error
+      }
       const authorize = new URL(AUTHORIZE_URL)
       authorize.search = new URLSearchParams({
         response_type: "code",
@@ -534,31 +569,25 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
     },
 
     async startDevice(startOptions) {
+      const startedAt = now()
+      const setupDeadline = startedAt + EXCHANGE_TIMEOUT_MS
+      const claim = options.signInFence?.claim(setupDeadline, startedAt)
+      if (closed || claim === null) {
+        claim?.release()
+        return signInFenced
+      }
+      claim?.beginExchange(setupDeadline)
       sweep()
-      let response: Response
+      let started: Awaited<ReturnType<typeof requestDeviceCode>>
       try {
-        response = await exchangeFetch(DEVICE_USERCODE_URL, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ client_id: CHATGPT_OAUTH_CLIENT_ID }),
-          redirect: "error",
-          signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
-        })
-      } catch {
-        return { ok: false, status: 502, code: "device_unreachable", message: "Could not reach auth.openai.com to start a device sign-in." }
+        started = await track(requestDeviceCode())
+      } catch (error) {
+        claim?.release()
+        throw error
       }
-      const body = await readJsonObject(response)
-      if (response.status === 404) {
-        return { ok: false, status: 502, code: "device_unavailable", message: "auth.openai.com does not offer device sign-in right now. Use the browser sign-in instead." }
-      }
-      const deviceAuthId = typeof body?.device_auth_id === "string" ? body.device_auth_id : ""
-      const userCodeValue = body?.user_code ?? body?.usercode
-      const userCode = typeof userCodeValue === "string" ? userCodeValue : ""
-      if (!response.ok || !deviceAuthId || !userCode) {
-        return { ok: false, status: 502, code: "device_refused", message: `auth.openai.com refused to start a device sign-in (HTTP ${response.status}).` }
-      }
-      const intervalSeconds = Number.parseInt(String(body?.interval ?? ""), 10)
-      const intervalMs = Number.isFinite(intervalSeconds) ? Math.max(DEVICE_MIN_INTERVAL_MS, intervalSeconds * 1000) : DEVICE_DEFAULT_INTERVAL_MS
+      if (closed) { claim?.release(); return signInFenced }
+      if (!started.ok) { claim?.release(); return started }
+      const { deviceAuthId, userCode, intervalMs } = started
       retireOldest()
       const expiresAt = now() + DEVICE_TTL_MS
       const login: PendingLogin = {
@@ -571,9 +600,12 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
         name: startOptions?.name ?? null,
         expect: startOptions?.expect ?? null,
         outcome: { status: "waiting", expiresAt },
+        claim,
       }
+      claim?.waitUntil(expiresAt)
       logins.set(login.id, login)
       login.stopPolling = schedule(() => { void pollDevice(login, deviceAuthId, userCode, intervalMs) }, intervalMs).cancel
+      armSweep()
       return { ok: true, connectId: login.id, userCode, verificationUrl: CHATGPT_DEVICE_VERIFICATION_URL, expiresAt }
     },
 
@@ -585,7 +617,7 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
     async complete(connectId, pasted) {
       sweep()
       const login = logins.get(connectId)
-      if (!login) return { ok: false, status: 410, code: "expired_login", message: "This sign-in is no longer open. Start it again." }
+      if (!login) return { ok: false, status: 410, code: "expired_login", message: CHATGPT_LOGIN_EXPIRED }
       if (login.kind !== "redirect") return { ok: false, status: 400, code: "invalid_request", message: "This is a device-code sign-in; it finishes by itself once the code is entered." }
       const query = parseCallbackInput(pasted)
       if (!query) {
@@ -608,16 +640,49 @@ export function createChatGptLogin(options: ChatGptLoginOptions): ChatGptLogin {
     },
 
     close() {
-      for (const login of logins.values()) login.stopPolling?.()
+      closed = true
+      for (const login of logins.values()) {
+        if (login.outcome.status === "waiting") settle(login, { status: "failed", message: "Meridian stopped. Start a new sign-in from Profiles." })
+      }
       logins.clear()
       if (sweepTimer) clearTimeout(sweepTimer)
       sweepTimer = undefined
       const closing = listener
       listener = undefined
-      void closing?.then(open => open?.close())
+      void closing?.then(open => open?.close(), () => undefined)
       callback?.close("shutdown")
       callback = undefined
-      return Promise.allSettled([...exchanges]).then(() => undefined)
+      return Promise.allSettled([...credentialOperations]).then(() => undefined)
     },
+  }
+
+  async function requestDeviceCode(): Promise<Extract<ChatGptDeviceStart, { ok: false }> | {
+    readonly ok: true; readonly deviceAuthId: string; readonly userCode: string; readonly intervalMs: number
+  }> {
+    let response: Response
+    try {
+      response = await exchangeFetch(DEVICE_USERCODE_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_id: CHATGPT_OAUTH_CLIENT_ID }),
+        redirect: "error",
+        signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
+      })
+    } catch {
+      return { ok: false, status: 502, code: "device_unreachable", message: "Could not reach auth.openai.com to start a device sign-in." }
+    }
+    const body = await readJsonObject(response)
+    if (response.status === 404) {
+      return { ok: false, status: 502, code: "device_unavailable", message: "auth.openai.com does not offer device sign-in right now. Use the browser sign-in instead." }
+    }
+    const deviceAuthId = typeof body?.device_auth_id === "string" ? body.device_auth_id : ""
+    const userCodeValue = body?.user_code ?? body?.usercode
+    const userCode = typeof userCodeValue === "string" ? userCodeValue : ""
+    if (!response.ok || !deviceAuthId || !userCode) {
+      return { ok: false, status: 502, code: "device_refused", message: `auth.openai.com refused to start a device sign-in (HTTP ${response.status}).` }
+    }
+    const intervalSeconds = Number.parseInt(String(body?.interval ?? ""), 10)
+    const intervalMs = Number.isFinite(intervalSeconds) ? Math.max(DEVICE_MIN_INTERVAL_MS, intervalSeconds * 1000) : DEVICE_DEFAULT_INTERVAL_MS
+    return { ok: true, deviceAuthId, userCode, intervalMs }
   }
 }

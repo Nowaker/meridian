@@ -149,7 +149,8 @@ describe("ChatGPT sign-in", () => {
     const { login, tokenCalls, callback } = harness()
     await login.start()
     const page = await callback()(new URLSearchParams({ code: "c", state: "unknown" }))
-    expect(page.status).toBe(400)
+    expect(page.status).toBe(410)
+    expect(page.html).toContain("Profiles")
     expect(tokenCalls).toHaveLength(0)
   })
 
@@ -422,7 +423,7 @@ describe("ChatGPT sign-in through a relayed redirect", () => {
     const h = relayHarness()
     await h.login.start({ publicBaseUrl: "https://meridian.example" })
     const id = h.events[0]!.callback.id as string
-    expect((await h.relay(id, "/auth/callback", "code=c&state=forged"))?.status).toBe(400)
+    expect((await h.relay(id, "/auth/callback", "code=c&state=forged"))?.status).toBe(410)
     expect(h.connected).toHaveLength(0)
   })
 
