@@ -168,11 +168,9 @@ A redemption that went through is also announced on `/profiles/events` ([`reset_
 
 ### Auto-redeeming ChatGPT banked resets
 
-On an `owned` instance Meridian plans every seat's banked resets once a minute and, with the `resetAutoRedeem` ChatGPT setting on, redeems the due one by itself. It is off by default: two instances owning the same ChatGPT accounts must never both redeem them, so a supervisor (Vibeterm) turns it on for exactly one. A redeemed reset clears the seat's usage and starts its binding window again: the seat renews a full window after the redemption, or after its next request, not on its old date. A reset is spent as late as possible. For the seat's soonest-expiring reset that may still be tried (expiry E, the binding window's renewal R, margin `resetSafetyMarginHours`, 2 by default):
+On an `owned` instance Meridian plans every seat's banked resets once a minute and, with the `resetAutoRedeem` ChatGPT setting on, redeems the due one by itself. It is off by default: two instances owning the same ChatGPT accounts must never both redeem them, so a supervisor (Vibeterm) turns it on for exactly one. A redeemed reset clears the seat's usage and starts its binding window again: the seat renews a full window after the redemption, or after its next request, not on its old date. A reset is worth about the time the seat would otherwise sit spent, and it is spent as late as possible. For the seat's soonest-expiring reset that may still be tried (expiry E, the binding window's renewal R, margin `resetSafetyMarginHours`, 2 by default, and renewal wait `resetRenewalWaitHours`, 24 by default):
 
-- **usage**: once the binding window (the widest one at least a week wide;
-  5-hour windows never count) has at most `resetNearEmptyPoints` (0.5)
-  percentage points left, and only when R is at or after E - margin;
+- **usage**: once the binding window (the widest one at least a week wide; 5-hour windows never count) has at most `resetNearEmptyPoints` (0.5) percentage points left, now or as projected from its pace so far, when R is at or after E - margin, or when R comes more than the renewal wait after that moment. A seat that renews before E - margin and within the renewal wait of running out gets its quota back soon, so its reset waits for the deadline: with the defaults, a seat used up 6 days before its renewal redeems at once, and one that renews in 5 hours waits;
 - **deadline**: at E - margin, whatever the usage.
 
 ChatGPT counts a reset as applicable only once a seat is limited, so a due
@@ -191,18 +189,7 @@ by credit id, so two instances redeeming one seat at once name the same credit
 and send the same idempotency key, and ChatGPT spends it once. A person's
 redeem from the card skips this gate: ChatGPT decides.
 
-`GET /profiles/chatgpt-resets/plan` answers `{settings, seats, asOf}`.
-`settings` holds `enabled`, `nearEmptyPoints`, `safetyMarginHours` and
-`askAheadHours` (how far ahead a supervisor such as Vibeterm asks; Meridian
-only reports it). Each seat is `{profile, seat, available, listed, next: {creditKey,
-expiresAt} | null, binding: {type, utilization, resetsAt} | null, applicable,
-trigger: "usage" | "deadline" | "none", due, earliestRedeemAt, deadlineAt,
-decision: "pending" | "approved" | "prevented", heldUntil, reason,
-lastAttempt}`.
-`earliestRedeemAt` is exact for the deadline and projected from the window's
-pace so far for usage; `reason` is a sentence for a person. The plan is
-computed while auto-redeem is off too.
-`listed` is true when ChatGPT listed the seat's resets: `available` is then their count, so `available: 0` with `next: null` means the seat has none left. It is false when the list could not be read, and `available: 0` then says nothing about how many are left.
+`GET /profiles/chatgpt-resets/plan` answers `{settings, seats, asOf}`. `settings` holds `enabled`, `nearEmptyPoints`, `safetyMarginHours`, `renewalWaitHours` and `askAheadHours` (how far ahead a supervisor such as Vibeterm asks; Meridian only reports it). Each seat is `{profile, seat, available, listed, next: {creditKey, expiresAt} | null, binding: {type, utilization, resetsAt} | null, applicable, trigger: "usage" | "deadline" | "none", due, earliestRedeemAt, deadlineAt, decision: "pending" | "approved" | "prevented", heldUntil, reason, lastAttempt}`. `earliestRedeemAt` is exact for the deadline and projected from the window's pace so far for usage; `reason` is a sentence for a person. The plan is computed while auto-redeem is off too. `listed` is true when ChatGPT listed the seat's resets: `available` is then their count, so `available: 0` with `next: null` means the seat has none left. It is false when the list could not be read, and `available: 0` then says nothing about how many are left.
 
 `PUT /profiles/chatgpt-resets/decisions` with `{creditKey, decision:
 "approve" | "prevent"}` records the operator's say on one reset (same-origin

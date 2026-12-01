@@ -1684,15 +1684,7 @@ one is tried before any output reaches the client. `x-meridian-profile` pins a
 turn to one seat. `POST /profiles/chatgpt/remove` deletes an owned seat with
 its credentials.
 
-**Settings → ChatGPT** holds the gateway's own options: forwarding reasoning
-summaries, a per-request cost cap, a fallback model, when a seat with its plan
-spent may serve on purchased Codex credits (`never` by default), where
-free-plan seats rank, and banked reset auto-redeem: `resetAutoRedeem` (off by
-default; Vibeterm turns it on for one instance per fleet) spends a seat's soonest-expiring reset once its weekly usage has
-`resetNearEmptyPoints` (0.5) points left and the week does not renew before
-the reset's deadline, or `resetSafetyMarginHours` (2) before the reset expires;
-`resetAskAheadHours` (6) is how far ahead a supervisor asks. See [auto-redeeming
-banked resets](../MONITORING.md#auto-redeeming-chatgpt-banked-resets).
+**Settings → ChatGPT** holds the gateway's own options: forwarding reasoning summaries, a per-request cost cap, a fallback model, when a seat with its plan spent may serve on purchased Codex credits (`never` by default), where free-plan seats rank, and banked reset auto-redeem: `resetAutoRedeem` (off by default; Vibeterm turns it on for one instance per fleet) spends a seat's soonest-expiring reset once its weekly usage has `resetNearEmptyPoints` (0.5) points left, unless the week renews before the reset's deadline and within `resetRenewalWaitHours` (24; at most 720) of running out, or `resetSafetyMarginHours` (2) before the reset expires; `resetAskAheadHours` (6) is how far ahead a supervisor asks. See [auto-redeeming banked resets](../MONITORING.md#auto-redeeming-chatgpt-banked-resets).
 
 **Telemetry and health.** Each turn is recorded with `adapter: "chatgpt"`,
 valued at OpenAI list prices for the model that served it. `/health` carries a

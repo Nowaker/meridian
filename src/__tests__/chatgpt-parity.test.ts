@@ -308,13 +308,13 @@ describe("Fallback Model", () => {
 describe("ChatGPT feature settings", () => {
   it("defaults to thinking passthrough on, the client's reasoning summary, no budget, no fallback, never spending credits, and no reset auto-redeem", () => {
     resetChatGptFeatures()
-    expect(getChatGptFeatures()).toEqual({ thinkingPassthrough: true, reasoningSummary: "client", maxBudgetUsd: 0, fallbackModel: "", creditsPolicy: "never", seatCreditsPolicy: {}, freeSeatOrder: "before-credits", seatRenewalHours: {}, resetAutoRedeem: false, resetNearEmptyPoints: 0.5, resetSafetyMarginHours: 2, resetAskAheadHours: 6 })
+    expect(getChatGptFeatures()).toEqual({ thinkingPassthrough: true, reasoningSummary: "client", maxBudgetUsd: 0, fallbackModel: "", creditsPolicy: "never", seatCreditsPolicy: {}, freeSeatOrder: "before-credits", seatRenewalHours: {}, resetAutoRedeem: false, resetNearEmptyPoints: 0.5, resetSafetyMarginHours: 2, resetAskAheadHours: 6, resetRenewalWaitHours: 24 })
   })
 
   it("round-trips through settings.json", () => {
     updateChatGptFeatures({ thinkingPassthrough: false, maxBudgetUsd: 0.5 })
     updateChatGptFeatures({ fallbackModel: "gpt-5.4", creditsPolicy: "reserve" })
-    expect(getChatGptFeatures()).toEqual({ thinkingPassthrough: false, reasoningSummary: "client", maxBudgetUsd: 0.5, fallbackModel: "gpt-5.4", creditsPolicy: "reserve", seatCreditsPolicy: {}, freeSeatOrder: "before-credits", seatRenewalHours: {}, resetAutoRedeem: false, resetNearEmptyPoints: 0.5, resetSafetyMarginHours: 2, resetAskAheadHours: 6 })
+    expect(getChatGptFeatures()).toEqual({ thinkingPassthrough: false, reasoningSummary: "client", maxBudgetUsd: 0.5, fallbackModel: "gpt-5.4", creditsPolicy: "reserve", seatCreditsPolicy: {}, freeSeatOrder: "before-credits", seatRenewalHours: {}, resetAutoRedeem: false, resetNearEmptyPoints: 0.5, resetSafetyMarginHours: 2, resetAskAheadHours: 6, resetRenewalWaitHours: 24 })
     resetChatGptFeatures()
   })
 
@@ -331,6 +331,15 @@ describe("ChatGPT feature settings", () => {
 
     updateChatGptFeatures(validateChatGptFeatureUpdate({ seatCreditsPolicy: { "pro-abc123": "inherit" } }, [], resolve))
     expect(getChatGptFeatures().seatCreditsPolicy).toEqual({})
+    resetChatGptFeatures()
+  })
+
+  it("keeps the reset renewal wait in hours, from 0 to 720", () => {
+    for (const bad of [-1, 721, "24", Number.NaN, true]) {
+      expect(() => validateChatGptFeatureUpdate({ resetRenewalWaitHours: bad })).toThrow("resetRenewalWaitHours must be a number from 0 to 720")
+    }
+    updateChatGptFeatures(validateChatGptFeatureUpdate({ resetRenewalWaitHours: 48 }))
+    expect(getChatGptFeatures().resetRenewalWaitHours).toBe(48)
     resetChatGptFeatures()
   })
 

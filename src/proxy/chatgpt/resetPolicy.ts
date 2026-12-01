@@ -8,18 +8,24 @@
  * A redeemed reset clears the seat's windows and starts its binding window
  * again: the seat renews a full window after the redemption, or after its
  * next request, not on its old date (measured 2026-12-01, chatgpt/SPEC.md).
+ * So a reset is worth about the time the seat would otherwise sit spent.
  * A reset is spent as late as possible: as the seat runs out, which throws
  * away none of the window's quota, or just before the reset expires.
  * Only the binding window
  * counts (codex/windows.ts `codexBindingWindow`); a 5-hour window refills by
  * itself and never triggers. For the seat's soonest-expiring reset that may
- * still be tried (expiry E, binding window renewal R, safety margin M):
+ * still be tried (expiry E, binding window renewal R, safety margin M,
+ * renewal wait W = `renewalWaitHours`):
  *
  * - deadline: at E - M the reset is redeemed, whatever the usage;
  * - usage: once the binding window has at most `nearEmptyPoints` percentage
- *   points left, it is redeemed - but only when R >= E - M. A seat that
- *   renews before the deadline gets its quota back for free, so the reset
- *   waits for the deadline instead.
+ *   points left, now or as projected from its pace, it is redeemed - when
+ *   R >= E - M, or when R comes more than W after that moment. A seat that
+ *   renews before the deadline and within W of running out gets its quota
+ *   back for free soon, so the reset waits for the deadline instead. One
+ *   that would sit spent for longer spends the reset as it runs out, rather
+ *   than staying unusable until it renews and spending the reset at the
+ *   deadline on a partly used window.
  *
  * Measured 2026-11-28 on ten live seats: ChatGPT reports a reset as
  * applicable (`applicable_available_count` > 0) only once the seat is limited
@@ -44,6 +50,8 @@ export interface ResetAutoRedeemSettings {
   safetyMarginHours: number
   /** How long before a redeem a supervisor (Vibeterm) asks about it, in hours. Meridian only reports it. */
   askAheadHours: number
+  /** How long a seat that renews before the deadline may sit spent waiting for its renewal, in hours, before the usage trigger fires. */
+  renewalWaitHours: number
 }
 
 export type ResetTrigger = "deadline" | "usage" | "none"
@@ -169,14 +177,26 @@ export function planSeatReset(input: SeatResetInput): SeatResetPlan {
   }
 
   if (now >= deadlineAt) return plan("deadline", deadlineAt, `The reset expires ${when(expiresAt)}; its deadline has passed.${retrying}`)
-  if (!window || window.resetsAt === null || window.resetsAt < deadlineAt) {
-    return plan("deadline", deadlineAt, window?.resetsAt != null
-      ? `The ${window.type} window renews ${when(window.resetsAt)}, before the reset's deadline, so the reset waits for its deadline.`
-      : "No binding window is known, so the reset waits for its deadline.")
-  }
+  if (!window || window.resetsAt === null) return plan("deadline", deadlineAt, "No binding window is known, so the reset waits for its deadline.")
+  const renewsAt = window.resetsAt
+  const used = `${Math.round((window.utilization ?? 0) * 100)}% used`
   const empty = projectedEmpty(window, threshold, now)
+  if (renewsAt < deadlineAt) {
+    if (empty === null) {
+      return plan("deadline", deadlineAt, `The ${window.type} window renews ${when(renewsAt)}, before the reset's deadline, so the reset waits for its deadline.`)
+    }
+    const renewalWait = `${settings.renewalWaitHours} hour${settings.renewalWaitHours === 1 ? "" : "s"}`
+    if (renewsAt - empty <= settings.renewalWaitHours * 3_600_000) {
+      return plan("deadline", deadlineAt, empty <= now
+        ? `The ${window.type} window is ${used} but renews ${when(renewsAt)}, within ${renewalWait} and before the reset's deadline, so the reset waits for its deadline.`
+        : `At its pace the ${window.type} window runs out around ${when(empty)} but renews ${when(renewsAt)}, within ${renewalWait} of that and before the reset's deadline, so the reset waits for its deadline.`)
+    }
+    return empty <= now
+      ? plan("usage", now, `The ${window.type} window is ${used} and renews only ${when(renewsAt)}, more than ${renewalWait} away.${retrying}`)
+      : plan("usage", empty, `At its pace the ${window.type} window runs out around ${when(empty)} and renews only ${when(renewsAt)}, more than ${renewalWait} later.`)
+  }
   if (empty !== null && empty <= now) {
-    return plan("usage", now, `The ${window.type} window is ${Math.round((window.utilization ?? 0) * 100)}% used and renews only ${when(window.resetsAt)}, after the reset's deadline.${retrying}`)
+    return plan("usage", now, `The ${window.type} window is ${used} and renews only ${when(renewsAt)}, after the reset's deadline.${retrying}`)
   }
   if (empty !== null && empty < deadlineAt) {
     return plan("usage", empty, `At its pace the ${window.type} window runs out around ${when(empty)}, before the reset's deadline.`)

@@ -3,7 +3,8 @@ import { planSeatReset } from "../proxy/chatgpt/resetPolicy"
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
-const WEEK = 7 * 24 * HOUR
+const DAY = 24 * HOUR
+const WEEK = 7 * DAY
 const NOW = Date.UTC(2026, 10, 28, 12)
 const DEADLINE = NOW + 46 * HOUR
 
@@ -13,7 +14,7 @@ function plan(utilization: number, elapsedMinutes: number, expiresAt = NOW + 48 
     windows: [{ type: "7d", utilization, resetsAt: NOW + WEEK - elapsedMinutes * MINUTE, limitWindowSeconds: WEEK / 1000 }],
     credits: [{ id: "c-1", status: "available", expiresAt }],
     applicable: 0, attempts: [], decisions: {}, now: NOW,
-    settings: { enabled: true, nearEmptyPoints: 0.5, safetyMarginHours: 2, askAheadHours: 6 },
+    settings: { enabled: true, nearEmptyPoints: 0.5, safetyMarginHours: 2, askAheadHours: 6, renewalWaitHours: 24 },
   })
 }
 
@@ -36,5 +37,13 @@ describe("reset usage projections", () => {
 
   it("is due at the deadline even with an immature sample", () => {
     expect(plan(0.01, 3, NOW + 2 * HOUR)).toMatchObject({ trigger: "deadline", due: true, earliestRedeemAt: NOW })
+  })
+
+  it("does not project a window that renews before the reset's deadline before the minimum sample age", () => {
+    expect(plan(0.5, 29, NOW + 10 * DAY)).toMatchObject({ trigger: "deadline", due: false, earliestRedeemAt: NOW + 10 * DAY - 2 * HOUR })
+  })
+
+  it("projects a window that renews before the reset's deadline, but days after it runs out, after a half-hour sample", () => {
+    expect(plan(0.5, 30, NOW + 10 * DAY)).toMatchObject({ trigger: "usage", due: false, earliestRedeemAt: NOW + 29 * MINUTE + 42_000 })
   })
 })
