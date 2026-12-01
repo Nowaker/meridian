@@ -69,6 +69,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   derivation from the credit id, so the two tools cannot spend one credit
   twice. After a confirmed redemption the seat's cached usage is dropped, its
   quota bench lifted and its usage read again.
+  Every confirmed redemption, scheduled or from the seat's card, appends `reset_redeemed` to `/profiles/events`, so a supervisor can retire what it asked about that reset.
   - **A redemption starts the binding window again; it does not keep the renewal date.** The seat renews a full window after the redemption, or after its next request. Desktop's reset ledger, joined with its plan on 2026-12-01, shows it: two seats renew exactly 7 days and 2 seconds after their redemptions, and no seat renews sooner than 7 days after its last one. A reset spent as the window runs out throws away none of the window's quota; one spent earlier gives back only what was used, while the renewal moves out by up to a full window.
 - **Auto-redeem spends a reset as late as it can** (`resetPolicy.ts`, pure;
   `resetScheduler.ts`, a one-minute tick started by `startProxyServer` on an
@@ -82,6 +83,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   soonest expiry first, ties by id, so a race spends one credit under one
   idempotency key. A "don't redeem" decision holds its seat until the binding
   window renews. The plan is computed while auto-redeem is off, so a supervisor can ask ahead of it; Meridian never asks anyone itself.
+  Each seat says whether ChatGPT listed its resets (`listed`), so a supervisor can tell a seat with none left from one whose credit list was not read.
   - **Usage forecasts need 30 minutes of elapsed window time.** Before then, the plan falls back to the deadline unless observed usage is already at or above the threshold and eligible for usage redemption. The fixed minimum keeps the first few minutes from driving a forecast without making fast burns wait hours or days for a fraction of the weekly or monthly window to pass. `askAheadHours` controls when the supervisor asks, not when the estimate becomes available. Both due triggers retain their existing rules.
 - Seats are profiles with `type: "chatgpt"` and their own active pointer; they
   never live in Claude's profile config. All additions are absent unless

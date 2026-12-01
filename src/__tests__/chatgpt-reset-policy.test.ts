@@ -102,6 +102,12 @@ describe("planSeatReset", () => {
     expect(planSeatReset(input({ credits: null }))).toMatchObject({ trigger: "none", next: null, reason: "ChatGPT did not list this seat's resets." })
     expect(planSeatReset(input({ credits: [] }))).toMatchObject({ trigger: "none", reason: "This seat has no banked reset." })
   })
+
+  it("says whether ChatGPT listed the seat's resets, so an unread list is not none left", () => {
+    expect(planSeatReset(input({ credits: null }))).toMatchObject({ listed: false, available: 0, next: null })
+    expect(planSeatReset(input({ credits: [] }))).toMatchObject({ listed: true, available: 0, next: null })
+    expect(planSeatReset(input())).toMatchObject({ listed: true, available: 1 })
+  })
 })
 
 const LIST_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"

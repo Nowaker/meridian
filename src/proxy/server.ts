@@ -13131,6 +13131,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   async function chatGptRedeemResponse(c: Context, profileId: string, seat: string, result: ResetRedeemResult): Promise<Response> {
     switch (result.kind) {
       case "redeemed": {
+        appendResetEvent({ kind: "reset_redeemed", seat, creditKey: result.creditKey, expiresAt: result.expiresAt, trigger: "manual", earliestRedeemAt: null, outcome: "redeemed", error: null })
         await afterChatGptReset(profileId, seat)
         const usage = chatGptProfiles?.quotaEntries().find(e => e.id === profileId) ?? null
         return c.json({ profile: profileId, result: "redeemed", creditKey: result.creditKey, expiresAt: result.expiresAt, windowsReset: result.windowsReset, redeemedAt: result.redeemedAt, remaining: result.remaining, usage })

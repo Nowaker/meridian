@@ -2089,6 +2089,7 @@ describe("owned mode signs its own seats in", () => {
       { id: "c-soon", status: "available", expires_at: new Date(soon).toISOString() },
     ]
     let used = 100
+    let refuse = false
     const consumed: unknown[] = []
     const serve = globalThis.fetch
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -2096,6 +2097,7 @@ describe("owned mode signs its own seats in", () => {
       if (url === `${WHAM_PREFIX}rate-limit-reset-credits/consume`) {
         const body = JSON.parse(String(init?.body)) as { credit_id: string }
         consumed.push(body)
+        if (refuse) return Response.json({ error: { code: "not_applicable" } }, { status: 400 })
         credits = credits.filter(c => c.id !== body.credit_id)
         used = 0
         return Response.json({ code: "ok", windows_reset: ["secondary"] })
@@ -2119,9 +2121,12 @@ describe("owned mode signs its own seats in", () => {
       expect(seat.resets).toEqual({ available: 2, expiresAt: [soon, later] })
 
       const redeem = (id: string, origin?: string) => proxy.app.fetch(new Request(`http://localhost/profiles/${id}/chatgpt-resets/redeem`, { method: "POST", headers: origin ? { origin } : {} }))
+      type Events = { events: Array<{ kind: string; profile: string; provider?: string; reset?: Record<string, unknown> }> }
+      const events = async () => ((await (await proxy.app.fetch(new Request("http://localhost/profiles/events"))).json()) as Events).events.filter(e => e.kind.startsWith("reset_"))
       expect((await redeem(seat.id, "https://evil.example")).status).toBe(403)
       expect((await redeem("nobody")).status).toBe(404)
       expect(consumed).toHaveLength(0)
+      expect(await events()).toEqual([])
 
       const res = await redeem(seat.id)
       expect(res.status).toBe(200)
@@ -2132,6 +2137,17 @@ describe("owned mode signs its own seats in", () => {
       expect((body.usage as { windows: Array<{ utilization: number }> }).windows[0]!.utilization).toBe(0)
       const ledger = JSON.parse(readFileSync(join(storeDir, "chatgpt-reset-ledger.json"), "utf8")) as { attempts: Array<{ outcome: string; trigger: string }> }
       expect(ledger.attempts.map(a => [a.trigger, a.outcome])).toEqual([["manual", "redeemed"]])
+      expect(await events()).toEqual([expect.objectContaining({
+        kind: "reset_redeemed", provider: "chatgpt", profile: seat.id,
+        reset: { creditKey: body.creditKey, expiresAt: soon, trigger: "manual", earliestRedeemAt: null, outcome: "redeemed", error: null },
+      })])
+      expect(JSON.stringify(await events())).not.toContain("c-soon")
+
+      refuse = true
+      const refused = await redeem(seat.id)
+      expect(refused.status).toBe(502)
+      expect(await refused.json()).toMatchObject({ code: "redeem_failed", indeterminate: false })
+      expect((await events()).map(e => e.kind)).toEqual(["reset_redeemed"])
       expect(tokenCalls).toBe(0)
     } finally {
       proxy.chatGpt!.release()
@@ -2180,13 +2196,13 @@ describe("owned mode signs its own seats in", () => {
     const proxy = await server("owned")
     await proxy.chatGpt!.acquire()
     try {
-      type Plan = { settings: { enabled: boolean }; seats: Array<{ profile: string; trigger: string; due: boolean; decision: string; next: { creditKey: string; expiresAt: number } | null }> }
+      type Plan = { settings: { enabled: boolean }; seats: Array<{ profile: string; listed: boolean; available: number; trigger: string; due: boolean; decision: string; next: { creditKey: string; expiresAt: number } | null }> }
       await proxy.app.fetch(new Request("http://localhost/v1/usage/quota/all"))
       const plan = async () => (await (await proxy.app.fetch(new Request("http://localhost/profiles/chatgpt-resets/plan"))).json()) as Plan
       const first = await plan()
       expect(first.settings.enabled).toBe(false)
       expect(first.seats).toHaveLength(1)
-      expect(first.seats[0]).toMatchObject({ trigger: "usage", due: true, decision: "pending", next: { expiresAt: soon } })
+      expect(first.seats[0]).toMatchObject({ listed: true, available: 2, trigger: "usage", due: true, decision: "pending", next: { expiresAt: soon } })
 
       const decide = (body: unknown, origin?: string) => proxy.app.fetch(new Request("http://localhost/profiles/chatgpt-resets/decisions", {
         method: "PUT", headers: { "content-type": "application/json", ...(origin ? { origin } : {}) }, body: JSON.stringify(body),

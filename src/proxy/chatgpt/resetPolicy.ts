@@ -59,6 +59,8 @@ export interface ResetPlanAttempt {
 export interface SeatResetPlan {
   seat: string
   available: number
+  /** Whether ChatGPT listed the seat's resets; when false, `available` is 0 without saying that none is left. */
+  listed: boolean
   /** The reset the next redemption spends, or null when none may be tried. */
   next: { creditKey: string; expiresAt: number | null } | null
   binding: { type: string; utilization: number | null; resetsAt: number | null } | null
@@ -133,7 +135,7 @@ export function planSeatReset(input: SeatResetInput): SeatResetPlan {
   const last = next ? attemptsOf(next.creditKey).at(-1) : bySeat.at(-1)
   const heldUntil = (input.holds?.[seat] ?? 0) > now ? input.holds![seat]! : null
   const base = {
-    seat, available: input.credits?.length ?? 0, binding, applicable: input.applicable, heldUntil,
+    seat, available: input.credits?.length ?? 0, listed: input.credits !== null, binding, applicable: input.applicable, heldUntil,
     lastAttempt: last ? { trigger: last.trigger, attemptedAt: last.attemptedAt, outcome: last.outcome, error: last.error } : null,
   }
   const none = (reason: string, nextCredit: SeatResetPlan["next"] = null): SeatResetPlan => ({
