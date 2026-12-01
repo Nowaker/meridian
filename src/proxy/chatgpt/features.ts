@@ -347,7 +347,7 @@ export function chatGptFeatureCapabilities(features: ChatGptFeatures): Array<{ n
       name: "Reset Auto-Redeem",
       status: features.resetAutoRedeem ? "on" : "off",
       detail: features.resetAutoRedeem
-        ? `A seat's soonest-expiring banked reset is redeemed ${features.resetSafetyMarginHours}h before it expires, or as soon as its weekly window has ${features.resetNearEmptyPoints} points left, unless that window renews within ${features.resetRenewalWaitHours}h of then and before the reset's deadline.`
+        ? `A seat's soonest-expiring banked reset is redeemed as soon as its weekly window has ${features.resetNearEmptyPoints} points left, unless that window renews within ${features.resetRenewalWaitHours}h of then and before the reset's deadline, or ${features.resetSafetyMarginHours}h before it expires if the seat has used more of its window than has passed.`
         : "Banked resets are redeemed only from a seat's card.",
     },
     {

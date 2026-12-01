@@ -171,7 +171,7 @@ A redemption that went through is also announced on `/profiles/events` ([`reset_
 On an `owned` instance Meridian plans every seat's banked resets once a minute and, with the `resetAutoRedeem` ChatGPT setting on, redeems the due one by itself. It is off by default: two instances owning the same ChatGPT accounts must never both redeem them, so a supervisor (Vibeterm) turns it on for exactly one. A redeemed reset clears the seat's usage and starts its binding window again: the seat renews a full window after the redemption, or after its next request, not on its old date. A reset is worth about the time the seat would otherwise sit spent, and it is spent as late as possible. For the seat's soonest-expiring reset that may still be tried (expiry E, the binding window's renewal R, margin `resetSafetyMarginHours`, 2 by default, and renewal wait `resetRenewalWaitHours`, 24 by default):
 
 - **usage**: once the binding window (the widest one at least a week wide; 5-hour windows never count) has at most `resetNearEmptyPoints` (0.5) percentage points left, now or as projected from its pace so far, when R is at or after E - margin, or when R comes more than the renewal wait after that moment. A seat that renews before E - margin and within the renewal wait of running out gets its quota back soon, so its reset waits for the deadline: with the defaults, a seat used up 6 days before its renewal redeems at once, and one that renews in 5 hours waits;
-- **deadline**: at E - margin, whatever the usage.
+- **deadline**: at E - margin, when that gains. Redeemed at t, a reset gives back the used share u of the binding window and moves its renewal R out to t + L, the window's length L later, so it goes ahead only when u + (R - t) / L > 1: when the seat has used more of its window than the share of it that has passed. Otherwise the plan's `trigger` is `none`, its `reason` says what the redemption would give back and cost (ahead of the deadline, also how much use would make it gain), and the reset is left to expire. An approval does not override this, and a redeem from the seat's card is not judged. With the usage or the renewal unknown, or a window that renews before the deadline, the reset is redeemed at E - margin as before until a reading of the window covering the deadline exists.
 
 ChatGPT counts a reset as applicable only once a seat is limited, so a due
 reset is tried even when it is not: a refusal leaves it banked and it is tried
@@ -179,15 +179,7 @@ again every 30 minutes, each time with an idempotency key of its own. A reset
 that went through but left the binding window as used as before is
 `spent_without_reset` and is reported as a failure.
 
-Right before the irreversible consume, a scheduled redemption lists the
-seat's credits and reads its usage again, with no cache, and stops, recorded
-`superseded` (the credit stays banked), when the credit is gone, the binding
-window started within the last 15 minutes and is not near empty (another
-instance, or a renewal, just reset it), or a usage-triggered redemption finds
-the window no longer near empty. Credits are taken soonest expiry first, ties
-by credit id, so two instances redeeming one seat at once name the same credit
-and send the same idempotency key, and ChatGPT spends it once. A person's
-redeem from the card skips this gate: ChatGPT decides.
+Right before the irreversible consume, a scheduled redemption lists the seat's credits and reads its usage again, with no cache, and stops, recorded `superseded` (the credit stays banked), when the credit is gone, the binding window started within the last 15 minutes and is not near empty (another instance, or a renewal, just reset it), a usage-triggered redemption finds the window no longer near empty, or a deadline-triggered one finds that redeeming now would no longer gain. Credits are taken soonest expiry first, ties by credit id, so two instances redeeming one seat at once name the same credit and send the same idempotency key, and ChatGPT spends it once. A person's redeem from the card skips this gate: ChatGPT decides.
 
 `GET /profiles/chatgpt-resets/plan` answers `{settings, seats, asOf}`. `settings` holds `enabled`, `nearEmptyPoints`, `safetyMarginHours`, `renewalWaitHours` and `askAheadHours` (how far ahead a supervisor such as Vibeterm asks; Meridian only reports it). Each seat is `{profile, seat, available, listed, next: {creditKey, expiresAt} | null, binding: {type, utilization, resetsAt} | null, applicable, trigger: "usage" | "deadline" | "none", due, earliestRedeemAt, deadlineAt, decision: "pending" | "approved" | "prevented", heldUntil, reason, lastAttempt}`. `earliestRedeemAt` is exact for the deadline and projected from the window's pace so far for usage; `reason` is a sentence for a person. The plan is computed while auto-redeem is off too. `listed` is true when ChatGPT listed the seat's resets: `available` is then their count, so `available: 0` with `next: null` means the seat has none left. It is false when the list could not be read, and `available: 0` then says nothing about how many are left.
 

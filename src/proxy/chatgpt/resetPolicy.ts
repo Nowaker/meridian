@@ -10,14 +10,20 @@
  * next request, not on its old date (measured 2026-12-01, chatgpt/SPEC.md).
  * So a reset is worth about the time the seat would otherwise sit spent.
  * A reset is spent as late as possible: as the seat runs out, which throws
- * away none of the window's quota, or just before the reset expires.
- * Only the binding window
+ * away none of the window's quota, or just before the reset expires, when
+ * that still gains. Only the binding window
  * counts (codex/windows.ts `codexBindingWindow`); a 5-hour window refills by
  * itself and never triggers. For the seat's soonest-expiring reset that may
- * still be tried (expiry E, binding window renewal R, safety margin M,
- * renewal wait W = `renewalWaitHours`):
+ * still be tried (expiry E, binding window renewal R and length L, safety
+ * margin M, renewal wait W = `renewalWaitHours`):
  *
- * - deadline: at E - M the reset is redeemed, whatever the usage;
+ * - deadline: at E - M the reset is redeemed when that gains. Redeemed at t,
+ *   it gives back the used share u of the binding window and moves the
+ *   renewal out to t + L, so it goes ahead only when u + (R - t) / L > 1:
+ *   when the seat has used more of its window than the share of it that has
+ *   passed. One that would lose is left to expire, approved or not. With u
+ *   or R unknown, or R before t (no reading covers t yet), it is redeemed at
+ *   E - M as before;
  * - usage: once the binding window has at most `nearEmptyPoints` percentage
  *   points left, now or as projected from its pace, it is redeemed - when
  *   R >= E - M, or when R comes more than W after that moment. A seat that
@@ -40,7 +46,7 @@
 
 import type { CodexResetCredit, CodexUsageWindow } from "../codex/types"
 import { codexBindingWindow } from "../codex/windows"
-import { isIntactRefusal, mayTryAutomatically, RESET_RETRY_AFTER_REFUSAL_MS, resetCreditKey, type ResetAttempt, type ResetDecision } from "./resetRedeem"
+import { isIntactRefusal, mayTryAutomatically, redemptionGain, RESET_RETRY_AFTER_REFUSAL_MS, resetCreditKey, type ResetAttempt, type ResetDecision } from "./resetRedeem"
 
 export interface ResetAutoRedeemSettings {
   enabled: boolean
@@ -123,6 +129,18 @@ function projectedEmpty(window: CodexUsageWindow, threshold: number, now: number
 }
 
 const when = (ms: number) => new Date(ms).toISOString().replace(/:\d\d\.\d+Z$/, "Z")
+const percent = (share: number) => `${Math.round(share * 100)}%`
+
+const MINUTE_MS = 60_000
+const HOUR_MS = 60 * MINUTE_MS
+const DAY_MS = 24 * HOUR_MS
+
+/** A duration in the largest unit it spans at least twice: "5 days", "18 hours", "40 minutes". */
+function span(ms: number): string {
+  const unit = ms >= 2 * DAY_MS ? { ms: DAY_MS, name: "day" } : ms >= 2 * HOUR_MS ? { ms: HOUR_MS, name: "hour" } : { ms: MINUTE_MS, name: "minute" }
+  const count = Math.max(1, Math.round(ms / unit.ms))
+  return `${count} ${unit.name}${count === 1 ? "" : "s"}`
+}
 
 export function planSeatReset(input: SeatResetInput): SeatResetPlan {
   const { seat, settings, now } = input
@@ -175,19 +193,27 @@ export function planSeatReset(input: SeatResetInput): SeatResetPlan {
       reason: reason + (settings.enabled ? "" : " Auto-redeem is off on this instance, so it does not redeem this by itself."),
     }
   }
+  const atDeadline = (reason: string): SeatResetPlan => {
+    const t = Math.max(now, deadlineAt, retryAt)
+    const judged = window ? redemptionGain(window, t) : null
+    if (!window || judged === null || judged.gain > 0) return plan("deadline", deadlineAt, reason)
+    const at = t <= now ? "now" : t === deadlineAt ? `at the deadline, ${when(t)},` : `at ${when(t)}`
+    const unless = t <= now ? "" : ` unless the window is more than ${percent(judged.passed)} used by then`
+    return none(`Redeeming ${at} would give back ${percent(judged.used)} of the ${window.type} window and move its renewal ${span(judged.delay)} later, a net loss, so the reset is left to expire${unless}.`, nextCredit)
+  }
 
-  if (now >= deadlineAt) return plan("deadline", deadlineAt, `The reset expires ${when(expiresAt)}; its deadline has passed.${retrying}`)
-  if (!window || window.resetsAt === null) return plan("deadline", deadlineAt, "No binding window is known, so the reset waits for its deadline.")
+  if (now >= deadlineAt) return atDeadline(`The reset expires ${when(expiresAt)}; its deadline has passed.${retrying}`)
+  if (!window || window.resetsAt === null) return atDeadline("No binding window is known, so the reset waits for its deadline.")
   const renewsAt = window.resetsAt
   const used = `${Math.round((window.utilization ?? 0) * 100)}% used`
   const empty = projectedEmpty(window, threshold, now)
   if (renewsAt < deadlineAt) {
     if (empty === null) {
-      return plan("deadline", deadlineAt, `The ${window.type} window renews ${when(renewsAt)}, before the reset's deadline, so the reset waits for its deadline.`)
+      return atDeadline(`The ${window.type} window renews ${when(renewsAt)}, before the reset's deadline, so the reset waits for its deadline.`)
     }
     const renewalWait = `${settings.renewalWaitHours} hour${settings.renewalWaitHours === 1 ? "" : "s"}`
     if (renewsAt - empty <= settings.renewalWaitHours * 3_600_000) {
-      return plan("deadline", deadlineAt, empty <= now
+      return atDeadline(empty <= now
         ? `The ${window.type} window is ${used} but renews ${when(renewsAt)}, within ${renewalWait} and before the reset's deadline, so the reset waits for its deadline.`
         : `At its pace the ${window.type} window runs out around ${when(empty)} but renews ${when(renewsAt)}, within ${renewalWait} of that and before the reset's deadline, so the reset waits for its deadline.`)
     }
@@ -201,5 +227,5 @@ export function planSeatReset(input: SeatResetInput): SeatResetPlan {
   if (empty !== null && empty < deadlineAt) {
     return plan("usage", empty, `At its pace the ${window.type} window runs out around ${when(empty)}, before the reset's deadline.`)
   }
-  return plan("deadline", deadlineAt, `No earlier usage trigger is projected for the ${window.type} window, so the reset waits for its deadline.`)
+  return atDeadline(`No earlier usage trigger is projected for the ${window.type} window, so the reset waits for its deadline.`)
 }

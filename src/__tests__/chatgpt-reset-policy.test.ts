@@ -52,11 +52,13 @@ describe("planSeatReset", () => {
   })
 
   it("never lets a 5-hour window trigger", () => {
-    expect(planSeatReset(input({ windows: [fiveHour(1), weekly(0.3, 4 * DAY)] }))).toMatchObject({ trigger: "deadline", due: false })
+    expect(planSeatReset(input({ windows: [fiveHour(1), weekly(0.65, 4 * DAY)], credits: [credit("c-1", DAY + 2 * HOUR)] })))
+      .toMatchObject({ trigger: "deadline", due: false, earliestRedeemAt: NOW + DAY })
   })
 
-  it("redeems at the deadline whatever the usage", () => {
-    expect(planSeatReset(input({ windows: [weekly(0.1, 4 * DAY)], credits: [credit("c-1", HOUR)] }))).toMatchObject({ trigger: "deadline", due: true })
+  it("redeems at the deadline only when that gains", () => {
+    expect(planSeatReset(input({ windows: [weekly(0.5, 4 * DAY)], credits: [credit("c-1", HOUR)] }))).toMatchObject({ trigger: "deadline", due: true })
+    expect(planSeatReset(input({ windows: [weekly(0.1, 4 * DAY)], credits: [credit("c-1", HOUR)] }))).toMatchObject({ trigger: "none", due: false })
   })
 
   it("projects the usage trigger from the window's pace", () => {
@@ -152,6 +154,50 @@ describe("a seat that renews before the reset's deadline", () => {
   })
 })
 
+describe("a deadline redemption", () => {
+  const lapsing = (window: CodexUsageWindow, over: Partial<SeatResetInput> = {}) =>
+    planSeatReset(input({ windows: [window], credits: [credit("c-1", HOUR)], ...over }))
+
+  it("leaves the reset to expire when it would give back less than it moves the renewal out", () => {
+    // 30% used with 5 of the window's 7 days passed: redeeming now gives back 30% and renews 5 days later than it would.
+    const plan = lapsing(weekly(0.3, 2 * DAY))
+    expect(plan).toMatchObject({ trigger: "none", due: false, earliestRedeemAt: null, next: { creditKey: resetCreditKey(SEAT, "c-1") } })
+    for (const value of ["give back 30%", "5 days later"]) expect(plan.reason).toContain(value)
+    expect(lapsing(weekly(0.8, 2 * DAY))).toMatchObject({ trigger: "deadline", due: true })
+  })
+
+  it("plans none ahead of a deadline that would lose, naming the usage that would make it gain", () => {
+    // A day into the window; at the deadline, a day from now, 2 of its 7 days will have passed.
+    const ahead = (used: number) => planSeatReset(input({ windows: [weekly(used, 6 * DAY)], credits: [credit("c-1", DAY + 2 * HOUR)] }))
+    const plan = ahead(0.1)
+    expect(plan).toMatchObject({ trigger: "none", due: false, earliestRedeemAt: null })
+    for (const value of ["2026-11-29T12:00Z", "give back 10%", "2 days later", "more than 29% used"]) expect(plan.reason).toContain(value)
+    expect(ahead(0.3)).toMatchObject({ trigger: "deadline", due: false, earliestRedeemAt: NOW + DAY })
+  })
+
+  it("does not let an approval redeem a reset that would lose", () => {
+    expect(lapsing(weekly(0.3, 2 * DAY), { decisions: { [resetCreditKey(SEAT, "c-1")]: "approve" } }))
+      .toMatchObject({ trigger: "none", due: false, decision: "approved" })
+  })
+
+  it("does not redeem when it would give back exactly what it costs", () => {
+    // Half the window used and half of it passed.
+    expect(lapsing(weekly(0.5, 3.5 * DAY)).trigger).toBe("none")
+    expect(lapsing(weekly(0.51, 3.5 * DAY))).toMatchObject({ trigger: "deadline", due: true })
+  })
+
+  it("redeems as before when it cannot be judged", () => {
+    const due = { trigger: "deadline", due: true }
+    expect(lapsing({ type: "7d", utilization: null, resetsAt: NOW + 2 * DAY, limitWindowSeconds: 604_800 })).toMatchObject(due)
+    expect(lapsing({ type: "7d", utilization: 0.1, resetsAt: null, limitWindowSeconds: 604_800 })).toMatchObject(due)
+    // A reading of a window that has renewed since says nothing about the window now.
+    expect(lapsing(weekly(0.1, -HOUR))).toMatchObject(due)
+    // Renewing before the deadline, the seat will be in a window nothing has been read from yet.
+    expect(planSeatReset(input({ windows: [weekly(0.1, 2 * DAY)], credits: [credit("c-1", 4 * DAY)] })))
+      .toMatchObject({ trigger: "deadline", due: false, earliestRedeemAt: NOW + 4 * DAY - 2 * HOUR })
+  })
+})
+
 const LIST_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 const CONSUME_URL = `${LIST_URL}/consume`
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -223,6 +269,19 @@ describe("redeemer outcomes", () => {
     const fake = chatgpt(() => ({ status: 200, body: { code: "ok", windows_reset: ["primary"] }, spend: true, clear: true }))
     expect(await redeemer(fake.fetchImpl, () => NOW).redeem(SEAT, "usage")).toMatchObject({ kind: "redeemed", remaining: 0 })
   })
+
+  it("skips a deadline redemption its fresh read shows would lose, and sends a person's", async () => {
+    const clears = () => ({ status: 200, body: { code: "ok", windows_reset: ["primary"] }, spend: true, clear: true })
+    // The fake's window renews in 4 of its 7 days, so 43% of it has passed.
+    const losing = chatgpt(clears, 20)
+    const target = redeemer(losing.fetchImpl, () => NOW)
+    const skipped = await target.redeem(SEAT, "deadline")
+    expect(skipped).toMatchObject({ kind: "superseded" })
+    expect((skipped as { reason: string }).reason).toContain("7d window is 20% used with 43% of it passed")
+    expect(losing.keys).toEqual([])
+    expect(await target.redeem(SEAT, "manual")).toMatchObject({ kind: "redeemed" })
+    expect(await redeemer(chatgpt(clears, 60).fetchImpl, () => NOW).redeem(SEAT, "deadline")).toMatchObject({ kind: "redeemed" })
+  })
 })
 
 describe("the reset scheduler", () => {
@@ -264,9 +323,17 @@ describe("the reset scheduler", () => {
     await quiet.sched.tick()
     expect(quiet.events.map(e => e.kind)).toEqual(["reset_planned"])
 
-    const last = scheduler(chatgpt(() => ({ status: 409, body: {}, spend: false, clear: false }), 100, false), { used: 20, expiresIn: 20 * 60_000 })
+    const last = scheduler(chatgpt(() => ({ status: 409, body: {}, spend: false, clear: false }), 100, false), { used: 60, expiresIn: 20 * 60_000 })
     await last.sched.tick()
     expect(last.events.map(e => [e.kind, e.trigger, e.outcome])).toEqual([["reset_planned", "deadline", null], ["reset_redeem_failed", "deadline", "not_applicable"]])
+  })
+
+  it("sends no deadline redemption that would lose", async () => {
+    const fake = chatgpt(() => { throw new Error("must not consume") })
+    const { sched, events } = scheduler(fake, { used: 20, expiresIn: 20 * 60_000 })
+    await sched.tick()
+    expect(events).toEqual([])
+    expect(fake.keys).toEqual([])
   })
 
   it("reports a reset spent without clearing anything as a failure", async () => {

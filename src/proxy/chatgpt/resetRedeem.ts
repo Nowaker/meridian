@@ -25,7 +25,8 @@
  * redeemed since this one planned. Right before the irreversible POST a
  * scheduled redemption lists the credits and reads the seat's usage afresh
  * and stops, recorded `superseded`, when its credit is gone, the binding
- * window no longer meets the usage trigger, or the window started within
+ * window no longer meets the usage trigger, a deadline redemption would no
+ * longer gain (`redemptionGain`), or the window started within
  * RECENT_RESET_MS (someone just reset it). Credits are taken soonest expiry
  * first, ties by id, so two instances redeeming at once name the same credit
  * and the provider spends it once.
@@ -46,6 +47,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { consumeResetCredit, listResetCredits } from "./resetCredits"
+import type { CodexUsageWindow } from "../codex/types"
 import { fetchCodexAccountUsage, type CodexCredentials } from "../codex/usage"
 import { codexBindingWindow } from "../codex/windows"
 import type { ChatGptCredentialSource } from "./source"
@@ -128,6 +130,20 @@ export function mayTryAutomatically(attempts: readonly ResetAttempt[], now: numb
   if (attempts.length === 0) return true
   if (attempts.some(a => !isIntactRefusal(a.outcome))) return false
   return now - Math.max(...attempts.map(a => a.attemptedAt)) >= RESET_RETRY_AFTER_REFUSAL_MS
+}
+
+/**
+ * What redeeming at `t` gains, in windows: the used share it gives back,
+ * less the share of the window passed by `t`, which is how far the renewal
+ * moves out (to t + L). Null when the usage or the renewal is unknown, or
+ * when the window renews before `t`, so that no reading covers `t` yet.
+ */
+export function redemptionGain(window: CodexUsageWindow, t: number): { gain: number; used: number; passed: number; delay: number } | null {
+  const { utilization: used, resetsAt: renewsAt, limitWindowSeconds } = window
+  if (used === null || renewsAt === null || limitWindowSeconds === null || renewsAt < t) return null
+  const length = limitWindowSeconds * 1000
+  const passed = 1 - (renewsAt - t) / length
+  return { gain: used - passed, used, passed, delay: t + length - renewsAt }
 }
 
 export function resetCreditKey(seat: string, creditId: string): string {
@@ -252,6 +268,12 @@ export function createResetRedeemer(deps: ResetRedeemerDeps): ResetRedeemer {
       }
       if (trigger === "usage" && (usedBefore === null || usedBefore < threshold)) {
         return supersede(`the seat's weekly window is ${usedBefore === null ? "unknown" : `${pct}% used`} now, no longer near empty`)
+      }
+      if (trigger === "deadline" && window) {
+        const judged = redemptionGain(window, now())
+        if (judged !== null && judged.gain <= 0) {
+          return supersede(`the seat's ${window.type} window is ${Math.round(judged.used * 100)}% used with ${Math.round(judged.passed * 100)}% of it passed: redeeming now would give back less than it moves the renewal out`)
+        }
       }
     }
 
