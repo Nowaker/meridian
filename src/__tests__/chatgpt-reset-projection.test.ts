@@ -20,7 +20,7 @@ function plan(utilization: number, elapsedMinutes: number, expiresAt = NOW + 48 
 
 describe("reset usage projections", () => {
   it("keeps the deadline at 1% used three minutes into the weekly window", () => {
-    expect(plan(0.01, 3)).toMatchObject({ trigger: "deadline", due: false, earliestRedeemAt: DEADLINE })
+    expect(plan(0.01, 3, NOW + 3 * HOUR)).toMatchObject({ trigger: "deadline", due: false, earliestRedeemAt: NOW + HOUR })
   })
 
   it("does not project even a high burn rate before the minimum sample age", () => {
