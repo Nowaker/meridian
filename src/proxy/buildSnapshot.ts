@@ -7,11 +7,12 @@ import { compareVersions } from "./buildInfo"
 import { repositoryLinks } from "./localBuildInfo"
 
 import { BuildProvenanceError } from "./buildProvenanceError"
-import { fingerprintBudget, hashFileInto, readProvenanceText } from "./buildFingerprint"
+import { fingerprintBudget, hashFileInto, NO_DEADLINE, PROVENANCE_DEADLINE_MS, readProvenanceText } from "./buildFingerprint"
 export { BuildProvenanceError } from "./buildProvenanceError"
 
-export function gitOutput(root: string, args: readonly string[], timeout = 2000): string {
-  if (!Number.isFinite(timeout) || timeout <= 0) throw new BuildProvenanceError("git")
+/** `timeout` in milliseconds, or `NO_DEADLINE` to wait for Git to finish, as a build does. */
+export function gitOutput(root: string, args: readonly string[], timeout: number | null = PROVENANCE_DEADLINE_MS): string {
+  if (timeout !== NO_DEADLINE && (!Number.isFinite(timeout) || timeout <= 0)) throw new BuildProvenanceError("git")
   // spawnSync joins the direct child and captured pipes before returning. Use
   // KILL rather than its default TERM: a TERM-resistant Git must not extend the
   // deadline and its eventual clean exit must not turn ETIMEDOUT into success.
@@ -20,7 +21,7 @@ export function gitOutput(root: string, args: readonly string[], timeout = 2000)
   // write a refreshed index under .git/index.lock, and a Git killed mid-write
   // leaves that lock behind, failing every later pull or merge in the
   // checkout. These reads write nothing.
-  const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } })
+  const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8", ...(timeout === NO_DEADLINE ? {} : { timeout }), killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } })
   if (result.error || result.status !== 0) throw new BuildProvenanceError("git")
   return result.stdout.trimEnd()
 }
@@ -58,11 +59,11 @@ export function sourceIdentity(root: string) {
   }
 }
 
-export function snapshotSource(root: string) {
-  const budget = fingerprintBudget()
-  const git = (args: readonly string[]) => gitOutput(root, args, Math.min(2000, budget.remainingMs()))
+export function snapshotSource(root: string, deadlineMs: number | null = PROVENANCE_DEADLINE_MS) {
+  const budget = fingerprintBudget(deadlineMs)
+  const git = (args: readonly string[]) => gitOutput(root, args, deadlineMs === NO_DEADLINE ? NO_DEADLINE : Math.min(deadlineMs, budget.remainingMs()))
   if (realpathSync(git(["rev-parse", "--show-toplevel"])) !== realpathSync(root)) throw new BuildProvenanceError("invalid")
-  const version = z.object({ version: z.string() }).parse(JSON.parse(readProvenanceText(join(root, "package.json"), 1024 * 1024))).version
+  const version = z.object({ version: z.string() }).parse(JSON.parse(readProvenanceText(join(root, "package.json"), 1024 * 1024, deadlineMs))).version
   const sha = git(["rev-parse", "HEAD"])
   const branch = git(["rev-parse", "--abbrev-ref", "HEAD"])
   const status = git(["status", "--porcelain=v1", "--untracked-files=all"])

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import { closeSync, existsSync, mkdtempSync, mkdirSync, openSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs"
@@ -7,7 +7,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { acquireBuildLock, buildStore, certifyBuild, readCertifiedBuild } from "../proxy/buildArtifacts"
 import { captureBuildRuntime } from "../proxy/buildRuntime"
-import { BuildProvenanceError } from "../proxy/buildSnapshot"
+import { BuildProvenanceError, snapshotSource } from "../proxy/buildSnapshot"
 import { canCertifyBuild } from "../../scripts/build"
 
 const roots: string[] = []
@@ -86,6 +86,19 @@ describe("certified local builds", () => {
     expect(info).toMatchObject({ kind: "source", branch: "main", dirty: true })
     expect(info.sha).toBe(spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim())
     expect(info.sourceHash).toBeUndefined()
+  })
+  test("a build certifies however long reading its provenance takes, while a running server still gives up", () => {
+    const root = fixture()
+    // Each reading of the clock is 2.5 s past the last, so every provenance read outlasts the server's whole budget, as on a loaded host with a cold file cache.
+    let now = performance.now()
+    const clock = spyOn(performance, "now").mockImplementation(() => (now += 2500))
+    try {
+      expect(canCertifyBuild(root)).toBe(true)
+      expect(certifyBuild(root, () => output(root)).build.counter).toBe(1)
+      expect(() => snapshotSource(root)).toThrow("invalid")
+      expect(() => readCertifiedBuild(root)).toThrow("invalid")
+    } finally { clock.mockRestore() }
+    expect(readCertifiedBuild(root).build.counter).toBe(1)
   })
   test("a directory nested in an unrelated repository reports no commit", () => {
     const nested = join(fixture(), "nested")

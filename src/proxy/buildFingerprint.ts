@@ -5,10 +5,14 @@ import { BuildProvenanceError } from "./buildProvenanceError"
 const MAX_FILE_BYTES = 64 * 1024 * 1024
 const MAX_TOTAL_BYTES = 256 * 1024 * 1024
 const MAX_ENTRIES = 10_000
+/** The running server's limit on one provenance scan, metadata read or Git command. */
+export const PROVENANCE_DEADLINE_MS = 2000
+/** A build's: none. Its provenance work runs to completion however slow the host is. */
+export const NO_DEADLINE = null
 
 /** Full fingerprints only: exceeding any bound must never certify a prefix. */
-export function fingerprintBudget() {
-  const deadline = performance.now() + 2000
+export function fingerprintBudget(deadlineMs: number | null = PROVENANCE_DEADLINE_MS) {
+  const deadline = deadlineMs === NO_DEADLINE ? Infinity : performance.now() + deadlineMs
   let bytes = 0
   let entries = 0
   const check = () => {
@@ -57,12 +61,12 @@ export function fingerprintFile(path: string, budget: FingerprintBudget): string
 }
 
 /** Metadata has a separate small allocation cap before JSON/schema parsing. */
-export function readProvenanceText(path: string, maximum = 4 * 1024 * 1024): string {
+export function readProvenanceText(path: string, maximum = 4 * 1024 * 1024, deadlineMs: number | null = PROVENANCE_DEADLINE_MS): string {
   const fd = openSync(path, "r")
   try {
     const stat = fstatSync(fd)
     if (!stat.isFile() || stat.size > maximum) throw new BuildProvenanceError("invalid")
-    const budget = fingerprintBudget()
+    const budget = fingerprintBudget(deadlineMs)
     const chunk = Buffer.allocUnsafe(64 * 1024)
     const chunks: Buffer[] = []
     let length = 0

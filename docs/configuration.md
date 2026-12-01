@@ -1986,13 +1986,7 @@ $env:ANTHROPIC_API_KEY = "x" # Use your Meridian API key if protection is enable
 Then follow the [setup instructions for your client](agents.md). The desktop app
 is currently a Mac preview; it is not required for Windows headless use.
 
-Local provenance verification accepts complete fingerprints only. Source and
-artifact scans allow at most 64 MiB per file, 256 MiB total, 10,000 entries,
-and two seconds of scan work; artifact traversal additionally caps depth at 32.
-Git output is capped at 2 MiB, metadata at 4 MiB (package metadata 1 MiB).
-Oversized or unavailable inputs report unavailable/invalid provenance rather
-than certifying a partial hash. A local certified build refuses such inputs;
-Git-less archives retain their uncertified build path.
+Local provenance verification accepts complete fingerprints only. Source and artifact scans allow at most 64 MiB per file, 256 MiB total and 10,000 entries; artifact traversal additionally caps depth at 32. Git output is capped at 2 MiB, metadata at 4 MiB (package metadata 1 MiB). The running server also gives each scan, metadata read and Git command at most two seconds. `npm run build` gives them no time limit, as it gives none to its other steps, so a loaded host or a cold file cache makes certification slower but never refuses it: on 2026-12-01 a cold cache at load 90 took a source scan past two seconds and refused to certify an unchanged tree. Oversized or unavailable inputs report unavailable/invalid provenance rather than certifying a partial hash. A local certified build refuses such inputs; Git-less archives retain their uncertified build path.
 
 # SQLite session bookkeeping
 

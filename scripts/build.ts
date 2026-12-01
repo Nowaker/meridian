@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, renameSync, 
 import { isAbsolute, resolve } from "node:path"
 import { createRequire } from "node:module"
 import { buildStore, certifyBuild, type BuildManifest } from "../src/proxy/buildArtifacts"
+import { NO_DEADLINE } from "../src/proxy/buildFingerprint"
 import { BuildProvenanceError, snapshotSource } from "../src/proxy/buildSnapshot"
 
 const root = resolve(import.meta.dir, "..")
@@ -61,8 +62,8 @@ function build(identity?: BuildManifest["build"]): void {
 export function canCertifyBuild(directory: string): boolean {
   if (!existsSync(resolve(directory, ".git"))) return false
   try {
-    buildStore(directory)
-    snapshotSource(directory)
+    buildStore(directory, NO_DEADLINE)
+    snapshotSource(directory, NO_DEADLINE)
     return true
   } catch (error) {
     if (error instanceof BuildProvenanceError && error.reason === "git") return false
