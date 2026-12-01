@@ -79,9 +79,8 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   `superseded`, when another instance already reset it; credits are picked
   soonest expiry first, ties by id, so a race spends one credit under one
   idempotency key. A "don't redeem" decision holds its seat until the binding
-  window renews. The
-  plan is computed while auto-redeem is off, so a supervisor can ask ahead of
-  it; Meridian never asks anyone itself.
+  window renews. The plan is computed while auto-redeem is off, so a supervisor can ask ahead of it; Meridian never asks anyone itself.
+  - **Usage forecasts need 30 minutes of elapsed window time.** Before then, the plan falls back to the deadline unless observed usage is already at or above the threshold and eligible for usage redemption. The fixed minimum keeps the first few minutes from driving a forecast without making fast burns wait hours or days for a fraction of the weekly or monthly window to pass. `askAheadHours` controls when the supervisor asks, not when the estimate becomes available. Both due triggers retain their existing rules.
 - Seats are profiles with `type: "chatgpt"` and their own active pointer; they
   never live in Claude's profile config. All additions are absent unless
   ChatGPT is enabled, and existing fields keep their meaning
