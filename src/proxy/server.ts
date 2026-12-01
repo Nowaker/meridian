@@ -8,6 +8,7 @@ import { chatGptVerdict, combineBackendVerdicts, type BackendStatus } from './ch
 import { createChatGptBackend, type ChatGptSeatCreditState, type ChatGptSeatRefusal, type ChatGptTurnEvent, type ObservedSeatLimits } from './backends/chatgpt'
 import { internalClientAttributionHeaders, meridianWarmAttribution, readClientAttribution, readClientSessionId } from "./clientIdentity"
 import { sanitizeClaudeEgressEnv } from "./claudeEgress"
+import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess } from "./managedClaudeSdkAuth"
 import { resolveChatGptSource } from './chatgpt/config'
 import { startRenewalSchedule } from './chatgpt/owned'
 import { startResetSchedule } from './chatgpt/resetScheduler'
@@ -524,6 +525,7 @@ interface RequestMeta {
   auxiliaryRequest?: boolean
   /** Set on a real turn of a session prompt-cache keepalive may track. */
   cacheKeepalive?: CacheKeepaliveRegistration
+  claudeSdkCredentialStore?: CredentialStore
 }
 
 interface CacheKeepaliveRegistration {
@@ -901,6 +903,9 @@ type PriorityDispatchOptions = {
 }
 
 function classifyBookkeepingFailure(error: unknown, message: string, model?: string) {
+  if (error instanceof ManagedClaudeSdkUnavailable) {
+    return { status: 503, type: "overloaded_error", message: error.message }
+  }
   return error instanceof SessionLifecycleLockError || error instanceof BookkeepingCommitUncertainError
     ? { status: 503, type: "overloaded_error", message: "Session bookkeeping is unavailable; retry shortly." }
     : classifyError(message, model)
@@ -1706,9 +1711,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const startedAt = Date.now()
     requestMeta.currentSdkStartedAt = startedAt
     const keepalive = requestMeta.cacheKeepalive
+    const store = requestMeta.claudeSdkCredentialStore
+    const custody = store ? { managedAccess: { store } } : undefined
     if (!keepalive) {
       try {
-        yield* runGatedSdkQuery(params, signal, lease, mode, activeLocators)
+        yield* runGatedSdkQuery(params, signal, lease, mode, activeLocators, custody)
       } finally {
         requestMeta.sdkActiveDurationMs += Date.now() - startedAt
       }
@@ -1726,7 +1733,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     cacheKeepalive.noteTurnStart(keepalive.key, startedAt)
     let cacheUsage: CacheTierUsage | undefined
     try {
-      for await (const message of runGatedSdkQuery(params, signal, lease, mode, activeLocators)) {
+      for await (const message of runGatedSdkQuery(params, signal, lease, mode, activeLocators, custody)) {
         // Only usage that breaks cache writes down by tier says anything.
         const usage = cacheTierUsageOf(message)
         if (usage?.cache_creation) cacheUsage = usage
@@ -1761,16 +1768,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore } } = {},
   ) {
     // The sweep reserves its own root; its child must not preempt itself.
     const releaseSdkRoot = mode === TRANSCRIPT_SWEEP_MODE ? undefined : markSdkRootBusy(params.options)
     let sdkQuery: ReturnType<typeof query> | undefined
     let activeTranscriptLease: Awaited<ReturnType<typeof acquireActiveTranscriptLease>> | undefined
     let processGate: Awaited<ReturnType<typeof createSdkProcessGate>> | undefined
+    let managedAccess: Awaited<ReturnType<typeof prepareManagedClaudeSdkAccess>> | undefined
     let writerJoined = true
     const admissionLifecycleOptions = { ...sessionGcOptions, admissionSignal: signal }
     try {
+      if (custody.managedAccess && process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE === "1") {
+        throw new ManagedClaudeSdkUnavailable("process-gate")
+      }
       for (const locator of activeLocators) {
         await ensureTranscriptJournaled(locator, admissionLifecycleOptions)
       }
@@ -1789,8 +1800,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             : Promise.resolve(),
           params.options?.stderr,
         )
+        if (custody.managedAccess) {
+          managedAccess = await prepareManagedClaudeSdkAccess(custody.managedAccess.store)
+        }
         params.options ??= {}
-        params.options.spawnClaudeCodeProcess = processGate.spawnClaudeCodeProcess
+        const gate = processGate
+        const access = managedAccess
+        params.options.spawnClaudeCodeProcess = access
+          ? spawnOptions => gate.spawnClaudeCodeProcess({ ...spawnOptions, env: access.childEnv(spawnOptions.env) }, access.accessToken)
+          : gate.spawnClaudeCodeProcess
       }
       signal.throwIfAborted()
       const upstreamEnv = sanitizeClaudeEgressEnv(params.options?.env)
@@ -1809,6 +1827,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         claudeReachability,
         { includePartialMessages: params.options?.includePartialMessages === true },
       )) {
+        if (managedAccess && message.type === "assistant" && message.error === "authentication_failed") {
+          throw new Error("HTTP 401 Unauthorized: Claude SDK authentication failed")
+        }
         yield message
       }
     } finally {
@@ -1829,6 +1850,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           await releaseJoinedTranscriptLease(activeTranscriptLease, sessionGcOptions)
         }
       } finally {
+        if (writerJoined) await managedAccess?.close()
         releaseSdkRoot?.()
         lease.release()
       }
@@ -1851,7 +1873,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // Never the last free permit: a client turn arriving mid-beat must not
       // wait behind it.
       tryAcquirePermit: () => sdkSemaphore.tryAcquire(1),
-      runQuery: (params, signal, lease) => runGatedSdkQuery(params, signal, lease, "cache_keepalive", []),
+      runQuery: (params, signal, lease, recipe) => {
+        let custody: { managedAccess: { store?: CredentialStore } } | undefined
+        if (recipe.profileType === "claude-max" && managedClaudeSdkAccessOnly()) {
+          const profiles = getEffectiveProfiles(finalConfig.profiles)
+          const available = recipe.implicitDefaultProfile ? profiles.length === 0 : profiles.some(entry => entry.id === recipe.profileId)
+          const profile = available ? resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, recipe.profileId) : undefined
+          if (profile?.type !== "claude-max" || !params.options.env?.CLAUDE_CODE_OAUTH_TOKEN) {
+            custody = { managedAccess: { store: profile && credentialStoreForProfile(profile) } }
+          }
+        }
+        return runGatedSdkQuery(params, signal, lease, "cache_keepalive", [], custody)
+      },
       pinTranscript: (locator) => pinActiveSessionGcLocators(locator),
       isDraining: () => draining,
       accountBlock: (recipe) => cacheKeepaliveAccountBlock({
@@ -4230,7 +4263,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const resolvedHaikuModel = () => model === "haiku"
           ? envOverrides?.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL
           : undefined
-        const profileCredentialStore = credentialStoreForProfile(profile)
+        const accessOnlyEnabled = managedClaudeSdkAccessOnly()
+        const profileCredentialStore = accessOnlyEnabled && profileEnv.CLAUDE_CODE_OAUTH_TOKEN
+          ? undefined : credentialStoreForProfile(profile)
+        requestMeta.claudeSdkCredentialStore = accessOnlyEnabled ? profileCredentialStore : undefined
 
         // Drops transport metadata some clients pass through `system`.
         let systemContext = extractSystemText(body.system)
@@ -5940,6 +5976,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               adapterName: adapter.name,
               profileId: profile.id,
               profileType: profile.type,
+              implicitDefaultProfile: !hasProfiles(finalConfig.profiles),
               benchSessionKey,
               model,
               requestModel: body.model || undefined,
@@ -5977,14 +6014,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const forwardedToolUseIds = new Set<string>()
       const isForwardedToolUse = (toolUseId: string) => forwardedToolUseIds.has(toolUseId)
 
-      const priorityExposureHook = options.priorityAttemptExposure
+      let sdkToolWorkStarted = false
+      const noteSdkToolWork = (reason: string) => {
+        sdkToolWorkStarted = true
+        markPriorityAttemptExposure(reason)
+      }
+      const sdkToolExposureHook = options.priorityAttemptExposure || requestMeta.claudeSdkCredentialStore
         ? {
             matcher: "",
             hooks: [async (input: unknown) => {
               const toolName = input && typeof input === "object"
                 ? Reflect.get(input, "tool_name")
                 : undefined
-              if (clientToolSearch || toolName !== "ToolSearch") markPriorityAttemptExposure(
+              if (clientToolSearch || toolName !== "ToolSearch") noteSdkToolWork(
                 toolName === "StructuredOutput" ? "structured_output_tool" : "tool_use",
               )
               return {}
@@ -6012,10 +6054,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // the SDK handle it internally, and never capture it as a
                 // client tool_use.
                 if (input.tool_name === "StructuredOutput") {
-                  markPriorityAttemptExposure("structured_output_tool")
+                  noteSdkToolWork("structured_output_tool")
                   return {}
                 }
-                markPriorityAttemptExposure("tool_use")
+                noteSdkToolWork("tool_use")
                 // Track deferred tools that were discovered via ToolSearch
                 const toolName = resolveClientToolName(input.tool_name, passthroughMcp?.clientNameByAlias, passthroughMcpName)
                 if (deferredSdkToolNames.has(input.tool_name)) {
@@ -6174,10 +6216,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           }
         : {
             ...(pipelineCtx.sdkHooks ?? {}),
-            ...(priorityExposureHook
+            ...(sdkToolExposureHook
               ? {
                   PreToolUse: [
-                    priorityExposureHook,
+                    sdkToolExposureHook,
                     ...(pipelineCtx.sdkHooks?.PreToolUse ?? []),
                   ],
                 }
@@ -6501,6 +6543,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
                   // Expired OAuth token: refresh once and retry
                   if (isExpiredTokenError(errMsg) && !tokenRefreshed) {
+                    if (requestMeta.claudeSdkCredentialStore && sdkToolWorkStarted) throw error
                     tokenRefreshed = true
                     const refreshed = profileCredentialStore
                       ? await refreshOAuthToken(profileCredentialStore)
@@ -7930,6 +7973,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
                     // Expired OAuth token: refresh once and retry
                     if (isExpiredTokenError(errMsg) && !tokenRefreshed) {
+                      if (requestMeta.claudeSdkCredentialStore && sdkToolWorkStarted) throw error
                       tokenRefreshed = true
                       const refreshed = profileCredentialStore
                         ? await refreshOAuthToken(profileCredentialStore)

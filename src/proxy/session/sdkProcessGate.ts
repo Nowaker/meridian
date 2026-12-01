@@ -17,12 +17,13 @@ import {
   captureProcessIncarnationAsync,
   type ProcessIncarnation,
 } from "./processIncarnation"
+import { posixGateScript, sendPosixGateAccessToken, spawnPosixGateWrapper } from "./sdkPosixGate"
 
 export interface SdkProcessGate {
   readonly executor: ProcessIncarnation
   /** False means a crashed proxy's lease must remain fail-closed forever. */
   readonly recoverableAfterCrash: boolean
-  readonly spawnClaudeCodeProcess: (options: SpawnOptions) => SpawnedProcess
+  readonly spawnClaudeCodeProcess: (options: SpawnOptions, privateOAuthAccessToken?: string) => SpawnedProcess
   /** True only after the exact wrapper/CLI has exited and gate publication settled. */
   closeAndJoin(timeoutMs?: number): Promise<boolean>
 }
@@ -48,24 +49,8 @@ export function getSdkGateNodeExecutable(): string {
   return sdkGateNodeExecutable
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`
-}
-
-function posixGateScript(options: SpawnOptions): string {
-  const environment = Object.entries(options.env)
-    .filter((entry): entry is [string, string] => entry[1] !== undefined)
-    .map(([key, value]) => shellQuote(`${key}=${value}`))
-  const command = [options.command, ...options.args].map(shellQuote)
-  return [
-    options.cwd ? `cd -- ${shellQuote(options.cwd)} || exit 72` : undefined,
-    `exec /usr/bin/env -i ${environment.join(" ")} ${command.join(" ")}`,
-    "",
-  ].filter((line): line is string => line !== undefined).join("\n")
-}
-
-function gateContents(options: SpawnOptions): string {
-  if (process.platform !== "win32") return posixGateScript(options)
+function gateContents(options: SpawnOptions, hasPrivateAccessToken: boolean): string {
+  if (process.platform !== "win32") return posixGateScript(options, hasPrivateAccessToken)
   return JSON.stringify({
     command: options.command,
     args: options.args,
@@ -111,23 +96,7 @@ function asSpawnedProcess(child: ChildProcess, killOwned: (signal: NodeJS.Signal
 }
 
 function spawnGateWrapper(gatePath: string, cancelPath: string): ChildProcess {
-  if (process.platform !== "win32") {
-    const wrapper = String.raw`
-gate=$1
-remaining=6000
-while [ ! -r "$gate" ]; do
-  [ "$remaining" -le 0 ] && exit 75
-  remaining=$((remaining - 1))
-  sleep 0.01
-done
-. "$gate"
-exit $?
-`
-    return spawn("/bin/sh", ["-c", wrapper, "meridian-sdk-gate", gatePath], {
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    })
-  }
+  if (process.platform !== "win32") return spawnPosixGateWrapper(gatePath)
   // Windows cannot exec in-place. This exact wrapper owns the native CLI
   // handle, forwards all three standard streams, and exits only after that
   // exact child settles. A cancel request terminates the child handle rather
@@ -253,7 +222,7 @@ export async function createSdkProcessGate(
     await attachExecutor(executor, recoverableAfterCrash)
     attached = true
 
-    const spawnClaudeCodeProcess = (options: SpawnOptions): SpawnedProcess => {
+    const spawnClaudeCodeProcess = (options: SpawnOptions, privateOAuthAccessToken?: string): SpawnedProcess => {
       if (spawned) throw new Error("SDK process gate may be opened only once")
       spawned = true
       const abortError = (): Error => Object.assign(new Error("SDK process spawn was aborted"), {
@@ -274,8 +243,11 @@ export async function createSdkProcessGate(
       // already waits for the gate, so the publication finishes in the
       // background. A gate that cannot be published must not leave the
       // wrapper waiting.
-      publication = publishGate(gatePath, gateContents(options)).catch((error: unknown) => {
-        console.error("[sdkProcessGate] gate publication failed:", error)
+      const publish = () => publishGate(gatePath, gateContents(options, privateOAuthAccessToken !== undefined))
+      publication = (privateOAuthAccessToken === undefined ? publish()
+        : sendPosixGateAccessToken(child, privateOAuthAccessToken).then(publish)).catch((error: unknown) => {
+        if (privateOAuthAccessToken === undefined) console.error("[sdkProcessGate] gate publication failed:", error)
+        else console.error("[sdkProcessGate] managed credential gate publication failed")
         killOwned("SIGKILL")
       })
       return asSpawnedProcess(child, killOwned)

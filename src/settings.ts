@@ -183,6 +183,7 @@ export interface MeridianSettings {
   /** The absolute path custom mode runs. Kept when another mode is chosen, so
    *  switching back does not mean typing it again. */
   claudeExecutablePath?: string
+  claudeSdkAccessOnly?: boolean
 
   /**
    * When `/readyz` declares a connection outage on this instance's configured
