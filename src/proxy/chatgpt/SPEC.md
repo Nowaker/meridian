@@ -69,6 +69,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   derivation from the credit id, so the two tools cannot spend one credit
   twice. After a confirmed redemption the seat's cached usage is dropped, its
   quota bench lifted and its usage read again.
+  - **A redemption starts the binding window again; it does not keep the renewal date.** The seat renews a full window after the redemption, or after its next request. Desktop's reset ledger, joined with its plan on 2026-12-01, shows it: two seats renew exactly 7 days and 2 seconds after their redemptions, and no seat renews sooner than 7 days after its last one. A reset spent as the window runs out throws away none of the window's quota; one spent earlier gives back only what was used, while the renewal moves out by up to a full window.
 - **Auto-redeem spends a reset as late as it can** (`resetPolicy.ts`, pure;
   `resetScheduler.ts`, a one-minute tick started by `startProxyServer` on an
   owned instance). Only the binding window triggers, a seat that renews before
@@ -102,3 +103,4 @@ User-facing behavior: `docs/configuration.md` → *ChatGPT subscriptions*,
 - Cost figures use OpenAI list prices; Fast-mode requests are underestimated.
 - With `MERIDIAN_CREDENTIALS_READONLY=1`, owned seats are not renewed ahead of
   expiry by this instance.
+- The reset deadline trigger redeems whatever the usage. Because a redemption starts the binding window again, a seat with much of its window left and a near renewal gets back only what it had used, while its renewal moves out by up to a full window.

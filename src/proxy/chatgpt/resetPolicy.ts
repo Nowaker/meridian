@@ -5,9 +5,12 @@
  * (resetScheduler.ts) feeds it the seat's latest usage reading, the reset
  * ledger and the operator's decisions, and redeems what it says is due.
  *
- * A redeemed reset clears the seat's windows and keeps its renewal date, so a
- * reset is worth most when it is spent as late as possible: just before the
- * seat runs out, or just before the reset expires. Only the binding window
+ * A redeemed reset clears the seat's windows and starts its binding window
+ * again: the seat renews a full window after the redemption, or after its
+ * next request, not on its old date (measured 2026-12-01, chatgpt/SPEC.md).
+ * A reset is spent as late as possible: as the seat runs out, which throws
+ * away none of the window's quota, or just before the reset expires.
+ * Only the binding window
  * counts (codex/windows.ts `codexBindingWindow`); a 5-hour window refills by
  * itself and never triggers. For the seat's soonest-expiring reset that may
  * still be tried (expiry E, binding window renewal R, safety margin M):

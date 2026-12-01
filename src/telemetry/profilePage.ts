@@ -2774,7 +2774,7 @@ async function redeemChatGptReset(button) {
   var go = await meridianDialog.ask({
     title: 'Redeem a banked reset on ' + button.getAttribute('data-name') + ' now?',
     message: 'This spends the reset that expires soonest' + (expiry ? ' (' + expiry + ')' : '')
-      + '. ChatGPT clears this seat\u2019s usage windows right away; its renewal date stays as it is. It cannot be undone.',
+      + '. ChatGPT clears this seat\u2019s usage windows right away and starts them again: the seat then renews a full window later, not on its current date. It cannot be undone.',
     note: after + ' banked reset' + (after === 1 ? '' : 's') + ' would be left.',
     confirmText: 'Redeem reset',
     danger: true

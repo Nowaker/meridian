@@ -137,10 +137,7 @@ Claude Code version installed with Meridian.
 
 ### Redeeming a ChatGPT seat's banked reset
 
-`POST /profiles/:id/chatgpt-resets/redeem` spends one of a ChatGPT seat's
-banked rate-limit resets: the one that expires soonest. `:id` is the seat's
-profile id, seat id or an alias. There is no body. ChatGPT clears the seat's
-usage windows and keeps its renewal date.
+`POST /profiles/:id/chatgpt-resets/redeem` spends one of a ChatGPT seat's banked rate-limit resets: the one that expires soonest. `:id` is the seat's profile id, seat id or an alias. There is no body. ChatGPT clears the seat's usage windows and starts its binding window again: the seat renews a full window after the redemption, or after its next request, not on its old date.
 
 Only an instance in `owned` mode that holds the writer lease (and is not
 `MERIDIAN_CREDENTIALS_READONLY`) redeems; any other answers HTTP 409
@@ -169,14 +166,7 @@ or the credit list could not be read; nothing was sent).
 
 ### Auto-redeeming ChatGPT banked resets
 
-On an `owned` instance Meridian plans every seat's banked resets once a
-minute and, with the `resetAutoRedeem` ChatGPT setting on, redeems the due
-one by itself. It is off by default: two instances owning the same ChatGPT
-accounts must never both redeem them, so a supervisor (Vibeterm) turns it on
-for exactly one. A redeemed reset keeps the seat's renewal date,
-so it is spent as late as possible. For the seat's soonest-expiring reset that
-may still be tried (expiry E, the binding window's renewal R, margin
-`resetSafetyMarginHours`, 2 by default):
+On an `owned` instance Meridian plans every seat's banked resets once a minute and, with the `resetAutoRedeem` ChatGPT setting on, redeems the due one by itself. It is off by default: two instances owning the same ChatGPT accounts must never both redeem them, so a supervisor (Vibeterm) turns it on for exactly one. A redeemed reset clears the seat's usage and starts its binding window again: the seat renews a full window after the redemption, or after its next request, not on its old date. A reset is spent as late as possible. For the seat's soonest-expiring reset that may still be tried (expiry E, the binding window's renewal R, margin `resetSafetyMarginHours`, 2 by default):
 
 - **usage**: once the binding window (the widest one at least a week wide;
   5-hour windows never count) has at most `resetNearEmptyPoints` (0.5)
