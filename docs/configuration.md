@@ -99,6 +99,7 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 | `MERIDIAN_CHATGPT_STORE_PATH` | — | `<config dir>/chatgpt-accounts.json` | Meridian's own ChatGPT seat store (`owned` mode). |
 | `MERIDIAN_CODEX_POOL_PATH` | — | `~/.opencode/oc-codex-multi-auth-accounts.json` | The oc-codex-multi-auth store read in `follow-external` mode. |
 | `MERIDIAN_CREDENTIALS_READONLY` | `CLAUDE_PROXY_CREDENTIALS_READONLY` | unset | Set to `1` to forbid this instance from refreshing or writing OAuth credentials. For a second instance sharing another's credential files — see [Read-only credentials](#read-only-credentials). |
+| `MERIDIAN_CLAUDE_SDK_ACCESS_ONLY` | `CLAUDE_PROXY_CLAUDE_SDK_ACCESS_ONLY` | unset (off) | Set to `1` to make managed Claude subscription SDK children access-only on Linux and macOS. Wins over `claudeSdkAccessOnly` in `settings.json`. See [Access-only Claude SDK children](#access-only-claude-sdk-children). |
 
 †These are Meridian context defaults, not a billing guarantee. Availability and extended-context charges depend on the model and account; consult [Anthropic model configuration](https://code.claude.com/docs/en/model-config#extended-context). Historical Max/Team tests do not establish entitlement for another account.
 
@@ -212,12 +213,15 @@ a single request routed to it:
 So on the path that matters in practice — the access token still valid, the
 proxy having refreshed it earlier — the SDK does not write credentials back.
 
-**Not measured:** whether the SDK writes the file when it has to refresh an
-*expired* access token itself. Reproducing that requires either waiting out an
-~8h token lifetime or editing a live credential file, and in this deployment
-the proxy's own refresh (5-minute buffer) reaches it first. If the SDK does
-write on that path, this flag cannot prevent it. Treat the guarantee as
-covering everything Meridian does, not everything the subprocess might do.
+With an expired synthetic credential, Claude Code 2.1.322 on Linux did refresh and replace the file when run as an SDK child against a loopback-only test endpoint. Read-only mode does not stop a native child from doing this. The access-only option below covers managed SDK turns; it does not change standalone `claude`, setup, or native auth-status checks.
+
+### Access-only Claude SDK children
+
+Off by default. To opt in on Linux or macOS, set `"claudeSdkAccessOnly": true` in the instance's `settings.json`, or set `MERIDIAN_CLAUDE_SDK_ACCESS_ONLY=1` in the service environment. Set the environment override to `0` to force it off. The settings file is read on each SDK attempt, including prompt-cache keepalive; restart only to change the service's environment. Start with one instance using the bundled Claude Code 2.1.322. Other versions have not been qualified by the isolated fixture.
+
+Meridian reads the selected subscription credential immediately before each SDK launch. The child gets its access token, not its refresh grant, and a fresh secure-storage directory separate from the transcript/config directory. If the token cannot be read or is expired, the child does not start and the request can be retried; this is not a logout. If Claude refuses the token before the attempt exposed any output or tool work, Meridian can renew it and launch once more. A request that already exposed output is not replayed. In read-only mode Meridian never renews; the instance that owns renewal must replace the token first.
+
+On macOS the empty root also changes the names of both the OAuth and API-key Keychain services the child queries. The pinned Darwin binary selected only the isolated service names with the override in a sandbox that denied access to the real Keychain. That check does not establish a complete macOS request or provider sign-in. This option does not change API-key or explicit OAuth-token profiles, CLI login/status/setup, transcript sweeps, or standalone Claude Code, and does not coordinate independent OAuth writers. An opted-in subscription launch fails closed on platforms other than Linux and macOS.
 
 ### Relocating the config directory
 

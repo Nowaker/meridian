@@ -48,6 +48,7 @@ export interface CacheKeepaliveRecipe {
   /** The account the mapping was published under. Beats never fail over. */
   profileId: string
   profileType: string
+  implicitDefaultProfile?: boolean
   /** Session key the [1m] bench is scoped to, when the client has one. */
   benchSessionKey?: string
   /** The turn ran on a [1m] model; a bench would move the next turn off it. */
@@ -90,6 +91,7 @@ export interface CacheKeepaliveRunnerDeps {
     params: { prompt: string; options: Options },
     signal: AbortSignal,
     lease: SemaphoreLease,
+    recipe: CacheKeepaliveRecipe,
   ) => AsyncGenerator<SDKMessage>
   /** Keep a transcript from GC until the returned release is called. */
   pinTranscript: (locator: TranscriptLocator) => () => void
@@ -166,7 +168,7 @@ export function createCacheKeepaliveRunner(deps: CacheKeepaliveRunnerDeps) {
     let error: string | null = null
     let ttfbMs: number | null = null
     try {
-      const messages = deps.runQuery(params, abort.signal, lease)
+      const messages = deps.runQuery(params, abort.signal, lease, recipe)
       for await (const message of messages) {
         if (message.type === "rate_limit_event") {
           rateLimitStore.record(recipe.profileId, message.rate_limit_info)
