@@ -1,114 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { describe, expect, it, spyOn } from "bun:test"
+import * as fs from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import * as models from "../proxy/models"
-import { enableOrganizationLookup, resetOrganizationLookupForTesting } from "../proxy/organizationName"
-import { resetPendingAdds } from "../proxy/profileAdd"
-import type { ProfileConfig } from "../proxy/profiles"
-import { createProxyServer } from "../proxy/server"
-import { stopBackgroundRefresh } from "../proxy/tokenRefresh"
-
-const TOKEN_RESPONSE = {
-  access_token: "add-route-access-token",
-  refresh_token: "add-route-refresh-token",
-  expires_in: 3600,
-}
-
-// Credential writes are Keychain-backed on darwin; the paths that actually
-// persist are Linux/Windows only, as in profile-login-route.test.ts.
-const skipOnDarwin = process.platform === "darwin"
+import { enableOrganizationLookup } from "../proxy/organizationName"
+import { profileAddRouteFixture, TOKEN_RESPONSE } from "./profileAddRouteFixture"
 
 describe("profile add routes", () => {
-  let originalFetch: typeof globalThis.fetch
-  let configDir: string
-  let savedConfigDir: string | undefined
-  let app: ReturnType<typeof createProxyServer>["app"]
-  let restoreAuthStatus: () => void
-
-  function post(path: string, body: unknown, headers: Record<string, string> = {}) {
-    return app.fetch(new Request(`http://localhost${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...headers },
-      body: JSON.stringify(body),
-    }))
-  }
-
-  async function startAdd(profile: string): Promise<{ addId: string; state: string }> {
-    const res = await post("/profiles/add/start", { profile })
-    if (res.status !== 200) throw new Error(`start failed with ${res.status}`)
-    const body = await res.json() as { addId: string; authorizeUrl: string }
-    const state = (await openAddLink(body.authorizeUrl)).searchParams.get("state")
-    if (!state) throw new Error("authorize URL carried no state")
-    return { addId: body.addId, state }
-  }
-
-  async function openAddLink(link: string): Promise<URL> {
-    const response = await app.fetch(new Request(link, { method: "POST" }))
-    expect(response.status).toBe(303)
-    return new URL(response.headers.get("location") ?? "")
-  }
-
-  function profilesJson(): ProfileConfig[] {
-    return JSON.parse(readFileSync(join(configDir, "profiles.json"), "utf-8")) as ProfileConfig[]
-  }
-
-  beforeEach(() => {
-    originalFetch = globalThis.fetch
-    // Redirected so a route test can never write the real profiles.json.
-    savedConfigDir = process.env.MERIDIAN_CONFIG_DIR
-    configDir = mkdtempSync(join(tmpdir(), "meridian-add-route-"))
-    process.env.MERIDIAN_CONFIG_DIR = configDir
-    mkdirSync(join(configDir, "profiles", "personal"), { recursive: true })
-    resetPendingAdds()
-    delete process.env.MERIDIAN_CREDENTIALS_READONLY
-    delete process.env.MERIDIAN_API_KEY
-    const authStatus = spyOn(models, "getClaudeAuthStatusAsync").mockResolvedValue({ loggedIn: true, subscriptionType: "max" })
-    restoreAuthStatus = () => authStatus.mockRestore()
-
-    app = createProxyServer({
-      port: 0,
-      host: "127.0.0.1",
-      profiles: [{ id: "personal", claudeConfigDir: join(configDir, "profiles", "personal") }],
-      defaultProfile: "personal",
-      silent: true,
-    }).app
-  })
-
-  afterEach(() => {
-    restoreAuthStatus()
-    globalThis.fetch = originalFetch
-    stopBackgroundRefresh()
-    resetPendingAdds()
-    delete process.env.MERIDIAN_CREDENTIALS_READONLY
-    delete process.env.MERIDIAN_API_KEY
-    if (savedConfigDir !== undefined) process.env.MERIDIAN_CONFIG_DIR = savedConfigDir
-    else delete process.env.MERIDIAN_CONFIG_DIR
-    rmSync(configDir, { recursive: true, force: true })
-  })
-
-  function stubTokenEndpoint(makeResponse: () => Response) {
-    const requests: Array<Record<string, unknown>> = []
-    globalThis.fetch = Object.assign(
-      async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-        if (String(_input) === "https://api.anthropic.com/api/oauth/profile") {
-          return Response.json({ organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
-        }
-        expect(String(_input)).toBe("https://platform.claude.com/v1/oauth/token")
-        requests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>)
-        return makeResponse()
-      },
-      { preconnect: originalFetch.preconnect },
-    )
-    return requests
-  }
-
-  function stubOkToken() {
-    return stubTokenEndpoint(() => new Response(JSON.stringify(TOKEN_RESPONSE), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    }))
-  }
+  const { app, configDir, openAddLink, post, profilesJson, startAdd, stubFetch, stubTokenEndpoint, stubOkToken } = profileAddRouteFixture()
 
   it("starts a creation and returns an authorize URL without the PKCE verifier", async () => {
     const res = await post("/profiles/add/start", { profile: "work" })
@@ -125,7 +23,7 @@ describe("profile add routes", () => {
     expect((await openAddLink(body.authorizeUrl)).searchParams.get("code_challenge")).toBeTruthy()
 
     // Starting is not creating: nothing exists until a code comes back.
-    expect(existsSync(join(configDir, "profiles.json"))).toBe(false)
+    expect(existsSync(join(configDir(), "profiles.json"))).toBe(false)
   })
 
   it("refuses to start on an instance that must not write credentials", async () => {
@@ -157,7 +55,7 @@ describe("profile add routes", () => {
   it("400s a missing name, malformed JSON, and a completion with no add id", async () => {
     expect((await post("/profiles/add/start", {})).status).toBe(400)
 
-    const malformed = await app.fetch(new Request("http://localhost/profiles/add/start", {
+    const malformed = await app().fetch(new Request("http://localhost/profiles/add/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: "{not json",
@@ -175,7 +73,7 @@ describe("profile add routes", () => {
     expect((await res.json() as { code: string }).code).toBe("expired_add")
   })
 
-  it.skipIf(skipOnDarwin)("creates the profile from a bare code", async () => {
+  it("creates the profile from a bare code", async () => {
     const { addId } = await startAdd("work")
     const requests = stubOkToken()
 
@@ -190,16 +88,16 @@ describe("profile add routes", () => {
     const profile = saved[0]
     if (!profile?.claudeConfigDir) throw new Error("expected persisted credential directory")
     expect(profile.id).toBe("work")
-    expect(profile.claudeConfigDir).not.toBe(join(configDir, "profiles", "work"))
+    expect(profile.claudeConfigDir).not.toBe(join(configDir(), "profiles", "work"))
     expect(JSON.parse(readFileSync(join(profile.claudeConfigDir, ".credentials.json"), "utf-8")).claudeAiOauth.accessToken)
       .toBe("add-route-access-token")
   })
 
-  it.skipIf(skipOnDarwin)("reads the new profile's account with its own credential, never the first profile's", async () => {
+  it("reads the new profile's account with its own credential, never the first profile's", async () => {
     // This server's profile list is pinned (like MERIDIAN_PROFILES), so the
     // new profile is not in it and resolving it by id would fall back to
     // "personal". Its credential must not be used to read the new account.
-    const personalDir = join(configDir, "profiles", "personal")
+    const personalDir = join(configDir(), "profiles", "personal")
     writeFileSync(join(personalDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
       accessToken: "personal-access-token", refreshToken: "personal-refresh",
       expiresAt: Date.now() + 3_600_000, scopes: ["user:inference", "user:profile"], subscriptionType: "max",
@@ -209,30 +107,27 @@ describe("profile add routes", () => {
     const accountRead = Promise.withResolvers<string | null>()
     const oauthReads: Array<string | null> = []
     const unexpectedRequests: string[] = []
-    globalThis.fetch = Object.assign(
-      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-        const url = String(input)
-        const bearer = new Headers(init?.headers).get("authorization")
-        switch (url) {
-          case "https://platform.claude.com/v1/oauth/token":
-            return Response.json(TOKEN_RESPONSE)
-          case "https://api.anthropic.com/api/oauth/profile":
-            oauthReads.push(bearer)
-            // The exchange also calls this endpoint, before the profile exists.
-            if (existsSync(join(configDir, "profiles.json")) && profilesJson().some(entry => entry.id === profile)) {
-              accountRead.resolve(bearer)
-            }
-            return Response.json({ organization: { name: "Work account", organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
-          case "https://api.anthropic.com/api/oauth/usage?cedar_ember=1":
-            oauthReads.push(bearer)
-            return Response.json({ five_hour: { utilization: 0 } })
-          default:
-            unexpectedRequests.push(url)
-            throw new Error(`Unexpected profile-add request: ${url}`)
-        }
-      },
-      { preconnect: originalFetch.preconnect },
-    )
+    stubFetch(async (input, init) => {
+      const url = String(input)
+      const bearer = new Headers(init?.headers).get("authorization")
+      switch (url) {
+        case "https://platform.claude.com/v1/oauth/token":
+          return Response.json(TOKEN_RESPONSE)
+        case "https://api.anthropic.com/api/oauth/profile":
+          oauthReads.push(bearer)
+          // The exchange also calls this endpoint, before the profile exists.
+          if (existsSync(join(configDir(), "profiles.json")) && profilesJson().some(entry => entry.id === profile)) {
+            accountRead.resolve(bearer)
+          }
+          return Response.json({ organization: { name: "Work account", organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" } })
+        case "https://api.anthropic.com/api/oauth/usage?cedar_ember=1":
+          oauthReads.push(bearer)
+          return Response.json({ five_hour: { utilization: 0 } })
+        default:
+          unexpectedRequests.push(url)
+          throw new Error(`Unexpected profile-add request: ${url}`)
+      }
+    })
 
     enableOrganizationLookup()
     let deadline: ReturnType<typeof setTimeout> | undefined
@@ -248,23 +143,44 @@ describe("profile add routes", () => {
       expect(unexpectedRequests).toEqual([])
     } finally {
       clearTimeout(deadline)
-      resetOrganizationLookupForTesting()
     }
   })
 
-  it.skipIf(skipOnDarwin)("creates the profile from the pasted callback URL", async () => {
+  it("creates the profile from the pasted callback URL", async () => {
     const { addId, state } = await startAdd("work")
-    stubOkToken()
-
-    const res = await post("/profiles/add/complete", {
-      addId,
-      code: `https://platform.claude.com/oauth/code/callback?code=url-code&state=${state}`,
+    const exchangeStarted = Promise.withResolvers<void>()
+    const tokenReply = Promise.withResolvers<Response>()
+    const requests = stubTokenEndpoint(() => {
+      exchangeStarted.resolve()
+      return tokenReply.promise
     })
-    expect(res.status).toBe(200)
-    expect(profilesJson().map(p => p.id)).toEqual(["work"])
+    // Exercise real file publication without coupling this route test to
+    // the host's disk flush latency. Snapshot durability is tested separately.
+    const sync = spyOn(fs, "fsyncSync").mockImplementation(() => undefined)
+    try {
+      const completion = post("/profiles/add/complete", {
+        addId,
+        code: `https://platform.claude.com/oauth/code/callback?code=url-code&state=${state}`,
+      })
+      let response: Response
+      try {
+        await Promise.race([exchangeStarted.promise, Promise.resolve(completion).then(res => {
+          throw new Error(`Profile add returned HTTP ${res.status} without exchanging the pasted code`)
+        })])
+        expect(requests).toEqual([expect.objectContaining({ code: "url-code", state })])
+        expect(existsSync(join(configDir(), "profiles.json"))).toBe(false)
+      } finally {
+        tokenReply.resolve(Response.json(TOKEN_RESPONSE))
+        response = await completion
+      }
+      expect(response.status).toBe(200)
+      expect(profilesJson().map(p => p.id)).toEqual(["work"])
+    } finally {
+      sync.mockRestore()
+    }
   })
 
-  it.skipIf(skipOnDarwin)("410s a replayed completion", async () => {
+  it("410s a replayed completion", async () => {
     const { addId } = await startAdd("work")
     const requests = stubOkToken()
 
@@ -285,7 +201,7 @@ describe("profile add routes", () => {
     expect(res.status).toBe(400)
     expect(await res.json()).toMatchObject({ code: "state_mismatch", retryable: true })
     expect(requests).toHaveLength(0)
-    expect(existsSync(join(configDir, "profiles.json"))).toBe(false)
+    expect(existsSync(join(configDir(), "profiles.json"))).toBe(false)
 
     // Nothing reached Anthropic, so the sign-in is still open for the right paste.
     const retry = await post("/profiles/add/complete", { addId, code: "abc123" })
@@ -306,7 +222,7 @@ describe("profile add routes", () => {
     expect(raw).not.toContain("retryable")
     expect(raw).not.toContain("invalid_grant")
     expect(raw).not.toContain("already redeemed")
-    expect(existsSync(join(configDir, "profiles.json"))).toBe(false)
+    expect(existsSync(join(configDir(), "profiles.json"))).toBe(false)
   })
 
   // Both routes sit under the /profiles/* prefix, so they inherit requireAuth
@@ -322,7 +238,7 @@ describe("profile add routes", () => {
   })
 
   it("serves an Add profile affordance on the profiles page", async () => {
-    const res = await app.fetch(new Request("http://localhost/profiles"))
+    const res = await app().fetch(new Request("http://localhost/profiles"))
     expect(res.status).toBe(200)
     const html = await res.text()
     expect(html).toContain("Add a profile")
