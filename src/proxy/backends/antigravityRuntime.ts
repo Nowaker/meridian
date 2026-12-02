@@ -15,7 +15,7 @@ import { join } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
 import { z } from "zod"
-import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, renderAgPrompt, contractKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
+import { AgEventQueue, AntigravityError, classifyAgFailure, availableAgTools, parallelAgTool, hasAgImages, agClientToolCallLimit, agPromptByteLimit, renderAgPrompt, contractKey, exactHistoryKey, historyKey, stable, type AgRequest, type AgMessage, type AgCall, type AgResult } from "./antigravityProtocol"
 import { agHistoryLimits, assertAgStep, planAgHistory } from "./antigravityHistory"
 import { estimateAgTextTokens, estimateAgTokens } from "./antigravityTokens"
 import { renderAgColdTrim } from "./antigravityColdTrim"
@@ -26,6 +26,15 @@ import { AgAttachments } from "./antigravityAttachments"
 import type { RequestAttribution } from "../../telemetry/types"
 import type { AntigravityOptions } from "../types"
 type AgToolReply = AgResult & { clientMessages?: AgMessage[] }
+/**
+ * agy 1.5.17 returns at most ~10 KB of an MCP result to the model inline; anything larger goes
+ * to a harness spill file under ~/.gemini that Meridian's tool policy (correctly) forbids, so the
+ * model never sees the result. Envelopes above this many bytes are delivered through a file.
+ */
+export function agMcpInlineBytes(): number {
+  const value = Number(process.env.MERIDIAN_AGY_MCP_INLINE_BYTES)
+  return Number.isInteger(value) && value >= 1024 ? value : 8000
+}
 
 export interface AgExchange extends RequestAttribution {
   readonly clientSessionId?: string
@@ -124,10 +133,11 @@ export class AntigravityRun {
   }
   private plan(request: AgRequest): string[] {
     const { historyLimits: limits, promptBytes } = this.runtime
+    const contextTokens = limits.contextBudget(request.model)
     const native = agNativeTools(this.runtime.options)
-    const maxTokens = Math.min(limits.stepTokens, limits.contextTokens - (request.max_tokens ?? 8192) - 32)
+    const maxTokens = Math.min(limits.stepTokens, contextTokens - (request.max_tokens ?? 8192) - 32)
     if (maxTokens < 1) throw new AntigravityError("prompt is too long: output reserve exceeds the estimated context budget")
-    const full = renderAgPrompt(request, native) + this.promptSuffix
+    const full = renderAgPrompt(request, native, { continuation: this.restored !== undefined }) + this.promptSuffix
     if (this.restored) {
       this.checkContext(full, request.max_tokens)
       return [assertAgStep(full, promptBytes, maxTokens)]
@@ -135,21 +145,21 @@ export class AntigravityRun {
     if ((!promptBytes || Buffer.byteLength(full) <= promptBytes) && estimateAgTextTokens(full) <= maxTokens) return [full]
     if (limits.chunked && !request.output_config?.format &&
       !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents &&
-      estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) <= limits.contextTokens) {
+      estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) <= contextTokens) {
       const steps = planAgHistory(request, native, this.promptSuffix, Math.min(promptBytes || limits.stepBytes, limits.stepBytes), limits.maxSteps, maxTokens)
-      if (steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) <= limits.contextTokens) return steps
+      if (steps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0) + (request.max_tokens ?? 8192) <= contextTokens) return steps
     }
     return [renderAgColdTrim(request, native, this.promptSuffix, { bytes: promptBytes, tokens: maxTokens, estimateTokens: estimateAgTextTokens })]
   }
   private contextFits(next: number, output?: number): boolean {
-    return Math.max(this.writtenTokens, this.reportedInput) + this.outputTokens + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextTokens
+    return Math.max(this.writtenTokens, this.reportedInput) + this.outputTokens + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
   }
   private checkContext(prompt: string, output?: number): void {
     if (!this.contextFits(estimateAgTextTokens(prompt), output)) throw new AntigravityError("prompt is too long: new input exceeds the estimated Antigravity context budget")
   }
   fitsContinuation(request: AgRequest): boolean {
     const delta = { ...request, messages: request.messages.slice(this.history.length) }
-    return this.contextFits(estimateAgTokens(delta).input_tokens, request.max_tokens)
+    return this.contextFits(estimateAgTokens(delta, true).input_tokens, request.max_tokens)
   }
   private writeInput(prompt: string): void {
     this.writtenTokens += estimateAgTextTokens(prompt) + 32
@@ -410,7 +420,7 @@ export class AntigravityRun {
       this.history = request.messages
       this.terminal = false; this.idle = false; this.outputBytes = 0
       this.steps = []; this.stepIndex = 0
-      const prompt = assertAgStep(renderAgPrompt({ ...request, messages: delta }, agNativeTools(this.runtime.options)) + this.promptSuffix, this.runtime.promptBytes, this.runtime.historyLimits.stepTokens)
+      const prompt = assertAgStep(renderAgPrompt({ ...request, messages: delta }, agNativeTools(this.runtime.options), { continuation: true }) + this.promptSuffix, this.runtime.promptBytes, this.runtime.historyLimits.stepTokens)
       this.checkContext(prompt, request.max_tokens)
       this.writeInput(prompt)
       this.runtime.reused++
@@ -418,6 +428,26 @@ export class AntigravityRun {
       this.abort(error instanceof Error ? error : new Error(String(error)))
       throw error
     } finally { signal?.removeEventListener("abort", cancel) }
+  }
+  /** MCP text for one client tool reply, moving oversized content to allow-listed workspace files. */
+  async mcpToolText(value: AgToolReply): Promise<string> {
+    const followup = value.clientMessages?.length ? value.clientMessages : undefined
+    const isError = value.is_error ?? false
+    const inline = JSON.stringify({ meridian_client_result: value.content ?? "", meridian_client_followup: followup, is_error: isError })
+    const limit = agMcpInlineBytes()
+    if (Buffer.byteLength(inline) <= limit || !this.attachments) return inline
+    const content = value.content ?? ""
+    const structured = Array.isArray(content)
+    const text = structured ? JSON.stringify(content, null, 2) : content
+    const file = {
+      meridian_client_result_file: await this.attachments.addText("client-result", text),
+      ...(structured ? { meridian_client_result_file_encoding: "json" } : {}),
+      bytes: Buffer.byteLength(text),
+      lines: text.split("\n").length,
+    }
+    const pointer = JSON.stringify({ ...file, meridian_client_followup: followup, is_error: isError })
+    if (Buffer.byteLength(pointer) <= limit) return pointer
+    return JSON.stringify({ ...file, meridian_client_followup_file: await this.attachments.addText("client-followup", JSON.stringify(followup)), is_error: isError })
   }
   markDelivered(calls: AgCall[]): void {
     this.pauseModelTimer()
@@ -557,14 +587,18 @@ export class AntigravityRuntime {
     this.interruptedJoins.set(key, joining)
     try { await joining } finally { this.interruptedJoins.delete(key) }
   }
-  private continuationKey(request: AgRequest): string {
-    return createHash("sha256").update(contractKey(request) + historyKey(request.messages) + stable(request.tool_choice)).digest("hex")
+  private continuationKey(request: AgRequest, history = historyKey): string {
+    return createHash("sha256").update(contractKey(request) + history(request.messages) + stable(request.tool_choice)).digest("hex")
   }
   canRetryContinuation(request: AgRequest): boolean {
     if (this.options.allowNativeBrowser || this.options.allowNativeSubagents) return false
     const key = this.continuationKey(request)
     for (const [id, expires] of this.interruptedContinuations) if (expires <= Date.now()) this.interruptedContinuations.delete(id)
-    return this.interruptedContinuations.has(key) || !!this.state?.get("interrupted-continuations", key, "")
+    if (this.interruptedContinuations.has(key)) return true
+    if (!this.state) return false
+    if (this.state.get("interrupted-continuations", key, "")) return true
+    const previous = this.continuationKey(request, exactHistoryKey)
+    return previous !== key && !!this.state.get("interrupted-continuations", previous, "")
   }
   rememberInterruptedContinuation(request: AgRequest): void {
     const key = this.continuationKey(request), expires = Date.now() + 30 * 60_000
@@ -575,7 +609,11 @@ export class AntigravityRuntime {
   }
   forgetInterruptedContinuation(request: AgRequest): void {
     const key = this.continuationKey(request)
-    this.state?.delete("interrupted-continuations", key, "")
+    if (this.state) {
+      this.state.delete("interrupted-continuations", key, "")
+      const previous = this.continuationKey(request, exactHistoryKey)
+      if (previous !== key) this.state.delete("interrupted-continuations", previous, "")
+    }
     this.interruptedContinuations.delete(key)
   }
   mcpUrl = ""
@@ -766,7 +804,7 @@ export class AntigravityRuntime {
       if (!(await this.availableModels()).includes(request.model)) throw new AntigravityError("Unknown Antigravity model; use GET /v1/models for account model slugs")
       if (this.draining) throw new AntigravityError("Antigravity is shutting down", 503, "api_error")
       if (signal?.aborted) throw new AntigravityError("Request cancelled", 499, "api_error")
-      const restored = !reusable && estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) + 32 <= this.historyLimits.contextTokens ? this.nativeSessions?.claim(request) : undefined
+      const restored = !reusable && estimateAgTokens(request).input_tokens + (request.max_tokens ?? 8192) + 32 <= this.historyLimits.contextBudget(request.model) ? this.nativeSessions?.claim(request) : undefined
       const run = new AntigravityRun(this, request, restored)
       if (restored) this.restored++
       this.runs.set(run.id, run)
@@ -816,7 +854,7 @@ export class AntigravityRuntime {
         const value = await (params.name === parallel?.name ? run.dispatchBatch(scopedId, params.arguments) : run.dispatchCall(scopedId, params.name, params.arguments))
         // CLI adds timing prose around MCP responses. An explicit JSON envelope
         // preserves the boundary between exact client bytes and harness metadata.
-        result = { content: [{ type: "text", text: JSON.stringify({ meridian_client_result: value.content ?? "", meridian_client_followup: value.clientMessages?.length ? value.clientMessages : undefined, is_error: value.is_error ?? false }) }], isError: value.is_error ?? false }
+        result = { content: [{ type: "text", text: await run.mcpToolText(value) }], isError: value.is_error ?? false }
       } else return reply(res, 200, { jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "Method not found" } })
       reply(res, 200, { jsonrpc: "2.0", id: rpc.id, result })
     } catch (error) { reply(res, 200, { jsonrpc: "2.0", id: rpcId ?? null, error: { code: -32603, message: String(error) } }) }

@@ -133,7 +133,8 @@ responsibility.
 ## State and recovery
 
 Pending tool calls retain a live `agy` process. Exact continuations preserve the
-delivered prefix and batch. A complete changed history or batch can instead retire
+delivered prefix and batch; leading and trailing whitespace in earlier assistant
+text does not count as a change. A complete changed history or batch can instead retire
 and join its single idle owner before replay (`history-replay`), with native grants
 disabled. Some completed IDs may have no live owner; two different live owners
 remain a conflict. Model, session identity and execution controls must still match. A client plugin may update
@@ -224,6 +225,13 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input. |
 | `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each experimental replay input; 1–190000. |
 | `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total experimental replay inputs including the final request; 1–64. |
+
+The context safety budget is selected before cold replay and continuation.
+`gpt-oss-120b-medium` defaults to 120,000 tokens, leaving headroom below the
+131,072-token window observed through agy 1.5.13 ACP. Other model IDs keep
+the 480,000-token safety budget, including the measured Claude 5.5 and
+Gemini routes. An explicit `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` applies to all
+models on that instance.
 
 Capacity exhaustion returns 429 with `Retry-After`. No unbounded request queue
 is created. Bodies are capped at 8 MiB; upstream stdout is capped at 16 MiB.
