@@ -11,7 +11,7 @@ import { managedClaudeSdkChild } from "./managedClaudeSdkChild"
 import { updateAdapterFeatures } from "../proxy/sdkFeatures"
 
 const tokens = await import("../proxy/tokenRefresh")
-const { settleAuthLifecycleWrites } = await import("../proxy/authLifecycle")
+const { noteAuthLogin, noteRefreshRejected, settleAuthLifecycleWrites } = await import("../proxy/authLifecycle")
 const { createProxyServer } = await import("../proxy/server")
 const { setSessionStoreDir } = await import("../proxy/sessionStore")
 const launches: string[] = []
@@ -219,6 +219,64 @@ test("an injected token is refused before SDK dispatch after its expiry", async 
   setSystemTime(new Date(expiry + 1))
   expect((await request()).status).toBe(401)
   expect(launches).toEqual([])
+  expect(requests).toBe(0)
+})
+
+test("a logged-out Claude grant yields to an injected bearer until a fresh local login is observed", async () => {
+  const now = Date.now()
+  const staleGrant = "synthetic-refused-grant"
+  const ownGrant = "synthetic-replacement-grant"
+  const file = join(profile, ".credentials.json")
+  const storeKey = createOwnedCredentialStore(root, profile).refreshKey
+  writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: initial, refreshToken: staleGrant, expiresAt: now - 1 } }))
+  await noteAuthLogin(storeKey, { at: now - 120_000, refreshToken: staleGrant })
+  await noteRefreshRejected(storeKey, { at: now - 60_000, refreshToken: staleGrant })
+  writeFileSync(join(root, "settings.json"), JSON.stringify({ claudeSdkAccessOnly: true }))
+
+  const pushed = await pushInjected(renewed, now + 3_600_000)
+  expect(pushed.status).toBe(200)
+  expect(await pushed.json()).toEqual({ accepted: { claude: ["fixture-profile"], chatgpt: [] }, ignored: [] })
+  expectInjectedRoot = true
+  expect((await request()).status).toBe(200)
+  expect(launches).toEqual(["renewed"])
+  const list = await proxy.app.fetch(new Request("http://localhost/profiles/list"))
+  expect(await list.json()).toMatchObject({ profiles: [{ id: "fixture-profile", isActive: true, credentialSource: "injected", loginState: "needs_login", loggedIn: false }] })
+  const health = await proxy.app.fetch(new Request("http://localhost/health"))
+  expect(health.status).toBe(200)
+  expect(await health.json()).toMatchObject({ auth: { loggedIn: true, credentialSource: "injected", loginState: "needs_login" } })
+
+  rejectInitial = false
+  expectInjectedRoot = false
+  writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: initial, refreshToken: ownGrant, expiresAt: now + 3_600_000 } }))
+  expect((await request()).status).toBe(200)
+  expect(launches).toEqual(["renewed", "first"])
+  const retryPush = await pushInjected(renewed, now + 3_600_000)
+  expect(await retryPush.json()).toEqual({ accepted: { claude: [], chatgpt: [] }, ignored: [{ id: "fixture-profile", reason: "own_credential" }] })
+  expect(requests).toBe(0)
+})
+
+test("a refused Claude refresh grant keeps precedence while its local access token still works", async () => {
+  const now = Date.now()
+  const grant = "synthetic-refused-but-still-serving-grant"
+  const key = createOwnedCredentialStore(root, profile).refreshKey
+  writeFileSync(join(profile, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
+    accessToken: initial, refreshToken: grant, expiresAt: now + 3_600_000,
+  } }))
+  await noteAuthLogin(key, { at: now - 120_000, refreshToken: grant })
+  await noteRefreshRejected(key, { at: now - 60_000, refreshToken: grant })
+
+  const push = await pushInjected(renewed, now + 3_600_000)
+  expect(await push.json()).toEqual({ accepted: { claude: [], chatgpt: [] }, ignored: [{ id: "fixture-profile", reason: "own_credential" }] })
+  expect(requests).toBe(0)
+})
+
+test.each(["", null])("a Claude refresh grant does not block a push without a readable access credential (%p)", async accessToken => {
+  const now = Date.now()
+  writeFileSync(join(profile, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
+    accessToken, refreshToken: "synthetic-grant-without-access", expiresAt: now + 3_600_000,
+  } }))
+  const push = await pushInjected(renewed, now + 3_600_000)
+  expect(await push.json()).toEqual({ accepted: { claude: ["fixture-profile"], chatgpt: [] }, ignored: [] })
   expect(requests).toBe(0)
 })
 

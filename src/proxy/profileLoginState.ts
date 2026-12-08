@@ -1,5 +1,5 @@
 import { LRUMap } from "../utils/lruMap"
-import { authLifecycleLoggedOut, observeCredentialInBackground, type AuthLifecycleRecord } from "./authLifecycle"
+import { applyObservation, authLifecycleFor, authLifecycleLoggedOut, observeCredentialInBackground, type AuthLifecycleRecord } from "./authLifecycle"
 import type { ClaudeAuthStatus } from "./models"
 import { peekSuccessfulOAuthUsage } from "./oauthUsage"
 import type { ResolvedProfile } from "./profiles"
@@ -127,6 +127,16 @@ export function storedLoginLoggedOut(
 ): boolean {
   if (!stored || stored.presence === "unknown") return false
   return authLifecycleLoggedOut(record, stored.accessTokenExpiresAt, now)
+}
+
+export async function liveOwnClaudeCredential(store: CredentialStore, now = Date.now()): Promise<boolean> {
+  const stored = await readStoredCredentialSnapshot(store, "authoritative")
+  if (stored.presence !== "present" || !stored.refreshTokenId) return false
+  const previous = authLifecycleFor(store.refreshKey)
+  // Reconcile an out-of-band sign-in without waiting for /profiles/list to persist it.
+  const record = previous?.refreshTokenId && previous.refreshTokenId !== stored.refreshTokenId
+    ? applyObservation(previous, { ...stored, at: now }).record : previous
+  return !storedLoginLoggedOut(record, stored, now)
 }
 
 /**

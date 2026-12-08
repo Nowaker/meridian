@@ -259,7 +259,7 @@ test("a push saves only known, unexpired borrowed seats, then replaces the entir
   expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ claude: [], chatgpt: [] })
 })
 
-test("ChatGPT serves an injected bearer without refresh, retires it on refusal, and prefers a later local seat", async () => {
+test("ChatGPT retires a refused injection, prefers a live local seat, and accepts an injection for the dead local seat", async () => {
   process.env.MERIDIAN_CHATGPT_CREDENTIALS = "owned"
   const borrowed = "synthetic-chatgpt-borrowed-bearer"
   const usedSources: string[] = []
@@ -312,6 +312,21 @@ test("ChatGPT serves an injected bearer without refresh, retires it on refusal, 
     plantChatGpt()
     expect(await sendTurn()).toBe(200)
     expect(usedSources).toEqual(["injected", "injected", "injected", "own"])
+    refuse = true
+    expect(await sendTurn()).not.toBe(200)
+    expect(await ready()).toBe(0)
+    const at = Date.now() - 3_600_000
+    writeFileSync(join(root, "chatgpt-accounts.json"), JSON.stringify({ version: 1, accounts: [
+      { ...account, exchangeStartedAt: at, expiresAt: at },
+    ] }))
+    const replacement = await push()
+    expect(await replacement.json()).toEqual({ accepted: { claude: [], chatgpt: ["chat-seat"] }, ignored: [] })
+    expect(await ready()).toBe(1)
+    const entries = (await list(app)).profiles.filter(row => row.id === "chat-seat")
+    expect(entries).toEqual([expect.objectContaining({ credentialSource: "injected", loginState: "needs_login" })])
+    refuse = false
+    expect(await sendTurn()).toBe(200)
+    expect(usedSources).toEqual(["injected", "injected", "injected", "own", "own", "injected"])
     expect(refreshCalls).toBe(0)
   } finally {
     await proxy.closeBackend?.()

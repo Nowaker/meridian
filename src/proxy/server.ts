@@ -11,7 +11,7 @@ import { sanitizeClaudeEgressEnv } from "./claudeEgress"
 import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess } from "./managedClaudeSdkAuth"
 import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
 import { injectedTokenRoutes } from "./injectedTokenRoutes"
-import { withInjectedChatGptSeats } from "./chatgpt/injectedSource"
+import { chatGptSeatBlocksInjection, withInjectedChatGptSeats } from "./chatgpt/injectedSource"
 import { resolveChatGptSource } from './chatgpt/config'
 import { startRenewalSchedule } from './chatgpt/owned'
 import { startResetSchedule } from './chatgpt/resetScheduler'
@@ -146,7 +146,7 @@ import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, 
 import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
-import { authCheckUncertain, ClaudeProfileDisplayAuth, legacyLoggedIn, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
+import { authCheckUncertain, ClaudeProfileDisplayAuth, legacyLoggedIn, liveOwnClaudeCredential, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
 import { planAllowance } from "./planAllowance"
 import { isCredentialsReadOnly, logCredentialsModeBanner } from "./credentialsMode"
 import { runtimeCancelWarning } from "./runtimeCancelWarning"
@@ -643,7 +643,7 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig, injected: Inject
     const store = credentialStoreForProfile(resolved)
     if (store) {
       if (store.refreshKey !== undefined) macosMaintainedKeys?.add(store.refreshKey)
-      if (injected.claude(profile.id).known && !(await readStoredCredentialSnapshot(store)).refreshTokenId) continue
+      if (injected.claude(profile.id).known && !await liveOwnClaudeCredential(store)) continue
       await ensureFreshToken(store, undefined, !adopted.has(profile.id)).catch(() => false)
     } else if (macosMaintainedKeys && usesDefaultCredentialFallback(resolved)) {
       needsDefaultFallback = true
@@ -965,8 +965,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const candidate = injectedTokens.claude(profile.id)
     if (!candidate.known) return candidate
     const store = credentialStoreForProfile(profile)
-    const own = store && await (store.readAuthoritative?.() ?? store.read())
-    return own?.claudeAiOauth?.refreshToken ? { known: false, injection: undefined } : injectedTokens.claude(profile.id)
+    return store && await liveOwnClaudeCredential(store) ? { known: false, injection: undefined } : injectedTokens.claude(profile.id)
   }
   setProxyLogSilent(finalConfig.silent)
   const serverVersion = finalConfig.version ?? "unknown"
@@ -11381,7 +11380,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if (reason) unavailable[reason] = (unavailable[reason] ?? 0) + 1
     }
     const benched = chatGptExhaustion.snapshot()
-    const benchedIds = new Set(benched.map(mark => mark.id))
+    const injectedIds = new Set(seats.filter(seat => seat.injected).map(seat => seat.id))
+    const benchedIds = new Set(benched.filter(mark => mark.reason !== "requires_reauth" || !injectedIds.has(mark.id)).map(mark => mark.id))
     const planTiers = { paid: 0, free: 0, unknown: 0 }
     const profiles = chatGptProfiles?.profiles() ?? []
     for (const profile of profiles) planTiers[profile.planTier ?? "unknown"]++
@@ -12658,12 +12658,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id)
       const store = credentialStoreForProfile(profile)
       if (!store) return "not_claude_subscription"
-      const own = await (store.readAuthoritative?.() ?? store.read())
-      return own?.claudeAiOauth?.refreshToken ? "own_credential" : undefined
+      return await liveOwnClaudeCredential(store) ? "own_credential" : undefined
     },
     acceptChatGpt(accountUserId) {
       if (!chatGptSource) return "chatgpt_not_configured"
-      return ownChatGptSource?.seats().some(seat => seat.id === accountUserId) ? "own_credential" : undefined
+      const own = ownChatGptSource
+      return own?.seats().some(seat => seat.id === accountUserId && chatGptSeatBlocksInjection(seat, own.mode)) ? "own_credential" : undefined
     },
   })
   app.get("/profiles/access-tokens", tokenRoutes.export)

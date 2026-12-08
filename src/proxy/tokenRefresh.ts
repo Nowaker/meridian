@@ -387,10 +387,10 @@ function validStoredExpiry(value: unknown): number | undefined {
     ? value : undefined
 }
 
-export async function readStoredCredentialSnapshot(store: CredentialStore): Promise<StoredCredentialSnapshot> {
+export async function readStoredCredentialSnapshot(store: CredentialStore, mode: "cached" | "authoritative" = "cached"): Promise<StoredCredentialSnapshot> {
   let credentials: CredentialsFile | null
   try {
-    credentials = await store.read()
+    credentials = await (mode === "authoritative" ? store.readAuthoritative?.() ?? store.read() : store.read())
   } catch {
     return { presence: "unknown" }
   }

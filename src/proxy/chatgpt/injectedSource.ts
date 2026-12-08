@@ -2,9 +2,13 @@ import type { InjectedAccessTokens } from "../injectedAccessTokens"
 import { decodeCodexToken } from "../codex/token"
 import type { ChatGptCredentialSource, ChatGptSeatView } from "./source"
 
+export function chatGptSeatBlocksInjection(seat: ChatGptSeatView, mode: ChatGptCredentialSource["mode"], now = Date.now()): boolean {
+  return mode !== "owned" || seat.reason !== "requires_reauth" || (seat.expiresAt !== null && seat.expiresAt > now)
+}
+
 export function withInjectedChatGptSeats(own: ChatGptCredentialSource | undefined, tokens: InjectedAccessTokens): ChatGptCredentialSource {
   const injectedOnly = (ownSeats: readonly ChatGptSeatView[]) => {
-    const connected = new Set(ownSeats.map(seat => seat.id))
+    const connected = new Set(ownSeats.filter(seat => own && chatGptSeatBlocksInjection(seat, own.mode)).map(seat => seat.id))
     return tokens.chatgpt().filter(seat => !connected.has(seat.accountUserId))
   }
   return {
@@ -12,7 +16,9 @@ export function withInjectedChatGptSeats(own: ChatGptCredentialSource | undefine
     mode: own?.mode ?? "owned",
     seats(model) {
       const seats = own?.seats(model) ?? []
-      return [...seats, ...injectedOnly(seats).map((seat): ChatGptSeatView => ({
+      const injected = injectedOnly(seats)
+      const replaced = new Set(injected.map(seat => seat.accountUserId))
+      return [...seats.filter(seat => !replaced.has(seat.id)), ...injected.map((seat): ChatGptSeatView => ({
         id: seat.accountUserId, accountId: seat.accountId, email: seat.email,
         planType: decodeCodexToken(seat.accessToken)?.planType ?? null,
         expiresAt: seat.expiresAt, eligible: true,
@@ -20,7 +26,7 @@ export function withInjectedChatGptSeats(own: ChatGptCredentialSource | undefine
       }))]
     },
     candidateSeats(model) {
-      return [...(own?.candidateSeats(model) ?? []), ...injectedOnly(own?.seats(model) ?? []).map(seat => seat.accountUserId)]
+      return [...new Set([...(own?.candidateSeats(model) ?? []), ...injectedOnly(own?.seats(model) ?? []).map(seat => seat.accountUserId)])]
     },
     async credentials(seat, options) {
       const injected = injectedOnly(own?.seats(options?.model) ?? []).find(entry => entry.accountUserId === seat)
