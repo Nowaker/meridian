@@ -8,7 +8,10 @@ import { chatGptVerdict, combineBackendVerdicts, type BackendStatus } from './ch
 import { createChatGptBackend, type ChatGptSeatCreditState, type ChatGptSeatRefusal, type ChatGptTurnEvent, type ObservedSeatLimits } from './backends/chatgpt'
 import { internalClientAttributionHeaders, meridianWarmAttribution, readClientAttribution, readClientSessionId } from "./clientIdentity"
 import { sanitizeClaudeEgressEnv } from "./claudeEgress"
-import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess } from "./managedClaudeSdkAuth"
+import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess } from "./managedClaudeSdkAuth"
+import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
+import { injectedTokenRoutes } from "./injectedTokenRoutes"
+import { withInjectedChatGptSeats } from "./chatgpt/injectedSource"
 import { resolveChatGptSource } from './chatgpt/config'
 import { startRenewalSchedule } from './chatgpt/owned'
 import { startResetSchedule } from './chatgpt/resetScheduler'
@@ -529,6 +532,7 @@ interface RequestMeta {
   /** Set on a real turn of a session prompt-cache keepalive may track. */
   cacheKeepalive?: CacheKeepaliveRegistration
   claudeSdkCredentialStore?: CredentialStore
+  injectedClaude?: Injected<ClaudeAccess>
 }
 
 interface CacheKeepaliveRegistration {
@@ -622,7 +626,7 @@ function profileIdsForCredentialKey(config: ProxyConfig, key: string, purpose: "
     .map(resolved => resolved.id)
 }
 
-async function ensureFreshTokenForProfiles(config: ProxyConfig): Promise<void> {
+async function ensureFreshTokenForProfiles(config: ProxyConfig, injected: InjectedAccessTokens): Promise<void> {
   const profiles = getEffectiveProfiles(config.profiles)
   if (profiles.length === 0) {
     await ensureFreshToken(undefined, undefined, true).catch(() => {})
@@ -639,6 +643,7 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig): Promise<void> {
     const store = credentialStoreForProfile(resolved)
     if (store) {
       if (store.refreshKey !== undefined) macosMaintainedKeys?.add(store.refreshKey)
+      if (injected.claude(profile.id).known && !(await readStoredCredentialSnapshot(store)).refreshTokenId) continue
       await ensureFreshToken(store, undefined, !adopted.has(profile.id)).catch(() => false)
     } else if (macosMaintainedKeys && usesDefaultCredentialFallback(resolved)) {
       needsDefaultFallback = true
@@ -950,7 +955,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const antigravity = finalConfig.backend === "combined" ? createAntigravityServer({ ...finalConfig, profiles: undefined, defaultProfile: undefined }) : undefined
   // Decided once per instance. Absent means GPT model names keep meaning
   // Claude, exactly as before ChatGPT support existed.
-  const chatGptSource = resolveChatGptSource()
+  const injectedTokens = new InjectedAccessTokens()
+  const ownChatGptSource = resolveChatGptSource()
+  const chatGptSource = process.env.MERIDIAN_CHATGPT_CREDENTIALS?.trim() === "off"
+    ? undefined : withInjectedChatGptSeats(ownChatGptSource, injectedTokens)
+  const chatGptEnabled = () => Boolean(ownChatGptSource || (chatGptSource && injectedTokens.hasChatGptInventory()))
+  const claudeInjection = async (profile: ResolvedProfile) => {
+    if (profile.type !== "claude-max") return { known: false, injection: undefined }
+    const candidate = injectedTokens.claude(profile.id)
+    if (!candidate.known) return candidate
+    const store = credentialStoreForProfile(profile)
+    const own = store && await (store.readAuthoritative?.() ?? store.read())
+    return own?.claudeAiOauth?.refreshToken ? { known: false, injection: undefined } : injectedTokens.claude(profile.id)
+  }
   setProxyLogSilent(finalConfig.silent)
   const serverVersion = finalConfig.version ?? "unknown"
 
@@ -1715,7 +1732,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     requestMeta.currentSdkStartedAt = startedAt
     const keepalive = requestMeta.cacheKeepalive
     const store = requestMeta.claudeSdkCredentialStore
-    const custody = store ? { managedAccess: { store } } : undefined
+    const injection = requestMeta.injectedClaude
+    const custody = injection ? { injectedAccess: injection } : store ? { managedAccess: { store } } : undefined
     if (!keepalive) {
       try {
         yield* runGatedSdkQuery(params, signal, lease, mode, activeLocators, custody)
@@ -1771,7 +1789,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore } } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly injectedAccess?: Injected<ClaudeAccess> } = {},
   ) {
     // The sweep reserves its own root; its child must not preempt itself.
     const releaseSdkRoot = mode === TRANSCRIPT_SWEEP_MODE ? undefined : markSdkRootBusy(params.options)
@@ -1781,8 +1799,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     let managedAccess: Awaited<ReturnType<typeof prepareManagedClaudeSdkAccess>> | undefined
     let writerJoined = true
     const admissionLifecycleOptions = { ...sessionGcOptions, admissionSignal: signal }
+    const injection = custody.injectedAccess
     try {
-      if (custody.managedAccess && process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE === "1") {
+      if ((custody.managedAccess || injection) && process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE === "1") {
         throw new ManagedClaudeSdkUnavailable("process-gate")
       }
       for (const locator of activeLocators) {
@@ -1803,7 +1822,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             : Promise.resolve(),
           params.options?.stderr,
         )
-        if (custody.managedAccess) {
+        if (injection) {
+          const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, injection.id)
+          if (profile.id !== injection.id || (await claudeInjection(profile)).injection?.generation !== injection.generation) {
+            throw new ManagedClaudeSdkUnavailable("credential")
+          }
+          managedAccess = await prepareInjectedClaudeSdkAccess(injection)
+        } else if (custody.managedAccess) {
           managedAccess = await prepareManagedClaudeSdkAccess(custody.managedAccess.store)
         }
         params.options ??= {}
@@ -1835,6 +1860,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
         yield message
       }
+    } catch (error) {
+      if (injection && error instanceof Error) {
+        if (classifyError(error.message).status === 401 || isExpiredTokenError(error.message)) {
+          await injectedTokens.refuse("claude", injection.id, injection.generation)
+          throw new Error("HTTP 401 Unauthorized: injected Claude access was refused")
+        }
+        if (error.message.includes(injection.accessToken)) throw new Error("Injected Claude SDK attempt failed")
+      }
+      throw error
     } finally {
       try {
         // Production Query objects expose close(); test doubles and older SDK
@@ -1877,6 +1911,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // wait behind it.
       tryAcquirePermit: () => sdkSemaphore.tryAcquire(1),
       runQuery: (params, signal, lease, recipe) => {
+        if (injectedTokens.claude(recipe.profileId).known) {
+          lease.release()
+          throw new ManagedClaudeSdkUnavailable("credential")
+        }
         let custody: { managedAccess: { store?: CredentialStore } } | undefined
         if (recipe.profileType === "claude-max" && managedClaudeSdkAccessOnly()) {
           const profiles = getEffectiveProfiles(finalConfig.profiles)
@@ -1989,6 +2027,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   app.use("/telemetry", requireAuth)
   app.use("/metrics", requireAuth)
   app.use("/build-status", requireAuth)
+  for (const path of ["/profiles/access-tokens", "/profiles/injected-tokens"]) {
+    app.use(path, async (c, next) => {
+      c.header("Cache-Control", "no-store")
+      await next()
+    })
+  }
   app.use("/profiles/*", requireAuth)
   app.use("/profiles", requireAuth)
   app.use("/plugins/*", requireAuth)
@@ -2065,13 +2109,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     // With ChatGPT enabled the shared telemetry carries its turns too; the
     // Claude card must count Claude traffic only, as it did before.
-    const claudeSummary = async () => chatGptSource
+  const claudeSummary = async () => chatGptEnabled()
       ? computeSummary(telemetryStore.getRecent({ limit: 100_000, since: Date.now() - 3_600_000 }).filter(metric => metric.adapter !== CHATGPT_ADAPTER), 3_600_000, getPricingOverrides())
       : read('/telemetry/summary')
     const [summary, google] = await Promise.all([claudeSummary(), antigravity?.providerStatus() ?? disabledProvider('antigravity')])
     // ChatGPT appears only where it is served, so a Claude-only instance answers
     // exactly as before, including to desktop builds that know two providers.
-    const data = providerSnapshot([claudeProviderFacts.snapshot(read, summary), google, ...(chatGptSource ? [chatGptStatus()] : [])])
+    const data = providerSnapshot([claudeProviderFacts.snapshot(read, summary), google, ...(chatGptEnabled() ? [chatGptStatus()] : [])])
     if (route.endsWith('/status')) return c.json(data)
     const filter = c.req.query('provider')
     return c.html(providerOverview(data, isProviderFilter(filter) ? filter : 'all'))
@@ -3664,9 +3708,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             const unknown = notClaude.filter(id => !chatGptProfiles?.resolve(id) && !claudePool.some(p => p.id === id))
             if (unknown.length > 0) claudeLog("priority.unknown_order_ids", { unknown })
             const allowedOrder = filterEligibleProfileIds(configuredOrder, routingAccess.excludedProfileIds)
-            const eligibleOrder = lacksCvp ? allowedOrder.filter(id => !lacksCvp(id)) : allowedOrder
+            const eligibleForModel = lacksCvp ? allowedOrder.filter(id => !lacksCvp(id)) : allowedOrder
             const poolModelFamily = claudeModelFamily(typeof body.model === "string" ? body.model : "sonnet")
-            if (eligibleOrder.length === 0) {
+            if (eligibleForModel.length === 0) {
               const reserves = usageReserves()
               return refuseNoCvp(null, unroutableProfiles({
                 modelFamily: poolModelFamily,
@@ -3674,6 +3718,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 noCvp: lacksCvp,
                 excluded: requestExcluded,
               }))
+            }
+            const eligibleOrder = (await Promise.all(eligibleForModel.map(async id => {
+              if (!injectedTokens.claude(id).known) return id
+              const access = await claudeInjection(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id))
+              return !access.known || access.injection ? id : undefined
+            }))).filter(id => id !== undefined)
+            if (eligibleOrder.length === 0) {
+              return c.json({ type: "error", error: { type: "authentication_error", message: "No eligible Claude access is available; wait for a new push or sign in here." } }, 401)
             }
             // Upstream's opt-in weekly reserve (#1484) passes a holding profile
             // over unless every eligible one holds.
@@ -4115,6 +4167,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           routingMode,
         })
 
+        let injected = await claudeInjection(profile)
+        if (injected.known && !injected.injection && !requestedProfileId && !forcedProfileId()) {
+          for (const alternative of routingAccess.profiles) {
+            if (alternative.id === profile.id || (lacksCvp && lacksCvp(alternative.id)) ||
+                claudeReserveHold(alternative.id, usageReserves())) continue
+            const candidate = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, alternative.id)
+            const access = await claudeInjection(candidate)
+            if (access.known && !access.injection) continue
+            profile = candidate
+            injected = access
+            resolvedProfileId = candidate.id
+            attributedProfileId = candidate.id
+            break
+          }
+        }
+        if (injected.known && !injected.injection) {
+          return c.json({ type: "error", error: { type: "authentication_error", message: "Injected Claude access is unavailable; wait for a new push or sign in here." } }, 401)
+        }
+        requestMeta.injectedClaude = injected.injection
         const authStatus = await getInstanceAuthStatus(
           profile.id !== "default" ? profile.id : undefined,
           Object.keys(profile.env).length > 0 ? profile.env : undefined
@@ -4258,7 +4329,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const sdkModelDefaults = resolveSdkModelDefaults()
 
         // Overlay profile-specific env vars (e.g. CLAUDE_CONFIG_DIR for multi-account)
-        const profileEnv = { ...sdkModelDefaults, ...cleanEnv, ...profile.env }
+        const profileEnv: Record<string, string | undefined> = { ...sdkModelDefaults, ...cleanEnv, ...profile.env,
+          ...(injected.injection ? {
+            CLAUDE_CODE_OAUTH_TOKEN: undefined,
+            CLAUDE_CONFIG_DIR: configPath("injected-claude", createHash("sha256").update(profile.id).digest("hex")),
+            CLAUDE_SECURESTORAGE_CONFIG_DIR: configPath("injected-claude"),
+          } : {}),
+        }
         // The Sonnet the SDK will actually serve (query.ts spreads the explicit
         // pin last). Plain `sonnet` on Sonnet 5+ has a native 1M window, so the
         // replay budget must not assume 200k from the alias alone (#1212).
@@ -4267,7 +4344,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           ? envOverrides?.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL
           : undefined
         const accessOnlyEnabled = managedClaudeSdkAccessOnly()
-        const profileCredentialStore = accessOnlyEnabled && profileEnv.CLAUDE_CODE_OAUTH_TOKEN
+        const profileCredentialStore = injected.injection || (accessOnlyEnabled && profileEnv.CLAUDE_CODE_OAUTH_TOKEN)
           ? undefined : credentialStoreForProfile(profile)
         requestMeta.claudeSdkCredentialStore = accessOnlyEnabled ? profileCredentialStore : undefined
 
@@ -5968,7 +6045,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // neither tracked nor forgotten: an older V2 plugin sends compaction as a
       // subagent source under the primary key, which must keep its schedule.
       if (cacheKeepaliveKey && !isIndependentSession && !isSubagentRequest) {
-        if (passthrough && profileSessionId && profile.type === "claude-max" && cacheKeepaliveEnabled()) {
+        if (!requestMeta.injectedClaude && passthrough && profileSessionId && profile.type === "claude-max" && cacheKeepaliveEnabled()) {
           const keepaliveMcp = passthroughMcp
           requestMeta.cacheKeepalive = {
             key: cacheKeepaliveKey,
@@ -6236,8 +6313,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // failure message when the Claude subprocess exits with a non-zero code.
         const stderrLines: string[] = []
         const onStderr = (data: string) => {
-          stderrLines.push(data.trimEnd())
-          claudeLog("subprocess.stderr", { line: data.trimEnd() })
+          const token = requestMeta.injectedClaude?.accessToken
+          const line = (token ? data.replaceAll(token, "[redacted]") : data).trimEnd()
+          stderrLines.push(line)
+          claudeLog("subprocess.stderr", { line })
         }
 
         // The Claude Code executable this turn runs. Each path resolves it once,
@@ -10836,7 +10915,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   let chatGptUsageAt = 0
   let chatGptUsageRefresh: Promise<void> | undefined
   const refreshChatGptUsage = (force = false): Promise<void> | undefined => {
-    if (!chatGptSource) return undefined
+    if (!chatGptSource || !ownChatGptSource) return undefined
     if (!chatGptUsageRefresh && (force || Date.now() - chatGptUsageAt >= 30_000)) {
       const startedAt = Date.now()
       chatGptUsageAt = startedAt
@@ -10865,9 +10944,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     clientVersion: createCodexClientVersion({ pinned: CATALOG_CLIENT_VERSION, log: plog }),
     planTypes: () => new Map((chatGptUsage?.entries ?? []).map(entry => [entry.id, entry.plan?.slug ?? null])),
   }) : undefined
-  void chatGptCatalog?.refresh()
+  if (ownChatGptSource) void chatGptCatalog?.refresh()
   const chatGptOfferedModels = async (): Promise<CatalogModel[]> => {
-    if (!chatGptCatalog) return []
+    if (!chatGptCatalog || !chatGptEnabled()) return []
     const pending = chatGptCatalog.refresh()
     if (pending) await Promise.race([pending, new Promise(resolve => setTimeout(resolve, CHATGPT_QUOTA_WAIT_MS))])
     return chatGptCatalog.entries()
@@ -10910,10 +10989,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }) : undefined
   // Banked resets are spent only by the instance that owns the seats'
   // credentials (chatgpt/resetRedeem.ts); every other instance answers not_owned.
-  const chatGptResetRedeemer = chatGptSource?.mode === "owned" ? createResetRedeemer({
-    source: chatGptSource,
+  const chatGptResetRedeemer = ownChatGptSource?.mode === "owned" ? createResetRedeemer({
+    source: ownChatGptSource,
     ledgerPath: chatGptResetLedgerPath(chatGptStorePath()),
-    canRedeem: () => !isCredentialsReadOnly() && chatGptSource.isServing(),
+    canRedeem: () => !isCredentialsReadOnly() && ownChatGptSource.isServing(),
   }) : undefined
   // A redeemed reset clears the seat's windows: drop what benched it for its
   // quota, and read its usage again so routing and the pages see it serve.
@@ -10975,7 +11054,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // with ChatGPT seats and no Claude profile it names the ChatGPT one.
   // `activeProfiles` states both.
   const activeProfileFields = (claudeActive: string | null, fallback: string | null) => {
-    if (!chatGptProfiles) return { activeProfile: fallback }
+    if (!chatGptProfiles || !chatGptEnabled()) return { activeProfile: fallback }
     const chatgpt = chatGptProfiles.activeProfileId()
     const claudeConfigured = getEffectiveProfiles(finalConfig.profiles).length > 0
     return {
@@ -11322,7 +11401,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
 
   const chatGptStatus = () => {
-    if (!chatGptSource || !chatGptBackend || !chatGptCatalog) return disabledProvider('chatgpt')
+    if (!chatGptSource || !chatGptEnabled() || !chatGptBackend || !chatGptCatalog) return disabledProvider('chatgpt')
     void refreshChatGptUsage()
     void chatGptCatalog.refresh()
     const provider = chatGptProvider({
@@ -11368,12 +11447,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
 
   const dispatchUpstream = async (c: Context, endpoint: UpstreamEndpoint, route: string) => {
-    const requested = chatGptBackend ? await peekRequest(c) : { stream: false }
+    const enabled = chatGptEnabled()
+    const requested = enabled ? await peekRequest(c) : { stream: false }
     const model = requested.model
     // Images have one provider whatever model the body names: Claude draws none.
-    const provider = isImageEndpoint(endpoint) ? "chatgpt" : chatGptBackend ? providerForModel(model) : "claude"
+    const provider = isImageEndpoint(endpoint) ? "chatgpt" : enabled ? providerForModel(model) : "claude"
     const shape: ErrorShape = endpoint === "messages" ? "anthropic" : "openai"
     try {
+      if (provider === "chatgpt" && !enabled) throw new UnknownProviderError(provider)
       const backend = upstream.backendFor(provider)
       if (provider !== "chatgpt") return await backend.handle({ context: c, endpoint, route })
       if (draining) return drainingResponse(shape)
@@ -12045,7 +12126,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       creditsPolicy: features.seatCreditsPolicy[profile.seat] ?? null,
       renewalHours: features.seatRenewalHours[profile.seat] ?? null,
     }))
-    return c.json({ enabled: chatGptSource !== undefined, features, models, seats })
+    return c.json({ enabled: chatGptEnabled(), features, models, seats })
   })
   app.patch("/settings/api/chatgpt", async (c) => {
     const refused = refuseChatGptChange(c, { credentials: false })
@@ -12163,7 +12244,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       ...inflight.snapshot([
         "claude",
         ...(antigravity ? ["antigravity" as const] : []),
-        ...(chatGptBackend ? ["chatgpt" as const] : []),
+      ...(chatGptEnabled() ? ["chatgpt" as const] : []),
       ]),
       draining: admissionHold.active,
       drain: admissionHold.snapshot(),
@@ -12349,7 +12430,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // login - a ChatGPT-only instance, which has neither by design and must not
   // read "degraded" while it serves every GPT turn.
   const replyHealth = (c: Context, claude: Record<string, unknown> | null, claudeCode: 200 | 503) => {
-    if (!chatGptSource) return c.json(claude ?? {}, claudeCode)
+    if (!chatGptSource || !chatGptEnabled()) return c.json(claude ?? {}, claudeCode)
     const chatgpt = chatGptSeatHealth(chatGptSource)
     const backends = {
       ...(claude ? { claude: { status: claude.status as BackendStatus, ...(typeof claude.error === "string" ? { error: claude.error } : {}) } } : {}),
@@ -12372,7 +12453,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }, overall.status === "unhealthy" ? 503 : 200)
   }
   const servesClaude = (auth: { loggedIn?: boolean } | null | undefined) =>
-    !chatGptSource || hasProfiles(finalConfig.profiles) || auth?.loggedIn === true
+    !chatGptEnabled() || hasProfiles(finalConfig.profiles) || auth?.loggedIn === true
   app.get("/health", async (c) => {
     c.header("Cache-Control", "no-store")
     const upstreamSnapshot = () => ({ claude: claudeReachability.snapshot() })
@@ -12420,8 +12501,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         healthProfile,
         { check: getAuthCacheInfo(healthAuthKey), egressUnreachable: upstreamSnapshot().claude.state === "unreachable", store: healthStore },
       )
-      if (!servesClaude(auth)) return replyHealth(c, null, 200)
-      if (loginState === "needs_login") {
+      const access = await claudeInjection(healthProfile)
+      const injected = access.injection
+      if (!servesClaude(auth) && !injected) return replyHealth(c, null, 200)
+      if (injected) {
+        return replyHealth(c, {
+          status: "healthy",
+          version: serverVersion,
+          backend: finalConfig.backend ?? "claude",
+          ...healthHostname(),
+          upstream: upstreamSnapshot(),
+          build: currentBuild(),
+          auth: { loggedIn: true, loginState: "needs_login", credentialSource: "injected", injectedExpiresAt: injected.expiresAt },
+          mode: envBool("PASSTHROUGH") ? "passthrough" : "internal",
+        }, 200)
+      }
+      if (loginState === "needs_login" || access.known) {
         return replyHealth(c, {
           status: "unhealthy",
           version: serverVersion,
@@ -12430,7 +12525,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           upstream: upstreamSnapshot(),
           build: currentBuild(),
           error: "Not logged in. Run: claude login",
-          auth: { loggedIn: false, loginState },
+          auth: { loggedIn: false, loginState: "needs_login", credentialSource: null },
         }, 503)
       }
       // A remembered negative answer the latest check could not confirm is
@@ -12446,7 +12541,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           error: loginState === "provider_unreachable"
             ? "Cannot reach the provider, so the login could not be checked"
             : "Could not verify auth status",
-          auth: { loggedIn: null, loginState },
+          auth: { loggedIn: null, loginState, credentialSource: null },
           mode: envBool("PASSTHROUGH") ? "passthrough" : "internal",
         }, 200)
       }
@@ -12496,6 +12591,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         auth: {
           loggedIn: true,
           loginState,
+          credentialSource: "own",
           email: auth.email,
           subscriptionType: auth.subscriptionType,
           organizationName: organizationNames()[healthProfile.id]?.name ?? null,
@@ -12533,6 +12629,46 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   // --- Profile management routes ---
 
+  const tokenRoutes = injectedTokenRoutes({
+    tokens: injectedTokens,
+    async exportOwn() {
+      const adopted = new Set(adoptedProfiles().map(p => p.id))
+      const claude = await Promise.all(getEffectiveProfiles(finalConfig.profiles).filter(p => !adopted.has(p.id)).map(async p => {
+        const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, p.id)
+        const store = credentialStoreForProfile(profile)
+        if (!store) return undefined
+        const saved = await (store.readAuthoritative?.() ?? store.read())
+        return ownClaudeAccess(p.id, saved?.claudeAiOauth, Date.now())
+      }))
+      const chatgpt = ownChatGptSource?.mode === "owned" ? ownChatGptSource.usagePool().pool?.accounts ?? [] : []
+      const seatNames = new Map(chatGptProfiles?.catalogEntries().map(seat => [seat.accountUserId, seat.name]))
+      return {
+        claude: claude.filter(entry => entry !== undefined),
+        chatgpt: chatgpt.flatMap(account => {
+          const name = account.accountUserId && seatNames.get(account.accountUserId)
+          if (!name || !account.accountUserId || !account.accountId || !account.accessToken || account.expiresAt === null) return []
+          const entry = ownChatGptAccess({ name, accountUserId: account.accountUserId, accountId: account.accountId,
+            email: account.email, accessToken: account.accessToken, expiresAt: account.expiresAt }, Date.now())
+          return entry ? [entry] : []
+        }),
+      }
+    },
+    async acceptClaude(id) {
+      if (!getEffectiveProfiles(finalConfig.profiles).some(profile => profile.id === id)) return "unknown_profile"
+      const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id)
+      const store = credentialStoreForProfile(profile)
+      if (!store) return "not_claude_subscription"
+      const own = await (store.readAuthoritative?.() ?? store.read())
+      return own?.claudeAiOauth?.refreshToken ? "own_credential" : undefined
+    },
+    acceptChatGpt(accountUserId) {
+      if (!chatGptSource) return "chatgpt_not_configured"
+      return ownChatGptSource?.seats().some(seat => seat.id === accountUserId) ? "own_credential" : undefined
+    },
+  })
+  app.get("/profiles/access-tokens", tokenRoutes.export)
+  app.post("/profiles/injected-tokens", tokenRoutes.replace)
+
   const claudeProfileStore = (resolved: ResolvedProfile) => resolved.type === "claude-max"
     ? createPlatformCredentialStore(resolved.env.CLAUDE_CONFIG_DIR ? { claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR } : undefined)
     : undefined
@@ -12542,7 +12678,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const chatGptCatalogEntries = () => chatGptProfiles?.catalogEntries() ?? []
   const chatGptPlaceholders = (live: readonly { id: string; seat: string; aliases?: readonly string[] }[], catalog: readonly ChatGptCatalogEntry[]) => {
     const taken = new Set(["default", ...getEffectiveProfiles(finalConfig.profiles).flatMap(p => [p.id, ...(p.aliases ?? [])])])
-    return listChatGptPlaceholders(catalog, live, { reserved: taken, owner: chatGptProfiles?.owner() })
+    return listChatGptPlaceholders(catalog, live, { reserved: taken, owner: ownChatGptSource ? chatGptProfiles?.owner() : undefined })
   }
 
   app.get("/profiles/catalog", async (c) => {
@@ -12663,6 +12799,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // A supplied API key/setup token is not the grant in this store; an
       // empty stored OAuth grant cannot invalidate those credentials.
       const stored = profileStore ? await readStoredCredentialSnapshot(profileStore) : undefined
+      const access = await claudeInjection(resolved)
+      const injected = access.injection
       const presence = stored?.presence ?? "unknown"
       // Only claude-max profiles have an OAuth account to ask about, and only
       // their credentials are a directory this can name — an API-key profile
@@ -12720,6 +12858,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       return {
         ...p,
         ...facts,
+        credentialSource: injected ? "injected" as const : !access.known && (stored?.presence === "present" || auth?.loggedIn) ? "own" as const : null,
+        ...(injected ? { injectedExpiresAt: injected.expiresAt, injectedSource: injected.source } : {}),
         // Additive: the models this account holds Cyber Verification Program
         // access on, as far as Meridian has learned (cvpAccess.ts).
         cvpAccess: cvpAccessFor(p.id),
@@ -12730,8 +12870,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         planName: allowance.planName,
         // Additive: the one login state (profileLoginState.ts). `loggedIn` is
         // its legacy boolean, null when nothing is known either way.
-        loginState,
-        loggedIn: legacyLoggedIn(loginState, auth?.loggedIn),
+        loginState: access.known ? "needs_login" : loginState,
+        loggedIn: access.known ? false : legacyLoggedIn(loginState, auth?.loggedIn),
         lastCheckedAt: cacheInfo.lastCheckedAt || null,
         lastSuccessAt: cacheInfo.lastSuccessAt || null,
         // Additive: which reading the three fields above came from. A failed
@@ -12830,7 +12970,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       ...(follow ? { follow } : {}),
       // Additive: who owns the ChatGPT seats' logins, so a page can say how to
       // add one. Absent on an instance that serves no ChatGPT.
-      ...(chatGptProfiles ? { chatgpt: { owner: chatGptProfiles.owner() } } : {}),
+      ...(chatGptProfiles && ownChatGptSource ? { chatgpt: { owner: chatGptProfiles.owner() } } : {}),
     })
   })
 
@@ -13035,10 +13175,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       target,
       { check: getAuthCacheInfo(activationAuthKey), egressUnreachable: claudeReachability.snapshot().state === "unreachable" },
     )
+    const activationAccess = await claudeInjection(target)
     const decision = checkActivation()
     if ("response" in decision) return decision.response
     const { forced, forcePast } = decision
-    if (activationLoginState === "needs_login") {
+    if (!activationAccess.injection && (activationLoginState === "needs_login" || activationAccess.known)) {
       const error = `Profile "${target.id}" needs a login before it can be activated`
       return c.json({ error, code: "needs_login", refusal: activationRefusal("needs_login", target.id, { detail: error, forced }) }, 409)
     }
@@ -13396,7 +13537,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // runs, so it is also the only process that may file a new seat there. The
   // flow and its loopback listener live in chatgpt/login.ts; these routes only
   // translate. No response carries a code, verifier or token.
-  const connectChatGptAccount = chatGptSource?.connectAccount?.bind(chatGptSource)
+  const connectChatGptAccount = ownChatGptSource?.connectAccount?.bind(ownChatGptSource)
   const chatGptReservedNames = () => new Set(["default", ...getEffectiveProfiles(finalConfig.profiles).flatMap(p => [p.id, ...(p.aliases ?? [])])])
   // The name typed in the add form becomes the seat's profile id through the
   // same plan a rename uses, so the id it was derived under keeps answering.
@@ -13581,6 +13722,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const profile = typeof body.profile === "string" ? chatGptProfiles.resolve(body.profile) : undefined
     if (!profile) return c.json({ error: "No ChatGPT seat by that profile id.", code: "unknown_profile" }, 404)
+    if (profile.injected) return c.json({ code: "injected_access_only", error: "Injected access cannot be renewed here." }, 409)
     const outcome = await chatGptSource.refreshSeat(profile.seat)
     if (outcome.status === "refreshed") {
       chatGptUsageAt = 0
@@ -14241,7 +14383,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // See src/proxy/openai.ts for the translation logic and design rationale.
   app.post("/v1/chat/completions", (c) => withTranslatedAdmission(c, "anthropic", async (owner, token) => {
     const rawBody = await c.req.json() as Record<string, unknown>
-    if (chatGptBackend && providerForModel(typeof rawBody.model === "string" ? rawBody.model : undefined) === "chatgpt") {
+    if (chatGptEnabled() && providerForModel(typeof rawBody.model === "string" ? rawBody.model : undefined) === "chatgpt") {
       return c.json({
         error: {
           type: "not_found_error",
@@ -14997,7 +15139,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // left out - whatever its error says, since a usage cooldown turns the
       // missing token into `rate_limited`.
       const [defaultUsage, chatgpt] = await Promise.all([fetchOAuthUsageResult({}), chatGptEntries()])
-      const claude = chatGptProfiles && !defaultUsage.snapshot && !defaultUsage.lastGood ? [] : [{
+      const claude = chatGptEnabled() && !defaultUsage.snapshot && !defaultUsage.lastGood ? [] : [{
         id: "default",
         isActive: true,
         ...toUsageEntry(defaultUsage),
@@ -15305,7 +15447,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     getInFlightCount,
     sweepSessionGc,
     tickCacheKeepalive: () => cacheKeepalive.tick(),
-    ...(chatGptSource ? { chatGpt: {
+    ...(chatGptSource && ownChatGptSource ? { chatGpt: {
       mode: chatGptSource.mode,
       accounts: () => chatGptSource.seats().length,
       isServing: () => chatGptSource.isServing(),
@@ -15620,9 +15762,10 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   const PROFILE_TOKEN_REFRESH_MS = 45_000
   let profileTokenRefreshInterval: ReturnType<typeof setInterval> | undefined
   if (!credentialsReadOnly) {
-    void ensureFreshTokenForProfiles(finalConfig)
+    const injections = new InjectedAccessTokens()
+    void ensureFreshTokenForProfiles(finalConfig, injections)
     profileTokenRefreshInterval = setInterval(() => {
-      void ensureFreshTokenForProfiles(finalConfig)
+      void ensureFreshTokenForProfiles(finalConfig, injections)
     }, PROFILE_TOKEN_REFRESH_MS)
     if (profileTokenRefreshInterval.unref) profileTokenRefreshInterval.unref()
   }

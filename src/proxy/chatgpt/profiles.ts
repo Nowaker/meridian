@@ -88,6 +88,7 @@ export interface ChatGptProfile extends ChatGptPlanFields {
   seat: string
   label: string
   email: string | null
+  injected?: ChatGptSeatView["injected"]
   eligible: boolean
   unavailable: SeatUnavailableReason | null
   /** The credential owner's own next pick. */
@@ -249,7 +250,14 @@ export function chatGptProfiles(
     aliases?: Readonly<Record<string, unknown>>
   } = {},
 ): ChatGptProfile[] {
-  const ids = chatGptProfileIds(seats, options)
+  const own = seats.filter(seat => !seat.injected)
+  const injected = seats.filter(seat => seat.injected)
+  const ids = chatGptProfileIds(own, options)
+  const injectedIds = chatGptProfileIds(injected, {
+    reserved: new Set([...(options.reserved ?? []), ...ids.values()]),
+    names: Object.fromEntries(injected.map(seat => [seat.id, options.names?.[seat.id] ?? seat.injected?.name])),
+  })
+  for (const [seat, id] of injectedIds) ids.set(seat, id)
   const taken = new Set([...ids.values(), ...(options.reserved ?? [])])
   const claimed = new Set<string>()
   return seats.map(seat => {
@@ -260,6 +268,7 @@ export function chatGptProfiles(
       seat: seat.id,
       label: chatGptSeatLabel(seat.id, seat.email),
       email: seat.email,
+      ...(seat.injected ? { injected: seat.injected } : {}),
       eligible: seat.eligible,
       unavailable: seat.reason ?? null,
       ownerActive: seat.active === true,

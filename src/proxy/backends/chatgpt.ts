@@ -677,6 +677,12 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
             return new Response(sniffed.body, { status: upstream.status, headers: headersOut })
           }
 
+          if (failureKind === "requires_reauth" && credential.account.injectedGeneration) {
+            await source.rejectInjected?.(seat, credential.account.injectedGeneration)
+            reasons.add("requires_reauth")
+            void sniffed.body.cancel().catch(() => undefined)
+            break
+          }
           if (failureKind === "requires_reauth" && !retriedAuth) {
             // Re-read once: the owner may have rotated this token after we read it.
             const fresh = await source.credentials(seat, { model, reread: true, spendCredits: onCredits })

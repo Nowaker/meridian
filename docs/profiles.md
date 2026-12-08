@@ -298,6 +298,14 @@ curl -fsS https://source.example.com/profiles/catalog \
 
 See the [profile catalog API contract](../.agents/references/api-contract.md#profile-catalog-v1) for field names, status codes and the import report.
 
+### Serving a companion with injected access tokens
+
+An operator or fleet collector can read the master's current access tokens from `GET /profiles/access-tokens` and send the JSON to the companion's `POST /profiles/injected-tokens`. Both calls must be made directly to the receiving Meridian's loopback listener, with its API key if configured. Use an authenticated machine-to-machine transport between hosts and do not log the document. This is **not** the profile catalog: the document contains bearer credentials, but never refresh tokens. The sender can add `source` with the master hostname for the card.
+
+- Import replaces the entire previous set. Seed Claude subscription slots through the catalog first; ChatGPT seats need not be pre-created. Explicitly setting `MERIDIAN_CHATGPT_CREDENTIALS=off` disables injected ChatGPT seats too. Credential read-only mode refuses the push because it writes access credentials.
+- Local sign-ins take precedence. Borrowed credentials stop serving when they expire or are refused, never renew here, and are never re-exported. Push a new snapshot after the master renews; a successful push clears refusals for the previous snapshot. Sign in locally for resilience when the master is unavailable.
+- `/profiles/list` keeps reporting local sign-in state. The card gives the injected credential's source and expiry separately. `/health` continues to use `auth.loggedIn` and `chatgpt.ready` to indicate usable serving credentials, including injected ones. See the [access token transfer contract](../.agents/references/api-contract.md#injected-access-tokens-v1) for wire fields and status codes.
+
 ### Switching profiles
 
 ```bash

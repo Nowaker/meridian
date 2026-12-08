@@ -241,3 +241,20 @@ Import also requires a matching `Origin` (including the normal matching HTTPS pu
 `200` returns `{created, updated, unchanged, localOnly, refused}`. Every field is an array of `{provider: "claude" | "chatgpt", id: string}`; `refused` entries also have `reason: string`. Claude uses its canonical `id`; ChatGPT uses the profile name, not `accountUserId`. A refused entry does not prevent independent entries from importing. The import does not remove or rename destination-only profiles. Conflicting or invalid incoming aliases are skipped; a name that cannot be imported is refused. Malformed JSON, schema errors and unsupported versions return `400 invalid_catalog`; cross-origin or non-loopback CLI writes return `403 forbidden_origin`; profile changes in credential read-only mode return `403 credentials_readonly`; an import storage failure returns `500 catalog_write_failed`. Route errors are `{code, error}`. Retry a storage failure after correcting it: an earlier slot or settings write in the batch may already have succeeded.
 
 On `/profiles/list`, known local Claude facts take precedence and the catalog fills missing display fields only. ChatGPT placeholders are additive entries in `profiles[]` with `type: "chatgpt"`, `provider: "chatgpt"`, `catalogPlaceholder: true`, `seat` equal to `accountUserId`, `loginState: "needs_login"`, `loggedIn: false` and `isActive: false`. When that seat exists in the configured credential source the ordinary row replaces it. On an owned instance, `POST /profiles/chatgpt/connect/start` and `/profiles/chatgpt/connect/device` accept the placeholder's name in `profile` (or `name`) and require OAuth to return the matching `accountUserId` before saving a local login.
+
+## Injected access tokens v1
+
+`GET /profiles/access-tokens` returns `200` with the shape below. `POST /profiles/injected-tokens` accepts the same shape plus optional `source: string`. These are **secret documents**. Both routes require a direct loopback TCP peer and Host, with no forwarded headers or browser indicators (`Origin`, `Sec-Fetch-Site`), plus the normal API-key gate. All responses are `Cache-Control: no-store`.
+
+```text
+{ version: 1, generatedAt: ISO-8601 UTC string,
+  claude: [{ id: string, accessToken: string, expiresAt: epoch milliseconds }],
+  chatgpt: [{ name: string, accountUserId: string, accountId: string,
+    email: string | null, accessToken: string, expiresAt: epoch milliseconds }] }
+```
+
+Export selects only unexpired access credentials from the configured Claude subscription profiles and Meridian-owned ChatGPT seats. It does not export adopted/followed, injected, setup-token or API-key credentials and does not renew them. The transfer cap is 1 MiB and 256 entries per provider. POST rejects unknown fields at every level, including `refreshToken`, before changing the saved snapshot.
+
+`200` import response: `{accepted: {claude: string[], chatgpt: string[]}, ignored: [{id: string, reason: string} | {name: string, reason: string}]}`. Claude uses canonical profile IDs and ChatGPT uses the submitted names. `ignored` reasons: `expired`, `unknown_profile`, `not_claude_subscription`, `own_credential`, `duplicate_profile`, `duplicate_seat`, `chatgpt_not_configured` (explicitly off). An empty push clears the snapshot. Route errors are `{code, error}`: 400 `invalid_push`, 403 `loopback_required` or `credentials_readonly` (POST), 413 `too_large`, 500 `export_failed` or `store_write_failed`.
+
+`GET /profiles/list` entries expose `credentialSource: "own" | "injected" | null`; injected entries add `injectedExpiresAt` and, if supplied, `injectedSource`. The own sign-in is still `loginState: "needs_login"`, `loggedIn: false` when borrowing. `/health` sets `auth.credentialSource: "injected"`, `auth.injectedExpiresAt`, `auth.loginState: "needs_login"` and **`auth.loggedIn: true`** for serving Claude access. `auth.loggedIn` remains the serving gate there, not a local-sign-in indicator. `chatgpt.ready` includes usable injected seats.

@@ -841,7 +841,7 @@ function renderLoginRows(p, tableMode) {
       : command;
   }
   var owner = p.owner || {};
-  if (p.catalogPlaceholder) {
+  if (p.catalogPlaceholder || p.credentialSource === 'injected') {
     if (owner.webSignIn) return '<div class="cmd-row"><button type="button" class="login-btn" data-profile="'
       + attr(p.id) + '" onclick="startChatGptRelogin(this)">Connect with ChatGPT</button></div>';
     if (owner.login) return commandRow('Login', owner.login, '\\u2192 ' + owner.loginMethod + ' \\u2192 Add account');

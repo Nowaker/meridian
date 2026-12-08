@@ -190,3 +190,150 @@ test("POST refuses read-only imports without any writes", async () => {
   expect(await response.json()).toMatchObject({ code: "credentials_readonly" })
   for (const file of ["profiles.json", "profile-catalog.json", "settings.json"]) expect(existsSync(join(root, file))).toBe(false)
 })
+
+test("access token export admits only a direct loopback client and contains no refresh grants", async () => {
+  const dir = join(root, "own")
+  plantClaude(dir)
+  plantChatGpt()
+  saveSettings({ chatGptProfileNames: { [seatId]: "catalog-seat" } })
+  const { app } = createProxyServer({ silent: true, profiles: [{ id: "own", claudeConfigDir: dir },
+    { id: "key", type: "api", apiKey }, { id: "setup", oauthToken: setupToken }] })
+  const fetchExport = (host: string, peer: string, headers: Record<string, string> = {}) => app.fetch(
+    new Request(`http://${host}/profiles/access-tokens`, { headers: { host, ...headers } }),
+    { incoming: { socket: { remoteAddress: peer } } },
+  )
+  const response = await fetchExport("127.0.0.1:3899", "127.0.0.1")
+  expect(response.status).toBe(200)
+  expect(response.headers.get("cache-control")).toBe("no-store")
+  const raw = await response.text()
+  expect(JSON.parse(raw)).toMatchObject({ version: 1, generatedAt: expect.any(String),
+    claude: [{ id: "own", accessToken: claudeSecret, expiresAt }],
+    chatgpt: [{ name: "catalog-seat", accountUserId: seatId, accountId: account.accountId, email: account.email, accessToken: chatGptToken, expiresAt }],
+  })
+  expect(raw.includes(claudeRefresh) || raw.includes(gptRefresh) || raw.includes("refreshToken") || raw.includes(apiKey) || raw.includes(setupToken)).toBe(false)
+  expect(statusChecks).toBe(0)
+  for (const denied of [await fetchExport("localhost:3899", "192.0.2.1"), await fetchExport("untrusted.test", "127.0.0.1"),
+    await fetchExport("localhost:3899", "127.0.0.1", { "x-forwarded-proto": "https" }),
+    await fetchExport("localhost:3899", "127.0.0.1", { "sec-fetch-site": "same-origin" })]) {
+    expect(denied.status).toBe(403)
+  }
+})
+
+test("a push saves only known, unexpired borrowed seats, then replaces the entire 0600 set", async () => {
+  const own = join(root, "own")
+  const borrowed = join(root, "borrowed")
+  plantClaude(own)
+  mkdirSync(borrowed)
+  plantChatGpt()
+  const { app } = createProxyServer({ silent: true, profiles: [{ id: "own", claudeConfigDir: own }, { id: "borrowed", claudeConfigDir: borrowed }] })
+  const push = (body: unknown) => app.fetch(new Request("http://127.0.0.1:3899/profiles/injected-tokens", {
+    method: "POST", headers: { host: "127.0.0.1:3899", "content-type": "application/json" }, body: JSON.stringify(body),
+  }), loopback)
+  const token = { accessToken: "synthetic-injected-catalog-fixture", expiresAt }
+  const empty = { version: 1, generatedAt: "2026-12-07T12:00:00Z", source: "fixture-master", claude: [], chatgpt: [] }
+  const first = await push({ ...empty, claude: [{ id: "own", ...token }, { id: "borrowed", ...token }, { id: "missing", ...token },
+    { id: "expired", ...token, expiresAt: 1 }], chatgpt: [
+    { name: "master-own", accountUserId: seatId, accountId: "workspace", email: null, ...token },
+    { name: "new-seat", accountUserId: "new-account", accountId: "workspace", email: null, ...token },
+  ] })
+  expect(first.status).toBe(200)
+  expect(await first.json()).toEqual({ accepted: { claude: ["borrowed"], chatgpt: ["new-seat"] }, ignored: [
+    { id: "own", reason: "own_credential" }, { id: "missing", reason: "unknown_profile" }, { id: "expired", reason: "expired" },
+    { name: "master-own", reason: "own_credential" },
+  ] })
+  const path = join(root, "injected-tokens.json")
+  expect(statSync(path).mode & 0o777).toBe(0o600)
+  const loaded = (await list(app)).profiles
+  expect(loaded.find(entry => entry.id === "borrowed")).toMatchObject({ credentialSource: "injected", injectedExpiresAt: expiresAt,
+    injectedSource: "fixture-master", loggedIn: false, loginState: "needs_login" })
+  expect(loaded.find(entry => entry.id === "new-seat")).toMatchObject({ credentialSource: "injected", loggedIn: false, loginState: "needs_login" })
+  const exported = await app.fetch(new Request("http://127.0.0.1:3899/profiles/access-tokens", { headers: { host: "127.0.0.1:3899" } }), loopback)
+  expect((await exported.text()).includes(token.accessToken)).toBe(false)
+  expect((await push({ ...empty, claude: [{ id: "borrowed", ...token, refreshToken: "must-never-enter" }] })).status).toBe(400)
+  expect((await push({ ...empty, source: "x".repeat(1_048_576) })).status).toBe(413)
+  process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+  expect((await push(empty)).status).toBe(403)
+  expect((await list(app)).profiles.find(entry => entry.id === "borrowed")).toMatchObject({ credentialSource: "injected" })
+  delete process.env.MERIDIAN_CREDENTIALS_READONLY
+  expect((await push(empty)).status).toBe(200)
+  expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ claude: [], chatgpt: [] })
+})
+
+test("ChatGPT serves an injected bearer without refresh, retires it on refusal, and prefers a later local seat", async () => {
+  process.env.MERIDIAN_CHATGPT_CREDENTIALS = "owned"
+  const borrowed = "synthetic-chatgpt-borrowed-bearer"
+  const usedSources: string[] = []
+  let refreshCalls = 0
+  let refuse = false
+  const originalFetch = globalThis.fetch
+  const exchange = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input)
+    if (url.hostname === "auth.openai.com") { refreshCalls++; return new Response(null, { status: 500 }) }
+    if (url.hostname !== "chatgpt.com" || !url.pathname.endsWith("/codex/responses")) return Response.json({}, { status: 503 })
+    const bearer = new Headers(init?.headers).get("authorization")
+    usedSources.push(bearer === `Bearer ${borrowed}` ? "injected" : bearer === `Bearer ${chatGptToken}` ? "own" : "unexpected")
+    if (refuse) return Response.json({ error: { code: "invalid_token" } }, { status: 401 })
+    return new Response('event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_fixture","model":"gpt-6-luna","status":"completed","output":[]}}\n\n',
+      { headers: { "content-type": "text/event-stream" } })
+  }, { preconnect: originalFetch.preconnect }))
+  const proxy = createProxyServer({ silent: true })
+  const { app } = proxy
+  const headers = { host: "localhost:3981", "content-type": "application/json" }
+  const push = () => app.fetch(new Request("http://localhost:3981/profiles/injected-tokens", { method: "POST", headers,
+    body: JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), claude: [],
+      chatgpt: [{ name: "chat-seat", accountUserId: seatId, accountId: account.accountId, email: account.email, accessToken: borrowed, expiresAt }] }),
+  }), loopback)
+  const sendTurn = async () => {
+    const res = await app.fetch(new Request("http://localhost/v1/responses", { method: "POST", headers,
+      body: JSON.stringify({ model: "gpt-6-luna", stream: false, input: "synthetic" }) }))
+    await res.text()
+    return res.status
+  }
+  const ready = async () => {
+    const res = await app.fetch(new Request("http://localhost/health"))
+    return (await res.json() as { chatgpt: { ready: number } }).chatgpt.ready
+  }
+  try {
+    await proxy.chatGpt?.acquire()
+    expect((await push()).status).toBe(200)
+    expect(await ready()).toBe(1)
+    expect(await sendTurn()).toBe(200)
+    refuse = true
+    expect(await sendTurn()).not.toBe(200)
+    expect(await ready()).toBe(0)
+    const replacementProcess = makeApp()
+    const restartedHealth = await replacementProcess.fetch(new Request("http://localhost/health"))
+    expect(await restartedHealth.json()).toMatchObject({ chatgpt: { ready: 0 } })
+    await sendTurn()
+    expect(usedSources).toEqual(["injected", "injected"])
+    refuse = false
+    expect((await push()).status).toBe(200)
+    expect(await sendTurn()).toBe(200)
+    plantChatGpt()
+    expect(await sendTurn()).toBe(200)
+    expect(usedSources).toEqual(["injected", "injected", "injected", "own"])
+    expect(refreshCalls).toBe(0)
+  } finally {
+    await proxy.closeBackend?.()
+    proxy.chatGpt?.release()
+    exchange.mockRestore()
+  }
+})
+
+test("the first ChatGPT push enables dispatch metadata without an owned store or instance restart", async () => {
+  delete process.env.MERIDIAN_CHATGPT_CREDENTIALS
+  const app = makeApp()
+  const health = () => app.fetch(new Request("http://localhost/health"))
+  const before = await (await health()).json()
+  expect(Object.hasOwn(before as object, "chatgpt")).toBe(false)
+  const res = await app.fetch(new Request("http://localhost:3899/profiles/injected-tokens", {
+    method: "POST", headers: { host: "localhost:3899", "content-type": "application/json" }, body: JSON.stringify({
+      version: 1, generatedAt: new Date().toISOString(), claude: [],
+      chatgpt: [{ name: "later", accountUserId: "user-later", accountId: "workspace", email: null, accessToken: "synthetic-later", expiresAt }],
+    }),
+  }), loopback)
+  expect(res.status).toBe(200)
+  expect(await res.json()).toEqual({ accepted: { claude: [], chatgpt: ["later"] }, ignored: [] })
+  expect(await (await health()).json()).toMatchObject({ chatgpt: { accounts: 1, ready: 1 } })
+  expect(existsSync(join(root, "chatgpt-accounts.json"))).toBe(false)
+})

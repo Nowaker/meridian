@@ -217,6 +217,11 @@ function profileFacts(p) {
     tone: status.tone,
     cached: authStale && p.authProvenance !== 'never'
   });
+  if (p.credentialSource === 'injected' && p.injectedExpiresAt) {
+    var source = p.injectedSource || 'another Meridian';
+    facts.push({ label: 'Serving access', value: 'Using a token from ' + source + ' until '
+      + new Date(p.injectedExpiresAt).toLocaleString() + '; sign in here to keep working when it is unavailable.', tone: 'warn' });
+  }
   if (chatgpt && !p.loggedIn && typeof p.renewalRetryAt === 'number') {
     var retryIn = p.renewalRetryAt - Date.now();
     facts.push({ label: 'Next renewal', value: retryIn > 0 ? 'in ' + expirySpan(retryIn) : 'now', tone: '',
@@ -264,7 +269,7 @@ function profileFacts(p) {
           : 'and before any seat spends Codex credits (Settings \\u2192 Free-Plan Seats).')
     });
   }
-  if (chatgpt && p.owner && !p.catalogPlaceholder) {
+  if (chatgpt && p.owner && !p.catalogPlaceholder && p.credentialSource !== 'injected') {
     facts.push({
       label: 'Owner',
       value: ownerName(p.owner),
@@ -274,7 +279,7 @@ function profileFacts(p) {
         : 'Meridian reads this seat\\u2019s login from ' + p.owner.name + ' and never changes it: sign-in, renewal and removal happen there.'
     });
   }
-  if (chatgpt && p.owner && p.owner.name === 'meridian' && !p.catalogPlaceholder) facts = facts.concat(renewalFacts(p));
+  if (chatgpt && p.owner && p.owner.name === 'meridian' && !p.catalogPlaceholder && p.credentialSource !== 'injected') facts = facts.concat(renewalFacts(p));
   if (chatgpt && CHATGPT_OWNER_STATE[p.unavailable]) {
     facts.push({ label: 'Owner state', value: CHATGPT_OWNER_STATE[p.unavailable], tone: '' });
   }
@@ -292,6 +297,9 @@ function profileFacts(p) {
 // label a card shows, \`reason\` why, \`summary\` the reason with the command
 // to run - a tooltip's worth.
 function profileAccessHelp(p) {
+  if (p.credentialSource === 'injected') {
+    return { pill: 'signed out here', reason: 'Serving with injected access.', summary: 'Serving with injected access. Sign in here for resilience.' };
+  }
   if (p.catalogPlaceholder) {
     return { pill: 'signed out', reason: 'This seat has not been connected here.', summary: 'This seat has not been connected here.' };
   }

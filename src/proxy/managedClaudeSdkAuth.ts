@@ -5,6 +5,7 @@ import { env, envBool } from "../env"
 import { claudeLog } from "../logger"
 import { getSetting } from "../settings"
 import type { CredentialStore } from "./tokenRefresh"
+import type { ClaudeAccess } from "./injectedAccessTokens"
 
 type UnavailableReason = "credential" | "storage" | "platform" | "process-gate"
 
@@ -23,11 +24,20 @@ export function managedClaudeSdkAccessOnly(): boolean {
 }
 
 export async function prepareManagedClaudeSdkAccess(store: CredentialStore | undefined) {
-  if (process.platform !== "linux" && process.platform !== "darwin") throw new ManagedClaudeSdkUnavailable("platform")
   if (!store) throw new ManagedClaudeSdkUnavailable("credential")
   const credentials = await (store.readAuthoritative?.() ?? store.read()).catch(() => null)
   const oauth = credentials?.claudeAiOauth
   if (!oauth) throw new ManagedClaudeSdkUnavailable("credential")
+  return prepareClaudeAccess(oauth)
+}
+
+export function prepareInjectedClaudeSdkAccess(access: ClaudeAccess) {
+  return prepareClaudeAccess(access)
+}
+
+async function prepareClaudeAccess(oauth: { readonly accessToken: string; readonly expiresAt: number;
+  readonly scopes?: string[]; readonly subscriptionType?: string; readonly rateLimitTier?: string }) {
+  if (process.platform !== "linux" && process.platform !== "darwin") throw new ManagedClaudeSdkUnavailable("platform")
   const { accessToken } = oauth
   if (typeof accessToken !== "string" || !accessToken || accessToken.length > 4096 || /\s|\0/.test(accessToken)
     || typeof oauth.expiresAt !== "number" || !Number.isFinite(oauth.expiresAt) || oauth.expiresAt <= Date.now()) {

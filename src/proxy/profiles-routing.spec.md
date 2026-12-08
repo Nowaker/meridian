@@ -626,6 +626,12 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
 - Profile imports merge under a catalog writer lock. The separate `profile-catalog.json` is a versioned, atomic, owner-only snapshot; it is not a credential source. New Claude subscription slots use the existing profile writer and cannot attach an already existing directory. Local profile IDs and existing aliases take precedence over imported aliases. Missing profiles are never cleaned up by import. Cached facts on `/profiles/list` are display fallbacks; they never establish a login, duplicate account, routing capacity or CVP entitlement.
 - ChatGPT catalog rows are not credential-store entries. A real seat with the same `accountUserId` takes the placeholder's place in the list. A connection from an owned placeholder must return that exact seat before the existing OAuth flow stores it. The placeholder does not take part in routing, usage reads or active selection.
 
+## Injected serving access
+
+- [Access token transfer](../../.agents/references/api-contract.md#injected-access-tokens-v1) is deliberately separate from the credential-free catalog. Only direct non-browser loopback requests can export own access or replace the companion's set. The versioned private snapshot is an atomic `0600` file, never a refresh source. Any sign-in that holds a Claude refresh grant or an existing local ChatGPT account wins over an injection for that identity, even when it cannot serve.
+- A Claude injection uses a separate stable transcript/config root for its profile and a fresh empty secure-storage root for every SDK attempt. The latter selects a different OAuth/keychain service, and together they prevent the CLI's documented `401` recovery from using the host or profile's own login. The SDK gate publishes no injected bearer in its launch file; it feeds `CLAUDE_CODE_OAUTH_TOKEN` only over the private process pipe. No proactive or 401 exchange takes an injected credential store; cached prompt keepalives do not retain or spend this access.
+- ChatGPT serving uses a read-through overlay, never the owned store or lease for injected entries. It does not present those entries as inputs to renewal, credential-backed usage polling or reset redemption. A provider auth refusal disables the rejected snapshot entry, not a concurrently received replacement or any local sign-in; a new accepted push clears the refusal. Expired and refused access is not dispatched.
+
 ## Known limitations
 
 - A refresh token rotated by another process and given a new deadline in the

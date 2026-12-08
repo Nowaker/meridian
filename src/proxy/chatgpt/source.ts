@@ -27,6 +27,7 @@ export interface ChatGptSeatView {
   id: string
   /** Workspace identity, for the profile catalog. Never use as a seat key. */
   accountId?: string | null
+  injected?: { readonly name: string; readonly source?: string }
   email: string | null
   planType: string | null
   /** Whether the external owner (or the owned store) currently lets this seat serve. */
@@ -66,6 +67,7 @@ export interface ChatGptServingAccount {
   /** Workspace scope header value. */
   accountId: string
   accessToken: string
+  injectedGeneration?: string
 }
 
 export type SeatCredential =
@@ -92,6 +94,7 @@ export interface ChatGptCredentialSource {
    * through, because the turn is meant to be paid for with credits.
    */
   credentials(seat: string, options?: { reread?: boolean; model?: string; spendCredits?: boolean }): Promise<SeatCredential>
+  rejectInjected?(seat: string, generation: string): Promise<void>
   /** Whether any request could be served right now (lease held, store readable). */
   isServing(): boolean
   /** The pool as the read-only usage service expects it. */

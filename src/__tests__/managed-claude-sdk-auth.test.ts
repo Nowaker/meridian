@@ -8,6 +8,7 @@ import { installSdkMock } from "./sdkMock"
 import { createOwnedCredentialStore } from "./modelsMock"
 import type { ProfileConfig } from "../proxy/profiles"
 import { managedClaudeSdkChild } from "./managedClaudeSdkChild"
+import { updateAdapterFeatures } from "../proxy/sdkFeatures"
 
 const tokens = await import("../proxy/tokenRefresh")
 const { settleAuthLifecycleWrites } = await import("../proxy/authLifecycle")
@@ -21,6 +22,7 @@ let rejectInitial = true
 let emitKeepaliveUsage = false
 let exposureBefore401: "text" | "tool" | undefined
 let toolEffects: number
+let expectInjectedRoot = false
 const suppliedSetup = "synthetic-supplied-setup"
 const suppliedKey = "synthetic-supplied-api-key"
 const childProbe = managedClaudeSdkChild({ api: suppliedKey, setup: suppliedSetup, first: initial, renewed })
@@ -30,6 +32,9 @@ installSdkMock(() => ({
     const options = params.options
     const spawn = options?.spawnClaudeCodeProcess
     if (!spawn || !options) throw new Error("SDK gate fixture has no process")
+    if (expectInjectedRoot && !options.env?.CLAUDE_CONFIG_DIR?.startsWith(join(root, "injected-claude"))) {
+      throw new Error("Injected request reused the local profile's config root")
+    }
     const child = spawn({ command: process.execPath, args: ["-e", childProbe], env: options.env ?? {},
       signal: options.abortController?.signal ?? new AbortController().signal })
     let outcome = ""
@@ -114,6 +119,7 @@ beforeEach(() => {
   emitKeepaliveUsage = false
   exposureBefore401 = undefined
   toolEffects = 0
+  expectInjectedRoot = false
   requests = 0
   defaultUsable = false
   configured = [{ id: "fixture-profile", type: "claude-max", claudeConfigDir: profile }]
@@ -150,7 +156,7 @@ function writeCredential(accessToken: string): void {
 
 async function request(stream = false): Promise<{ readonly status: number; readonly text: string }> {
   const response = await proxy.app.fetch(new Request("http://localhost/v1/messages", {
-    method: "POST", headers: { "content-type": "application/json", "x-meridian-profile": "fixture-profile" },
+    method: "POST", headers: { "content-type": "application/json", "x-meridian-profile": "fixture-profile", ...(expectInjectedRoot ? { "x-meridian-agent": "opencode" } : {}) },
     body: JSON.stringify(makeRequest({ stream })),
   }))
   return { status: response.status, text: await response.text() }
@@ -180,6 +186,40 @@ test("a second 401 does not renew or launch a third time", async () => {
   expect(response.status).toBe(401)
   expect(launches).toEqual(["first", "renewed"])
   expect(requests).toBe(1)
+})
+
+async function pushInjected(accessToken: string, expiresAt: number): Promise<Response> {
+  return proxy.app.fetch(new Request("http://localhost/profiles/injected-tokens", {
+    method: "POST", headers: { host: "localhost", "content-type": "application/json" },
+    body: JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), source: "synthetic-master", chatgpt: [],
+      claude: [{ id: "fixture-profile", accessToken, expiresAt }] }),
+  }), { incoming: { socket: { remoteAddress: "127.0.0.1" } } })
+}
+
+test.each([false, true])("injected Claude access stays isolated; 401 disables it until the next push without renewal (stream=%s)", async stream => {
+  expectInjectedRoot = true
+  updateAdapterFeatures("opencode", { sharedMemory: true })
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  const health = await proxy.app.fetch(new Request("http://localhost/health"))
+  expect(health.status).toBe(200)
+  expect(await health.json()).toMatchObject({ status: "healthy", auth: { loggedIn: true, loginState: "needs_login", credentialSource: "injected" } })
+  const rejected = await request(stream)
+  expect(rejected.text.includes(initial)).toBe(false)
+  expect((await request()).status).toBe(401)
+  expect(launches).toEqual(["first"])
+  expect((await pushInjected(renewed, Date.now() + 60_000)).status).toBe(200)
+  expect((await request()).status).toBe(200)
+  expect(launches).toEqual(["first", "renewed"])
+  expect(requests).toBe(0)
+})
+
+test("an injected token is refused before SDK dispatch after its expiry", async () => {
+  const expiry = Date.now() + 60_000
+  expect((await pushInjected(initial, expiry)).status).toBe(200)
+  setSystemTime(new Date(expiry + 1))
+  expect((await request()).status).toBe(401)
+  expect(launches).toEqual([])
+  expect(requests).toBe(0)
 })
 
 test("an unreadable managed credential never launches and returns a retryable non-auth error", async () => {

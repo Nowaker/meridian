@@ -96,17 +96,18 @@ function targetsFirstPartyApi(env: Record<string, string | undefined>): boolean 
  * Return a copy of `env` with `CLAUDE_CONFIG_DIR` removed. Used by the
  * sharedMemory branch — see the comment at the env construction site.
  *
- * Skips the strip when `CLAUDE_CODE_OAUTH_TOKEN` is present: oauth-token
+ * Skips the strip for an explicit OAuth token or isolated secure storage: oauth-token
  * profiles deliberately pin a per-profile config dir so the SDK's
  * 401-recovery cannot silently fall back to host `~/.claude` credentials
  * and swap a refreshed token in for the env-provided one (closes #446).
- * Stripping the pin would defeat that isolation.
+ * Injected access adds the token only at spawn; it pins secure storage before
+ * this check so its config root also survives shared memory.
  *
  * Pure function: never mutates the input.
  */
 function stripConfigDir(env: Record<string, string | undefined>): Record<string, string | undefined> {
   if (!("CLAUDE_CONFIG_DIR" in env)) return env
-  if (env.CLAUDE_CODE_OAUTH_TOKEN) return env
+  if (env.CLAUDE_CODE_OAUTH_TOKEN || env.CLAUDE_SECURESTORAGE_CONFIG_DIR) return env
   const out = { ...env }
   delete out.CLAUDE_CONFIG_DIR
   return out
