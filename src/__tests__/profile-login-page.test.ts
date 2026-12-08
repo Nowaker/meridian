@@ -114,7 +114,7 @@ function renderCards(profiles: Array<Record<string, unknown>>, quota: Array<Reco
   const isUnusable = profilePageHtml.match(/^function isUnusable\(p\)\{.*\}$/m)?.[0]
   if (!isUnusable) throw new Error("Missing rendered page function isUnusable")
   const none = () => ""
-  const markup = ["renderProfileEditButtons", "renderProfileConfirmation", "render"].map(pageFunction)
+  const markup = ["renderProfileEditButtons", "renderProfileConfirmation", "renderLoginRows", "render"].map(pageFunction)
   runInNewContext([profileFactsJs, profileProvidersJs, profileLoginStatesJs, profileCardStatusJs, isUnusable, ...markup, "render(data, quota);"].join("\n"), {
     data: { profiles }, quota: { profiles: quota },
     document: { getElementById: () => content },
@@ -127,7 +127,7 @@ function renderCards(profiles: Array<Record<string, unknown>>, quota: Array<Reco
     loginPanelOpen: () => false, lastProfilesRequestedAt: null, updatePollTimer: null,
     afterRender: none, loginSlot: () => null, activeLogin: null, activeChatGptRelogin: null, editingProfile: null, renameError: null,
     removingProfile: null, removeError: null, renderProviderChips: none, renderLoginChips: none, providersPresent: [],
-    chatGptOwnerInfo: null, renderAccessNote: none, renderLoginRows: none, PROFILE_INPUT_ATTRS: "",
+    chatGptOwnerInfo: null, renderAccessNote: none, commandRow: none, renderRenewalRow: none, PROFILE_INPUT_ATTRS: "",
     meridianProfileActions: { refreshing: () => false, outcomeHtml: none },
     meridianProfileTable: { isTable: () => false },
     ICON_PENCIL: "", ICON_CHECK: "", ICON_X: "", ICON_TRASH: "", ICON_REFRESH: "",
@@ -158,6 +158,13 @@ test("a profile that cannot serve gets the needs-login border and badge, as on /
     expect(cards[id]).not.toContain("needs-login")
   }
   expect(cards.healthy).toStartWith(' provider-claude active"')
+})
+
+test("an imported ChatGPT card offers connect by its own name instead of renewal or activation", () => {
+  const cards = renderCards([{ id: "imported-seat", type: "chatgpt", catalogPlaceholder: true,
+    loggedIn: false, loginState: "needs_login", owner: { name: "meridian", webSignIn: true } }], [])
+  expect(cards["imported-seat"]).toContain('data-profile="imported-seat" onclick="startChatGptRelogin(this)">Connect with ChatGPT</button>')
+  expect(cards["imported-seat"]).not.toMatch(/renewChatGptSeat|switchProfile|startRemove/)
 })
 
 test("the needs-login border is solid red, and an active card keeps its brand ring", () => {

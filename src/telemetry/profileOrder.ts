@@ -283,7 +283,7 @@ window.meridianReorder = (function () {
   // the saved order survives a move among the others.
   function currentOrderIds() {
     var ids = [];
-    var cards = document.querySelectorAll('.profile-card[data-id]');
+    var cards = document.querySelectorAll('.profile-card[data-index]');
     for (var i = 0; i < cards.length; i++) ids.push(cards[i].dataset.id);
     return ids;
   }
@@ -291,7 +291,7 @@ window.meridianReorder = (function () {
   // Each card's group (its provider), in the same order as currentOrderIds().
   function currentGroups() {
     var groups = [];
-    var cards = document.querySelectorAll('.profile-card[data-id]');
+    var cards = document.querySelectorAll('.profile-card[data-index]');
     for (var i = 0; i < cards.length; i++) groups.push(cards[i].dataset.group || '');
     return groups;
   }
@@ -354,7 +354,7 @@ window.meridianReorder = (function () {
 
     content.addEventListener('dragover', function (e) {
       if (fromIndex === null) return;
-      var card = e.target.closest && e.target.closest('.profile-card');
+      var card = e.target.closest && e.target.closest('.profile-card[data-index]');
       // Another provider's card is no drop target: the pointer shows the move
       // is refused, and nothing lights up.
       if (!card || (card.dataset.group || '') !== fromGroup) return;
@@ -368,7 +368,7 @@ window.meridianReorder = (function () {
 
     content.addEventListener('drop', function (e) {
       if (fromIndex === null) return;
-      var card = e.target.closest && e.target.closest('.profile-card');
+      var card = e.target.closest && e.target.closest('.profile-card[data-index]');
       if (!card || (card.dataset.group || '') !== fromGroup) return;
       e.preventDefault();
       var from = fromIndex;

@@ -622,6 +622,13 @@ export function getAuthCacheInfo(profileId?: string): { lastCheckedAt: number; l
   return { lastCheckedAt: cache.at, lastSuccessAt: cache.lastSuccessAt, isFailure: cache.isFailure, providerUnreachable: cache.providerUnreachable, ...(pending && cache.lastKnownGood ? { revalidating: true } : {}) }
 }
 
+/** Inspect the last CLI answer without scheduling a status probe. */
+export function peekClaudeAuthStatus(profileId: string): ClaudeAuthStatus | null {
+  if (profileId === "default") return cachedAuthStatus ?? lastKnownGoodAuthStatus
+  const cache = profileAuthCaches.get(profileId)
+  return cache?.status ?? cache?.lastKnownGood ?? null
+}
+
 function getAuthCache(key: string): AuthCache {
   let cache = profileAuthCaches.get(key)
   if (!cache) {

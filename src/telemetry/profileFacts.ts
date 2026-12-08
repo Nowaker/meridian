@@ -207,6 +207,7 @@ function profileFacts(p) {
   var chatgpt = isChatGptProfile(p);
   var authStale = p.authProvenance && p.authProvenance !== 'live';
   var status = p.loginState === 'authenticated' ? { value: '\\u2713 Authenticated', tone: 'ok' }
+    : p.catalogPlaceholder ? { value: 'Signed out', tone: 'err' }
     : p.loginState === 'needs_login' ? { value: (chatgpt && CHATGPT_TOKEN_STATUS[p.tokenState]) || '\\u2717 Not logged in', tone: 'err' }
     : p.loginState === 'provider_unreachable' ? { value: 'Cannot reach the provider', tone: 'warn' }
     : { value: p.authProvenance === 'never' ? 'never read' : 'Unverified', tone: 'warn' };
@@ -228,7 +229,7 @@ function profileFacts(p) {
   if (p.accountType) facts.push({ label: 'Account', value: p.accountType, tone: '' });
   var plan = p.planName || p.planLabel || p.subscriptionType;
   if (plan) facts.push({ label: 'Plan', value: plan, tone: '', cached: authStale, title: p.seatTier || p.rateLimitTier || (chatgpt ? p.subscriptionType || '' : '') });
-  if (chatgpt) {
+  if (chatgpt && !p.catalogPlaceholder) {
     facts.push({
       label: 'Resets',
       value: formatResets(p.resets, Date.now()),
@@ -263,7 +264,7 @@ function profileFacts(p) {
           : 'and before any seat spends Codex credits (Settings \\u2192 Free-Plan Seats).')
     });
   }
-  if (chatgpt && p.owner) {
+  if (chatgpt && p.owner && !p.catalogPlaceholder) {
     facts.push({
       label: 'Owner',
       value: ownerName(p.owner),
@@ -273,7 +274,7 @@ function profileFacts(p) {
         : 'Meridian reads this seat\\u2019s login from ' + p.owner.name + ' and never changes it: sign-in, renewal and removal happen there.'
     });
   }
-  if (chatgpt && p.owner && p.owner.name === 'meridian') facts = facts.concat(renewalFacts(p));
+  if (chatgpt && p.owner && p.owner.name === 'meridian' && !p.catalogPlaceholder) facts = facts.concat(renewalFacts(p));
   if (chatgpt && CHATGPT_OWNER_STATE[p.unavailable]) {
     facts.push({ label: 'Owner state', value: CHATGPT_OWNER_STATE[p.unavailable], tone: '' });
   }
@@ -291,6 +292,9 @@ function profileFacts(p) {
 // label a card shows, \`reason\` why, \`summary\` the reason with the command
 // to run - a tooltip's worth.
 function profileAccessHelp(p) {
+  if (p.catalogPlaceholder) {
+    return { pill: 'signed out', reason: 'This seat has not been connected here.', summary: 'This seat has not been connected here.' };
+  }
   if (!isChatGptProfile(p)) {
     return { pill: 'needs login', reason: 'Cannot serve requests.', summary: 'Cannot serve requests \\u2014 run: meridian profile login ' + p.id };
   }

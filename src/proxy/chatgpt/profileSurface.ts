@@ -20,6 +20,7 @@ import { authLifecycleFor, type AuthLifecycleRecord } from "../authLifecycle"
 import type { CodexUsageResponse } from "../codex/types"
 import type { LimitDiagnosis } from "../limitDetection"
 import type { SpentRecord } from "../profileHealth"
+import type { ChatGptCatalogEntry } from "../profileCatalog"
 import { profileLoginState } from "../profileLoginState"
 import {
   CHATGPT_PROFILE_TYPE,
@@ -148,7 +149,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
     (deps.usage()?.entries ?? []).map(entry => [entry.id, entry.plan?.slug ?? null]),
   )
 
-  const profiles = (): ChatGptProfile[] => chatGptProfiles(deps.source.seats(), {
+  const profiles = (seats = deps.source.seats()): ChatGptProfile[] => chatGptProfiles(seats, {
     reserved: deps.reserved(),
     names: deps.names(),
     planTypes: planTypes(),
@@ -246,6 +247,18 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
 
   return {
     profiles,
+    catalogEntries(): ChatGptCatalogEntry[] {
+      const seats = deps.source.seats()
+      const accountIds = new Map(seats.map(seat => [seat.id, seat.accountId]))
+      return profiles(seats).map(profile => ({
+        name: profile.id,
+        accountUserId: profile.seat,
+        accountId: accountIds.get(profile.seat) ?? undefined,
+        email: profile.email ?? undefined,
+        planLabel: profile.planLabel ?? undefined,
+        aliases: profile.aliases.length ? profile.aliases : undefined,
+      }))
+    },
     resolve: (idOrSeat: string | null | undefined) => findChatGptProfile(profiles(), idOrSeat),
     loginState(idOrSeat: string) {
       const profile = findChatGptProfile(profiles(), idOrSeat)

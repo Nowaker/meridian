@@ -841,6 +841,12 @@ function renderLoginRows(p, tableMode) {
       : command;
   }
   var owner = p.owner || {};
+  if (p.catalogPlaceholder) {
+    if (owner.webSignIn) return '<div class="cmd-row"><button type="button" class="login-btn" data-profile="'
+      + attr(p.id) + '" onclick="startChatGptRelogin(this)">Connect with ChatGPT</button></div>';
+    if (owner.login) return commandRow('Login', owner.login, '\\u2192 ' + owner.loginMethod + ' \\u2192 Add account');
+    return '<div class="cmd-row"><span class="cmd-note">Start Meridian with <code>MERIDIAN_CHATGPT_CREDENTIALS=owned</code> to connect this seat.</span></div>';
+  }
   if (owner.name === 'meridian') {
     if (!owner.webSignIn) {
       return owner.importCommand ? commandRow('Import', owner.importCommand, 'Meridian holds this seat\\u2019s login') : '';
@@ -1308,6 +1314,7 @@ function renderProfileRename(p) {
 }
 
 function renderProfileEditButtons(p) {
+  if (p.catalogPlaceholder) return '';
   var refreshingProfile = meridianProfileActions.refreshing(p.id);
   var profileArg = attr(JSON.stringify(p.id));
   return '<button type="button" class="icon-btn profile-refresh' + (refreshingProfile ? ' spinning' : '') + '" title="Refresh this profile: login, usage, models" aria-label="Refresh ' + attr(p.id) + '"'
@@ -1379,14 +1386,22 @@ function render(data, quotaData, viewOnly) {
     return;
   }
 
-  const reorderable = profiles.length > 1 && !meridianReorder.envPinned();
+  const orderableSlots = slots.filter(function (slot) { return !slot.item.catalogPlaceholder; });
+  const orderPositions = new Map();
+  const groupCounts = new Map();
+  orderableSlots.forEach(function (slot, index) {
+    const place = groupCounts.get(slot.provider) || 0;
+    groupCounts.set(slot.provider, place + 1);
+    orderPositions.set(slot.item.id, { index: index, place: place });
+  });
+  const reorderable = orderableSlots.length > 1 && !meridianReorder.envPinned();
   const tableMode = meridianProfileTable.isTable();
   const tableRows = [];
   const spentById = Array.isArray(data.spent) ? new Map(data.spent.map(mark => [mark.profileId, mark])) : null;
 
   let html = '';
   let anyUpdating = false;
-  if (!tableMode && profiles.length > 1) html += meridianReorder.noteHtml(reorderable, profiles.some(isChatGptProfile), grouped);
+  if (!tableMode && orderableSlots.length > 1) html += meridianReorder.noteHtml(reorderable, groupCounts.has('chatgpt'), groupCounts.size > 1);
 
   for (let idx = 0; idx < slots.length; idx++) {
     const slot = slots[idx];
@@ -1427,7 +1442,7 @@ function render(data, quotaData, viewOnly) {
       if (isChatGptProfile(p) && typeof p.resets?.available === 'number') {
         cells.chatgptReset = { value: p.resets.available, html: esc(formatResets(p.resets, Date.now())) };
       }
-      const activate = isActive ? '' : '<button type="button" class="switch-btn switch-to" aria-label="Activate ' + attr(p.id)
+      const activate = isActive || p.catalogPlaceholder ? '' : '<button type="button" class="switch-btn switch-to" aria-label="Activate ' + attr(p.id)
         + '" onclick="switchProfile(' + attr(JSON.stringify(p.id)) + ')">Activate</button>';
       tableRows.push({
         id: p.id, anchorId: profileAnchorElementId(p.id), cells: cells,
@@ -1442,12 +1457,14 @@ function render(data, quotaData, viewOnly) {
       });
       continue;
     }
-    html += '<div class="profile-card provider-' + esc(slot.provider) + (isActive ? ' active' : '') + (needsLogin ? ' needs-login' : '') + (update && update.state === 'updating' ? ' updating" aria-busy="true' : '') + '" id="' + esc(profileAnchorElementId(p.id)) + '" data-id="' + esc(p.id) + '" data-index="' + idx + '" data-group="' + esc(slot.provider) + '" data-login-state="' + esc(loginStateById[p.id]) + '">';
+    const position = orderPositions.get(p.id);
+    html += '<div class="profile-card provider-' + esc(slot.provider) + (isActive ? ' active' : '') + (needsLogin ? ' needs-login' : '') + (update && update.state === 'updating' ? ' updating" aria-busy="true' : '') + '" id="' + esc(profileAnchorElementId(p.id)) + '" data-id="' + esc(p.id) + '"' + (position ? ' data-index="' + position.index + '"' : ' data-catalog-placeholder') + ' data-group="' + esc(slot.provider) + '" data-login-state="' + esc(loginStateById[p.id]) + '">';
     html += '<div class="profile-card-header">';
     if (editingProfile === p.id) {
       html += renderProfileRename(p);
     } else {
-      if (reorderable && slot.size > 1) html += meridianReorder.handleHtml(p.id, idx, slot.place, slot.size);
+      const groupSize = groupCounts.get(slot.provider) || 0;
+      if (reorderable && position && groupSize > 1) html += meridianReorder.handleHtml(p.id, position.index, position.place, groupSize);
       html += nameLink;
       if (isActive) html += "<span class=\\"profile-badge badge-active\\">active</span>";
       html += meridianProviders.badgeHtml(slot.provider, "profile-badge");
@@ -1486,9 +1503,9 @@ function render(data, quotaData, viewOnly) {
 
     html += renderUsageSection(quotaById[p.id], p);
 
-    if (!isActive) {
+    if (!isActive && !p.catalogPlaceholder) {
       html += '<button class="switch-btn switch-to" onclick="switchProfile(&quot;'+esc(p.id)+'&quot;)">Switch to ' + esc(p.id) + '</button>';
-    } else {
+    } else if (isActive) {
       html += '<button class="switch-btn current" disabled>Currently active</button>';
     }
 

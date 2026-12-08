@@ -296,6 +296,7 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
         const retryAt = pending ? null : refusalOf(account)?.nextAt ?? null
         return {
           id: account.accountUserId,
+          accountId: account.accountId,
           email: account.email,
           planType: claims?.planType ?? null,
           eligible: !pending,

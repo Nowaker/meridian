@@ -194,20 +194,21 @@ describe("the drag gesture keeps a card among its own provider's cards", () => {
     const doc: Record<string, (e?: unknown) => void> = {}
     const saves: string[][] = []
     const status = { textContent: "" }
-    const cards = [["c1", "claude"], ["c2", "claude"], ["g1", "chatgpt"], ["g2", "chatgpt"]].map(([id, group], index) => {
+    const cards = [["c1", "claude"], ["c2", "claude"], ["g1", "chatgpt"], ["g2", "chatgpt"], ["catalog", "chatgpt"]].map(([id, group], index) => {
+      const orderable = id !== "catalog"
       const classes = new Set<string>()
       const card: Record<string, unknown> = {
         classes,
-        dataset: { id, group, index: String(index) },
+        dataset: { id, group, ...(orderable ? { index: String(index) } : {}) },
         classList: {
           add: (...names: string[]) => names.forEach(n => classes.add(n)),
           remove: (...names: string[]) => names.forEach(n => classes.delete(n)),
         },
       }
       const handle = { dataset: { index: String(index) }, focus() {}, closest: (s: string) => (s === ".drag-handle" ? handle : s === ".profile-card" ? card : null) }
-      card.closest = (s: string) => (s === ".profile-card" ? card : null)
+      card.closest = (s: string) => (s === ".profile-card" || (orderable && s === ".profile-card[data-index]") ? card : null)
       card.querySelector = (s: string) => (s === ".drag-handle" ? handle : null)
-      return { card, handle, classes }
+      return { card, handle, classes, orderable }
     })
     const marked = (...names: string[]) => cards.filter(c => names.some(n => c.classes.has(n))).map(c => c.card)
     const sandbox: Record<string, unknown> = {
@@ -216,6 +217,7 @@ describe("the drag gesture keeps a card among its own provider's cards", () => {
         addEventListener: (t: string, fn: () => void) => { doc[t] = fn },
         querySelectorAll: (s: string) =>
           s === ".profile-card[data-id]" ? cards.map(c => c.card)
+            : s === ".profile-card[data-index]" ? cards.filter(c => c.orderable).map(c => c.card)
             : s === ".profile-card.drop-target" ? marked("drop-target")
               : s === ".profile-card.dragging, .profile-card.drop-target" ? marked("dragging", "drop-target")
                 : [],
@@ -279,5 +281,14 @@ describe("the drag gesture keeps a card among its own provider's cards", () => {
     await h.settle()
     expect(h.saves).toEqual([["c1", "c2", "g2", "g1"]])
     expect(h.status.textContent).toBe("g1 moved to position 2 of 2.")
+  })
+
+  it("never drops an ordered ChatGPT profile onto an imported placeholder", () => {
+    const h = harness()
+    h.drag("g1")
+    expect(h.over("catalog")).toBe(false)
+    h.drop("catalog")
+    h.end()
+    expect(h.saves).toEqual([])
   })
 })

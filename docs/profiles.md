@@ -280,6 +280,24 @@ A seat in Meridian's own store can be given its own renewal interval in hours, f
 
 Each such seat keeps its latest 64 renewals with its record in the store, and `/profiles/list` lists them under `renewals`, oldest first, beside `renewalHours` (`null` for the default): when, the `outcome` (`rotated` or `kept`, whether OpenAI issued a new refresh token; `refused`; or `unverified`, a failure on OpenAI's side), the `cause` of a refusal or failure, and the new access token's `issuedAt` and `expiresAt`. An attempt that never reached OpenAI, such as one after an interrupted exchange, records nothing. The card shows the interval under **Renewal** and the latest entry under **Last renewal**, with the ones before it in its tooltip. A seat whose login another tool owns has `renewalHours: null` and `renewals: []`.
 
+### Copying a profile catalog to another Meridian
+
+Use `GET /profiles/catalog` on the source and send its JSON unchanged to `POST /profiles/catalog/import` on the destination. The catalog contains names, aliases and cached account and plan facts. It does not transfer credentials, expiry dates, sign-in history, usage, quota, telemetry or routing settings. The source does not run a fresh auth or usage check. The response is not cached by HTTP clients, but the file still contains account identities such as email addresses: keep it private.
+
+For instances with no Meridian API key (otherwise authenticate as for `/profiles/list`):
+
+```sh
+curl -fsS https://source.example.com/profiles/catalog \
+  | curl -fsS -H 'Content-Type: application/json' --data-binary @- \
+      http://127.0.0.1:3457/profiles/catalog/import
+```
+
+- The destination accepts a direct request to loopback or a same-origin request. Read-only credential mode refuses the import. Repeating an identical import does not make new profiles or reset sign-ins. Profiles absent from the source are reported as `localOnly`, not removed or renamed.
+- A missing Claude subscription profile gets an empty local slot and its available aliases. Sign in on the destination normally. Locally learned facts win; catalog facts only fill gaps and are not used for a known different account. If the destination disables disk discovery (for example, by supplying `MERIDIAN_PROFILES`), it cannot create new Claude slots. Missing `api` and `oauth-token` profiles are refused: they need their own credentials and configuration.
+- An unconnected ChatGPT seat appears as **Signed out** on `/profiles`. Start the destination with `MERIDIAN_CHATGPT_CREDENTIALS=owned` to use **Connect with ChatGPT** on its card, then sign in to the matching account and workspace on that machine. If Meridian follows an external owner, connect there instead. The real seat then replaces the placeholder under its saved name. An already-connected seat keeps its local name and sign-in; an unnamed connected seat may take a free catalog name.
+
+See the [profile catalog API contract](../.agents/references/api-contract.md#profile-catalog-v1) for field names, status codes and the import report.
+
 ### Switching profiles
 
 ```bash

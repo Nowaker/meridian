@@ -620,6 +620,12 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
 
 - Claude browser reauthentication and profile creation keep draft PKCE state on the issuing instance. Background link minting, status reads and GET previews do not acquire a restart claim. Explicit POST on the issued confirmation link, or a locally valid completion before the exchange, claims the flow. An admitted exchange holds its claim through credential persistence and, for a profile add, slot publication. The link's waiting TTL does not terminate an exchange already admitted. See [browser login](../../docs/profiles.md#from-the-web-ui-re-authenticate-a-profile-without-a-terminal).
 
+## Profile catalog
+
+- A companion can learn names and account facts without sharing a sign-in that another Meridian would lose on token rotation. The [version 1 catalog](../../.agents/references/api-contract.md#profile-catalog-v1) explicitly allows only identity, aliases and plan labels/tier metadata. Export uses the stored plan and cached organization and auth-status facts, not a new provider probe; source list order is not exported. Import strips unknown fields and never opens a credential writer or changes provider mode.
+- Profile imports merge under a catalog writer lock. The separate `profile-catalog.json` is a versioned, atomic, owner-only snapshot; it is not a credential source. New Claude subscription slots use the existing profile writer and cannot attach an already existing directory. Local profile IDs and existing aliases take precedence over imported aliases. Missing profiles are never cleaned up by import. Cached facts on `/profiles/list` are display fallbacks; they never establish a login, duplicate account, routing capacity or CVP entitlement.
+- ChatGPT catalog rows are not credential-store entries. A real seat with the same `accountUserId` takes the placeholder's place in the list. A connection from an owned placeholder must return that exact seat before the existing OAuth flow stores it. The placeholder does not take part in routing, usage reads or active selection.
+
 ## Known limitations
 
 - A refresh token rotated by another process and given a new deadline in the

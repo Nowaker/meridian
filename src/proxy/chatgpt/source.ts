@@ -25,6 +25,8 @@ export type ChatGptCredentialMode = "owned" | "follow-external"
 export interface ChatGptSeatView {
   /** `accountUserId`: the seat. `accountId` is shared between seats and never a key. */
   id: string
+  /** Workspace identity, for the profile catalog. Never use as a seat key. */
+  accountId?: string | null
   email: string | null
   planType: string | null
   /** Whether the external owner (or the owned store) currently lets this seat serve. */

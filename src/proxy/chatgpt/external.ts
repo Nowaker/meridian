@@ -192,6 +192,7 @@ export function createExternalCredentialSource(options: ExternalSourceOptions = 
         const reason = unavailable(account, model, at)
         return {
           id: account.accountUserId,
+          accountId: account.accountId,
           email: account.email,
           planType: account.planType,
           eligible: reason === null,

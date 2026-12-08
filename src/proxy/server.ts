@@ -83,6 +83,9 @@ import { isGenerationSubmission, onGenerationResponseSettled } from "./generatio
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
 import { isSameOriginRequest } from "../sameOrigin"
+import { buildProfileCatalog, cachedProfileCatalog, displayClaudeFacts, listChatGptPlaceholders, profileCatalogSchema, type ChatGptCatalogEntry } from "./profileCatalog"
+import { importProfileCatalog } from "./profileCatalogImport"
+import { peekClaudeAuthStatus } from "./models"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
 import { DEFAULT_PROXY_CONFIG, resolveBackendConfig } from "./types"
@@ -12530,6 +12533,70 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   // --- Profile management routes ---
 
+  const claudeProfileStore = (resolved: ResolvedProfile) => resolved.type === "claude-max"
+    ? createPlatformCredentialStore(resolved.env.CLAUDE_CONFIG_DIR ? { claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR } : undefined)
+    : undefined
+  const claudeProfilePlan = async (store: ReturnType<typeof claudeProfileStore>): Promise<StoredPlanFields> => store
+    ? getStoredPlanFields(store).catch(() => ({})) : {}
+
+  const chatGptCatalogEntries = () => chatGptProfiles?.catalogEntries() ?? []
+  const chatGptPlaceholders = (live: readonly { id: string; seat: string; aliases?: readonly string[] }[], catalog: readonly ChatGptCatalogEntry[]) => {
+    const taken = new Set(["default", ...getEffectiveProfiles(finalConfig.profiles).flatMap(p => [p.id, ...(p.aliases ?? [])])])
+    return listChatGptPlaceholders(catalog, live, { reserved: taken, owner: chatGptProfiles?.owner() })
+  }
+
+  app.get("/profiles/catalog", async (c) => {
+    c.header("Cache-Control", "no-store")
+    const local = organizationNames()
+    const catalog = cachedProfileCatalog()
+    const cached = new Map(catalog.claude.map(entry => [entry.id, entry]))
+    const claude = await Promise.all(listProfiles(finalConfig.profiles, finalConfig.defaultProfile).map(async ({ id, aliases }) => {
+      const resolved = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id)
+      const auth = peekClaudeAuthStatus(id)
+      const plan = await claudeProfilePlan(claudeProfileStore(resolved))
+      const subscriptionType = auth?.subscriptionType || plan.subscriptionType
+      const organization = resolved.type === "claude-max" ? local[id] : undefined
+      const saved = cached.get(id)
+      const facts = displayClaudeFacts({
+        email: organization?.email || auth?.email,
+        organizationName: organization?.name,
+        accountUuid: organization?.accountUuid,
+        organizationUuid: organization?.organizationUuid,
+        subscriptionType,
+        rateLimitTier: plan.rateLimitTier,
+        planLabel: planAllowance({ ...plan, subscriptionType }).label,
+      }, saved?.type === resolved.type ? saved : undefined)
+      return { id, aliases, type: resolved.type, ...Object.fromEntries(Object.entries(facts).map(([key, value]) => [key, value ?? undefined])) }
+    }))
+    const chatgpt = chatGptCatalogEntries()
+    const liveNames = chatgpt.map(seat => ({ id: seat.name, seat: seat.accountUserId, aliases: seat.aliases }))
+    const visible = new Set(chatGptPlaceholders(liveNames, catalog.chatgpt).map(seat => seat.seat))
+    chatgpt.push(...catalog.chatgpt.filter(seat => visible.has(seat.accountUserId)))
+    return c.json(buildProfileCatalog({ claude, chatgpt }))
+  })
+
+  app.post("/profiles/catalog/import", async (c) => {
+    c.header("Cache-Control", "no-store")
+    const { raw } = c.req
+    if (!isSameOriginRequest(raw)) return c.json({ code: "forbidden_origin", error: "Profile catalog import requires loopback or a same-origin request" }, 403)
+    if (!raw.headers.has("origin")) {
+      let remoteAddress: string | undefined
+      try { remoteAddress = getConnInfo(c).remote.address } catch { remoteAddress = undefined }
+      if (!isLoopbackPeer(remoteAddress, raw.headers) || !isLoopbackHost(c.req.header("host"))) {
+        return c.json({ code: "forbidden_origin", error: "Profile catalog import requires loopback or a same-origin request" }, 403)
+      }
+    }
+    if (isCredentialsReadOnly()) return c.json({ code: "credentials_readonly", error: "MERIDIAN_CREDENTIALS_READONLY forbids profile catalog imports" }, 403)
+    const body: unknown = await c.req.json().catch(() => null)
+    const parsed = profileCatalogSchema.safeParse(body)
+    if (!parsed.success) return c.json({ code: "invalid_catalog", error: "Expected a version 1 profile catalog" }, 400)
+    try {
+      return c.json(await importProfileCatalog(parsed.data, { configured: finalConfig.profiles, connectedChatGpt: chatGptCatalogEntries }))
+    } catch {
+      return c.json({ code: "catalog_write_failed", error: "Could not import the profile catalog" }, 500)
+    }
+  })
+
   const profileDisplayAuth = new ClaudeProfileDisplayAuth()
   app.get("/profiles/list", async (c) => {
     const listedProfiles = listProfiles(finalConfig.profiles, finalConfig.defaultProfile)
@@ -12559,9 +12626,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       isActive: profile.id === activeProfile,
     }))
     const organizations = organizationNames()
+    const catalog = cachedProfileCatalog()
+    const cachedClaude = new Map(catalog.claude.map(entry => [entry.id, entry]))
     // Account records read for the credential each Claude profile holds now;
     // see organizationRecordCurrent.
-    const currentAccounts = new Map<string, OrganizationRecord>()
+    const currentAccounts = new Map<string, { record: OrganizationRecord; email: string | null }>()
     const expiryObservedAt = Date.now()
     const renewalWarnDays = resolveRenewalWarnDays(process.env.MERIDIAN_AUTH_RENEWAL_WARN_DAYS)
     // Enrich with live auth status
@@ -12577,16 +12646,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // The tier that sizes the plan is never in `claude auth status` — only
       // the family (`max`), which covers both 5x and 20x. It is on disk, in
       // the profile's own credential file.
-      const profileStore = resolved.type === "claude-max"
-        ? createPlatformCredentialStore(
-            envOverrides?.CLAUDE_CONFIG_DIR
-              ? { claudeConfigDir: envOverrides.CLAUDE_CONFIG_DIR }
-              : undefined,
-          )
-        : undefined
-      const plan = profileStore
-        ? await getStoredPlanFields(profileStore).catch((): StoredPlanFields => ({}))
-        : {}
+      const profileStore = claudeProfileStore(resolved)
+      const plan = await claudeProfilePlan(profileStore)
       const allowance = planAllowance({
         ...plan,
         ...(auth?.subscriptionType ? { subscriptionType: auth.subscriptionType } : {}),
@@ -12618,8 +12679,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // account signed in before. A read made for this very credential knows.
       const accountCurrent = resolved.type === "claude-max" && organization !== undefined
         && organizationRecordCurrent(organization, credentialMark)
-      if (accountCurrent) currentAccounts.set(p.id, organization)
       const email = (accountCurrent ? organization.email : null) || auth?.email || null
+      if (accountCurrent) currentAccounts.set(p.id, { record: organization, email })
+      const saved = cachedClaude.get(p.id)
+      const facts = displayClaudeFacts({
+        email,
+        organizationName: organization?.name,
+        accountUuid: accountCurrent ? organization.accountUuid : undefined,
+        organizationUuid: accountCurrent ? organization.organizationUuid : undefined,
+        subscriptionType: auth?.subscriptionType || plan.subscriptionType,
+        rateLimitTier: plan.rateLimitTier,
+        planLabel: allowance.label,
+      }, saved?.type === resolved.type ? saved : undefined)
       const renewal = renewalStatusFor(stored?.refreshTokenExpiresAt, renewalWarnDays, expiryObservedAt)
       // Login history, updated from this read of the credential. A refused
       // renewal only counts as logged out once the access token it left
@@ -12648,17 +12719,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       })
       return {
         ...p,
-        email,
-        subscriptionType: auth?.subscriptionType || null,
-        organizationName: organization?.name ?? null,
+        ...facts,
         // Additive: the models this account holds Cyber Verification Program
         // access on, as far as Meridian has learned (cvpAccess.ts).
         cvpAccess: cvpAccessFor(p.id),
-        rateLimitTier: plan.rateLimitTier ?? null,
         seatTier: plan.seatTier ?? null,
         allowance: allowance.multiplier,
         allowanceWeight: allowance.weight,
-        planLabel: allowance.label,
         accountType: allowance.accountType,
         planName: allowance.planName,
         // Additive: the one login state (profileLoginState.ts). `loggedIn` is
@@ -12717,21 +12784,23 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // from and why switching is refused. Absent unless MERIDIAN_FOLLOW_ACTIVE.
     const follow = followStatus(profiles.map(p => p.id))
     const forcedNow = liveForced()
-    const listed = chatGptProfiles ? [...enriched, ...chatGptProfiles.listEntries()] : enriched
+    const liveSeats = chatGptProfiles?.listEntries() ?? []
+    const listed = [...enriched, ...liveSeats, ...chatGptPlaceholders(liveSeats, catalog.chatgpt)]
     const duplicates = findDuplicateProfiles(listed.map((entry): IdentifiedProfile => {
+      if ("catalogPlaceholder" in entry) return { id: entry.id, identity: null }
       if ("seat" in entry && typeof entry.seat === "string") {
         return { id: entry.id, identity: { provider: "chatgpt", seat: entry.seat, email: entry.email } }
       }
-      const record = currentAccounts.get(entry.id)
-      if (!record) return { id: entry.id, identity: null }
+      const current = currentAccounts.get(entry.id)
+      if (!current) return { id: entry.id, identity: null }
       return {
         id: entry.id,
         identity: {
           provider: "claude",
-          accountUuid: record.accountUuid,
-          organizationUuid: record.organizationUuid,
-          email: entry.email,
-          organizationName: record.name,
+          accountUuid: current.record.accountUuid,
+          organizationUuid: current.record.organizationUuid,
+          email: current.email,
+          organizationName: current.record.name,
         },
       }
     }))
@@ -12747,7 +12816,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       profiles: listed.map(entry => ({
         ...entry,
         ...duplicates.get(entry.id),
-        factsRefresh: profileFactsRefresh.view(entry.id),
+        factsRefresh: "catalogPlaceholder" in entry ? null : profileFactsRefresh.view(entry.id),
         forced: forcedNow && forcedNow.profile === entry.id ? { forcedAt: forcedNow.forcedAt, until: forcedNow.until } : null,
       })),
       forcedActiveProfile: forcedNow,
@@ -13393,15 +13462,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // its id, and ChatGPT must hand back that same account and workspace.
   type SeatRequest = { name: string | null; expect: { seat: string; label: string } | null }
   const requestedSeat = (body: Record<string, unknown>): SeatRequest | { error: string; code: string; status: 400 | 404 } => {
+    const placeholderRequest = (id: string): SeatRequest | undefined => {
+      const seat = chatGptPlaceholders(chatGptProfiles?.profiles() ?? [], cachedProfileCatalog().chatgpt)
+        .find(placeholder => placeholder.id === id)
+      return seat && { name: seat.id, expect: { seat: seat.seat, label: `${seat.id} (${seat.label})` } }
+    }
     if (typeof body.profile === "string" && body.profile) {
       const profile = chatGptProfiles?.resolve(body.profile)
-      if (!profile) return { error: `No ChatGPT seat is called "${body.profile}".`, code: "unknown_profile", status: 404 }
+      if (!profile) return placeholderRequest(body.profile)
+        ?? { error: `No ChatGPT seat is called "${body.profile}".`, code: "unknown_profile", status: 404 }
       return { name: null, expect: { seat: profile.seat, label: `${profile.id} (${profile.label})` } }
     }
     const name = typeof body.name === "string" ? body.name.trim() : ""
     if (!name) return { name: null, expect: null }
     const problem = chatGptNameProblem(name, chatGptReservedNames())
-    return problem ? { error: problem, code: "invalid_profile_id", status: 400 } : { name, expect: null }
+    return problem ? { error: problem, code: "invalid_profile_id", status: 400 }
+      : placeholderRequest(name) ?? { name, expect: null }
   }
 
   app.post("/profiles/chatgpt/connect/start", async (c) => {

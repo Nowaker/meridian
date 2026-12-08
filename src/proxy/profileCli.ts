@@ -511,6 +511,9 @@ export type CreateProfileSlotResult =
   | { ok: true; profile: ProfileConfig; profiles: ProfileConfig[] }
   | { ok: false; reason: ProfileSlotFailureReason; message: string }
 
+type ProfileSlotOptions = { readonly claudeConfigDir?: string; readonly fresh?: never }
+  | { readonly claudeConfigDir?: never; readonly fresh: { readonly aliases: readonly string[] } }
+
 /**
  * Turn a valid, non-colliding id into the two things a browser-login profile
  * is made of: an entry in profiles.json and a CLAUDE_CONFIG_DIR of its own.
@@ -534,12 +537,12 @@ export function createProfileSlot(id: string, options: { claudeConfigDir?: strin
 }
 
 /** HTTP callers await competing writers without blocking model/health traffic. */
-export async function createProfileSlotAsync(id: string, options: { claudeConfigDir?: string } = {}): Promise<CreateProfileSlotResult> {
+export async function createProfileSlotAsync(id: string, options: ProfileSlotOptions = {}): Promise<CreateProfileSlotResult> {
   try { return await withProfileConfigLock(profilesConfigFile(), () => createProfileSlotLocked(id, options)) }
   catch (error) { return { ok: false, reason: "write_failed", message: error instanceof Error ? error.message : String(error) } }
 }
 
-function createProfileSlotLocked(id: string, options: { claudeConfigDir?: string }): CreateProfileSlotResult {
+function createProfileSlotLocked(id: string, options: ProfileSlotOptions): CreateProfileSlotResult {
   if (!isValidProfileId(id)) {
     return {
       ok: false,
@@ -554,12 +557,26 @@ function createProfileSlotLocked(id: string, options: { claudeConfigDir?: string
   }
 
   const claudeConfigDir = options.claudeConfigDir ?? profileConfigDirFor(id)
-  const profile: ProfileConfig = { id, claudeConfigDir }
+  const aliases = options.fresh?.aliases ?? []
+  const profile: ProfileConfig = { id, claudeConfigDir, ...(aliases.length ? { aliases: [...aliases] } : {}) }
   try {
-    mkdirSync(claudeConfigDir, { recursive: true })
+    if (options.fresh) {
+      // Import must not accidentally attach a login from an orphan directory.
+      if (profiles.some(p => p.id !== id && p.aliases?.includes(id)) ||
+          aliases.some(alias => profiles.some(p => p.id === alias || p.aliases?.includes(alias)))) {
+        return { ok: false, reason: "already_exists", message: "A profile name or alias is already in use." }
+      }
+      ensureProfilesDir()
+      mkdirSync(claudeConfigDir)
+    } else {
+      mkdirSync(claudeConfigDir, { recursive: true })
+    }
     profiles.push(profile)
     saveProfileConfig(reclaimAlias(profiles, id))
   } catch (err) {
+    if (options.fresh && err instanceof Error && "code" in err && err.code === "EEXIST") {
+      return { ok: false, reason: "already_exists", message: "A Claude profile directory already exists." }
+    }
     return { ok: false, reason: "write_failed", message: err instanceof Error ? err.message : String(err) }
   }
 

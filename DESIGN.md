@@ -269,6 +269,16 @@ account card on the home page (or the Profiles page). The header chip only
 
 **Layout: profile table.** The Tiles / Table control and column settings stay in the page flow. The table's own labeled region scrolls horizontally when columns do not fit; the page scrolls vertically as before. The home preset is for comparing active accounts and usage; Profiles starts with more account facts and management controls.
 
+Imported ChatGPT seats use the existing Profiles card and table details. Identity comes first (name and email), followed by the signed-out status and cached plan. **Connect with ChatGPT** reuses the sign-in panel; there is no activation, renewal, usage, or routing-order control for a seat without a local login.
+
+| State | Shows and allows |
+| --- | --- |
+| List pending or unavailable | Existing list loading or error state, not a new signed-out seat |
+| Imported, owned sign-in available | Signed-out card with Connect with ChatGPT |
+| Imported, sign-in unavailable here | Signed-out card with the local configuration or external owner needed to connect |
+| Connecting or refused | Existing sign-in panel or error for that seat; no new account card |
+| Local seat connected | The ordinary seat card replaces the placeholder on the next list read |
+
 ## 5. Typography & numbers
 
 - **UI stack:** `-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif`
