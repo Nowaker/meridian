@@ -196,6 +196,9 @@ if (!isScenario(arg)) {
     // Duplicate-account, post-sign-in and forced-activation status (see the API
     // contract), reported for every profile.
     const statusFields = ["duplicateOf", "duplicateBasis", "factsRefresh", "forced"] as const
+    // Account identity cached for the profile catalog, and which credential serves the profile
+    // (its own, a pushed access token, or none), reported for every profile.
+    const catalogFields = ["accountUuid", "organizationUuid", "credentialSource"] as const
     const baseFields = [
       "id", "type", "isActive", "email", "subscriptionType", "organizationName", "cvpAccess", "rateLimitTier",
       "seatTier", "allowance", "allowanceWeight", "planLabel", "accountType", "planName", "loggedIn", "loginState",
@@ -272,8 +275,8 @@ if (!isScenario(arg)) {
         for (const field of historyFields) check(Object.hasOwn(item, field), `Login history field ${field} missing`)
         equal(
           Object.keys(item).sort(),
-          [...baseFields, ...expiryFields, ...historyFields, ...statusFields, ...(input.aliases ? ["aliases"] : [])].sort(),
-          "Profile response changed fields beyond the expiry (four), login history (five) and #1446 duplicate/factsRefresh (three) additions",
+          [...baseFields, ...expiryFields, ...historyFields, ...statusFields, ...catalogFields, ...(input.aliases ? ["aliases"] : [])].sort(),
+          "Profile response changed fields beyond the expiry (four), login history (five), #1446 duplicate/factsRefresh (three) and catalog/credential-source (three) additions",
         )
         equal(item.type, input.type ?? "claude-max", "Existing profile type changed")
         equal(item.isActive, i === 0, "Existing active-profile flag changed")
