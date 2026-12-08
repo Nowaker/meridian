@@ -158,6 +158,8 @@ mock.module("../proxy/setup", () => ({
   isPluginlessOpenCodeRequest: () => false,
   notePluginlessOpenCodeRequest: () => undefined,
 }))
+/** Stands in for the real store's write announcement (asserted in credential-written.test.ts). */
+const credentialWriteListeners = new Set<(key: string) => void>()
 // All store/SDK doubles are installed before production imports. Only the
 // mtime tests below name an owned synthetic .credentials.json file.
 mock.module("../proxy/tokenRefresh", () => ({
@@ -181,6 +183,10 @@ mock.module("../proxy/tokenRefresh", () => ({
   resolveRenewalWarnDays: () => 3,
   configDirToKeychainService: () => "fixture-no-keychain",
   configDirToCredentialsFile: (dir: string) => join(dir, ".credentials.json"),
+  onCredentialWritten: (listener: (key: string) => void) => {
+    credentialWriteListeners.add(listener)
+    return () => { credentialWriteListeners.delete(listener) }
+  },
 }))
 installSdkMock(() => ({ query: () => { throw new Error("Auth fixtures must not query a model") },
   createSdkMcpServer: () => ({}), tool: () => ({}) }), "models-auth-status.test.ts", { nativeClaude: true })
@@ -209,7 +215,11 @@ const {
   recheckClaudeAuthStatus,
   authStatusFailureTtlMs,
   setAuthStatusWaitMsForTesting,
+  invalidateClaudeAuthStatus,
+  noteClaudeAuthRejected,
 } = await import("../proxy/models")
+const { invalidateAuthStatusOnCredentialChange } = await import("../proxy/authStatusInvalidation")
+const { noteAuthLogin, noteRefreshRejected } = await import("../proxy/authLifecycle")
 
 /** Failed checks warn; kept off the test output and asserted where it matters. */
 const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
@@ -331,7 +341,7 @@ describe("getClaudeAuthStatusAsync — real implementation", () => {
     const previous = await getClaudeAuthStatusAsync(profileId)
     expect(previous?.loggedIn).toBe(priorLogin)
     expect(getAuthCacheInfo(profileId)).not.toHaveProperty("revalidating")
-    setSystemTime(now + 60_001)
+    setSystemTime(now + 10 * 60_000 + 1)
     authBehavior = "hang"
 
     expect(await settledWithin(getClaudeAuthStatusAsync(profileId), 200)).toEqual(previous)
@@ -526,7 +536,7 @@ describe("getClaudeAuthStatusAsync — real implementation", () => {
     expect(execFileCalls).toBe(4)
 
     // A success resets the count: the next failure is retried after 5 s again.
-    advance(61_000)
+    advance(10 * 60_000 + 1_000)
     authBehavior = "fail"
     await getClaudeAuthStatusAsync(p)
     await pendingAuthStatusRefresh(p)
@@ -576,6 +586,128 @@ describe("getClaudeAuthStatusAsync — real implementation", () => {
       isFailure: false,
       providerUnreachable: false,
     })
+  })
+})
+
+describe("auth-status cache — ten-minute TTL and credential-change invalidation", () => {
+  let now = 0
+  const advance = (ms: number) => { now += ms; setSystemTime(new Date(now)) }
+  /** Read once more and let the refresh it may start land. */
+  const readSettled = async (profileId: string) => {
+    await getClaudeAuthStatusAsync(profileId)
+    await pendingAuthStatusRefresh(profileId)
+  }
+
+  beforeEach(() => {
+    authBehavior = "success"
+    execFileCalls = 0
+    currentPayload = { loggedIn: true, email: "test@test.com", subscriptionType: "max" }
+    resetCachedClaudeAuthStatus()
+    now = Date.parse("2026-01-01T00:00:00Z")
+    setSystemTime(new Date(now))
+  })
+
+  afterEach(() => {
+    setSystemTime()
+  })
+
+  it("serves a nine-minute-old answer without a check and re-checks it after ten", async () => {
+    const p = nextProfile()
+    await getClaudeAuthStatusAsync(p)
+    advance(9 * 60_000)
+    await readSettled(p)
+    expect(execFileCalls).toBe(1)
+    advance(60_000 + 1_000)
+    await readSettled(p)
+    expect(execFileCalls).toBe(2)
+  })
+
+  it("re-checks an invalidated profile and leaves the others cached", async () => {
+    const p = nextProfile()
+    const other = nextProfile()
+    await getClaudeAuthStatusAsync(p)
+    await getClaudeAuthStatusAsync(other)
+    invalidateClaudeAuthStatus(p)
+    await readSettled(p)
+    await readSettled(other)
+    expect(execFileCalls).toBe(3)
+  })
+
+  it("re-checks after an upstream auth failure once the answer is over a minute old", async () => {
+    const p = nextProfile()
+    await getClaudeAuthStatusAsync(p)
+    advance(61_000)
+    noteClaudeAuthRejected(p)
+    await readSettled(p)
+    expect(execFileCalls).toBe(2)
+  })
+
+  it("does not re-check after an upstream auth failure within a minute of the last answer", async () => {
+    // Every request of a refused account fails the same way; without the
+    // floor each one would spawn a check.
+    const p = nextProfile()
+    await getClaudeAuthStatusAsync(p)
+    advance(30_000)
+    noteClaudeAuthRejected(p)
+    await readSettled(p)
+    expect(execFileCalls).toBe(1)
+  })
+
+  it("leaves an answer that already reads logged out alone after an upstream auth failure", async () => {
+    // A companion served on injected access tokens has no own login and
+    // reads logged out by design; its failures must not spawn checks.
+    const p = nextProfile()
+    currentPayload = { loggedIn: false, email: "test@test.com", subscriptionType: "max" }
+    await getClaudeAuthStatusAsync(p)
+    advance(5 * 60_000)
+    noteClaudeAuthRejected(p)
+    await readSettled(p)
+    expect(execFileCalls).toBe(1)
+  })
+
+  it("re-checks the profiles a credential this process writes serves", async () => {
+    const key = "file:/fixture/written/.credentials.json"
+    const p = nextProfile()
+    const other = nextProfile()
+    const stop = invalidateAuthStatusOnCredentialChange(k => k === key ? [p] : [])
+    try {
+      await getClaudeAuthStatusAsync(p)
+      await getClaudeAuthStatusAsync(other)
+      for (const listener of credentialWriteListeners) listener(key)
+      await readSettled(p)
+      await readSettled(other)
+      expect(execFileCalls).toBe(3)
+    } finally {
+      stop()
+    }
+    expect(credentialWriteListeners.size).toBe(0)
+  })
+
+  it("re-checks a profile on a login and on a logout recorded in its auth lifecycle", async () => {
+    const key = `file:${join(fixtureRoot, `lifecycle-${profileSeq}`, ".credentials.json")}`
+    const p = nextProfile()
+    const stop = invalidateAuthStatusOnCredentialChange(k => k === key ? [p] : [])
+    try {
+      await getClaudeAuthStatusAsync(p)
+      await noteAuthLogin(key, { refreshToken: "fixture-login", refreshTokenExpiresAt: now + 30 * 86_400_000 })
+      await readSettled(p)
+      expect(execFileCalls).toBe(2)
+      await noteRefreshRejected(key, { detail: "invalid_grant", refreshToken: "fixture-login" })
+      await readSettled(p)
+      expect(execFileCalls).toBe(3)
+    } finally {
+      stop()
+    }
+  })
+
+  it("stops invalidating once stopped", async () => {
+    const key = `file:${join(fixtureRoot, `stopped-${profileSeq}`, ".credentials.json")}`
+    const p = nextProfile()
+    invalidateAuthStatusOnCredentialChange(k => k === key ? [p] : [])()
+    await getClaudeAuthStatusAsync(p)
+    await noteAuthLogin(key, { refreshToken: "fixture-stopped" })
+    await readSettled(p)
+    expect(execFileCalls).toBe(1)
   })
 })
 

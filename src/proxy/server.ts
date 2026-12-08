@@ -145,6 +145,7 @@ import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResults, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
+import { invalidateAuthStatusOnCredentialChange } from "./authStatusInvalidation"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
 import { authCheckUncertain, ClaudeProfileDisplayAuth, legacyLoggedIn, liveOwnClaudeCredential, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
 import { planAllowance } from "./planAllowance"
@@ -167,7 +168,7 @@ import { buildRuntime } from "./buildRuntime"
 import { checkPluginsNow, getLatestVersion, isUpdateCheckEnabled, startUpdateCheck, stopUpdateCheck } from "./updateCheck"
 import { getPluginUpdates, trackPlugins } from "./pluginUpdateCheck"
 import { createAuthStatusOwner } from "./authStatusOwnership"
-import { mapModelToClaudeModel, claudeModelFamily, type ClaudeModelFamily, resolveClaudeExecutableAsync, resolveSdkModelDefaults, explicitModelPin, CANONICAL_SONNET_MODEL, isClosedControllerError, getClaudeAuthStatusAsync, recheckClaudeAuthStatus, getAuthCacheInfo, expireAuthStatusCache, getResolvedClaudeExecutableInfo, hasExtendedContext, stripExtendedContext, recordExtendedContextUnavailable, recordExtendedContextRateLimited, isExtendedContextKnownUnavailable, subscriptionIncludesExtendedContext } from "./models"
+import { mapModelToClaudeModel, claudeModelFamily, type ClaudeModelFamily, resolveClaudeExecutableAsync, resolveSdkModelDefaults, explicitModelPin, CANONICAL_SONNET_MODEL, isClosedControllerError, getClaudeAuthStatusAsync, recheckClaudeAuthStatus, getAuthCacheInfo, expireAuthStatusCache, invalidateClaudeAuthStatus, noteClaudeAuthRejected, getResolvedClaudeExecutableInfo, hasExtendedContext, stripExtendedContext, recordExtendedContextUnavailable, recordExtendedContextRateLimited, isExtendedContextKnownUnavailable, subscriptionIncludesExtendedContext } from "./models"
 import { livenessReport, readinessReport, renderProbe } from "./probes"
 import { UpstreamReachability, DEFAULT_OVERRIDE_TTL_MS, MAX_OVERRIDE_TTL_MS, unreachableDetail, withReachability } from "./upstreamReachability"
 import { resolveReachabilityThresholds } from "./upstreamReachabilityConfig"
@@ -6626,6 +6627,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
                   // Expired OAuth token: refresh once and retry
                   if (isExpiredTokenError(errMsg) && !tokenRefreshed) {
+                    noteClaudeAuthRejected(profile.id)
                     if (requestMeta.claudeSdkCredentialStore && sdkToolWorkStarted) throw error
                     tokenRefreshed = true
                     const refreshed = profileCredentialStore
@@ -8056,6 +8058,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
                     // Expired OAuth token: refresh once and retry
                     if (isExpiredTokenError(errMsg) && !tokenRefreshed) {
+                      noteClaudeAuthRejected(profile.id)
                       if (requestMeta.claudeSdkCredentialStore && sdkToolWorkStarted) throw error
                       tokenRefreshed = true
                       const refreshed = profileCredentialStore
@@ -13999,6 +14002,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     for (const id of [result.id, ...result.aliases]) {
       spentProfiles.forget(id)
       profileFactsRefresh.forget(id)
+      invalidateClaudeAuthStatus(id)
     }
     claudeLog("profile.removed", {
       profile: result.id,
@@ -14186,7 +14190,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         ...(result.retryable ? { retryable: true } : {}),
       }, result.status as 400)
     }
-    // The auth-status cache holds a 60s "not logged in" answer for this profile;
+    // The auth-status cache holds a "not logged in" answer for this profile;
     // drop it so /profiles/list reflects the login on the UI's next poll.
     expireAuthStatusCache()
     clearSignedInProfileFacts(result.profileId)
@@ -14291,7 +14295,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     invalidateDiskProfileCache()
     // A profile that did not exist a moment ago has no cached auth answer, but
     // the list-wide cache does — drop it so the new card renders authenticated
-    // on the UI's next poll rather than after the 60s TTL.
+    // on the UI's next poll rather than after the TTL.
     expireAuthStatusCache()
     clearSignedInProfileFacts(result.profileId)
     refreshClaudeFactsAfterLogin(result.profileId, result.claudeConfigDir)
@@ -15747,6 +15751,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     diagnosticLog.log({ level: transition.event.kind === "logged_out" ? "warn" : "info", category: "auth", message })
     claudeLog("auth.lifecycle", { profiles: ids, ...transition.event })
   })
+  const stopCredentialWriteInvalidation = invalidateAuthStatusOnCredentialChange(key => profileIdsForCredentialKey(finalConfig, key))
 
   // Profile-scoped OAuth token refresh: poll the current profiles, including
   // the implicit default when there are none, and renew tokens near expiry.
@@ -15787,7 +15792,9 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   let authKeepaliveInterval: ReturnType<typeof setInterval> | undefined
   const effectiveProfiles = getEffectiveProfiles(finalConfig.profiles)
   if (!credentialsReadOnly && effectiveProfiles.length > 0) {
-    const AUTH_KEEPALIVE_MS = 45_000 // 45s — well within the 60s TTL
+    // Reads within the TTL are served from the cache, so a tick spawns a
+    // check only for an answer that expired or was invalidated.
+    const AUTH_KEEPALIVE_MS = 45_000
     authKeepaliveInterval = setInterval(async () => {
       // Re-read effective profiles on each tick (picks up new profiles from disk)
       for (const { profileId, envOverrides } of authKeepaliveTargets(finalConfig.profiles, finalConfig.defaultProfile)) {
@@ -15820,6 +15827,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
         stopFollowUsagePolling()
         if (useDefaultRefreshScheduler) stopBackgroundRefresh()
         stopAuthLifecycleLog()
+        stopCredentialWriteInvalidation()
         stopMacosCredentialAccessLog?.()
         stopUpdateCheck()
 

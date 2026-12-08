@@ -299,6 +299,7 @@ src/
 │   ├── authStatusProcess.ts   ← Bounded auth/resolver children and explicit process/pipe joins
 │   ├── claudeResolverOwnership.ts ← Independent leases for shared async resolver custody
 │   ├── authStatusOwnership.ts ← Per-instance ownership of shared auth-status refreshes
+│   ├── authStatusInvalidation.ts ← Drops cached auth-status answers on credential changes and writes
 │   ├── claudeExecutablePreference.ts ← System/bundled/custom executable choice, read from settings.json (leaf)
 │   ├── claudeExecutableSettings.ts ← GET/PUT /settings/api/claude-executable: the choice, what each would run, versions
 │   ├── claudeProbeOwnership.ts ← Request/instance ownership of executable probes and resolver leases

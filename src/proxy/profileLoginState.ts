@@ -1,6 +1,6 @@
 import { LRUMap } from "../utils/lruMap"
 import { applyObservation, authLifecycleFor, authLifecycleLoggedOut, observeCredentialInBackground, type AuthLifecycleRecord } from "./authLifecycle"
-import type { ClaudeAuthStatus } from "./models"
+import { AUTH_STATUS_CACHE_TTL_MS, AUTH_STATUS_SPAWN_TIMEOUT_MS, type ClaudeAuthStatus } from "./models"
 import { peekSuccessfulOAuthUsage } from "./oauthUsage"
 import type { ResolvedProfile } from "./profiles"
 import { createPlatformCredentialStore, readStoredCredentialSnapshot, type CredentialStore, type StoredCredentialPresence, type StoredCredentialSnapshot } from "./tokenRefresh"
@@ -36,7 +36,10 @@ export function profileLoginState(input: {
 }
 
 const PROFILE_AUTH_FRESHNESS_MS = 5 * 60_000
-const PENDING_CLI_POSITIVE_MAX_AGE_MS = 195_000
+/** The success TTL, up to one 45 s auth keepalive tick, and the check's own deadline. */
+const PENDING_CLI_POSITIVE_MAX_AGE_MS = AUTH_STATUS_CACHE_TTL_MS + 45_000 + AUTH_STATUS_SPAWN_TIMEOUT_MS
+/** macOS: five minutes past the TTL, when the failed re-check of the answer is first due. */
+const FAILED_CLI_POSITIVE_MAX_AGE_MS = AUTH_STATUS_CACHE_TTL_MS + PROFILE_AUTH_FRESHNESS_MS
 
 function recentProfileAuth(at: number, now: number, maxAge = PROFILE_AUTH_FRESHNESS_MS): boolean {
   return at > 0 && at <= now && now - at < maxAge
@@ -89,7 +92,7 @@ export class ClaudeProfileDisplayAuth {
 
     if (check.revalidating && refreshRejected) return state
     const maxCliAge = check.isFailure
-      ? (allowMacosFailureFallback ? PROFILE_AUTH_FRESHNESS_MS : 0)
+      ? (allowMacosFailureFallback ? FAILED_CLI_POSITIVE_MAX_AGE_MS : 0)
       : (check.revalidating ? PENDING_CLI_POSITIVE_MAX_AGE_MS : 0)
     const previousExpiry = previous?.stored.accessTokenExpiresAt
     if (cliLoggedIn === true && previous && !previous.invalidated && !credentialChanged && !accessExpired &&

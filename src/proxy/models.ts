@@ -126,7 +126,22 @@ export interface ClaudeAuthStatus {
 }
 
 
-const AUTH_STATUS_CACHE_TTL_MS = 60_000
+/**
+ * How long a verified auth answer is trusted. Each check spawns the Claude
+ * binary (~240 MB, ~1 s CPU) once per profile, and a 60 s TTL made a
+ * nine-profile host spawn several per minute for an answer that changes only
+ * when a credential does. Every credential change Meridian performs or
+ * observes invalidates the profile's answer instead (`invalidateClaudeAuthStatus`),
+ * and an upstream auth failure does too (`noteClaudeAuthRejected`).
+ */
+export const AUTH_STATUS_CACHE_TTL_MS = 10 * 60_000
+/**
+ * The youngest answer an upstream auth failure re-checks. Every request of a
+ * refused account fails the same way, and `claude auth status` can keep
+ * answering "logged in" for a token the API refuses; without this floor each
+ * failed request would spawn a check.
+ */
+const AUTH_REJECTED_RECHECK_MIN_AGE_MS = 60_000
 /** Retry delay after the first failed auth check. */
 const AUTH_STATUS_FAILURE_TTL_MS = 5_000
 const AUTH_STATUS_FAILURE_MAX_TTL_MS = 5 * 60_000
@@ -143,7 +158,7 @@ const AUTH_STATUS_FAILURE_MAX_TTL_MS = 5 * 60_000
  * process stayed "Could not verify auth status" for hours with every profile
  * logged in. A run that is allowed to finish answers, and warms the next.
  */
-const AUTH_STATUS_SPAWN_TIMEOUT_MS = 90_000
+export const AUTH_STATUS_SPAWN_TIMEOUT_MS = 90_000
 /** How long a caller with no cached answer waits for the check in flight. */
 const AUTH_STATUS_WAIT_MS = 5_000
 let authStatusWaitMs = AUTH_STATUS_WAIT_MS
@@ -885,6 +900,37 @@ export function recheckClaudeAuthStatus(profileId?: string, envOverrides?: Recor
   const answered = getClaudeAuthStatusAsync(profileId, envOverrides)
   // Registered synchronously by the read above (startAuthStatusRefresh).
   return authRefreshes.get(profileId ?? "")?.promise ?? answered
+}
+
+/**
+ * Drop one profile's cached auth answer after its credential changed: a
+ * login, a logout, a token refresh or a credential found replaced on disk.
+ * The next read re-checks; like a TTL expiry, it keeps the last known good
+ * answer as the fallback while that check runs. `undefined` and "default"
+ * name the default account, as in `peekClaudeAuthStatus`.
+ */
+export function invalidateClaudeAuthStatus(profileId?: string): void {
+  if (!profileId || profileId === "default") cachedAuthStatusAt = 0
+  if (profileId) {
+    const cache = profileAuthCaches.get(profileId)
+    if (cache) cache.at = 0
+  }
+}
+
+/**
+ * An upstream request for this profile failed authentication, so a cached
+ * "logged in" may be stale. Invalidates the answer unless it already reads
+ * logged out (an account served on injected access tokens reads that by
+ * design) or was taken within AUTH_REJECTED_RECHECK_MIN_AGE_MS.
+ */
+export function noteClaudeAuthRejected(profileId?: string): void {
+  const isDefault = !profileId || profileId === "default"
+  const cache = profileId ? profileAuthCaches.get(profileId) : undefined
+  const at = cache ? cache.at : isDefault ? cachedAuthStatusAt : 0
+  const answer = cache ? cache.status ?? cache.lastKnownGood : isDefault ? cachedAuthStatus ?? lastKnownGoodAuthStatus : null
+  if (at === 0 || answer?.loggedIn === false) return
+  if (Date.now() - at < AUTH_REJECTED_RECHECK_MIN_AGE_MS) return
+  invalidateClaudeAuthStatus(profileId)
 }
 
 /** The auth-status refresh currently in flight, if any - for testing only. */

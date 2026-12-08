@@ -130,6 +130,7 @@ function guardCredentialWrites(store: CredentialStore, backend: "file" | "keycha
       const written = await store.write(credentials)
       if (written) {
         invalidateCredentialFacts(store.refreshKey)
+        announceCredentialWrite(store.refreshKey)
         claudeLog("token_refresh.store_written", {
           backend,
           ...(backend === "file" ? { writerKind: "meridian", writerPid: process.pid } : { writerKind: "apple-security" }),
@@ -767,6 +768,27 @@ function invalidateCredentialFacts(key: string | undefined): void {
   credentialFactsVersions.set(key, (credentialFactsVersions.get(key) ?? 0) + 1)
   credentialFactsCache.delete(key)
   credentialFactsInflight.delete(key)
+}
+
+const credentialWriteListeners = new Set<(key: string) => void>()
+
+/** Hear about every credential this process writes: a refresh, a plan re-read, a login. Returns an unsubscribe. */
+export function onCredentialWritten(listener: (key: string) => void): () => void {
+  credentialWriteListeners.add(listener)
+  return () => {
+    credentialWriteListeners.delete(listener)
+  }
+}
+
+function announceCredentialWrite(key: string | undefined): void {
+  if (!key) return
+  for (const listener of credentialWriteListeners) {
+    try {
+      listener(key)
+    } catch (err) {
+      console.warn(`[meridian] Credential write listener failed: ${err instanceof Error ? err.message : err}`)
+    }
+  }
 }
 
 /** Drop cached credential facts — for tests, and after a re-login. */
