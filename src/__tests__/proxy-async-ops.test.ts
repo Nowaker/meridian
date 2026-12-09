@@ -75,7 +75,11 @@ describe("proxy async ops", () => {
       // got picked"). Accept either shape so this test is independent of
       // whether a sibling test already triggered resolution in the same
       // process.
-      const expectedKeys = ["auth", "backend", "build", "mode", "plugin", "status", "upstream", "version"]
+      const expectedKeys = ["auth", "backend", "build", "claudeLogins", "mode", "plugin", "status", "upstream", "version"]
+      expect(typeof body.claudeLogins.profiles).toBe("number")
+      expect(Array.isArray(body.claudeLogins.dead)).toBe(true)
+      // Only while some, not all, profiles' logins are dead.
+      if (body.warning !== undefined) expectedKeys.push("warning")
       if (body.claudeExecutable !== undefined) {
         expect(typeof body.claudeExecutable.path).toBe("string")
         expect([
