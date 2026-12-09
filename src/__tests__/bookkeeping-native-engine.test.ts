@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import {
-  NativeDatabase, bookkeepingEngineInfo, hasWalResetFix,
+  HOMEBREW_SQLITE_PATHS, NativeDatabase, bookkeepingEngineInfo, hasWalResetFix, selectBunSqliteLibrary,
 } from "../proxy/session/bookkeeping/nativeDatabase"
 import { errorCode } from "../proxy/session/bookkeeping/storagePaths"
 import { buildNodeFixture, unexpectedNodeSqliteStderr, writeBenchArtifact } from "./fixtures/bookkeeping-support"
@@ -109,3 +109,32 @@ it("allows only the exact Node SQLite notice in otherwise-empty native stderr", 
   expect(unexpectedNodeSqliteStderr(notice + "unexpected failure\n")).toBe("unexpected failure\n")
   expect(unexpectedNodeSqliteStderr(notice.replace("SQLite", "another API"))).toContain("ExperimentalWarning")
 })
+
+it("selects Homebrew's SQLite for Bun, and Apple's again when Homebrew's fails to load", () => {
+  const selected: string[] = []
+  expect(selectBunSqliteLibrary(path => selected.push(path), path => path === HOMEBREW_SQLITE_PATHS[1])).toBe(HOMEBREW_SQLITE_PATHS[1])
+  expect(selected).toEqual([HOMEBREW_SQLITE_PATHS[1]])
+  expect(selectBunSqliteLibrary(() => { throw new Error("unused") }, () => false)).toBeNull()
+
+  const attempts: string[] = []
+  const failing = (path: string) => {
+    attempts.push(path)
+    if (path !== "/usr/lib/libsqlite3.dylib") throw new Error("dlopen failed")
+  }
+  expect(selectBunSqliteLibrary(failing, () => true)).toBeNull()
+  expect(attempts).toEqual([HOMEBREW_SQLITE_PATHS[0], "/usr/lib/libsqlite3.dylib"])
+})
+
+it.skipIf(!process.versions.bun || process.platform !== "darwin" || !HOMEBREW_SQLITE_PATHS.some(path => require("node:fs").existsSync(path)))(
+  "bookkeeping on macOS Bun runs on Homebrew's SQLite with full-fsync checkpoints",
+  () => {
+    const db = new NativeDatabase(":memory:")
+    try {
+      expect(db.pragma("checkpoint_fullfsync")).toEqual([{ checkpoint_fullfsync: 1 }])
+      const keg = require("node:fs").realpathSync(HOMEBREW_SQLITE_PATHS.find(path => require("node:fs").existsSync(path)))
+      expect(bookkeepingEngineInfo().version).toBe(/\/Cellar\/sqlite\/(\d+\.\d+\.\d+)/.exec(keg)?.[1])
+    } finally {
+      db.close()
+    }
+  },
+)

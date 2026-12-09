@@ -1,10 +1,44 @@
 import { createRequire } from "node:module"
+import { existsSync } from "node:fs"
 import type { DatabaseSync, StatementSync } from "node:sqlite"
 import type { Database as BunDatabase, Statement as BunStatement } from "bun:sqlite"
 import { BookkeepingMaintenanceRequiredError } from "./storagePaths"
 import type { SqlValue } from "./types"
 
 const nativeRequire = createRequire(import.meta.url)
+
+/**
+ * Apple's /usr/lib/libsqlite3.dylib, which Bun loads on macOS, is 3.51.0 on
+ * macOS 26 and lacks the WAL-reset fix, so bookkeeping refused to open there.
+ * Select Homebrew's SQLite instead, before this module's first open: Bun loads
+ * the library inside setCustomSQLite, refuses a different one once any database
+ * is open, and keeps a path it failed to load, so a failure selects Apple's
+ * again and the qualification below decides as before. Node and Bun on Linux
+ * carry their own SQLite.
+ */
+export const HOMEBREW_SQLITE_PATHS = ["/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib", "/usr/local/opt/sqlite/lib/libsqlite3.dylib"]
+
+export function selectBunSqliteLibrary(
+  select: (path: string) => unknown,
+  exists: (path: string) => boolean = existsSync,
+  paths: readonly string[] = HOMEBREW_SQLITE_PATHS,
+): string | null {
+  const path = paths.find(exists)
+  if (!path) return null
+  try {
+    select(path)
+    return path
+  } catch {
+    try { select("/usr/lib/libsqlite3.dylib") } catch { /* already loaded: the library that opened first stays */ }
+    return null
+  }
+}
+
+if (process.versions.bun && process.platform === "darwin") {
+  const { Database } = nativeRequire("bun:sqlite") as typeof import("bun:sqlite")
+  selectBunSqliteLibrary(path => Database.setCustomSQLite(path))
+}
+
 type EngineInfo = Readonly<{ version: string; sourceId: string }>
 type Statement = StatementSync | BunStatement
 type OpenOptions = { readonly?: boolean }
@@ -24,7 +58,10 @@ function openDriver(filename: string, options?: OpenOptions): DatabaseSync | Bun
     const { Database, constants } = nativeRequire("bun:sqlite") as typeof import("bun:sqlite")
     const access = options?.readonly ? constants.SQLITE_OPEN_READONLY
       : constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE
-    return new Database(filename, access | constants.SQLITE_OPEN_URI)
+    const database = new Database(filename, access | constants.SQLITE_OPEN_URI)
+    // Apple's build syncs checkpoints with F_FULLFSYNC by default; Homebrew's does not.
+    database.exec("PRAGMA checkpoint_fullfsync = ON")
+    return database
   }
   const { DatabaseSync } = nativeRequire("node:sqlite") as typeof import("node:sqlite")
   return new DatabaseSync(filename, { readOnly: options?.readonly })
