@@ -2,12 +2,13 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import { mkdtempSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { rm } from 'node:fs/promises'
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join, resolve, dirname } from 'node:path'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { parseAgRequest } from '../proxy/backends/antigravityProtocol'
+import Database from 'libsql'
 import { AgState } from '../proxy/backends/antigravityState'
 import { AgResponseStore, agResponseScope } from '../proxy/backends/antigravityResponses'
 import { agOpenai } from '../proxy/backends/antigravityOpenai'
@@ -51,6 +52,17 @@ function fixture(path?: string) {
 async function body(response: Response): Promise<Record<string, unknown>> { const value = await response.json() as Record<string, unknown>; expect(response.status, JSON.stringify(value)).toBe(200); return value }
 
 describe('Antigravity durable state', () => {
+  it('keeps its state out of WAL mode, converting a file an older build left in WAL', () => {
+    const path = join(root(), 'state.sqlite')
+    // An older build's WAL-mode file, written by a process that has exited.
+    const libsql = require.resolve('libsql')
+    const script = `const D = require(${JSON.stringify(libsql)}); const d = new D(${JSON.stringify(path)}); d.pragma('journal_mode = WAL'); d.exec('CREATE TABLE legacy (x INTEGER)'); d.close()`
+    const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' })
+    expect(result.status, result.stderr).toBe(0)
+    new AgState(path).close()
+    const check = new Database(path)
+    try { expect((check.prepare('PRAGMA journal_mode').get() as { journal_mode: string }).journal_mode).toBe('delete') } finally { check.close() }
+  })
   it('survives independent opens, respects scope/deletion, and leaves pending responses volatile', () => {
     const path = join(root(), 'state.sqlite')
     const db = new AgState(path), first = new AgResponseStore(undefined, undefined, db)
