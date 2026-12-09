@@ -3,24 +3,24 @@
  * lifecycle journal: one file per store directory, shared by every Meridian
  * process that uses the directory.
  *
+ * Both connections use the runtime's own SQLite (bun:sqlite, which loads
+ * Homebrew's library on macOS, or node:sqlite; bookkeeping/nativeDatabase.ts),
+ * never libsql: libsql compiles in SQLite 3.45.1, whose WAL code has the
+ * WAL-reset corruption bug fixed in 3.51.3, and this file is shared in WAL mode
+ * by every Meridian process, the case that bug corrupts.
+ *
  * Each process holds two connections to it:
  *
- * - The reader, libsql's synchronous API, serves the store's synchronous reads
- *   on the JS thread. In WAL mode a read never waits for a writer.
- * - The writer, libsql's promise API, runs every write transaction. libsql
- *   executes `exec()` on its own worker threads, so BEGIN IMMEDIATE waiting for
+ * - The reader serves the store's synchronous reads on the JS thread. In WAL
+ *   mode a read never waits for a writer.
+ * - The writer runs every write transaction on its own worker thread
+ *   (storeWriter.ts, storeWriterWorker.ts), so BEGIN IMMEDIATE waiting for
  *   another process's write lock, and COMMIT waiting for its fsync, never block
- *   the event loop. The row writes between them are synchronous statement runs
- *   that only touch SQLite's page cache.
- *
- * The writer's statements are prepared once and live as long as its
- * connection. libsql frees a statement from the garbage collector's finalizer
- * on the JS thread, and freeing it takes the connection's mutex, which a worker
- * thread holds for the whole busy wait or fsync of an `exec()` in flight. A
- * statement collected at the wrong moment would stall the event loop for
- * exactly the wait this design moves off it, so the writer never runs a
- * statement it has not cached. For the same reason nothing but the write queue
- * touches the writer while an `exec()` may be in flight.
+ *   the event loop. The worker prepares each statement once and keeps it for
+ *   the life of its connection; no statement of the writer's is ever freed on
+ *   the JS thread, where freeing it would take the connection's mutex that the
+ *   worker holds through a busy wait or fsync. Nothing but the write queue
+ *   touches the writer while a request may be in flight.
  *
  * The writer commits with synchronous=NORMAL: in WAL mode a commit then
  * waits for no fsync, and the WAL is synced at each checkpoint. Every process
@@ -35,19 +35,17 @@
  * database file itself while SQLite has it open: POSIX drops every lock a
  * process holds on a file when any of its descriptors on that file is closed.
  *
- * Tests: under `bun test`, `expect(promise).resolves` and `.rejects` wait for
- * the promise in a nested event loop that never delivers libsql's promise
- * settlements, so a store write inside one hangs until the test times out.
- * Await the write first and assert on its result or error.
+ * Tests: await a store write first and assert on its result or error, rather
+ * than waiting for it inside `expect(promise).resolves` or `.rejects`.
  */
 
 import { createHash } from "node:crypto"
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, statSync } from "node:fs"
 import { readFile, rename } from "node:fs/promises"
 import { dirname, join } from "node:path"
-import SyncDatabase from "libsql"
-import AsyncDatabase from "libsql/promise"
+import { closeDriver, openDriver, type NativeDriver, type NativeDriverStatement } from "./bookkeeping/nativeDatabase"
 import { syncDirectoryDurably } from "./durableFileSystem"
+import { WorkerWriter } from "./storeWriter"
 
 export const STORE_DATABASE_NAME = "sessions.db"
 const STORE_DATABASE_FORMAT = 1
@@ -134,17 +132,6 @@ export type SqlValue = string | number | null
 /** One statement of a write transaction and its bound parameters. */
 export type WriteOp = readonly [sql: string, params: readonly SqlValue[]]
 
-interface WriterStatement {
-  run(...params: SqlValue[]): unknown
-}
-
-/** The subset of libsql's untyped promise API the writer relies on. */
-interface WriterConnection {
-  exec(sql: string): Promise<void>
-  prepare(sql: string): Promise<WriterStatement>
-  close(): void
-}
-
 export interface WriteTransaction<T> {
   /** How long BEGIN IMMEDIATE may wait for another process's write. */
   lockWaitMs: number
@@ -184,10 +171,9 @@ interface FileIdentity {
 }
 
 export class StoreDatabase {
-  readonly reader: SyncDatabase.Database
-  private readonly writer: WriterConnection
-  private readonly writerStatements = new Map<string, WriterStatement>()
-  private readonly readerStatements = new Map<string, SyncDatabase.Statement>()
+  readonly reader: NativeDriver
+  private readonly writer: WorkerWriter
+  private readonly readerStatements = new Map<string, NativeDriverStatement>()
   private writerReady: Promise<void> | undefined
   private writerLockWaitMs: number | undefined
   private queueTail: Promise<void> = Promise.resolve()
@@ -200,7 +186,7 @@ export class StoreDatabase {
     readonly identity: FileIdentity,
     lockWaitMs: number,
   ) {
-    this.reader = new SyncDatabase(path)
+    this.reader = openDriver(path)
     try {
       this.reader.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(lockWaitMs))}`)
       // The reader writes nothing but the schema of a new database, and that
@@ -215,11 +201,10 @@ export class StoreDatabase {
       }
       this.ensureSchema()
     } catch (error) {
-      this.readerStatements.clear()
-      this.reader.close()
+      this.closeReader()
       throw error
     }
-    this.writer = new AsyncDatabase(path, {})
+    this.writer = new WorkerWriter(path)
   }
 
   private ensureSchema(): void {
@@ -253,7 +238,7 @@ export class StoreDatabase {
 
   /** Run several reads against one snapshot of the database. */
   snapshot<T>(read: () => T): T {
-    if (this.reader.inTransaction) return read()
+    if ("isTransaction" in this.reader ? this.reader.isTransaction : this.reader.inTransaction) return read()
     this.reader.exec("BEGIN")
     try {
       return read()
@@ -262,7 +247,7 @@ export class StoreDatabase {
     }
   }
 
-  private readerStatement(sql: string): SyncDatabase.Statement {
+  private readerStatement(sql: string): NativeDriverStatement {
     let statement = this.readerStatements.get(sql)
     if (!statement) {
       statement = this.reader.prepare(sql)
@@ -326,9 +311,7 @@ export class StoreDatabase {
         await this.writer.exec("ROLLBACK")
         return { committed: false, result: built.result }
       }
-      const statements: Array<[WriterStatement, readonly SqlValue[]]> = []
-      for (const [sql, params] of built.ops) statements.push([await this.writerStatement(sql), params])
-      for (const [statement, params] of statements) statement.run(...params)
+      await this.writer.run(built.ops)
     } catch (error) {
       await this.rollbackQuietly()
       throw error
@@ -363,15 +346,6 @@ export class StoreDatabase {
     }
   }
 
-  private async writerStatement(sql: string): Promise<WriterStatement> {
-    let statement = this.writerStatements.get(sql)
-    if (!statement) {
-      statement = await this.writer.prepare(sql)
-      this.writerStatements.set(sql, statement)
-    }
-    return statement
-  }
-
   private async rollbackQuietly(): Promise<void> {
     try {
       await this.writer.exec("ROLLBACK")
@@ -387,19 +361,26 @@ export class StoreDatabase {
   /**
    * Close both connections, the reader first: the last connection to close
    * checkpoints the WAL, and only the writer does that with fsync. Only once
-   * idle, since the writer must have nothing in flight.
+   * idle, since the writer must have nothing in flight. `whenClosed` settles
+   * once the writer's thread has closed the file too.
    */
   close(): void {
     if (this.closed) return
     this.closed = true
-    this.readerStatements.clear()
-    this.writerStatements.clear()
-    try { this.reader.close() } catch (error) {
+    try { this.closeReader() } catch (error) {
       console.error("[sessionStore] reader close failed:", (error as Error).message)
     }
-    try { this.writer.close() } catch (error) {
-      console.error("[sessionStore] writer close failed:", (error as Error).message)
-    }
+    this.writer.close()
+  }
+
+  get whenClosed(): Promise<void> {
+    return this.writer.closed
+  }
+
+  private closeReader(): void {
+    for (const statement of this.readerStatements.values()) if ("finalize" in statement) statement.finalize()
+    this.readerStatements.clear()
+    closeDriver(this.reader)
   }
 }
 
@@ -472,6 +453,7 @@ export async function closeStoreDatabase(dir: string): Promise<void> {
   openDatabases.delete(dir)
   await database.settled()
   database.close()
+  await database.whenClosed
 }
 
 export function fileDigest(data: Buffer): string {

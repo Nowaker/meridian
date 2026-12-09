@@ -40,7 +40,9 @@ if (process.versions.bun && process.platform === "darwin") {
 }
 
 type EngineInfo = Readonly<{ version: string; sourceId: string }>
-type Statement = StatementSync | BunStatement
+export type NativeDriver = DatabaseSync | BunDatabase
+export type NativeDriverStatement = StatementSync | BunStatement
+type Statement = NativeDriverStatement
 type OpenOptions = { readonly?: boolean }
 let qualifiedEngine: EngineInfo | undefined
 
@@ -53,21 +55,26 @@ export function hasWalResetFix(version: string): boolean {
     || (minor === 50 && patch >= 7) || (minor === 44 && patch >= 6))
 }
 
-function openDriver(filename: string, options?: OpenOptions): DatabaseSync | BunDatabase {
+/** The runtime's own SQLite (bun:sqlite or node:sqlite), opened without qualifying its engine. */
+export function openDriver(filename: string, options?: OpenOptions): NativeDriver {
   if (process.versions.bun) {
     const { Database, constants } = nativeRequire("bun:sqlite") as typeof import("bun:sqlite")
     const access = options?.readonly ? constants.SQLITE_OPEN_READONLY
       : constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE
-    const database = new Database(filename, access | constants.SQLITE_OPEN_URI)
-    // Apple's build syncs checkpoints with F_FULLFSYNC by default; Homebrew's does not.
-    database.exec("PRAGMA checkpoint_fullfsync = ON")
-    return database
+    return checkpointsWithFullFsync(new Database(filename, access | constants.SQLITE_OPEN_URI))
   }
   const { DatabaseSync } = nativeRequire("node:sqlite") as typeof import("node:sqlite")
-  return new DatabaseSync(filename, { readOnly: options?.readonly })
+  return checkpointsWithFullFsync(new DatabaseSync(filename, { readOnly: options?.readonly }))
 }
 
-function closeDriver(driver: DatabaseSync | BunDatabase): void {
+/** Apple's SQLite syncs checkpoints with F_FULLFSYNC by default; Homebrew's and Node's do not. */
+function checkpointsWithFullFsync<T extends NativeDriver>(driver: T): T {
+  driver.exec("PRAGMA checkpoint_fullfsync = ON")
+  return driver
+}
+
+/** Under Bun every statement must be finalized first, or this throws. */
+export function closeDriver(driver: NativeDriver): void {
   if ("isTransaction" in driver) driver.close()
   else driver.close(true)
 }

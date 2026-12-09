@@ -18,7 +18,7 @@ import { mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "nod
 import { tmpdir, uptime } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import AsyncDatabase from "libsql/promise"
+import { WorkerWriter } from "../proxy/session/storeWriter"
 import * as durableFileSystem from "../proxy/session/durableFileSystem"
 import { CrossProcessTurnCoordinator } from "../proxy/session/crossProcessTurnCoordinator"
 import { createSdkProcessGate } from "../proxy/session/sdkProcessGate"
@@ -164,8 +164,8 @@ describe("store database durability", () => {
   test("the writer commits with synchronous=NORMAL", async () => {
     const dir = root("meridian-fsync-store-")
     const executed: string[] = []
-    const realExec = AsyncDatabase.prototype.exec
-    const execSpy = spyOn(AsyncDatabase.prototype, "exec").mockImplementation(function (this: AsyncDatabase, sql: string) {
+    const realExec = WorkerWriter.prototype.exec
+    const execSpy = spyOn(WorkerWriter.prototype, "exec").mockImplementation(function (this: WorkerWriter, sql: string) {
       executed.push(sql)
       return realExec.call(this, sql)
     })
@@ -201,8 +201,8 @@ describe("store database durability", () => {
     await abandonFork(await prepareFork(locator, options), options)
 
     const events: string[] = []
-    const realExec = AsyncDatabase.prototype.exec
-    const execSpy = spyOn(AsyncDatabase.prototype, "exec").mockImplementation(function (this: AsyncDatabase, sql: string) {
+    const realExec = WorkerWriter.prototype.exec
+    const execSpy = spyOn(WorkerWriter.prototype, "exec").mockImplementation(function (this: WorkerWriter, sql: string) {
       events.push(sql)
       return realExec.call(this, sql)
     })

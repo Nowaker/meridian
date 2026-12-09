@@ -191,11 +191,11 @@ describe("Shared session store locking", () => {
   it("keeps what a writer committed, and nothing of the transaction it died in", async () => {
     const child = Bun.spawn({
       cmd: [process.execPath, "-e", `
-        import AsyncDatabase from "libsql/promise"
+        import { WorkerWriter } from ${JSON.stringify(join(import.meta.dir, "../proxy/session/storeWriter.ts"))}
         import { storeSharedSession } from ${JSON.stringify(modulePath)}
         await storeSharedSession("kept", "claude-kept")
-        const exec = AsyncDatabase.prototype.exec
-        AsyncDatabase.prototype.exec = function (sql) {
+        const exec = WorkerWriter.prototype.exec
+        WorkerWriter.prototype.exec = function (sql) {
           // The rows are written; the transaction dies before it commits.
           if (sql === "COMMIT") process.kill(process.pid, "SIGKILL")
           return exec.call(this, sql)

@@ -1201,10 +1201,10 @@ describe("session transcript lifecycle journal import", () => {
     const modulePath = join(import.meta.dir, "../proxy/sessionLifecycle.ts")
     const child = Bun.spawn({
       cmd: [process.execPath, "-e", `
-        import AsyncDatabase from "libsql/promise"
+        import { WorkerWriter } from ${JSON.stringify(join(import.meta.dir, "../proxy/session/storeWriter.ts"))}
         import { registerLiveTranscript } from ${JSON.stringify(modulePath)}
-        const exec = AsyncDatabase.prototype.exec
-        AsyncDatabase.prototype.exec = function (sql) {
+        const exec = WorkerWriter.prototype.exec
+        WorkerWriter.prototype.exec = function (sql) {
           if (sql === "COMMIT") process.kill(process.pid, "SIGKILL")
           return exec.call(this, sql)
         }

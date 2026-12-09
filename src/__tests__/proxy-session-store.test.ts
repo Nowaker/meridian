@@ -603,9 +603,9 @@ describe("Session store import of a legacy sessions.json", () => {
   it("keeps the file when the process dies before the import commits", async () => {
     const raw = writeLegacyStore({ "conversation-a": entry("claude-a", 10) })
     const crashed = await spawnInOtherProcess(dir, `
-      import AsyncDatabase from "libsql/promise"
-      const exec = AsyncDatabase.prototype.exec
-      AsyncDatabase.prototype.exec = function (sql) {
+      import { WorkerWriter } from ${JSON.stringify(join(import.meta.dir, "../proxy/session/storeWriter.ts"))}
+      const exec = WorkerWriter.prototype.exec
+      WorkerWriter.prototype.exec = function (sql) {
         if (sql === "COMMIT") process.kill(process.pid, "SIGKILL")
         return exec.call(this, sql)
       }

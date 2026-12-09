@@ -329,7 +329,9 @@ src/
 │   │   ├── crossProcessTurnCoordinator.ts ← Durable coordination across proxy processes
 │   │   ├── processIncarnation.ts ← Process/host identity for lock ownership
 │   │   ├── liveLockTokens.ts  ← Lock tokens this process holds; tells its leaked locks from live ones
-│   │   ├── storeDatabase.ts   ← SQLite database behind the session store and lifecycle journal (WAL, off-loop commits)
+│   │   ├── storeDatabase.ts   ← SQLite database behind the session store and lifecycle journal (WAL, the runtime's own SQLite, off-loop commits)
+│   │   ├── storeWriter.ts     ← Main-thread end of the store's writer worker
+│   │   ├── storeWriterWorker.ts ← The store's writer connection, on its own thread
 │   │   └── durableFileSystem.ts ← Durable file operations
 │   ├── sessionStore.ts        ← Shared session store (cross-proxy session resume)
 │   ├── sessionGcLimits.ts     ← Session GC deletion, shutdown and backlog limits and their resolution (PURE)
