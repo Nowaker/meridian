@@ -1,5 +1,5 @@
 import { LRUMap } from "../utils/lruMap"
-import { applyObservation, authLifecycleFor, authLifecycleLoggedOut, observeCredentialInBackground, type AuthLifecycleRecord } from "./authLifecycle"
+import { applyObservation, authLifecycleFor, authLifecycleLoggedOut, observeCredentialInBackground, type AuthLifecycleRecord, type UnauthedReason } from "./authLifecycle"
 import { AUTH_STATUS_CACHE_TTL_MS, AUTH_STATUS_SPAWN_TIMEOUT_MS, type ClaudeAuthStatus } from "./models"
 import { peekSuccessfulOAuthUsage } from "./oauthUsage"
 import type { ResolvedProfile } from "./profiles"
@@ -140,6 +140,28 @@ export async function liveOwnClaudeCredential(store: CredentialStore, now = Date
   const record = previous?.refreshTokenId && previous.refreshTokenId !== stored.refreshTokenId
     ? applyObservation(previous, { ...stored, at: now }).record : previous
   return !storedLoginLoggedOut(record, stored, now)
+}
+
+export interface DeadClaudeLogin {
+  readonly reason: UnauthedReason
+  /** When authentication was first found failing, when the login history knows. */
+  readonly since?: number
+}
+
+/**
+ * Whether a profile's own login provably cannot authenticate: the stored
+ * credential carries no access token, or the login history recorded a refused
+ * refresh whose access token has since run out. Evidence only, no
+ * `claude auth status`, so /health can ask it of every profile on every poll.
+ * An unreadable store proves nothing and answers null.
+ */
+export async function deadClaudeLogin(store: CredentialStore, now = Date.now()): Promise<DeadClaudeLogin | null> {
+  const stored = await readStoredCredentialSnapshot(store)
+  if (stored.presence === "unknown") return null
+  const record = observeCredentialInBackground(store.refreshKey, stored)
+  if (stored.presence === "present" && !storedLoginLoggedOut(record, stored, now)) return null
+  const reason = stored.presence === "absent" ? "credentials_cleared" : record?.unauthedReason ?? "refresh_rejected"
+  return record?.firstUnauthedAt ? { reason, since: record.firstUnauthedAt } : { reason }
 }
 
 /**

@@ -147,7 +147,7 @@ import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { invalidateAuthStatusOnCredentialChange } from "./authStatusInvalidation"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
-import { authCheckUncertain, ClaudeProfileDisplayAuth, legacyLoggedIn, liveOwnClaudeCredential, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
+import { authCheckUncertain, ClaudeProfileDisplayAuth, deadClaudeLogin, legacyLoggedIn, liveOwnClaudeCredential, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
 import { planAllowance } from "./planAllowance"
 import { isCredentialsReadOnly, logCredentialsModeBanner } from "./credentialsMode"
 import { runtimeCancelWarning } from "./runtimeCancelWarning"
@@ -12457,6 +12457,37 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
   const servesClaude = (auth: { loggedIn?: boolean } | null | undefined) =>
     !chatGptEnabled() || hasProfiles(finalConfig.profiles) || auth?.loggedIn === true
+  // Every Claude profile's own login, not only the active one `claude auth
+  // status` answers for: a profile whose refresh was refused failed every
+  // turn for six weeks behind a "healthy" /health. Evidence only
+  // (deadClaudeLogin); a profile with no OAuth store or serving on an
+  // injected token counts as live. The active profile's store comes in from
+  // /health, which already opened it.
+  const claudeLoginHealth = async (active: { readonly id: string; readonly store: CredentialStore | undefined }) => {
+    const listed = listProfiles(finalConfig.profiles, finalConfig.defaultProfile)
+    const ids = listed.length > 0 ? listed.map(profile => profile.id) : [undefined]
+    const judged = await Promise.all(ids.map(async id => {
+      const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id)
+      const store = profile.id === active.id ? active.store : credentialStoreForProfile(profile)
+      const dead = store && !(await claudeInjection(profile)).injection
+        ? await deadClaudeLogin(store).catch(() => null)
+        : null
+      return dead ? [{ profile: profile.id, reason: dead.reason, firstUnauthedAt: dead.since ?? null }] : []
+    }))
+    const claudeLogins = { profiles: judged.length, dead: judged.flat() }
+    const named = claudeLogins.dead
+      .map(login => `${login.profile} (${login.reason === "refresh_rejected" ? "refresh refused" : "signed out"})`)
+      .join(", ")
+    return {
+      allDead: claudeLogins.dead.length === claudeLogins.profiles,
+      named,
+      fields: {
+        claudeLogins,
+        ...(claudeLogins.dead.length > 0 && claudeLogins.dead.length < claudeLogins.profiles
+          ? { warning: `Claude logins that cannot authenticate: ${named}` } : {}),
+      },
+    }
+  }
   app.get("/health", async (c) => {
     c.header("Cache-Control", "no-store")
     const upstreamSnapshot = () => ({ claude: claudeReachability.snapshot() })
@@ -12507,6 +12538,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const access = await claudeInjection(healthProfile)
       const injected = access.injection
       if (!servesClaude(auth) && !injected) return replyHealth(c, null, 200)
+      const logins = await claudeLoginHealth({ id: healthProfile.id, store: healthStore })
+      if (logins.allDead) {
+        return replyHealth(c, {
+          status: "unhealthy",
+          version: serverVersion,
+          backend: finalConfig.backend ?? "claude",
+          ...healthHostname(),
+          upstream: upstreamSnapshot(),
+          build: currentBuild(),
+          error: `No Claude login can authenticate: ${logins.named}. Run: claude login`,
+          auth: { loggedIn: false, loginState: "needs_login", credentialSource: null },
+          ...logins.fields,
+        }, 503)
+      }
       if (injected) {
         return replyHealth(c, {
           status: "healthy",
@@ -12517,6 +12562,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           build: currentBuild(),
           auth: { loggedIn: true, loginState: "needs_login", credentialSource: "injected", injectedExpiresAt: injected.expiresAt },
           mode: envBool("PASSTHROUGH") ? "passthrough" : "internal",
+          ...logins.fields,
         }, 200)
       }
       if (loginState === "needs_login" || access.known) {
@@ -12529,6 +12575,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           build: currentBuild(),
           error: "Not logged in. Run: claude login",
           auth: { loggedIn: false, loginState: "needs_login", credentialSource: null },
+          ...logins.fields,
         }, 503)
       }
       // A remembered negative answer the latest check could not confirm is
@@ -12546,6 +12593,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             : "Could not verify auth status",
           auth: { loggedIn: null, loginState, credentialSource: null },
           mode: envBool("PASSTHROUGH") ? "passthrough" : "internal",
+          ...logins.fields,
         }, 200)
       }
       // Resolved Claude executable + which step produced it. Diagnostic
@@ -12614,6 +12662,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           pi: checkPiExtensionConfigured() ? "configured" : "not-configured",
         },
         ...(sessionGcBacklog ? { sessionGc: sessionGcBacklog } : {}),
+        ...logins.fields,
       }, 200)
     } catch {
       if (!servesClaude(null)) return replyHealth(c, null, 200)
