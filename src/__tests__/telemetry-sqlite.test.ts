@@ -2,6 +2,7 @@ import { describe, expect, it, beforeEach, afterEach } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { spawnSync } from "node:child_process"
 import Database from "libsql"
 import { createSqliteStores } from "../telemetry/sqlite"
 import { collapseRouteChains, summarizeRoutes } from "../telemetry/routeChain"
@@ -624,5 +625,57 @@ describe("SqliteTelemetryStore — memory-store parity for newer fields", () => 
     expect(tally.unserved).toBe(1)
     expect(tally.byProfile.corp4).toEqual({ served: 0, refused: 1, refusedBuckets: { five_hour: 1 } })
     expect(tally.byProfile.corp2!.served).toBe(1)
+  })
+})
+
+/** A WAL-mode file as an older build left it, written by a process that has exited. */
+function legacyWalFile(path: string): void {
+  const libsql = require.resolve("libsql")
+  const script = `const D = require(${JSON.stringify(libsql)}); const d = new D(${JSON.stringify(path)}); d.pragma("journal_mode = WAL"); d.exec("CREATE TABLE legacy (x INTEGER)"); d.close()`
+  const result = spawnSync(process.execPath, ["-e", script], { encoding: "utf8" })
+  expect(result.status, result.stderr).toBe(0)
+}
+
+describe("telemetry journal mode", () => {
+  it("keeps telemetry out of WAL mode, converting a file an older build left in WAL", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "meridian-test-"))
+    try {
+      const dbPath = join(tmp, "telemetry.db")
+      legacyWalFile(dbPath)
+
+      const stores = createSqliteStores(dbPath, 7)
+      stores.telemetry.record(makeMetric())
+      stores.close()
+
+      const check = new Database(dbPath)
+      try {
+        expect((check.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode).toBe("delete")
+      } finally {
+        check.close()
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it("still opens, in WAL, while another connection keeps the file in WAL mode", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "meridian-test-"))
+    try {
+      const dbPath = join(tmp, "telemetry.db")
+      legacyWalFile(dbPath)
+      const older = new Database(dbPath)
+      try {
+        older.prepare("SELECT count(*) FROM legacy").get()
+        const stores = createSqliteStores(dbPath, 7)
+        stores.telemetry.record(makeMetric({ requestId: "during-rollout" }))
+        expect(stores.telemetry.getRecent({ limit: 1 })[0]?.requestId).toBe("during-rollout")
+        stores.close()
+        expect((older.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode).toBe("wal")
+      } finally {
+        older.close()
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

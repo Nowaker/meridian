@@ -24,7 +24,12 @@ export class AgState {
     try {
     this.connection = opened = new Database(path)
     this.db.pragma('busy_timeout = 5000')
-    this.db.pragma('journal_mode = WAL')
+    // Rollback journal, not WAL: libsql's bundled SQLite 3.45.1 has the WAL-reset
+    // corruption bug fixed in 3.51.3 (https://sqlite.org/wal.html#walresetbug).
+    // Leaving WAL needs the only connection; while one is still open it stays
+    // in WAL and a later open converts it.
+    try { this.db.pragma('journal_mode = DELETE') }
+    catch (error) { if ((error as { code?: unknown }).code !== 'SQLITE_BUSY') throw error }
     this.db.pragma('secure_delete = ON')
     this.db.exec('CREATE TABLE IF NOT EXISTS ag_state (kind TEXT NOT NULL, id TEXT NOT NULL, scope TEXT NOT NULL, json TEXT NOT NULL, bytes INTEGER NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(kind,id)); CREATE INDEX IF NOT EXISTS ag_state_expiry ON ag_state(expires)')
     this.prune()
