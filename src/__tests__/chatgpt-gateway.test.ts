@@ -1293,6 +1293,82 @@ describe("owned mode signs its own seats in", () => {
   })
   afterEach(() => { __setChatGptLoginListenOverride(null) })
 
+  it.each([
+    { name: "bound request without capacity proof", pause: true },
+    { name: "no opt-in", optIn: null },
+    { name: "non-exact opt-in", optIn: "true" },
+    { name: "request ID is not a v4 UUID", requestId: "00000000-0000-1000-8000-000000000000" },
+    { name: "no explicit reasoning effort", omitEffort: true },
+    { name: "pin header", headers: { "x-meridian-profile": "default" } },
+    { name: "internal hop header", headers: { "x-meridian-internal-hop": "not-an-internal-token" } },
+    { name: "routing requirement", headers: { "x-meridian-require": "cvp" } },
+    { name: "image endpoint", path: "/v1/images/generations" },
+    { name: "rewritten fallback model", fallback: "gpt-6.2-astra" },
+    { name: "fallback after a dispatched overload", fallback: "gpt-6.2-astra", upstreamOverload: true },
+    { name: "seat already requires login", unavailableLogin: true },
+    { name: "seat failed cached usage authentication", cachedAuth: true },
+    { name: "dispatched authentication refusal", upstreamAuth: true },
+  ])("keeps the owned ChatGPT pause signal on its direct HTTP route only: $name", async (scenario) => {
+    const model = "gpt-6.2-sol"
+    const effort = "xhigh"
+    const seat = "user-9__workspace-9"
+    resetCodexUsageCache()
+    mkdirSync(storeDir, { recursive: true, mode: 0o700 })
+    writeFileSync(storePath, JSON.stringify({ version: 1, accounts: [account(9, {
+      accessToken: signedIn, tokenRotatedAt: NOW, exchangeStartedAt: scenario.unavailableLogin ? 1 : null,
+    })] }), { mode: 0o600 })
+    if (!scenario.unavailableLogin && !scenario.upstreamAuth && !scenario.upstreamOverload && !scenario.cachedAuth) {
+      saveSettings({ routingManagedExcludedProfiles: [seat] })
+    }
+    if (scenario.fallback) saveSettings({ chatgpt: { fallbackModel: scenario.fallback } })
+    if (scenario.upstreamAuth) respond = refused
+    if (scenario.upstreamOverload) respond = () => {
+      saveSettings({ routingManagedExcludedProfiles: [seat] })
+      return Response.json({ error: { type: "overloaded_error", message: "provider overloaded" } }, { status: 503 })
+    }
+    if (scenario.cachedAuth) wham = url => url.endsWith("/wham/usage") ? refused() : undefined
+
+    const proxy = await server("owned")
+    if (!proxy.chatGpt) throw new Error("Expected the owned ChatGPT gateway")
+    await proxy.chatGpt.acquire()
+    const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => proxy.app.fetch(request) })
+    try {
+      if (scenario.cachedAuth) {
+        const usage = await realFetch(new URL("/v1/usage/quota/all", listener.url))
+        expect(usage.status).toBe(200)
+        await usage.json()
+        expect(whamCalls.some(call => call.url.endsWith("/wham/usage"))).toBe(true)
+      }
+      const requestId = scenario.requestId ?? crypto.randomUUID()
+      const headers = new Headers({ "content-type": "application/json", "x-request-id": requestId })
+      if (scenario.optIn !== null) headers.set("x-meridian-route-refusal", scenario.optIn ?? "1")
+      for (const [name, value] of Object.entries(scenario.headers ?? {})) headers.set(name, value)
+      const response = await realFetch(new URL(scenario.path ?? "/v1/responses", listener.url), {
+        method: "POST", headers,
+        body: JSON.stringify({ ...LUNA, model, ...(scenario.omitEffort ? {} : { reasoning: { effort } }) }),
+      })
+      expect(response.status).toBe(scenario.upstreamAuth ? 401 : 503)
+      expect(response.headers.get("retry-after")).toBe(scenario.upstreamAuth || scenario.path ? null : "5")
+      expect(response.headers.get("x-meridian-fallback-model")).toBe(scenario.fallback ?? null)
+      expect(upstreamCalls.map(call => call.body.model)).toEqual(scenario.upstreamAuth || scenario.upstreamOverload ? [model] : [])
+      expect(sdkCalls).toBe(0)
+      expect(response.headers.get("content-type")).toStartWith("application/json")
+      expect(response.headers.get("x-meridian-route-refusal")).toBe(scenario.pause ? "1" : null)
+      expect(await response.json()).toEqual({ error: scenario.upstreamAuth ? {
+        type: "authentication_error", message: "Every ChatGPT account this Meridian owns needs an interactive login.", code: null,
+      } : {
+        type: "overloaded_error", message: "Every ChatGPT account this Meridian owns is spent or unavailable.",
+        ...(scenario.pause ? { code: "chatgpt_route_unavailable", request_id: requestId,
+          route_refusal: { version: 1, phase: "before_inference", sent: false, provider: "chatgpt", model, variant: effort, reason: "pool_unavailable" },
+        } : { code: null }),
+      } })
+    } finally {
+      await listener.stop(true)
+      await proxy.closeBackend?.()
+      proxy.chatGpt.release()
+    }
+  })
+
   it("starts with an empty store, takes the lease, and tells a GPT client to connect an account", async () => {
     const proxy = await server("owned")
     await proxy.chatGpt!.acquire()

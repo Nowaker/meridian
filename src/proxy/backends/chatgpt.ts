@@ -40,7 +40,7 @@ import { seatWindows } from "../chatgpt/profiles"
 import type { ChatGptCredentialSource, SeatUnavailableReason } from "../chatgpt/source"
 import type { RequestAttribution } from "../../telemetry/types"
 import { retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
-import { chatGptRefusalBinding, chatGptRefusalPoolKey, chatGptRouteRefusalResponse, type ChatGptRefusalInput, type ChatGptRouteRefusalReason } from "../chatgpt/routeRefusal"
+import { chatGptPoolUnavailableResponse, chatGptRefusalBinding, chatGptRefusalPoolKey, chatGptRouteRefusalResponse, type ChatGptRefusalInput, type ChatGptRouteRefusalReason } from "../chatgpt/routeRefusal"
 import {
   describeUsageReserveHold,
   soonestOpening,
@@ -181,6 +181,7 @@ export interface ChatGptBackendOptions<Ctx> {
    */
   creditsPolicy?: (seat: string) => ChatGptCreditsPolicy
   routeRefusalProof?: (input: ChatGptRefusalInput, context: Ctx) => { readonly reason: ChatGptRouteRefusalReason; readonly resetAt: number | null } | undefined
+  poolPauseAllowed?: (context: Ctx) => boolean
   /** A seat's plan windows from the last usage read, with when it was taken; null when never read. */
   planWindows?: (seat: string) => { windows: readonly CodexUsageWindow[]; at: number } | null
   /**
@@ -444,9 +445,10 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       const refused = await hooks?.admit?.(turn)
       if (refused) return fail(refused, "refused_by_admission")
 
-      const refusalBinding = request.route === "/v1/responses" && route.kind === "pool" && !route.warm && options.routeRefusalProof
+      const refusalBinding = request.route === "/v1/responses" && route.kind === "pool" && !route.warm &&
+        (options.routeRefusalProof || options.poolPauseAllowed)
         ? chatGptRefusalBinding(inbound.headers, parsed) : undefined
-      const refusalPoolKey = refusalBinding && chatGptRefusalPoolKey(source.refusalPool?.(refusalBinding.model))
+      const refusalPoolKey = refusalBinding && options.routeRefusalProof && chatGptRefusalPoolKey(source.refusalPool?.(refusalBinding.model))
 
       // Serialized once: every seat is offered exactly the same bytes.
       const outbound = JSON.stringify(adapted.body)
@@ -735,8 +737,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       if (fallback) return fallback
 
       const message = source.describeUnavailable(reasons)
-      if (refusalBinding && refusalPoolKey && route.kind === "pool" &&
-          dispatched.size === 0 && queue.length === 0 && sittingOut.length === 0 && !inbound.signal.aborted) {
+      const unattempted = dispatched.size === 0 && queue.length === 0 && sittingOut.length === 0 && !inbound.signal.aborted
+      if (refusalBinding && refusalPoolKey && route.kind === "pool" && unattempted) {
         const proof = options.routeRefusalProof?.({
           binding: refusalBinding, poolKey: refusalPoolKey, excluded: route.excluded, listed: new Set(listed), reserveHeld, uncertainty,
           newerSeatEvidence: (seat, at) => (observed.get(seat)?.at ?? 0) > at || (observedCredits.get(seat)?.at ?? 0) > at ||
@@ -745,7 +747,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         if (proof) return fail(chatGptRouteRefusalResponse(refusalBinding, proof, now()), "chatgpt_no_routable_account")
       }
       // No seat at all is a sign-in to do, not an outage to wait out.
-      const auth = reasons.has("expired") || reasons.has("requires_reauth") || source.seats().length === 0
+      const knownSeats = reasons.has("expired") || reasons.has("requires_reauth") ? [] : source.seats()
+      const auth = knownSeats.length === 0
       const quota = !auth && reasons.size > 0
         && [...reasons].every(r => r === "quota_exhausted" || r === "cooling_down" || r === "reserved")
       // Every seat left was held back by its usage reserve: a rate limit,
@@ -760,10 +763,14 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         const text = `${message} Held back by a usage reserve: ${named}. The rest of each window is kept for use elsewhere, so this request was not sent.`
         return fail(errorResponse(429, "rate_limit_error", text, retryAfterHeaders(seconds)), "chatgpt_usage_reserve")
       }
-      const response = auth
-        ? errorResponse(401, "authentication_error", message)
-        : quota ? errorResponse(429, "rate_limit_error", message) : errorResponse(503, "overloaded_error", message)
-      return fail(response, auth ? "chatgpt_auth_unavailable" : quota ? "chatgpt_quota_exhausted" : "chatgpt_unavailable")
+      if (auth) return fail(errorResponse(401, "authentication_error", message), "chatgpt_auth_unavailable")
+      if (quota) return fail(errorResponse(429, "rate_limit_error", message), "chatgpt_quota_exhausted")
+      if (refusalBinding && unattempted && options.poolPauseAllowed?.(request.context) &&
+          knownSeats.every(seat => !seat.injected && seat.eligible &&
+            (seat.expiresAt === null || seat.expiresAt > now()) && benched.get(seat.id) !== "requires_reauth")) {
+        return fail(chatGptPoolUnavailableResponse(refusalBinding, message), "chatgpt_unavailable")
+      }
+      return fail(errorResponse(503, "overloaded_error", message), "chatgpt_unavailable")
     },
   }
 }

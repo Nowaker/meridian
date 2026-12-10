@@ -121,3 +121,11 @@ export function chatGptRouteRefusalResponse(
     ...retryAfterHeaders(retryAfterSeconds({ status: 429, resetAtMs: proof.resetAt, now })),
   } })
 }
+
+export function chatGptPoolUnavailableResponse(binding: ChatGptRefusalInput["binding"], message: string): Response {
+  return Response.json({ error: {
+    type: "overloaded_error", message, code: "chatgpt_route_unavailable", request_id: binding.requestId,
+    route_refusal: { version: 1, phase: "before_inference", sent: false, provider: "chatgpt",
+      model: binding.model, variant: binding.variant, reason: "pool_unavailable" },
+  } }, { status: 503, headers: { "cache-control": "no-store", "x-meridian-route-refusal": "1" } })
+}
