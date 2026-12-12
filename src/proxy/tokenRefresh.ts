@@ -21,6 +21,7 @@ import { dirname, join, resolve } from "node:path"
 import { z } from "zod"
 import { claudeLog } from "../logger"
 import { authLifecycleFor, noteRefreshRejected, noteRefreshSucceeded, recordInBackground, refreshTokenId } from "./authLifecycle"
+import { notifyClaudeRenewal } from "./claudeRenewalNotice"
 import { isCredentialsReadOnly, refuseCredentialWrite } from "./credentialsMode"
 import { createMacosCredentialCache } from "./macosCredentialCache"
 import { macosCredentialValueFits, readMacosCredential, writeMacosCredential } from "./macosCredentialCommand"
@@ -553,9 +554,11 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
   const refreshTokenExpiresAt =
     typeof refreshTokenExpiresAtRaw === "number" && refreshTokenExpiresAtRaw > now ? refreshTokenExpiresAtRaw : undefined
 
+  const previousAccessToken = credentials.claudeAiOauth.accessToken
+  const accessToken = tokenData.access_token
   credentials.claudeAiOauth = {
     ...credentials.claudeAiOauth,
-    accessToken: tokenData.access_token,
+    accessToken,
     refreshToken: renewedToken,
     expiresAt,
     ...(refreshTokenExpiresAt ? { refreshTokenExpiresAt } : {}),
@@ -576,6 +579,7 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
 
   const written = await store.write(credentials)
   if (!written) return false
+  if (typeof accessToken === "string" && accessToken.length > 0 && accessToken !== previousAccessToken) notifyClaudeRenewal()
   invalidateCredentialFacts(store.refreshKey)
 
   // Logged so it is observable whether Anthropic ever rolls the refresh-token
