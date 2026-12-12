@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, setSystemTime, test, spyOn } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { randomUUID } from "node:crypto"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { query } from "@anthropic-ai/claude-agent-sdk"
@@ -9,6 +11,13 @@ import { createOwnedCredentialStore } from "./modelsMock"
 import type { ProfileConfig } from "../proxy/profiles"
 import { managedClaudeSdkChild } from "./managedClaudeSdkChild"
 import { updateAdapterFeatures } from "../proxy/sdkFeatures"
+
+const sqliteWitness = process.env.SDK_AUTH_SQLITE_WITNESS === "1"
+if (sqliteWitness) {
+  process.env.MERIDIAN_TELEMETRY_PERSIST = "1"
+  process.env.MERIDIAN_TELEMETRY_DB = join(tmpdir(), `sdk-auth-witness-${randomUUID()}.db`)
+}
+const { diagnosticLog, injectedClaudeRefusalMarker, telemetryStore } = await import("../telemetry")
 
 const tokens = await import("../proxy/tokenRefresh")
 const { noteAuthLogin, noteRefreshRejected, settleAuthLifecycleWrites } = await import("../proxy/authLifecycle")
@@ -20,7 +29,9 @@ const renewed = "synthetic-renewed-access"
 let rejectRenewed = false
 let rejectInitial = true
 let emitKeepaliveUsage = false
-let exposureBefore401: "text" | "tool" | undefined
+let exposureBefore401: "text" | "tool" | "assistant_only" | "stream_event" | "stream_tool" | undefined
+let beforeRefusal: (() => Promise<void>) | undefined
+let refusal: { readonly assistant?: string; readonly error: string }
 let toolEffects: number
 let expectInjectedRoot = false
 const suppliedSetup = "synthetic-supplied-setup"
@@ -42,12 +53,28 @@ installSdkMock(() => ({
     launches.push(outcome)
     const sessionId = resolveMockSdkSessionId(options, "managed-sdk-fixture")
     if ((outcome === "first" && rejectInitial) || (outcome === "renewed" && rejectRenewed)) {
+      await beforeRefusal?.()
       if (exposureBefore401 === "text") {
         const assistant = assistantMessage([{ type: "text", text: "before-refusal" }])
         yield { ...streamEvent({ type: "message_start", message: { ...assistant.message, content: [] } }), session_id: sessionId }
         yield { ...streamEvent({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }), session_id: sessionId }
         yield { ...streamEvent({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "before-refusal" } }), session_id: sessionId }
         yield { ...assistant, session_id: sessionId }
+      }
+      if (exposureBefore401 === "assistant_only") {
+        yield { ...assistantMessage([{ type: "text", text: "before-refusal" }]), session_id: sessionId }
+      }
+      if (exposureBefore401 === "stream_event") {
+        const assistant = assistantMessage([])
+        yield { ...streamEvent({ type: "message_start", message: assistant.message }), session_id: sessionId }
+      }
+      if (exposureBefore401 === "stream_tool") {
+        const block = { type: "tool_use", id: "observed-tool", name: "Write", input: {} }
+        const assistant = assistantMessage([])
+        yield { ...streamEvent({ type: "message_start", message: assistant.message }), session_id: sessionId }
+        yield { ...streamEvent({ type: "content_block_start", index: 0, content_block: block }), session_id: sessionId }
+        yield { ...streamEvent({ type: "content_block_stop", index: 0 }), session_id: sessionId }
+        yield { ...streamEvent({ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 3 } }), session_id: sessionId }
       }
       if (exposureBefore401 === "tool") {
         const signal = options.abortController?.signal ?? new AbortController().signal
@@ -57,8 +84,10 @@ installSdkMock(() => ({
         }
         toolEffects++
       }
-      yield { ...assistantMessage([{ type: "text", text: "HTTP 401 Unauthorized" }]), error: "authentication_failed" }
-      throw new Error("HTTP 401 Unauthorized: OAuth access token has expired")
+      if (refusal.assistant !== undefined) {
+        yield { ...assistantMessage([{ type: "text", text: refusal.assistant }]), error: "authentication_failed" }
+      }
+      throw new Error(refusal.error)
     }
     const assistant = assistantMessage([{ type: "text", text: "fixture-ok" }])
     if (emitKeepaliveUsage) {
@@ -82,7 +111,7 @@ let proxy: ReturnType<typeof createProxyServer>
 let requests: number
 let configured: ProfileConfig[]
 let defaultUsable: boolean
-const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_SESSION_STORE_DIR", "MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_CLAUDE_SDK_ACCESS_ONLY", "MERIDIAN_CACHE_KEEPALIVE", "CLAUDE_CODE_OAUTH_TOKEN", "MERIDIAN_PASSTHROUGH", "CLAUDE_SECURESTORAGE_CONFIG_DIR"] as const
+const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_SESSION_STORE_DIR", "MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_CLAUDE_SDK_ACCESS_ONLY", "MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER", "MERIDIAN_CACHE_KEEPALIVE", "CLAUDE_CODE_OAUTH_TOKEN", "MERIDIAN_PASSTHROUGH", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "OPENCODE_CLAUDE_PROVIDER_DEBUG"] as const
 let saved: ReadonlyArray<string | undefined>
 
 beforeEach(() => {
@@ -96,10 +125,12 @@ beforeEach(() => {
   delete process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE
   delete process.env.MERIDIAN_CREDENTIALS_READONLY
   delete process.env.MERIDIAN_CLAUDE_SDK_ACCESS_ONLY
+  delete process.env.MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER
   delete process.env.MERIDIAN_CACHE_KEEPALIVE
   delete process.env.CLAUDE_CODE_OAUTH_TOKEN
   delete process.env.MERIDIAN_PASSTHROUGH
   delete process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR
+  delete process.env.OPENCODE_CLAUDE_PROVIDER_DEBUG
   tokens.setCredentialStorePlatformForTests("linux")
   spyOn(tokens, "createPlatformCredentialStore").mockImplementation(opts =>
     opts?.claudeConfigDir === profile || (defaultUsable && opts?.claudeConfigDir === undefined)
@@ -118,6 +149,8 @@ beforeEach(() => {
   rejectInitial = true
   emitKeepaliveUsage = false
   exposureBefore401 = undefined
+  beforeRefusal = undefined
+  refusal = { assistant: "HTTP 401 Unauthorized", error: "HTTP 401 Unauthorized: OAuth access token has expired" }
   toolEffects = 0
   expectInjectedRoot = false
   requests = 0
@@ -188,13 +221,273 @@ test("a second 401 does not renew or launch a third time", async () => {
   expect(requests).toBe(1)
 })
 
+function injectedPush(accessToken: string, expiresAt: number, source = "synthetic-master") {
+  return { version: 1, generatedAt: new Date().toISOString(), source, chatgpt: [],
+    claude: [{ id: "fixture-profile", accessToken, expiresAt }] }
+}
+
 async function pushInjected(accessToken: string, expiresAt: number): Promise<Response> {
   return proxy.app.fetch(new Request("http://localhost/profiles/injected-tokens", {
     method: "POST", headers: { host: "localhost", "content-type": "application/json" },
-    body: JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), source: "synthetic-master", chatgpt: [],
-      claude: [{ id: "fixture-profile", accessToken, expiresAt }] }),
+    body: JSON.stringify(injectedPush(accessToken, expiresAt)),
   }), { incoming: { socket: { remoteAddress: "127.0.0.1" } } })
 }
+
+function installDemandFixture(command: string, accessToken?: string, source?: string): void {
+  const helper = join(root, "refresh helper")
+  if (accessToken !== undefined) {
+    writeFileSync(join(root, "next-injection.json"), JSON.stringify({
+      ...injectedPush(accessToken, Date.now() + 60_000, source), generation: randomUUID(),
+    }), { mode: 0o600 })
+  }
+  writeFileSync(helper, `#!/bin/sh
+set -eu
+[ "$#" = 1 ] && [ "$1" = demand ] || exit 2
+cd "\${0%/*}"
+printf '%s\\n' "$1" >> demands
+${command}
+`, { mode: 0o700 })
+  process.env.MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER = helper
+}
+
+test.each(sqliteWitness ? [false] : [false, true])("a pinned injected Claude refusal demands and uses a rotated snapshot on the same request (stream=%s)", async stream => {
+  if (sqliteWitness) {
+    expect(telemetryStore.countInjectedClaudeRefusals).toBeDefined()
+    const historyAt = Date.now() - 25 * 3_600_000
+    telemetryStore.record({ requestId: "synthetic-coverage", timestamp: historyAt, model: "sonnet", mode: "non-stream",
+      isResume: false, isPassthrough: false, status: 200, queueWaitMs: 0, proxyOverheadMs: 0, ttfbMs: null,
+      upstreamDurationMs: 0, totalDurationMs: 0, contentBlocks: 0, textEvents: 0, error: null })
+    setSystemTime(new Date(historyAt))
+    diagnosticLog.log({ level: "info", category: "session", message: "synthetic coverage" })
+    setSystemTime()
+  }
+  expectInjectedRoot = true
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("/bin/mv next-injection.json injected-tokens.json", renewed)
+
+  const response = await request(stream)
+
+  expect(response.status).toBe(200)
+  expect(response.text).toContain("fixture-ok")
+  expect(launches).toEqual(["first", "renewed"])
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+  expect(requests).toBe(0)
+  const metric = telemetryStore.getRecent({ limit: 1 })[0]
+  expect(metric).toMatchObject({ status: 200, profileId: "fixture-profile" })
+  expect(diagnosticLog.getRecent({ category: "auth" }).filter(log => log.requestId === metric?.requestId)).toEqual([
+    expect.objectContaining({ level: "warn", message: injectedClaudeRefusalMarker("fixture-profile") }),
+  ])
+  if (sqliteWitness) {
+    setSystemTime(new Date(Date.now() + 1))
+    const aggregate = await proxy.app.fetch(new Request("http://localhost/telemetry/injected-claude-refusals"))
+    expect(aggregate.status).toBe(200)
+    expect(await aggregate.json()).toEqual({ counts: [{ profileId: "fixture-profile", count: 1 }] })
+  }
+})
+
+test("a recovered injection contributes one persisted refusal to the aggregate", () => {
+  const child = spawnSync(process.execPath, ["test", import.meta.path, "-t", "rotated snapshot"], {
+    env: { ...process.env, SDK_AUTH_SQLITE_WITNESS: "1" }, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
+  })
+  expect(child.status, `${child.stdout ?? ""}${child.stderr ?? ""}`).toBe(0)
+}, 12_000)
+
+test("a bare explicit SDK HTTP 401 is eligible without an assistant error row", async () => {
+  expectInjectedRoot = true
+  refusal = { error: 'API Error: 401 {"type":"error","error":{"type":"authentication_error"}}' }
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("/bin/mv next-injection.json injected-tokens.json", renewed)
+
+  const response = await request()
+
+  expect(response.status).toBe(200)
+  expect(launches).toEqual(["first", "renewed"])
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+})
+
+test.each([
+  { name: "local not-logged-in evidence", assistant: "Not logged in", error: "no HTTP response", status: 401 },
+  { name: "an opaque exit", error: "Claude Code process exited with code 1", status: 401 },
+  { name: "a transient process stop", error: "Claude Code process exited with code 143", status: 503 },
+] as const)("does not demand or count an upstream refusal for $name", async ({ status, ...failure }) => {
+  expectInjectedRoot = true
+  refusal = failure
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("/bin/mv next-injection.json injected-tokens.json", renewed)
+
+  const response = await request()
+
+  expect(response.status).toBe(status)
+  expect(launches).toEqual(["first"])
+  expect(existsSync(join(root, "demands"))).toBe(false)
+  const metric = telemetryStore.getRecent({ limit: 1 })[0]
+  expect(metric).toMatchObject({ status, profileId: "fixture-profile" })
+  expect(diagnosticLog.getRecent({ category: "auth" }).some(log => log.requestId === metric?.requestId)).toBe(false)
+  if (status === 401) {
+    expect((await request()).status).toBe(401)
+    expect(launches).toEqual(["first"])
+  }
+})
+
+test("a snapshot replaced before dispatch uses the existing retryable admission error without a demand or refusal marker", async () => {
+  expectInjectedRoot = true
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("exit 9", renewed)
+  process.env.OPENCODE_CLAUDE_PROVIDER_DEBUG = "1"
+  const debug = spyOn(console, "debug").mockImplementation(message => {
+    if (typeof message === "string" && message.includes('"event":"upstream.start"')) {
+      renameSync(join(root, "next-injection.json"), join(root, "injected-tokens.json"))
+    }
+  })
+  try {
+    const response = await request()
+    expect(response.status).toBe(503)
+  } finally {
+    debug.mockRestore()
+  }
+  expect(launches).toEqual([])
+  expect(existsSync(join(root, "demands"))).toBe(false)
+  const metric = telemetryStore.getRecent({ limit: 1 })[0]
+  expect(metric).toMatchObject({ status: 503, profileId: "fixture-profile" })
+  expect(diagnosticLog.getRecent({ category: "auth" }).some(log => log.requestId === metric?.requestId)).toBe(false)
+  expect((await request()).status).toBe(200)
+  expect(launches).toEqual(["renewed"])
+})
+
+test("a proactive newer injection survives the refusal fence and needs no demand", async () => {
+  expectInjectedRoot = true
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("exit 9")
+  beforeRefusal = async () => {
+    const push = await pushInjected(renewed, Date.now() + 60_000)
+    expect(await push.json()).toMatchObject({ accepted: { claude: ["fixture-profile"] } })
+  }
+
+  const response = await request()
+
+  expect(response.status).toBe(200)
+  expect(launches).toEqual(["first", "renewed"])
+  expect(existsSync(join(root, "demands"))).toBe(false)
+  expect(requests).toBe(0)
+})
+
+test("concurrent refusals share one nudge and wait for a later trusted push after acknowledgement", async () => {
+  expectInjectedRoot = true
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("exit 0")
+  process.env.OPENCODE_CLAUDE_PROVIDER_DEBUG = "1"
+  const bothLaunched = Promise.withResolvers<void>()
+  beforeRefusal = async () => {
+    if (launches.length === 2) bothLaunched.resolve()
+    await bothLaunched.promise
+  }
+  const bothAwaitingPush = Promise.withResolvers<void>()
+  let waiting = 0
+  const debug = spyOn(console, "debug").mockImplementation(message => {
+    if (typeof message === "string" && message.includes('"event":"injected_access.awaiting_push"') && ++waiting === 2) bothAwaitingPush.resolve()
+  })
+  try {
+    const pending = [request(), request(true)] as const
+    await Promise.race([
+      bothAwaitingPush.promise,
+      Promise.race(pending).then(() => { throw new Error("Request finished before its acknowledged nudge received a push") }),
+    ])
+
+    expect((await pushInjected(renewed, Date.now() + 60_000)).status).toBe(200)
+    const responses = await Promise.all(pending)
+
+    expect(responses.map(response => response.status)).toEqual([200, 200])
+    for (const response of responses) expect(response.text).toContain("fixture-ok")
+    expect(launches).toEqual(["first", "first", "renewed", "renewed"])
+    expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+    expect(requests).toBe(0)
+  } finally {
+    debug.mockRestore()
+  }
+}, 10_000)
+
+test.each([
+  { name: "no replacement", command: "exit 0" },
+  { name: "the same bearer in a newer snapshot", command: "/bin/mv next-injection.json injected-tokens.json", bearer: initial },
+  { name: "a changed snapshot source", command: "/bin/mv next-injection.json injected-tokens.json", bearer: renewed, source: "other-synthetic-master" },
+  { name: "a failed helper", command: "exit 9" },
+] as const)("injected refusal stays a 401 after $name", async ({ command, ...fixture }) => {
+  expectInjectedRoot = true
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture(command, "bearer" in fixture ? fixture.bearer : undefined, "source" in fixture ? fixture.source : undefined)
+
+  const response = await request()
+
+  expect(response.status).toBe(401)
+  expect(JSON.parse(response.text)).toMatchObject({ error: { type: "authentication_error" } })
+  expect(launches).toEqual(["first"])
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+  expect(requests).toBe(0)
+}, 10_000)
+
+test("a hanging demand is killed and the original injected refusal surfaces", async () => {
+  expectInjectedRoot = true
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("printf '%s\\n' \"$$\" > helper-pid\nexec /bin/sleep 30")
+
+  const response = await request()
+
+  expect(response.status).toBe(401)
+  expect(JSON.parse(response.text)).toMatchObject({ error: { type: "authentication_error" } })
+  expect(launches).toEqual(["first"])
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+  const pid = Number(readFileSync(join(root, "helper-pid"), "utf8"))
+  const reapingDeadline = performance.now() + 1_000
+  for (;;) {
+    try {
+      process.kill(pid, 0)
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ESRCH") break
+      throw error
+    }
+    if (performance.now() >= reapingDeadline) throw new Error("Timed-out helper was not reaped")
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}, 10_000)
+
+test.each([false, true])("the replacement's own refusal is terminal on the same request (stream=%s)", async stream => {
+  expectInjectedRoot = true
+  rejectRenewed = true
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("/bin/mv next-injection.json injected-tokens.json", renewed)
+
+  const response = await request(stream)
+
+  expect(response.status).toBe(stream ? 200 : 401)
+  expect(response.text).toContain('"authentication_error"')
+  expect(launches).toEqual(["first", "renewed"])
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+  expect(requests).toBe(0)
+})
+
+test.each([
+  { stream: false, exposure: "text" }, { stream: true, exposure: "text" },
+  { stream: false, exposure: "tool" }, { stream: true, exposure: "tool" },
+  { stream: true, exposure: "stream_event" }, { stream: true, exposure: "assistant_only" }, { stream: true, exposure: "stream_tool" },
+] as const)("injected refusal stays terminal after $exposure (stream=$stream)", async ({ stream, exposure }) => {
+  expectInjectedRoot = true
+  process.env.MERIDIAN_PASSTHROUGH = "0"
+  exposureBefore401 = exposure
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("/bin/mv next-injection.json injected-tokens.json", renewed)
+
+  const response = await request(stream)
+
+  expect(response.status).toBe(stream ? 200 : 401)
+  expect(response.text).toContain('"authentication_error"')
+  if (stream && exposure === "text") expect(response.text).toContain("before-refusal")
+  if (exposure === "stream_event") expect(response.text).toContain("event: message_start")
+  if (exposure === "stream_tool") expect(response.text).toContain('"id":"observed-tool"')
+  expect(launches).toEqual(["first"])
+  expect(toolEffects).toBe(exposure === "tool" ? 1 : 0)
+  expect(existsSync(join(root, "demands"))).toBe(false)
+  expect(requests).toBe(0)
+})
 
 test.each([false, true])("injected Claude access stays isolated; 401 disables it until the next push without renewal (stream=%s)", async stream => {
   expectInjectedRoot = true
@@ -216,9 +509,11 @@ test.each([false, true])("injected Claude access stays isolated; 401 disables it
 test("an injected token is refused before SDK dispatch after its expiry", async () => {
   const expiry = Date.now() + 60_000
   expect((await pushInjected(initial, expiry)).status).toBe(200)
+  installDemandFixture("exit 9")
   setSystemTime(new Date(expiry + 1))
   expect((await request()).status).toBe(401)
   expect(launches).toEqual([])
+  expect(existsSync(join(root, "demands"))).toBe(false)
   expect(requests).toBe(0)
 })
 

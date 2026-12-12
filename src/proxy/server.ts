@@ -10,6 +10,7 @@ import { internalClientAttributionHeaders, meridianWarmAttribution, readClientAt
 import { sanitizeClaudeEgressEnv } from "./claudeEgress"
 import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess } from "./managedClaudeSdkAuth"
 import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
+import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAccessRefusal } from "./injectedClaudeRefresh"
 import { injectedTokenRoutes } from "./injectedTokenRoutes"
 import { chatGptSeatBlocksInjection, withInjectedChatGptSeats } from "./chatgpt/injectedSource"
 import { resolveChatGptSource } from './chatgpt/config'
@@ -139,7 +140,7 @@ import { classifyTurnOutcome, createRecoveryLifter, hasTruncatableText, shouldAt
 import { resolveAgentAlias } from "./agentMatch"
 import { LRUMap } from "../utils/lruMap"
 
-import { telemetryStore, diagnosticLog, createTelemetryRoutes, landingHtml, renderPrometheusMetrics, resolveTelemetryConfig, telemetryEnvSources, diagnosticLogCapacity } from "../telemetry"
+import { telemetryStore, diagnosticLog, createTelemetryRoutes, landingHtml, renderPrometheusMetrics, resolveTelemetryConfig, telemetryEnvSources, diagnosticLogCapacity, injectedClaudeRefusalMarker } from "../telemetry"
 import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResults, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
@@ -170,7 +171,7 @@ import { getPluginUpdates, trackPlugins } from "./pluginUpdateCheck"
 import { createAuthStatusOwner } from "./authStatusOwnership"
 import { mapModelToClaudeModel, claudeModelFamily, type ClaudeModelFamily, resolveClaudeExecutableAsync, resolveSdkModelDefaults, explicitModelPin, CANONICAL_SONNET_MODEL, isClosedControllerError, getClaudeAuthStatusAsync, recheckClaudeAuthStatus, getAuthCacheInfo, expireAuthStatusCache, invalidateClaudeAuthStatus, noteClaudeAuthRejected, getResolvedClaudeExecutableInfo, hasExtendedContext, stripExtendedContext, recordExtendedContextUnavailable, recordExtendedContextRateLimited, isExtendedContextKnownUnavailable, subscriptionIncludesExtendedContext } from "./models"
 import { livenessReport, readinessReport, renderProbe } from "./probes"
-import { UpstreamReachability, DEFAULT_OVERRIDE_TTL_MS, MAX_OVERRIDE_TTL_MS, unreachableDetail, withReachability } from "./upstreamReachability"
+import { UpstreamReachability, DEFAULT_OVERRIDE_TTL_MS, MAX_OVERRIDE_TTL_MS, answeredOverHttp, unreachableDetail, withReachability } from "./upstreamReachability"
 import { resolveReachabilityThresholds } from "./upstreamReachabilityConfig"
 import type { AnthropicSseEvent } from "./openai"
 import { translateOpenAiToAnthropic, translateAnthropicToOpenAi, buildModelList, createSseTranslator, translateAnthropicSseError } from "./openai"
@@ -534,6 +535,7 @@ interface RequestMeta {
   cacheKeepalive?: CacheKeepaliveRegistration
   claudeSdkCredentialStore?: CredentialStore
   injectedClaude?: Injected<ClaudeAccess>
+  injectedClaudeRetryRefusal?: InjectedClaudeAccessRefused
 }
 
 interface CacheKeepaliveRegistration {
@@ -957,6 +959,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // Decided once per instance. Absent means GPT model names keep meaning
   // Claude, exactly as before ChatGPT support existed.
   const injectedTokens = new InjectedAccessTokens()
+  const injectedClaudeRefresh = new InjectedClaudeRefresh(injectedTokens)
   const ownChatGptSource = resolveChatGptSource()
   const chatGptSource = process.env.MERIDIAN_CHATGPT_CREDENTIALS?.trim() === "off"
     ? undefined : withInjectedChatGptSeats(ownChatGptSource, injectedTokens)
@@ -1733,10 +1736,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const keepalive = requestMeta.cacheKeepalive
     const store = requestMeta.claudeSdkCredentialStore
     const injection = requestMeta.injectedClaude
-    const custody = injection ? { injectedAccess: injection } : store ? { managedAccess: { store } } : undefined
+    const custody = injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined } }
+      : store ? { managedAccess: { store } } : undefined
     if (!keepalive) {
       try {
         yield* runGatedSdkQuery(params, signal, lease, mode, activeLocators, custody)
+      } catch (error) {
+        if (requestMeta.injectedClaudeRetryRefusal && error instanceof ManagedClaudeSdkUnavailable && error.reason === "credential") {
+          claudeLog("injected_access.retry_skipped", { mode, reason: "replacement_no_longer_usable" })
+          throw requestMeta.injectedClaudeRetryRefusal
+        }
+        throw error
       } finally {
         requestMeta.sdkActiveDurationMs += Date.now() - startedAt
       }
@@ -1789,7 +1799,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly injectedAccess?: Injected<ClaudeAccess> } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean } } = {},
   ) {
     // The sweep reserves its own root; its child must not preempt itself.
     const releaseSdkRoot = mode === TRANSCRIPT_SWEEP_MODE ? undefined : markSdkRootBusy(params.options)
@@ -1799,7 +1809,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     let managedAccess: Awaited<ReturnType<typeof prepareManagedClaudeSdkAccess>> | undefined
     let writerJoined = true
     const admissionLifecycleOptions = { ...sessionGcOptions, admissionSignal: signal }
-    const injection = custody.injectedAccess
+    const injection = custody.injectedAccess?.value
+    let explicitAuthRefusal = false
+    let lastRetryReported401 = false
     try {
       if ((custody.managedAccess || injection) && process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE === "1") {
         throw new ManagedClaudeSdkUnavailable("process-gate")
@@ -1825,6 +1837,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (injection) {
           const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, injection.id)
           if (profile.id !== injection.id || (await claudeInjection(profile)).injection?.generation !== injection.generation) {
+            claudeLog("injected_access.unavailable", { mode, reason: "snapshot_changed_before_dispatch" })
             throw new ManagedClaudeSdkUnavailable("credential")
           }
           managedAccess = await prepareInjectedClaudeSdkAccess(injection)
@@ -1839,6 +1852,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           : gate.spawnClaudeCodeProcess
       }
       signal.throwIfAborted()
+      if (injection && custody.injectedAccess?.retry && injectedTokens.claude(injection.id).injection?.generation !== injection.generation) {
+        throw new ManagedClaudeSdkUnavailable("credential")
+      }
       const upstreamEnv = sanitizeClaudeEgressEnv(params.options?.env)
       if (upstreamEnv !== params.options?.env) (params.options ??= {}).env = upstreamEnv
       sdkQuery = query(params)
@@ -1855,16 +1871,26 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         claudeReachability,
         { includePartialMessages: params.options?.includePartialMessages === true },
       )) {
+        if (injection && message.type === "system" && message.subtype === "api_retry") {
+          lastRetryReported401 = message.error === "authentication_failed" && message.error_status === 401 && answeredOverHttp(message)
+        }
         if (managedAccess && message.type === "assistant" && message.error === "authentication_failed") {
-          throw new Error("HTTP 401 Unauthorized: Claude SDK authentication failed")
+          if (!injection) throw new Error("HTTP 401 Unauthorized: Claude SDK authentication failed")
+          explicitAuthRefusal = lastRetryReported401 || message.message.content.some(block => block.type === "text" && isExplicitClaudeAccessRefusal(block.text))
+          throw new Error("Claude SDK authentication failed")
         }
         yield message
       }
     } catch (error) {
-      if (injection && error instanceof Error) {
-        if (classifyError(error.message).status === 401 || isExpiredTokenError(error.message)) {
+      if (custody.injectedAccess && injection && error instanceof Error) {
+        const classified = classifyError(error.message)
+        if (classified.status === 401 || isExpiredTokenError(error.message)) {
+          const confirmed = sdkQuery && classified.status === 401 && classified.type === "authentication_error"
+            && (explicitAuthRefusal || isExplicitClaudeAccessRefusal(error.message))
+          if (confirmed) diagnosticLog.log({ level: "warn", category: "auth", message: injectedClaudeRefusalMarker(injection.id), requestId: custody.injectedAccess.requestId })
           await injectedTokens.refuse("claude", injection.id, injection.generation)
-          throw new Error("HTTP 401 Unauthorized: injected Claude access was refused")
+          if (confirmed) throw new InjectedClaudeAccessRefused()
+          throw new Error("HTTP 401 Unauthorized: injected Claude SDK authentication failed")
         }
         if (error.message.includes(injection.accessToken)) throw new Error("Injected Claude SDK attempt failed")
       }
@@ -3237,8 +3263,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       let managedForkSource: TranscriptLocator | undefined
       let managedForkCommitted = false
       let managedForkPublished = false
+      let injectedReplayBarrier: "sdk_output" | "stream_output" | "publication" | undefined
       const uncertainPublications = new Set<string>()
       const publishPinnedTranscript: typeof publishTranscript = (locator, callback, publicationOptions) => inDurableOrder(async () => {
+        if (requestMeta.injectedClaude) injectedReplayBarrier ??= "publication"
         try {
           return await publishTranscript(locator, callback, publicationOptions)
         } catch (error) {
@@ -3455,6 +3483,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           exposure.reason = reason
         }
         const observePriorityAttemptMessage = (message: any): void => {
+          if (requestMeta.injectedClaude && (
+            (message.type === "assistant" && !message.error) || message.type === "stream_event" || message.type === "result"
+          )) injectedReplayBarrier ??= "sdk_output"
           // SDK error assistants describe a refusal, not content delivered to the
           // client. They must not prevent failover before any real exposure.
           if (message?.type === "assistant" && !message.error && Array.isArray(message.message?.content) && message.message.content.length > 0) {
@@ -4183,6 +4214,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           }
         }
         if (injected.known && !injected.injection) {
+          claudeLog("injected_access.unavailable", { reason: "no_usable_snapshot" })
           return c.json({ type: "error", error: { type: "authentication_error", message: "Injected Claude access is unavailable; wait for a new push or sign in here." } }, 401)
         }
         requestMeta.injectedClaude = injected.injection
@@ -6101,7 +6133,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         sdkToolWorkStarted = true
         markPriorityAttemptExposure(reason)
       }
-      const sdkToolExposureHook = options.priorityAttemptExposure || requestMeta.claudeSdkCredentialStore
+      const sdkToolExposureHook = options.priorityAttemptExposure || requestMeta.claudeSdkCredentialStore || requestMeta.injectedClaude
         ? {
             matcher: "",
             hooks: [async (input: unknown) => {
@@ -6111,6 +6143,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               if (clientToolSearch || toolName !== "ToolSearch") noteSdkToolWork(
                 toolName === "StructuredOutput" ? "structured_output_tool" : "tool_use",
               )
+              else if (requestMeta.injectedClaude) sdkToolWorkStarted = true
               return {}
             }],
           }
@@ -6125,7 +6158,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // Return {} — NOT undefined. SDK validates hook returns with Zod and
                 // rejects undefined ("expected object, received undefined"), which also
                 // cascades into "Reached maximum number of turns (2)". {} is the no-op.
-                if (!clientToolSearch && input.tool_name === "ToolSearch") return {}
+                if (!clientToolSearch && input.tool_name === "ToolSearch") {
+                  if (requestMeta.injectedClaude) sdkToolWorkStarted = true
+                  return {}
+                }
                 // StructuredOutput is the SDK-internal tool that implements
                 // native output_config.format — the CLI injects it whenever
                 // outputFormat is set, and schema validation + retry live
@@ -6309,6 +6345,30 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             ...(fileChangeHook ? { PostToolUse: [fileChangeHook] } : {}),
           }
 
+        const retryInjectedRefusal = async (refusal: InjectedClaudeAccessRefused, mode: "stream" | "non_stream", yielded: boolean): Promise<boolean> => {
+          const skip = (reason: string) => {
+            claudeLog("injected_access.retry_skipped", { mode, reason })
+            return false
+          }
+          const rejected = requestMeta.injectedClaude
+          if (!rejected) return skip("no_injected_attempt")
+          if (!yielded && !options.priorityAttemptExposure?.committed) noteClaudeAuthRejected(rejected.id)
+          if (requestMeta.injectedClaudeRetryRefusal) return skip("retry_already_used")
+          if (sdkToolWorkStarted) return skip("tool_work_started")
+          if (injectedReplayBarrier) return skip(injectedReplayBarrier)
+          if (yielded || options.priorityAttemptExposure?.committed) return skip("attempt_exposed")
+          if (durableWritesRevoked) return skip("shutdown")
+
+          requestMeta.injectedClaudeRetryRefusal = refusal
+          const outcome = await injectedClaudeRefresh.replacement(rejected, requestAbort.controller.signal)
+          if ("reason" in outcome) return skip(outcome.reason)
+          if (durableWritesRevoked || requestAbort.controller.signal.aborted) return skip("cancelled")
+
+          requestMeta.injectedClaude = outcome.replacement
+          claudeLog("injected_access.retrying", { mode })
+          return true
+        }
+
         // Capture subprocess stderr for all paths — used to surface the real
         // failure message when the Claude subprocess exits with a non-zero code.
         const stderrLines: string[] = []
@@ -6487,6 +6547,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // #592: the attempt's subprocess is gone — release any deny
                   // still held for it so retries don't inherit dead holds.
                   releaseHeldDenies("non_stream_attempt_error")
+
+                  if (error instanceof InjectedClaudeAccessRefused) {
+                    if (await retryInjectedRefusal(error, "non_stream", didYieldContent)) continue
+                    throw error
+                  }
 
                   // Tool hooks and structured output are committed exposure
                   // even when the iterator has not yielded assistant content.
@@ -7499,6 +7564,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               if (streamClosed) return false
               try {
                 controller.enqueue(payload)
+                // The proxy's heartbeat is an SSE comment, not a turn frame.
+                if (requestMeta.injectedClaude && source !== "heartbeat") injectedReplayBarrier ??= "stream_output"
                 if (source.includes("content_block") || source.includes("tool_block") || source.includes("tool_input")) {
                   clientAssistantContentExposed = true
                 }
@@ -7933,6 +8000,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     return
                   } catch (error) {
                     const errMsg = error instanceof Error ? error.message : String(error)
+
+                    if (error instanceof InjectedClaudeAccessRefused) {
+                      if (await retryInjectedRefusal(error, "stream", didYieldClientEvent)) continue
+                      throw error
+                    }
 
                     // Tool hooks and structured output are committed exposure
                     // even before the first client-visible SSE event.
