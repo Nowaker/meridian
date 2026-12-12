@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test"
 import { AsyncLocalStorage } from "node:async_hooks"
+import { EventEmitter, once } from "node:events"
 import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
@@ -16,6 +17,7 @@ const OLD_ACCESS = "synthetic-original-access"
 const NEW_ACCESS = "synthetic-replacement-access"
 const NEW_GRANT = "synthetic-replacement-grant"
 const QUIET_MS = 250
+const RECEIPT_TIMEOUT_MS = 3_000
 const originalFetch = globalThis.fetch
 
 describe.skipIf(process.platform === "win32")("Claude renewal notice through the local helper", () => {
@@ -23,6 +25,7 @@ describe.skipIf(process.platform === "win32")("Claude renewal notice through the
   let store: ReturnType<typeof createPlatformCredentialStore>
   let savedEnv: readonly [string | undefined, string | undefined]
   const diagnostics: unknown[] = []
+  const diagnosticEvents = new EventEmitter()
   const logContext = new AsyncLocalStorage<unknown>()
   installLoggerMock(() => ({
     withClaudeLogContext: (context, run) => logContext.run(context, run),
@@ -30,11 +33,12 @@ describe.skipIf(process.platform === "win32")("Claude renewal notice through the
       if (event !== "token_refresh.renewal_notice_failed") return
       const context = logContext.getStore()
       diagnostics.push({ ...(typeof context === "object" ? context : {}), ...fields })
+      diagnosticEvents.emit("failure")
     },
   }))
   afterAll(() => setLoggerMock(() => ({})))
 
-  function observe(check: () => boolean, timeout = 3_000): Promise<boolean> {
+  function observe(check: () => boolean, timeout = RECEIPT_TIMEOUT_MS): Promise<boolean> {
     return new Promise((resolve, reject) => {
       const watcher = watch(root, () => {
         if (check()) finish(true)
@@ -207,15 +211,20 @@ fi
     it(`reports only ${reason} and still dispatches a later renewal`, async () => {
       if (reason === "spawn_failed") process.env[HELPER] = file("missing helper")
       else writeFileSync(file("refuse"), "")
-      expect(await withClaudeLogContext({ profile: "synthetic-private-profile" }, () => refreshOAuthToken(store))).toBe(true)
+      const deadline = performance.now() + RECEIPT_TIMEOUT_MS
+      const failed = once(diagnosticEvents, "failure", { signal: AbortSignal.timeout(RECEIPT_TIMEOUT_MS) })
+      const [refreshed] = await Promise.all([
+        withClaudeLogContext({ profile: "synthetic-private-profile" }, () => refreshOAuthToken(store)),
+        failed,
+      ])
+      expect(refreshed).toBe(true)
       expect((await store.read())?.claudeAiOauth.accessToken).toBe(NEW_ACCESS)
-      await new Promise<void>(resolve => setImmediate(resolve))
 
       process.env[HELPER] = file("renewal helper")
       serveToken("synthetic-later-access")
       expect(await refreshOAuthToken(store)).toBe(true)
 
-      expect(await observe(() => existsSync(file("receipt")))).toBe(true)
+      expect(await observe(() => existsSync(file("receipt")), deadline - performance.now())).toBe(true)
       expect(diagnostics).toEqual([{ reason }])
     })
   }
