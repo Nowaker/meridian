@@ -1315,7 +1315,13 @@ try {
     deletionTreeKilled = true
   }
   try {
-    if (!processGroupId) throw new Error("session deletion child has no PID")
+    if (!processGroupId) {
+      await exited.catch((cause: unknown) => {
+        const code = isRecord(cause) && typeof cause.code === "string" ? cause.code : "unknown error"
+        throw new SessionLifecycleError(`cannot launch session deletion child (${code})`, { cause })
+      })
+      throw new SessionLifecycleError("session deletion child exited without a PID")
+    }
     const executor = captureProcessIncarnation(processGroupId)
     if (!executor) throw new Error("cannot capture session deletion executor incarnation")
     await attachExecutor(executor, processGroupId)
@@ -2516,12 +2522,12 @@ let sessionGcNodeExecutable: string | undefined
 
 export function getSessionGcNodeExecutable(): string {
   if (typeof process.versions.bun !== "string") return process.execPath
-  if (sessionGcNodeExecutable) return sessionGcNodeExecutable
+  if (sessionGcNodeExecutable && existsSync(sessionGcNodeExecutable)) return sessionGcNodeExecutable
 
   // PATH may select a version-manager shim rather than Node. Volta on Windows
   // loses multiline --eval arguments, and its PID identifies the shim instead
   // of the executor we need to fence. Use a short single-line probe, then spawn
-  // the actual Node binary directly. Cache only successful resolutions.
+  // the actual Node binary directly. Re-resolve if an upgrade removed it.
   const probe = spawnSync("node", ["-p", "process.execPath"], {
     encoding: "utf8",
     timeout: 5_000,
