@@ -435,6 +435,8 @@ export interface ITelemetryStore {
   readonly size: number
   /** What this store holds and for how long — see TelemetryRetention. */
   describe(): TelemetryRetention
+  /** Exact trailing 24h counts; undefined when the store cannot establish coverage. */
+  countInjectedClaudeRefusals?(until: number): readonly import("./injectedClaudeRefusals").InjectedClaudeRefusalCount[] | undefined
   /** Retrieve recent metrics, newest first. `since` is inclusive; `until` is
    *  exclusive, and rows at or after it do not count toward `limit`. */
   getRecent(options?: {

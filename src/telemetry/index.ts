@@ -153,6 +153,7 @@ export { computePercentiles, computeSummary } from "./percentiles"
 export { collapseRouteChains, summarizeRoutes } from "./routeChain"
 export { renderPrometheusMetrics } from "./prometheus"
 export { createSqliteStores } from "./sqlite"
+export { injectedClaudeRefusalMarker } from "./injectedClaudeRefusals"
 export type {
   RequestMetric,
   RouteHop,

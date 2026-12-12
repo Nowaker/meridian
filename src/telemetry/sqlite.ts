@@ -3,6 +3,8 @@ import { statSync } from "node:fs"
 import type { RequestMetric, TelemetrySummary, ITelemetryStore, IDiagnosticLogStore, DiagnosticLog, TelemetryRetention } from "./types"
 import { CACHE_KEEPALIVE_REQUEST_SOURCE, computeSummary } from "./percentiles"
 import { getPricingOverrides } from "./pricingStore"
+import { countInjectedClaudeRefusals, INJECTED_CLAUDE_REFUSAL_WINDOW_MS } from "./injectedClaudeRefusals"
+import type { InjectedClaudeRefusalCount } from "./injectedClaudeRefusals"
 
 const METRICS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS metrics (
@@ -144,6 +146,10 @@ function openDatabase(dbPath: string): Database.Database {
   return db
 }
 
+interface TelemetryCoverage {
+  lastLossAt: number
+}
+
 class SqliteTelemetryStore implements ITelemetryStore {
   private db: Database.Database
   private retentionMs: number
@@ -152,9 +158,11 @@ class SqliteTelemetryStore implements ITelemetryStore {
   private insertStmt: Database.Statement
   private countStmt: Database.Statement
   private oldestStmt: Database.Statement
+  private readonly dbPath: string
 
-  constructor(db: Database.Database, retentionDays: number, private readonly dbPath: string) {
+  constructor(db: Database.Database, { retentionDays, dbPath }: { retentionDays: number; dbPath: string }, private readonly coverage: TelemetryCoverage) {
     this.db = db
+    this.dbPath = dbPath
     this.retentionDays = retentionDays
     this.retentionMs = retentionDays * 24 * 60 * 60 * 1000
 
@@ -253,11 +261,23 @@ class SqliteTelemetryStore implements ITelemetryStore {
         purpose: metric.purpose ?? null,
       })
     } catch (err) {
+      this.coverage.lastLossAt = Date.now()
       console.error("[telemetry] SQLite write failed, skipping:", err)
       return
     }
     if (++this.insertCount % CLEANUP_INTERVAL === 0) {
       this.cleanup()
+    }
+  }
+
+  countInjectedClaudeRefusals(until: number): readonly InjectedClaudeRefusalCount[] | undefined {
+    if (this.retentionMs < INJECTED_CLAUDE_REFUSAL_WINDOW_MS ||
+      this.coverage.lastLossAt >= until - INJECTED_CLAUDE_REFUSAL_WINDOW_MS) return undefined
+    try {
+      return countInjectedClaudeRefusals(this.db, until)
+    } catch (error) {
+      if (error instanceof Error) return undefined
+      throw error
     }
   }
 
@@ -347,6 +367,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
   clear(): void {
     try {
       this.db.exec("DELETE FROM metrics")
+      this.coverage.lastLossAt = Date.now()
     } catch { /* ignore */ }
   }
 
@@ -366,7 +387,7 @@ class SqliteDiagnosticLogStore implements IDiagnosticLogStore {
   private db: Database.Database
   private insertStmt: Database.Statement
 
-  constructor(db: Database.Database) {
+  constructor(db: Database.Database, private readonly coverage: TelemetryCoverage) {
     this.db = db
     this.insertStmt = db.prepare(`
       INSERT INTO diagnostic_logs (timestamp, level, category, request_id, message)
@@ -384,6 +405,7 @@ class SqliteDiagnosticLogStore implements IDiagnosticLogStore {
         message: entry.message,
       })
     } catch (err) {
+      this.coverage.lastLossAt = Date.now()
       console.error("[telemetry] SQLite log write failed:", err)
     }
   }
@@ -434,6 +456,7 @@ class SqliteDiagnosticLogStore implements IDiagnosticLogStore {
   clear(): void {
     try {
       this.db.exec("DELETE FROM diagnostic_logs")
+      this.coverage.lastLossAt = Date.now()
     } catch { /* ignore */ }
   }
 }
@@ -512,9 +535,10 @@ function rowToMetric(r: Record<string, unknown>): RequestMetric {
 
 export function createSqliteStores(dbPath: string, retentionDays: number) {
   const db = openDatabase(dbPath)
+  const coverage = { lastLossAt: -Infinity }
   return {
-    telemetry: new SqliteTelemetryStore(db, retentionDays, dbPath) as ITelemetryStore,
-    diagnostics: new SqliteDiagnosticLogStore(db) as IDiagnosticLogStore,
+    telemetry: new SqliteTelemetryStore(db, { retentionDays, dbPath }, coverage) as ITelemetryStore,
+    diagnostics: new SqliteDiagnosticLogStore(db, coverage) as IDiagnosticLogStore,
     close: () => { try { db.close() } catch { /* ignore */ } },
   }
 }

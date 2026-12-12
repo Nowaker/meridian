@@ -106,6 +106,13 @@ export function createTelemetryRoutes(deps: TelemetryRouteDeps = {}) {
     }, getPricingOverrides()))
   })
 
+  routes.get("/injected-claude-refusals", (c) => {
+    c.header("Cache-Control", "no-store")
+    const counts = telemetryStore.countInjectedClaudeRefusals?.(Date.now())
+    if (counts === undefined) return c.json({ error: "Injected Claude refusal telemetry unavailable" }, 503)
+    return c.json({ counts })
+  })
+
   // Diagnostic logs
   routes.get("/logs", (c) => {
     const limit = Number.parseInt(c.req.query("limit") || "100", 10)
