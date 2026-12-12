@@ -1,10 +1,12 @@
 import { it } from "bun:test"
-import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs"
+import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
-function runGcScenario(scenario: "pruned" | "non-executable") {
+function runGcScenario(scenario: "pruned" | "non-executable" | "search-denied") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "meridian-gc-node-rotation-")))
+  const oldNodeDir = join(root, "old", "bin")
+  let oldNodeDirMode: number | undefined
   try {
     const bin = join(root, "bin")
     const env = {
@@ -24,7 +26,7 @@ function runGcScenario(scenario: "pruned" | "non-executable") {
     })
     if (!probe.success) throw new Error(`Could not locate Node: ${probe.stderr.toString()}`)
     const node = realpathSync(probe.stdout.toString().trim())
-    const oldNode = join(root, "old", "bin", "node")
+    const oldNode = join(oldNodeDir, "node")
     const newNode = join(root, "new", "bin", "node")
     for (const target of [oldNode, newNode]) {
       mkdirSync(dirname(target), { recursive: true })
@@ -37,6 +39,7 @@ function runGcScenario(scenario: "pruned" | "non-executable") {
     }
     mkdirSync(bin)
     symlinkSync(oldNode, join(bin, "node"))
+    if (scenario === "search-denied") oldNodeDirMode = statSync(oldNodeDir).mode & 0o7777
 
     const fixture = join(import.meta.dir, "fixtures", "session-gc-node-rotation.ts")
     const child = Bun.spawnSync([process.execPath, "run", "--no-env-file", fixture, oldNode, newNode, scenario], {
@@ -46,6 +49,7 @@ function runGcScenario(scenario: "pruned" | "non-executable") {
       throw new Error(`GC subprocess exited ${child.exitCode}:\n${child.stdout.toString()}${child.stderr.toString()}`)
     }
   } finally {
+    if (oldNodeDirMode !== undefined) chmodSync(oldNodeDir, oldNodeDirMode)
     rmSync(root, { recursive: true, force: true })
   }
 }
@@ -59,3 +63,9 @@ posixTest("GC deletes real SDK transcripts after the Node executable on PATH is 
 posixTest("GC records a permission error and retains the transcript when the cached Node path is not executable", () => {
   runGcScenario("non-executable")
 }, 30_000)
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "GC retains the transcript when the cached Node directory denies search even with a valid Node on PATH", () => {
+    runGcScenario("search-denied")
+  }, 30_000,
+)

@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import * as childProcess from "node:child_process"
 import { execFile, spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
@@ -176,6 +177,35 @@ console.log(JSON.stringify({ pid: process.pid, bun: process.versions.bun ?? null
     expect(resource?.state).toBe("retired")
     expect(resource?.lastError).toContain("timed out and was killed")
     expect(existsSync(fixture.deletionLog)).toBe(true)
+  }, 60_000)
+
+  test("runGc backs off when a PID-less deletion child emits no launch event", async () => {
+    const fixture = await makeFixture("gc-no-spawn-event")
+    const options = { ...gcOptions(fixture), deletionTimeoutMs: 100 }
+    const locator = await prepareFork(fixture.locator, options)
+    await abandonFork(locator, options)
+    let watchdog: ReturnType<typeof setTimeout> | undefined
+    const nativeSpawn = childProcess.spawn
+    const launch = spyOn(childProcess, "spawn").mockImplementation(new Proxy(nativeSpawn, {
+      apply() {
+        const child = nativeSpawn(join(fixture.root, "missing-node"), [], { stdio: "ignore" })
+        const emit = child.emit.bind(child)
+        child.emit = (event: string | symbol, ...args: unknown[]) =>
+          event === "error" || event === "exit" ? false : Reflect.apply(emit, child, [event, ...args])
+        watchdog = setTimeout(() => emit("error", new Error("late spawn error from fixture")), 2_000)
+        return child
+      },
+    }))
+    try {
+      const result = await runGc([], options)
+      expect(result).toMatchObject({ deleted: 0, notFound: 0, failed: 1, deferred: 1 })
+      const resource = readSidecar(fixture.storeDir).resources[getTranscriptResourceKey(locator)]
+      expect(resource).toMatchObject({ state: "retired", lastError: expect.stringContaining("timed out") })
+      expect(existsSync(fixture.deletionLog)).toBe(false)
+    } finally {
+      clearTimeout(watchdog)
+      launch.mockRestore()
+    }
   }, 60_000)
 
   // The child counts its gate deadline from its own start, but the parent opens

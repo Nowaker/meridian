@@ -1,21 +1,23 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { closeStoreDatabase } from "../../proxy/session/storeDatabase"
 import { abandonFork, getTranscriptResourceKey, prepareFork, readSessionGcSnapshot, runGc } from "../../proxy/sessionLifecycle"
 
 const [, , oldNode, newNode, scenario] = process.argv
 assert(oldNode && newNode, "expected two private Node executable paths")
-assert(scenario === "pruned" || scenario === "non-executable", "expected a Node rotation scenario")
+assert(scenario === "pruned" || scenario === "non-executable" || scenario === "search-denied", "expected a Node rotation scenario")
 const root = process.cwd()
 const storeDir = join(root, "sessions")
 const configDir = join(root, "profile")
 const projectDir = join(root, "project")
 const transcriptsDir = join(configDir, "projects", projectDir.replace(/[^a-zA-Z0-9]/g, "-"))
 const nodeLink = join(root, "bin", "node")
-const options = { storeDir, retiredGraceMs: 0, deletionTimeoutMs: 5_000 }
+const sweepTime = 10_000
+const retryBaseMs = 1_000
+const options = { storeDir, now: () => sweepTime, retiredGraceMs: 0, retryBaseMs, deletionTimeoutMs: 5_000 }
 mkdirSync(projectDir)
 mkdirSync(transcriptsDir, { recursive: true })
 
@@ -41,7 +43,10 @@ async function sweepTranscript(transcript: ReturnType<typeof writeTranscript>, p
   assert(existsSync(join(storeDir, "sessions.db")), "GC must use the fork's sessions.db")
   await closeStoreDatabase(storeDir)
   const record = readSessionGcSnapshot(storeDir).resources[getTranscriptResourceKey(locator)]
-  const outcome = { gc, fileExists: existsSync(transcript.file), state: record?.state, lastError: record?.lastError }
+  const outcome = {
+    gc, fileExists: existsSync(transcript.file), state: record?.state, attempts: record?.attempts,
+    nextAttemptAt: record?.nextAttemptAt, lastError: record?.lastError,
+  }
   console.log(`${phase}: ${JSON.stringify(outcome)}`)
   return outcome
 }
@@ -51,8 +56,20 @@ function assertDeleted(outcome: Awaited<ReturnType<typeof sweepTranscript>>, pha
     gc: { deleted: 1, notFound: 0, failed: 0, deferred: 0 },
     fileExists: false,
     state: "deleted",
+    attempts: 0,
+    nextAttemptAt: undefined,
     lastError: undefined,
   }, `${phase}: GC must delete the exact SDK transcript and persist its tombstone`)
+}
+
+function assertPermissionFailure(outcome: Awaited<ReturnType<typeof sweepTranscript>>, transcript: ReturnType<typeof writeTranscript>) {
+  const { gc, state, attempts, nextAttemptAt, lastError } = outcome
+  assert.deepEqual(gc, { deleted: 0, notFound: 0, failed: 1, deferred: 1 })
+  assert.equal(state, "retired")
+  assert.equal(attempts, 1)
+  assert.equal(nextAttemptAt, sweepTime + retryBaseMs)
+  assert.equal(readFileSync(transcript.file, "utf8"), transcript.content)
+  assert.match(lastError ?? "", /\bEACCES\b/, "the journal must keep the permission error")
 }
 
 try {
@@ -65,18 +82,31 @@ try {
   const pendingLink = `${nodeLink}.next`
   symlinkSync(newNode, pendingLink)
   renameSync(pendingLink, nodeLink)
-  unlinkSync(oldNode)
   assertNodeOnPath(newNode)
 
-  if (scenario === "pruned") {
-    assertDeleted(await sweepTranscript(second, "After rotation and prune"), "After rotation and prune")
-  } else {
-    writeFileSync(oldNode, "not executable\n", { mode: 0o600 })
-    const { gc, state, lastError } = await sweepTranscript(second, "After replacing cached Node with a non-executable file")
-    assert.deepEqual(gc, { deleted: 0, notFound: 0, failed: 1, deferred: 1 })
-    assert.equal(state, "retired")
-    assert.equal(readFileSync(second.file, "utf8"), second.content)
-    assert.match(lastError ?? "", /\bEACCES\b/, "the journal must keep the spawn errno rather than a generic no-PID failure")
+  switch (scenario) {
+    case "pruned": {
+      unlinkSync(oldNode)
+      assertDeleted(await sweepTranscript(second, "After rotation and prune"), "After rotation and prune")
+      break
+    }
+    case "non-executable": {
+      unlinkSync(oldNode)
+      writeFileSync(oldNode, "not executable\n", { mode: 0o600 })
+      assertPermissionFailure(await sweepTranscript(second, "After replacing cached Node with a non-executable file"), second)
+      break
+    }
+    case "search-denied": {
+      const directory = dirname(oldNode)
+      chmodSync(directory, statSync(directory).mode & 0o7666)
+      assert.throws(() => statSync(oldNode), { code: "EACCES" })
+      assertPermissionFailure(await sweepTranscript(second, "After denying search in the cached Node directory"), second)
+      break
+    }
+    default: {
+      const unreachable: never = scenario
+      throw new TypeError(`unexpected Node rotation scenario: ${unreachable}`)
+    }
   }
 } finally {
   await closeStoreDatabase(storeDir)
