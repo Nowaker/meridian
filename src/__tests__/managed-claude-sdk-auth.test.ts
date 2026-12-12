@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { query } from "@anthropic-ai/claude-agent-sdk"
 import { assistantMessage, makeRequest, resolveMockSdkSessionId, streamEvent } from "./helpers"
+import { installLoggerMock } from "./loggerMock"
 import { installSdkMock } from "./sdkMock"
 import { createOwnedCredentialStore } from "./modelsMock"
 import type { ProfileConfig } from "../proxy/profiles"
@@ -37,6 +38,8 @@ let expectInjectedRoot = false
 const suppliedSetup = "synthetic-supplied-setup"
 const suppliedKey = "synthetic-supplied-api-key"
 const childProbe = managedClaudeSdkChild({ api: suppliedKey, setup: suppliedSetup, first: initial, renewed })
+let observeClaudeLog: ((event: string) => void) | undefined
+installLoggerMock(() => ({ claudeLog: (event: string) => observeClaudeLog?.(event) }))
 
 installSdkMock(() => ({
   query: (params: Parameters<typeof query>[0]) => (async function* () {
@@ -111,7 +114,7 @@ let proxy: ReturnType<typeof createProxyServer>
 let requests: number
 let configured: ProfileConfig[]
 let defaultUsable: boolean
-const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_SESSION_STORE_DIR", "MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_CLAUDE_SDK_ACCESS_ONLY", "MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER", "MERIDIAN_CACHE_KEEPALIVE", "CLAUDE_CODE_OAUTH_TOKEN", "MERIDIAN_PASSTHROUGH", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "OPENCODE_CLAUDE_PROVIDER_DEBUG"] as const
+const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_SESSION_STORE_DIR", "MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_CLAUDE_SDK_ACCESS_ONLY", "MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER", "MERIDIAN_CACHE_KEEPALIVE", "CLAUDE_CODE_OAUTH_TOKEN", "MERIDIAN_PASSTHROUGH", "CLAUDE_SECURESTORAGE_CONFIG_DIR"] as const
 let saved: ReadonlyArray<string | undefined>
 
 beforeEach(() => {
@@ -130,7 +133,6 @@ beforeEach(() => {
   delete process.env.CLAUDE_CODE_OAUTH_TOKEN
   delete process.env.MERIDIAN_PASSTHROUGH
   delete process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR
-  delete process.env.OPENCODE_CLAUDE_PROVIDER_DEBUG
   tokens.setCredentialStorePlatformForTests("linux")
   spyOn(tokens, "createPlatformCredentialStore").mockImplementation(opts =>
     opts?.claudeConfigDir === profile || (defaultUsable && opts?.claudeConfigDir === undefined)
@@ -160,6 +162,7 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  observeClaudeLog = undefined
   await proxy.closeBackend?.()
   await settleAuthLifecycleWrites()
   setSystemTime()
@@ -333,18 +336,15 @@ test("a snapshot replaced before dispatch uses the existing retryable admission 
   expectInjectedRoot = true
   expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
   installDemandFixture("exit 9", renewed)
-  process.env.OPENCODE_CLAUDE_PROVIDER_DEBUG = "1"
-  const debug = spyOn(console, "debug").mockImplementation(message => {
-    if (typeof message === "string" && message.includes('"event":"upstream.start"')) {
-      renameSync(join(root, "next-injection.json"), join(root, "injected-tokens.json"))
-    }
-  })
-  try {
-    const response = await request()
-    expect(response.status).toBe(503)
-  } finally {
-    debug.mockRestore()
+  observeClaudeLog = event => {
+    if (event !== "upstream.start") return
+    observeClaudeLog = undefined
+    renameSync(join(root, "next-injection.json"), join(root, "injected-tokens.json"))
   }
+
+  const response = await request()
+
+  expect(response.status).toBe(503)
   expect(launches).toEqual([])
   expect(existsSync(join(root, "demands"))).toBe(false)
   const metric = telemetryStore.getRecent({ limit: 1 })[0]
@@ -375,7 +375,6 @@ test("concurrent refusals share one nudge and wait for a later trusted push afte
   expectInjectedRoot = true
   expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
   installDemandFixture("exit 0")
-  process.env.OPENCODE_CLAUDE_PROVIDER_DEBUG = "1"
   const bothLaunched = Promise.withResolvers<void>()
   beforeRefusal = async () => {
     if (launches.length === 2) bothLaunched.resolve()
@@ -383,27 +382,23 @@ test("concurrent refusals share one nudge and wait for a later trusted push afte
   }
   const bothAwaitingPush = Promise.withResolvers<void>()
   let waiting = 0
-  const debug = spyOn(console, "debug").mockImplementation(message => {
-    if (typeof message === "string" && message.includes('"event":"injected_access.awaiting_push"') && ++waiting === 2) bothAwaitingPush.resolve()
-  })
-  try {
-    const pending = [request(), request(true)] as const
-    await Promise.race([
-      bothAwaitingPush.promise,
-      Promise.race(pending).then(() => { throw new Error("Request finished before its acknowledged nudge received a push") }),
-    ])
-
-    expect((await pushInjected(renewed, Date.now() + 60_000)).status).toBe(200)
-    const responses = await Promise.all(pending)
-
-    expect(responses.map(response => response.status)).toEqual([200, 200])
-    for (const response of responses) expect(response.text).toContain("fixture-ok")
-    expect(launches).toEqual(["first", "first", "renewed", "renewed"])
-    expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
-    expect(requests).toBe(0)
-  } finally {
-    debug.mockRestore()
+  observeClaudeLog = event => {
+    if (event === "injected_access.awaiting_push" && ++waiting === 2) bothAwaitingPush.resolve()
   }
+  const pending = [request(), request(true)] as const
+  await Promise.race([
+    bothAwaitingPush.promise,
+    Promise.race(pending).then(() => { throw new Error("Request finished before its acknowledged nudge received a push") }),
+  ])
+
+  expect((await pushInjected(renewed, Date.now() + 60_000)).status).toBe(200)
+  const responses = await Promise.all(pending)
+
+  expect(responses.map(response => response.status)).toEqual([200, 200])
+  for (const response of responses) expect(response.text).toContain("fixture-ok")
+  expect(launches).toEqual(["first", "first", "renewed", "renewed"])
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+  expect(requests).toBe(0)
 }, 10_000)
 
 test.each([
