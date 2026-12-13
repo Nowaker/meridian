@@ -101,7 +101,7 @@ function mockGrantFor(account: string, profileResponse: () => Response) {
   }
   const fetchFn: typeof fetch = Object.assign(
     async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-      const request = new Request(input, init)
+      const request = input instanceof Request ? new Request(input, init) : new Request(input.toString(), init)
       if (request.url === OAUTH_TOKEN_URL && request.method === "POST") {
         const grant: unknown = await request.json()
         if (typeof grant !== "object" || grant === null || !("grant_type" in grant) || !("code" in grant)
@@ -206,11 +206,11 @@ const refusals = [
     extraProfile: { ...accountB, id: "account-b-duplicate" },
     code: "renewal_identity_ambiguous",
   },
-] as const
+]
 
 it.each(refusals)("leaves every credential untouched on $reason", async scenario => {
   const profiles = [seedExpiredProfile(accountA, now - 120_000), seedExpiredProfile(accountB, now - 60_000)]
-  if ("extraProfile" in scenario) profiles.push(seedExpiredProfile(scenario.extraProfile, now - 30_000))
+  if (scenario.extraProfile) profiles.push(seedExpiredProfile(scenario.extraProfile, now - 30_000))
   const { response, code } = scenario
   const { fetchFn } = mockGrantFor("refused", response)
 
