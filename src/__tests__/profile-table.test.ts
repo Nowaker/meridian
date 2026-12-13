@@ -266,6 +266,6 @@ describe("profile table pointer cell", () => {
     { provider: "claude", routing: "priority", active: false, forced: null, label: "Inactive" },
     { provider: "claude", routing: "priority", active: true, forced: { until: 0 }, label: "Forced" },
   ])("$provider $routing active=$active forced=$forced reads $label", ({ label, ...input }) => {
-    expect(tableFacts({ name: "work", login: "authenticated", ...input }).active.value).toBe(label)
+    expect(tableFacts({ name: "work", login: "authenticated", ...input }).active?.value).toBe(label)
   })
 })
