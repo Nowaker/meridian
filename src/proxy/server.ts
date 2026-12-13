@@ -14297,7 +14297,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // now and say so on /profiles/list meanwhile, so the card shows it is
   // updating instead of serving the previous login's facts as current ones.
   // Started before the route answers: see ProfileFactsRefresh.run.
-  function refreshClaudeFactsAfterLogin(profileId: string, knownConfigDir?: string): void {
+  function refreshClaudeFactsAfterLogin(profileId: string, knownConfigDir?: string, organizationVerified = false): void {
     // resolveProfile falls back to the first profile for an id it does not
     // know (a profile added while MERIDIAN_PROFILES pins the list), and that
     // profile's credential must never be read for this one.
@@ -14308,7 +14308,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const claudeConfigDir = env.CLAUDE_CONFIG_DIR
     void profileFactsRefresh.run(profileId, async () => {
       const [record] = await Promise.all([
-        refreshOrganizationNow(profileId, { claudeConfigDir }),
+        organizationVerified ? organizationNames()[profileId] : refreshOrganizationNow(profileId, { claudeConfigDir }),
         fetchOAuthUsageResult({ profileId, claudeConfigDir, force: true }),
         getInstanceAuthStatus(profileId, Object.keys(env).length > 0 ? env : undefined),
       ])
@@ -14342,13 +14342,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // drop it so /profiles/list reflects the login on the UI's next poll.
     expireAuthStatusCache()
     clearSignedInProfileFacts(result.profileId)
-    refreshClaudeFactsAfterLogin(result.profileId)
+    refreshClaudeFactsAfterLogin(result.profileId, undefined, true)
     claudeLog("profile.login_completed", {
       profile: result.profileId,
       userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
     })
     plog(`[PROXY] Profile login completed for "${result.profileId}"`)
-    return c.json({ success: true, profile: result.profileId })
+    return c.json({
+      success: true,
+      profile: result.profileId,
+      ...(result.warning ? { requestedProfileId: result.requestedProfileId, warning: result.warning } : {}),
+    })
   })
 
   // PUBLIC — no requireAuth. Anthropic redirects the user's browser here and
@@ -14377,10 +14381,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     expireAuthStatusCache()
     clearSignedInProfileFacts(result.profileId)
-    refreshClaudeFactsAfterLogin(result.profileId)
+    refreshClaudeFactsAfterLogin(result.profileId, undefined, true)
     claudeLog("profile.login_completed", { profile: result.profileId, via: "callback" })
     plog(`[PROXY] Profile login completed for "${result.profileId}" (browser redirect)`)
-    return c.html(renderLoginCallbackPage({ ok: true, profileId: result.profileId }))
+    return c.html(renderLoginCallbackPage({
+      ok: true,
+      profileId: result.profileId,
+      okMessage: result.warning,
+      ...(result.requestedProfileId ? { backHref: `/profiles#${encodeURIComponent(result.requestedProfileId)}` } : {}),
+    }))
   })
 
   // --- Profile creation routes (browser-completable OAuth) ---

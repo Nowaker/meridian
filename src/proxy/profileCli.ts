@@ -20,7 +20,8 @@ import { claudeLog } from "../logger"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery"
 import { readClaudeAuthStatus, type ClaudeAuthProbe } from "./claudeAuthProbe"
 import { resolveClaudeExecutableSync } from "./models"
-import { fetchOAuthPlanFields, type OAuthPlanFields } from "./oauthPlan"
+import { fetchOAuthProfile, type OAuthPlanFields } from "./oauthPlan"
+import { extractAccountIdentity, extractOrganizationName, type OrganizationLookup } from "./organizationName"
 import type { ProfileConfig } from "./profiles"
 import { applyProfileRemove } from "./profileRemove"
 import { findChatGptSeat, listChatGptSeats, printChatGptSeats, removeChatGptSeat, renameChatGptSeat, signInChatGptSeat, switchChatGptSeat, type SeatCliContext } from "./chatgpt/seatCli"
@@ -35,7 +36,7 @@ import {
 } from "./profileRename"
 import { getSetting, setSetting } from "../settings"
 import { publishProfileConfig, readProfileConfigForUpdate, withProfileConfigLock, withProfileConfigLockSync } from "./profileConfigStore"
-import { createPlatformCredentialStore, type CredentialsFile } from "./tokenRefresh"
+import { createPlatformCredentialStore, type CredentialsFile, type CredentialStore } from "./tokenRefresh"
 import { noteAuthLogin } from "./authLifecycle"
 
 const OAUTH_AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize"
@@ -369,23 +370,16 @@ export interface OAuthExchangeParams {
 
 export const OAUTH_CODE_EXCHANGE_TIMEOUT_MS = 30_000
 
-/**
- * Validate `state`, exchange an authorization code for OAuth credentials, and
- * write them to a profile's credential store.
- *
- * ONE implementation, two front ends: `meridian profile login --headless`
- * (which prompts for the paste) and `POST /profiles/login/complete` (which
- * receives it over HTTP). Both parse the paste with
- * `parseAuthorizationCodeInput` and hand the result here, so state validation,
- * the token request and what gets persisted cannot drift between them.
- *
- * Returns a reason instead of throwing or printing, because the two callers
- * present failure differently: the CLI renders reasons as red lines, the HTTP
- * route maps them to status codes. `detail` carries the token endpoint's error
- * body (truncated) for the CLI's diagnostics; the route drops it rather than
- * rendering an upstream error body into a page.
- */
-export async function exchangeAuthorizationCodeForCredentials(params: OAuthExchangeParams): Promise<OAuthExchangeResult> {
+type OAuthRedeemParams = Omit<OAuthExchangeParams, "claudeConfigDir"> & { readonly diagnostics?: boolean }
+
+type OAuthRedeemResult = Extract<OAuthExchangeResult, { ok: false }> | {
+  readonly ok: true
+  readonly credentials: CredentialsFile
+  readonly tokenIdentity: ReturnType<typeof extractAccountIdentity>
+  readonly profileIdentity: OrganizationLookup
+}
+
+export async function redeemAuthorizationCode(params: OAuthRedeemParams): Promise<OAuthRedeemResult> {
   if (params.returnedState && params.returnedState !== params.sessionState) {
     return { ok: false, reason: "state_mismatch" }
   }
@@ -422,7 +416,7 @@ export async function exchangeAuthorizationCodeForCredentials(params: OAuthExcha
     return { ok: false, reason: "invalid_response", detail: err instanceof Error ? err.message : String(err) }
   }
 
-  claudeLog("auth.token_discovered", {
+  if (params.diagnostics !== false) claudeLog("auth.token_discovered", {
     fields: authFieldPaths(tokenData),
     payload: describeAuthFields(tokenData),
   })
@@ -430,13 +424,21 @@ export async function exchangeAuthorizationCodeForCredentials(params: OAuthExcha
     return { ok: false, reason: "missing_tokens" }
   }
 
-  const plan = await fetchOAuthPlanFields(tokenData.access_token, fetchFn)
-  const store = createPlatformCredentialStore({ claudeConfigDir: params.claudeConfigDir })
+  const profile = await fetchOAuthProfile(tokenData.access_token, fetchFn, params.diagnostics)
   const credentials = buildLoginCredentials({
     ...tokenData,
     scope: tokenData.scope ?? params.scopes?.join(" "),
-  }, plan)
-  claudeLog("auth.credentials_built", {
+  }, profile?.plan ?? {})
+  return {
+    ok: true,
+    credentials,
+    tokenIdentity: extractAccountIdentity(tokenData),
+    profileIdentity: { name: extractOrganizationName(profile?.body), ...extractAccountIdentity(profile?.body) },
+  }
+}
+
+export async function persistLoginCredentials(store: CredentialStore, credentials: CredentialsFile, diagnostics = true): Promise<OAuthExchangeResult> {
+  if (diagnostics) claudeLog("auth.credentials_built", {
     fields: authFieldPaths(credentials.claudeAiOauth),
     payload: describeAuthFields(credentials.claudeAiOauth),
   })
@@ -448,6 +450,14 @@ export async function exchangeAuthorizationCodeForCredentials(params: OAuthExcha
     })
   }
   return written ? { ok: true } : { ok: false, reason: "write_failed" }
+}
+
+/** CLI and profile creation use an explicitly chosen store, without renewal routing. */
+export async function exchangeAuthorizationCodeForCredentials(params: OAuthExchangeParams): Promise<OAuthExchangeResult> {
+  const result = await redeemAuthorizationCode(params)
+  if (!result.ok) return result
+  const store = createPlatformCredentialStore({ claudeConfigDir: params.claudeConfigDir })
+  return persistLoginCredentials(store, result.credentials)
 }
 
 /** `claude auth login` wrote the credential itself, so the login is read back from it. */

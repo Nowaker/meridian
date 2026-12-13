@@ -122,7 +122,7 @@ test("rejection diagnostics do not echo an unrecognized OAuth error even if it l
   expectPrivateDiagnostics()
 })
 
-test("a failed file write does not claim a completed write or refresh, or reveal its path", async () => {
+test("an unreadable replacement suppresses publication without claiming a write or revealing its path", async () => {
   mockRefresh(() => {
     renameSync(file, join(dir, "previous"))
     mkdirSync(file)
@@ -131,7 +131,8 @@ test("a failed file write does not claim a completed write or refresh, or reveal
 
   expect(await refreshOAuthToken(createPlatformCredentialStore({ claudeConfigDir: dir }))).toBe(false)
 
-  expect(events("token_refresh.file_write_failed")).toEqual([expect.objectContaining({ reason: "write-failed" })])
+  expect(events("token_refresh.publication_skipped")).toEqual([expect.objectContaining({ reason: "unverified" })])
+  expect(events("token_refresh.file_write_failed")).toEqual([])
   expect(events("token_refresh.store_written")).toEqual([])
   expect(events("token_refresh.success")).toEqual([])
   expectPrivateDiagnostics()

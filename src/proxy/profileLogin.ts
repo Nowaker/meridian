@@ -32,12 +32,16 @@ import { envBool } from "../env"
 import {
   buildAuthorizeUrl,
   createOAuthPkce,
-  exchangeAuthorizationCodeForCredentials,
+  redeemAuthorizationCode,
   parseAuthorizationCodeInput,
   OAUTH_LOOPBACK_CALLBACK_PATH,
   OAUTH_REDIRECT_URI,
 } from "./profileCli"
-import { getEffectiveProfiles, resolveProfile, type ProfileConfig } from "./profiles"
+import type { ProfileConfig } from "./profiles"
+import {
+  observeRenewalTargets, publishClaudeRenewal, readRenewalRoster, renewalRefusal,
+  type RenewalErrorCode, type RenewalTarget,
+} from "./claudeRenewalTarget"
 import { ClaudeSignIn, claudeSignInExpired } from "./claudeSignIn"
 import { signInFenced, type SignInFence } from "./signInFence"
 
@@ -70,7 +74,7 @@ const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1"])
 
 interface PendingLogin {
   profileId: string
-  claudeConfigDir: string
+  renewalTarget: RenewalTarget
   codeVerifier: string
   state: string
   signIn: ClaudeSignIn
@@ -82,10 +86,8 @@ interface PendingLogin {
 
 interface FinishedLogin {
   owner?: SignInFence
-  profileId: string
-  status: "completed" | "failed"
   expiresAt: number
-  failure?: { code: LoginErrorCode; message: string }
+  report: LoginStatusReport
 }
 
 /**
@@ -126,6 +128,7 @@ export type LoginErrorCode =
   | "sign_in_fenced"
   | "exchange_failed"
   | "write_failed"
+  | RenewalErrorCode
 
 export interface LoginFailure {
   ok: false
@@ -182,6 +185,8 @@ export interface StartLoginSuccess {
 export interface CompleteLoginSuccess {
   ok: true
   profileId: string
+  requestedProfileId?: string
+  warning?: string
 }
 
 export interface StartLoginParams {
@@ -228,6 +233,8 @@ export interface CallbackParams {
 export interface LoginStatusReport {
   status: "waiting" | "completed" | "failed"
   profileId: string
+  requestedProfileId?: string
+  warning?: string
   error?: string
   code?: LoginErrorCode
 }
@@ -261,15 +268,16 @@ function restore(loginId: string, pending: PendingLogin): void {
   loginIdByState.set(pending.state, loginId)
 }
 
-function finish(loginId: string, login: PendingLogin, now: number, failure?: LoginFailure): void {
+function finish(loginId: string, login: PendingLogin, now: number, result: CompleteLoginSuccess | LoginFailure): void {
   exchangingLogins.delete(loginId)
   login.signIn.release()
   finishedLogins.set(loginId, {
     owner: login.signIn.owner,
-    profileId: login.profileId,
-    status: failure ? "failed" : "completed",
     expiresAt: now + LOGIN_RESULT_TTL_MS,
-    ...(failure ? { failure: { code: failure.code, message: failure.message } } : {}),
+    report: result.ok
+      ? { status: "completed", profileId: result.profileId,
+          ...(result.warning ? { requestedProfileId: result.requestedProfileId, warning: result.warning } : {}) }
+      : { status: "failed", profileId: login.profileId, code: result.code, error: result.message },
   })
 }
 
@@ -458,8 +466,9 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
   const readonly = readonlyRefusal(profileId)
   if (readonly) return readonly
 
-  const effective = getEffectiveProfiles(params.profiles)
-  if (effective.length === 0) {
+  const roster = readRenewalRoster(params.profiles)
+  if (!roster) return renewalRefusal("renewal_target_changed")
+  if (roster.profiles.length === 0) {
     return { ok: false, code: "no_profiles", status: 400, message: "No profiles configured" }
   }
 
@@ -467,38 +476,36 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
   // one place a profile comes into existence, and this surface is reachable by
   // anyone who can reach the page — creating an account slot from it is a
   // different decision than re-authenticating one that exists.
-  if (!effective.some(p => p.id === profileId)) {
+  const requested = roster.profiles.find(p => p.id === profileId)
+  if (!requested) {
     return {
       ok: false,
       code: "unknown_profile",
       status: 404,
-      message: `Unknown profile: ${profileId}. Available: ${effective.map(p => p.id).join(", ")}`,
+      message: `Unknown profile: ${profileId}. Available: ${roster.profiles.map(p => p.id).join(", ")}`,
     }
   }
 
-  // Reuse the request-path resolver so the type inference and the config-dir
-  // choice are the ones every request already gets, not a second reading of
-  // the same fields.
-  const resolved = resolveProfile(params.profiles, undefined, profileId)
-  if (resolved.type !== "claude-max") {
+  const binding = roster.bindings.get(profileId)
+  if (!binding) {
+    const type = requested.oauthToken ? "oauth-token" : requested.type
     return {
       ok: false,
       code: "unsupported_profile_type",
       status: 400,
-      message: `Profile "${profileId}" is an ${resolved.type} profile, which has no OAuth login flow. `
-        + (resolved.type === "oauth-token"
+      message: `Profile "${profileId}" is an ${type} profile, which has no OAuth login flow. `
+        + (type === "oauth-token"
           ? `Replace its token instead: meridian profile remove ${profileId} && meridian profile add ${profileId} --oauth-token`
           : "Edit its API key in ~/.config/meridian/profiles.json instead."),
     }
   }
 
-  const claudeConfigDir = resolved.env.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR
-  if (!claudeConfigDir) {
+  if (!binding.directory) {
     return {
       ok: false,
       code: "missing_config_dir",
       status: 400,
-      message: `Profile "${profileId}" has no explicit Claude credential directory. Configure claudeConfigDir or CLAUDE_CONFIG_DIR before using browser login.`,
+      message: `Profile "${profileId}" has no explicit Claude credential directory. Configure claudeConfigDir or CLAUDE_CONFIG_DIR before using browser renewal.`,
     }
   }
 
@@ -531,7 +538,7 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
   prune(now)
   restore(loginId, {
     profileId,
-    claudeConfigDir,
+    renewalTarget: { binding, configured: params.profiles, file: roster.file },
     codeVerifier: pkce.codeVerifier,
     state: pkce.state,
     signIn: new ClaudeSignIn(expiresAt, params.signInFence),
@@ -669,30 +676,30 @@ async function exchangeProfileLogin(loginId: string, pending: PendingLogin, gran
   code: string; redirectUri: string; fetchFn?: typeof fetch; now?: number
 }): Promise<CompleteLoginSuccess | LoginFailure> {
   consume(loginId)
-  let failure: LoginFailure | undefined
+  let outcome: CompleteLoginSuccess | LoginFailure = renewalRefusal("renewal_target_changed")
   try {
-    const result = await exchangeAuthorizationCodeForCredentials({
+    const observed = await observeRenewalTargets(pending.renewalTarget)
+    if (!observed.ok) return outcome = observed
+    const result = await redeemAuthorizationCode({
       code: grant.code,
       sessionState: pending.state,
       codeVerifier: pending.codeVerifier,
-      claudeConfigDir: pending.claudeConfigDir,
       redirectUri: grant.redirectUri,
       fetchFn: grant.fetchFn,
+      diagnostics: false,
     })
-    if (result.ok) return { ok: true, profileId: pending.profileId }
-    failure = exchangeFailure(result, pending.profileId)
-    return failure
+    if (!result.ok) return outcome = exchangeFailure(result)
+    return outcome = await publishClaudeRenewal(observed, result, grant)
   } catch (error) {
-    failure = exchangeFailure({ ok: false, reason: "write_failed" }, pending.profileId)
-    throw error
+    if (!(error instanceof Error)) throw error
+    return outcome
   } finally {
-    finish(loginId, pending, grant.now ?? Date.now(), failure)
+    finish(loginId, pending, grant.now ?? Date.now(), outcome)
   }
 }
 
 function exchangeFailure(
-  result: Extract<Awaited<ReturnType<typeof exchangeAuthorizationCodeForCredentials>>, { ok: false }>,
-  profileId: string,
+  result: Extract<Awaited<ReturnType<typeof redeemAuthorizationCode>>, { ok: false }>,
 ): LoginFailure {
   if (result.reason === "state_mismatch") {
     return {
@@ -700,14 +707,6 @@ function exchangeFailure(
       code: "state_mismatch",
       status: 400,
       message: "OAuth state did not match this login. Start the login again.",
-    }
-  }
-  if (result.reason === "write_failed") {
-    return {
-      ok: false,
-      code: "write_failed",
-      status: 500,
-      message: `Signed in, but the credentials for "${profileId}" could not be written.`,
     }
   }
   // The token endpoint's own error body is deliberately not forwarded — it is
@@ -731,14 +730,7 @@ export function getProfileLoginStatus(loginId: string, now: number = Date.now(),
   const pending = pendingLogins.get(loginId) ?? exchangingLogins.get(loginId)
   if (pending) return pending.signIn.owner === owner ? { status: "waiting", profileId: pending.profileId } : null
   const finished = finishedLogins.get(loginId)
-  if (!finished || finished.owner !== owner) return null
-  if (finished.status === "completed") return { status: "completed", profileId: finished.profileId }
-  return {
-    status: "failed",
-    profileId: finished.profileId,
-    error: finished.failure?.message,
-    code: finished.failure?.code,
-  }
+  return finished && finished.owner === owner ? finished.report : null
 }
 
 export function pendingLoginCount(): number {

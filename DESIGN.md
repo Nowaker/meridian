@@ -200,6 +200,9 @@ at its provider, so card CSS never names one.
   needs-login badge. An active card keeps its brand ring outside the red.
   Only `loginState: needs_login` earns it.
 - **Cannot reach the provider:** a yellow "cannot reach the provider" badge and no red border. The login could not be checked, which is not a sign-out. An unverified login gets no badge.
+- **Signed in as another profile's account:** when a browser sign-in (callback or pasted code) comes back as the account another profile holds, that other profile is renewed and updates in place; the card that asked keeps the server's warning in yellow 12px text under its header, with a blue "Sign in again" link and a "Dismiss" link. The warning lasts through refreshes and a reload of the tab, and goes away on Dismiss, on Sign in again, or once that profile signs in as itself.
+  - Brief: primary action is "Sign in again", a real link to a fresh sign-in for this profile (never the other profile, never the spent one), so a private window stays one right-click away. Priorities: which account was renewed instead, that this profile still needs its own account, then the retry. Left out on purpose: an alert dialog, a red border of its own (the needs-login state already carries one), and any email or token in the text.
+  - States: waiting (panel open, one complete request even when submitted twice) → wrong account (panel closed, other card updating, warning here) → retry (warning gone, fresh panel open) or dismissed. A paste that settles after its panel was replaced leaves the newer panel alone.
 - **Controls stay blue:** buttons, links, focus rings, drag handles and drop
   targets.
 

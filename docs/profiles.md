@@ -48,6 +48,8 @@ an unused profile directory. Profiles created by Meridian already have an explic
 directory. While a token exchange is running, status polling continues to report
 the login as waiting; duplicate completions cannot redeem the code again.
 
+Meridian checks the account and organization UUIDs before replacing a browser profile's credentials. If you sign in as another account already verified on this instance, Meridian renews only that profile and offers to retry the one you chose. If it cannot verify a unique destination, it writes nothing. Use **Add a profile** to connect an account this Meridian does not already know. Sign-ins performed directly by Claude Code do not go through this check.
+
 **It is an ordinary link, and that is deliberate.** The browser's context menu can open it in an incognito or private window, or copy it to a different browser or profile. The opaque link returns to the issuing Meridian instance first. Opening or previewing it does not start anything; **Continue to Claude** activates that sign-in and redirects to the provider. The verifier never leaves Meridian. Treat the link as a short-lived sign-in handle: keep it private. If Meridian restarted or the link expired, return to the profile's card and start a new sign-in.
 
 That works whenever the **browser** is on the machine Meridian runs on — including through an SSH port-forward, and including when you reached the UI by some other name such as a LAN or tailnet hostname. What matters is the browser's position, not the URL in its address bar, so the page settles it by measurement: before opening the sign-in tab it asks the browser to reach Meridian on loopback, and takes the redirect flow only if that answers.
@@ -82,6 +84,8 @@ curl 'http://127.0.0.1:3456/profiles/login/status?loginId=…'
 curl -X POST http://127.0.0.1:3456/profiles/login/complete \
   -H 'Content-Type: application/json' -d '{"loginId":"…","code":"…"}'
 ```
+
+If a different profile was renewed, completion and status also return `requestedProfileId` and `warning`. In that case `profile` (completion) and `profileId` (status) identify the profile that was actually renewed, not the one that started the flow.
 
 Details worth knowing:
 
