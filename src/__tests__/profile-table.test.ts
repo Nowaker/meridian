@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { profileTableJs } from "../telemetry/profileTable"
+import { profileTableFactsJs } from "../telemetry/profileTableFacts"
 
 type Page = "home" | "profiles"
 type Cell = { readonly value: number | string | null; readonly html?: string }
@@ -250,5 +251,21 @@ describe("browser profile table", () => {
     expect(seen).toEqual({ anchor: "profile-&quot;&amp;", key: "filtered", hidden: "", action: "Rename Work &amp; home", detail: "rename-work" })
     expect(html).toContain("&lt;Work &amp; home&gt;")
     expect(html).toContain("<strong>Signed in</strong>")
+  })
+})
+
+describe("profile table pointer cell", () => {
+  const tableFacts = new Function(`${profileTableFactsJs}\nreturn meridianTableFacts`)() as (input: object) => Record<string, Cell>
+
+  test.each([
+    { provider: "claude", routing: "priority", active: true, forced: null, label: "Selected" },
+    { provider: "claude", routing: "sticky", active: true, forced: null, label: "Default" },
+    { provider: "claude", routing: "active+priority", active: true, forced: null, label: "Preferred" },
+    { provider: "claude", routing: "active", active: true, forced: null, label: "Active" },
+    { provider: "chatgpt", routing: "priority", active: true, forced: null, label: "Active" },
+    { provider: "claude", routing: "priority", active: false, forced: null, label: "Inactive" },
+    { provider: "claude", routing: "priority", active: true, forced: { until: 0 }, label: "Forced" },
+  ])("$provider $routing active=$active forced=$forced reads $label", ({ label, ...input }) => {
+    expect(tableFacts({ name: "work", login: "authenticated", ...input }).active.value).toBe(label)
   })
 })

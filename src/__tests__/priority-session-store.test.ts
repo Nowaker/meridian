@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -56,7 +56,9 @@ function useLegacyStore(raw: string): string {
   const legacyDir = mkdtempSync(join(tmpdir(), "meridian-priority-legacy-"))
   legacyDirs.push(legacyDir)
   const legacyPath = join(legacyDir, "sessions.json")
-  writeFileSync(legacyPath, raw)
+  const pending = `${legacyPath}.pending`
+  writeFileSync(pending, raw)
+  renameSync(pending, legacyPath)
   setSessionStoreDir(legacyDir)
   return legacyPath
 }

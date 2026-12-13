@@ -34,7 +34,9 @@ import { join } from "node:path"
  * "hang" models a spawn stalled on a loaded host: the callback is parked in
  * `hungSpawns` until the test settles it with `releaseHungSpawns`.
  */
-let authBehavior: "success" | "fail" | "hang" | "timeout" | "exit1" | "exit2" | "logout-killed" | "logout-signal" | "logout-truncated" | "logout-exit2" | "unreachable-stderr" | "unreachable-stdout" | "invalid-status" = "success"
+let authBehavior: "success" | "fail" | "hang" | "timeout" | "exit1" | "exit2" | "invalid-status"
+  | "logout-killed" | "logout-signal" | "logout-truncated" | "logout-exit2"
+  | "unreachable-stderr" | "unreachable-stderr-refused" | "unreachable-stdout" | "unreachable-stdout-exit1" = "success"
 let execFileCalls = 0
 /** Options the probe passed to execFile, so spawn flags can be asserted. */
 let execFileOptions: realChildProcess.ExecFileOptions | undefined
@@ -121,8 +123,13 @@ const syntheticChildProcess = {
           stdout: '{"loggedIn":false}', stderr: "API Error: Can't reach the API server (ENOTFOUND)",
         }); return
       }
-      if (authBehavior === "unreachable-stdout") {
-        complete(null, { stdout: "API Error: Connection refused (ECONNREFUSED)", stderr: "" }); return
+      if (authBehavior === "unreachable-stderr-refused" || authBehavior === "unreachable-stdout" || authBehavior === "unreachable-stdout-exit1") {
+        const connection = "API Error: Connection refused (ECONNREFUSED)"
+        const output = authBehavior === "unreachable-stderr-refused"
+          ? { stdout: '{"loggedIn":false}', stderr: connection }
+          : { stdout: connection, stderr: "" }
+        const error = authBehavior === "unreachable-stdout" ? null : Object.assign(new Error("Command failed"), { code: 1 })
+        complete(error, output); return
       }
       if (authBehavior === "invalid-status") {
         complete(null, { stdout: '{"loggedIn":"false"}', stderr: "" }); return
@@ -1011,6 +1018,19 @@ describe("auth-status warnings", () => {
     expect((await getClaudeAuthStatusAsync(p))?.loggedIn).toBe(false)
     expect(getAuthCacheInfo(p).lastSuccessAt).toBe(verifiedAt)
     expect(getAuthCacheInfo(p).isFailure).toBe(false)
+  })
+
+  it.each(["unreachable-stderr-refused", "unreachable-stdout-exit1"] as const)("keeps the previous login and reports a connection failure on exit 1 (%s)", async behavior => {
+    const p = nextProfile()
+    const previous = await getClaudeAuthStatusAsync(p)
+    const { lastSuccessAt } = getAuthCacheInfo(p)
+    authBehavior = behavior
+
+    await failAgain(p)
+
+    expect(await getClaudeAuthStatusAsync(p)).toEqual(previous)
+    expect(getAuthCacheInfo(p)).toMatchObject({ isFailure: true, providerUnreachable: true, lastSuccessAt })
+    expect(warnings()[0]).toContain("provider connection failure (refused)")
   })
 
   it("keeps an explicit logout when the following check times out", async () => {

@@ -326,7 +326,7 @@ describe("GET /v1/usage/quota/all — null attribution", () => {
     return await res.json() as { profiles: Array<Omit<UsageEntryFields, "error"> & { id: string; error: string | null }> }
   }
 
-  it("does not infer a missing token from a bare null snapshot", async () => {
+  it("does not infer a missing token from an unexplained null snapshot", async () => {
     const body = await fetchAll()
     expect(body.profiles.map(p => p.error)).toEqual(["upstream_error"])
     expect(body.profiles.map(p => p.bankedResets)).toEqual([null])

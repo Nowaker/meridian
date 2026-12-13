@@ -49,16 +49,18 @@ describe("profile list executable resolution", () => {
 })
 
 describe("profile list auth status", () => {
+  // The fixture is an executable POSIX script, not the installed Claude CLI.
   const testWithCli = it.skipIf(process.platform === "win32")
 
   testWithCli.each([
     ["explicit logout with exit 0", "printf '%s\\n' '{\"loggedIn\":false}'; exit 0", "not logged in"],
     ["explicit logout with exit 1", "printf '%s\\n' '{\"loggedIn\":false}'; exit 1", "not logged in"],
-    ["transport stderr alongside logout JSON", "printf '%s\\n' '{\"loggedIn\":false}'; printf '%s\\n' \"API Error: Can't reach the API server (ENOTFOUND)\" >&2; exit 1", "cannot reach provider"],
+    ["DNS failure on stderr alongside logout JSON", "printf '%s\\n' '{\"loggedIn\":false}'; printf '%s\\n' \"API Error: Can't reach the API server (ENOTFOUND)\" >&2; exit 1", "cannot reach provider (provider connection failure (dns))"],
+    ["connection refused on stderr alongside logout JSON", `printf '%s\\n' '{"loggedIn":false}'; printf '%s\\n' 'API Error: Connection refused (ECONNREFUSED)' >&2; exit 1`, "cannot reach provider (provider connection failure (refused))"],
     ["transport stdout", "printf '%s\\n' 'API Error: Connection refused (ECONNREFUSED)'; exit 2", "cannot reach provider"],
-    ["invalid status JSON", "printf '%s\\n' '{\"loggedIn\":\"false\"}'; exit 0", "could not verify"],
-    ["killed after writing logout JSON", "printf '%s\\n' '{\"loggedIn\":false}'; kill -KILL $$", "could not verify"],
-    ["executable with a missing interpreter", null, "could not verify"],
+    ["invalid status JSON", "printf '%s\\n' '{\"loggedIn\":\"false\"}'; exit 0", "could not verify auth status"],
+    ["killed after writing logout JSON", "printf '%s\\n' '{\"loggedIn\":false}'; kill -KILL $$", "could not verify auth status"],
+    ["executable with a missing interpreter", null, "could not verify auth status"],
   ] as const)("distinguishes %s", (_case, script, status) => {
     const dir = mkdtempSync(join(tmpdir(), "meridian-profile-list-auth-"))
     try {
@@ -69,13 +71,16 @@ describe("profile list auth status", () => {
       const cli = fileURLToPath(new URL("../../bin/cli.ts", import.meta.url))
       const result = Bun.spawnSync([process.execPath, "run", cli, "profile", "list"], {
         env: { HOME: dir, PATH: process.env.PATH, MERIDIAN_CONFIG_DIR: dir, MERIDIAN_CLAUDE_PATH: executable },
+        timeout: 10_000,
       })
 
-      expect(result.exitCode).toBe(0)
-      expect(result.stdout.toString().split("\n").find(line => line.includes("probe-fixture"))?.toLowerCase()).toContain(status)
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      const line = result.stdout.toString().split("\n").find(line => line.includes("probe-fixture"))?.toLowerCase()
+      expect(line).toContain(status)
       if (status === "not logged in") expect(result.stderr.toString()).toBe("")
+      else expect(line).not.toContain("not logged in")
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
-  })
+  }, 15_000)
 })

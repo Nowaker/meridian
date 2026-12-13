@@ -9,6 +9,7 @@ type Input = {
   readonly provider: string
   readonly login: string
   readonly active: boolean
+  readonly routing?: string | null
   readonly quota?: {
     readonly windows?: readonly { readonly type: string; readonly utilization?: number | null; readonly resetsAt?: number | null }[]
     readonly extraUsage?: Parameters<typeof formatExtraUsage>[0]
@@ -44,10 +45,19 @@ function tableFacts(input: Input, format: {
       ? '<span class="profile-table-note">' + note + (input.quota?.stale ? (note ? ' · ' : '') + 'Last reading' : '') + '</span>' : '') }
   }
   const extra = format.extra(input.quota?.extraUsage)
+  const pointer = (): string => {
+    if (!input.active) return 'Inactive'
+    switch (input.provider === 'claude' ? input.routing : null) {
+      case 'priority': return 'Selected'
+      case 'sticky': return 'Default'
+      case 'active+priority': return 'Preferred'
+      default: return 'Active'
+    }
+  }
   return {
     name: { value: input.name },
     provider: { value: format.providerName },
-    active: { value: input.active ? 'Active' : 'Inactive' },
+    active: { value: pointer() },
     login: { value: format.loginName },
     fiveHour: windowCell('five_hour'),
     weekly: windowCell('seven_day'),

@@ -779,7 +779,7 @@ export async function profileList(deps: ProfileListDeps = {
     } else {
       const probe = deps.authStatus(p.claudeConfigDir ?? "", resolvedForAuth)
       if (probe.kind !== "verified") {
-        status = `\x1b[33m⚠ ${authCheckProblem(probe)}\x1b[0m`
+        status = `\x1b[33m⚠ ${authCheckProblem(probe)} (${probe.reason})\x1b[0m`
       } else {
         const { loggedIn, email, subscriptionType } = probe.status
         status = loggedIn
