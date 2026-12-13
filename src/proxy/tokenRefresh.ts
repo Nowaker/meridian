@@ -19,8 +19,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir, platform, userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { z } from "zod"
+import { configDir, defaultConfigDir } from "../configDir"
 import { claudeLog } from "../logger"
 import { authLifecycleFor, noteRefreshRejected, noteRefreshSucceeded, recordInBackground, refreshTokenId } from "./authLifecycle"
+import { ClaudeCredentialPublicationError, claudeFilePublicationLockTarget, withClaudeCredentialPublication } from "./claudeCredentialPublication"
 import { notifyClaudeRenewal } from "./claudeRenewalNotice"
 import { isCredentialsReadOnly, refuseCredentialWrite } from "./credentialsMode"
 import { createMacosCredentialCache } from "./macosCredentialCache"
@@ -96,9 +98,10 @@ export interface CredentialsFile {
 export interface CredentialStore {
   /** Stable identity for in-flight refresh deduplication across store instances. */
   refreshKey?: string
+  readonly publicationLockTarget?: () => string
   read(): Promise<CredentialsFile | null>
-  /** Bypass positive caching for mutations and refusal confirmation, not failure backoff. */
-  readAuthoritative?(purpose?: "refresh"): Promise<CredentialsFile | null>
+  /** Publication also refuses to reuse an in-flight read that began outside the lock. */
+  readAuthoritative?(purpose?: "refresh" | "publication"): Promise<CredentialsFile | null>
   fitsWrite?(credentials: CredentialsFile): boolean
   write(credentials: CredentialsFile): Promise<boolean>
 }
@@ -255,23 +258,34 @@ function macosStoreFor(service: string): CredentialStore {
   const encodingFor = (credentials: CredentialsFile) => encodingBySnapshot.get(credentials) ?? lastEncoding
   const fitsWrite = (credentials: CredentialsFile) => macosCredentialValueFits(item,
     encodeKeychainValue({ credentials, encoding: encodingFor(credentials) }))
+  const lockId = createHash("sha256").update(JSON.stringify([item.account, item.service])).digest("hex")
+  let pendingRead: ReturnType<typeof cache.read> | undefined
 
-  async function readCached(authoritative: boolean, purpose?: "refresh"): Promise<CredentialsFile | null> {
-    const result = await (authoritative ? cache.readAuthoritative() : cache.read())
-    if (result.kind === "unavailable") return null
-    const { credentials, encoding } = result.value
-    encodingBySnapshot.set(credentials, encoding)
-    lastEncoding = encoding
-    if (purpose === "refresh" && !fitsWrite(credentials)) {
-      claudeLog("token_refresh.keychain_refresh_skipped", { service, reason: "value-too-large" })
-      reportFailure("refresh", "value-too-large")
-      return null
+  async function readCached(authoritative: boolean, purpose?: "refresh" | "publication"): Promise<CredentialsFile | null> {
+    if (purpose === "publication" && pendingRead) await pendingRead
+    const reading = authoritative ? cache.readAuthoritative() : cache.read()
+    pendingRead = reading
+    try {
+      const result = await reading
+      if (result.kind === "unavailable") return null
+      const { credentials, encoding } = result.value
+      encodingBySnapshot.set(credentials, encoding)
+      lastEncoding = encoding
+      if (purpose === "refresh" && !fitsWrite(credentials)) {
+        claudeLog("token_refresh.keychain_refresh_skipped", { service, reason: "value-too-large" })
+        reportFailure("refresh", "value-too-large")
+        return null
+      }
+      return credentials
+    } finally {
+      if (pendingRead === reading) pendingRead = undefined
     }
-    return credentials
   }
 
   const store = guardCredentialWrites({
     refreshKey: key,
+    publicationLockTarget: () => join(credentialStorePlatformOverrideForTests === null ? defaultConfigDir() : configDir(),
+      "claude-keychain-publications", lockId),
     read: () => readCached(false),
     readAuthoritative: (purpose) => readCached(true, purpose),
     fitsWrite,
@@ -302,6 +316,7 @@ function buildFileStore(filePath: string): CredentialStore {
   const absPath = resolve(filePath)
   return guardCredentialWrites({
     refreshKey: `file:${absPath}`,
+    publicationLockTarget: () => claudeFilePublicationLockTarget(absPath),
 
     async read() {
       try {
@@ -448,28 +463,36 @@ export async function refreshOAuthToken(store?: CredentialStore): Promise<boolea
 
 /**
  * Re-read the plan of a credential whose access token is still valid, and
- * write only the plan fields the reading carried. Runs in the same per-store
- * slot as a token rotation, so a slow plan response can never write back
- * tokens a concurrent rotation has already replaced.
+ * write only the plan fields the reading carried.
  */
 async function recheckStoredPlan(store: CredentialStore): Promise<boolean> {
   const credentials = await store.read()
-  if (!credentials?.claudeAiOauth?.accessToken) return false
-  const update = await readPlanUpdate(credentials.claudeAiOauth, store)
+  const oauth = credentials?.claudeAiOauth
+  if (!oauth?.accessToken) return false
+  const { accessToken, refreshToken } = oauth
+  const update = await readPlanUpdate(oauth, store)
   if (!update) return true
-  // The slot does not cover the CLI, a re-login or another instance, any of
-  // which may rotate the tokens during the lookup. Lay the plan over what is
-  // on disk now, and only while it is still the token the plan was read with:
-  // writing back the tokens read before the lookup could restore a spent
-  // refresh token.
-  const current = await (store.readAuthoritative?.() ?? store.read())
-  if (current?.claudeAiOauth?.accessToken !== credentials.claudeAiOauth.accessToken) return true
-  current.claudeAiOauth = { ...current.claudeAiOauth, ...update.fields, planCheckedAt: update.checkedAt }
-  if (update.fields.seatTier === null) delete current.claudeAiOauth.seatTier
-  if (!(await store.write(current))) return false
-  invalidateCredentialFacts(store.refreshKey)
-  claudeLog("auth.plan_rechecked", { fields: update.fields, checkedAt: update.checkedAt })
-  return true
+  try {
+    return await withClaudeCredentialPublication(store, async () => {
+      const current = await (store.readAuthoritative?.("publication") ?? store.read())
+      if (current?.claudeAiOauth?.accessToken !== accessToken || current.claudeAiOauth.refreshToken !== refreshToken) return true
+      const replacement = withPlanUpdate(current, update)
+      if (!(await store.write(replacement))) return false
+      invalidateCredentialFacts(store.refreshKey)
+      claudeLog("auth.plan_rechecked", { fields: update.fields, checkedAt: update.checkedAt })
+      return true
+    })
+  } catch (error) {
+    if (!(error instanceof ClaudeCredentialPublicationError)) throw error
+    claudeLog("auth.plan_recheck_skipped", { reason: "publication-lock-unavailable" })
+    return false
+  }
+}
+
+function withPlanUpdate(credentials: CredentialsFile, update: NonNullable<Awaited<ReturnType<typeof readPlanUpdate>>>): CredentialsFile {
+  const oauth = { ...credentials.claudeAiOauth, ...update.fields, planCheckedAt: update.checkedAt }
+  if (update.fields.seatTier === null) delete oauth.seatTier
+  return { ...credentials, claudeAiOauth: oauth }
 }
 
 async function doRefresh(store: CredentialStore): Promise<boolean> {
@@ -479,12 +502,14 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
     return false
   }
 
-  const refreshToken = credentials.claudeAiOauth?.refreshToken
+  const priorOauth = credentials.claudeAiOauth
+  const refreshToken = priorOauth?.refreshToken
   if (typeof refreshToken !== "string" || !refreshToken) {
     claudeLog("token_refresh.no_refresh_token", {})
     return false
   }
 
+  const previousAccessToken = priorOauth.accessToken
   const sentRefreshTokenId = refreshTokenId(refreshToken)
   let response: Response
   try {
@@ -554,48 +579,47 @@ async function doRefresh(store: CredentialStore): Promise<boolean> {
   const refreshTokenExpiresAt =
     typeof refreshTokenExpiresAtRaw === "number" && refreshTokenExpiresAtRaw > now ? refreshTokenExpiresAtRaw : undefined
 
-  const previousAccessToken = credentials.claudeAiOauth.accessToken
   const accessToken = tokenData.access_token
-  credentials.claudeAiOauth = {
-    ...credentials.claudeAiOauth,
+  const rotation = {
     accessToken,
     refreshToken: renewedToken,
     expiresAt,
     ...(refreshTokenExpiresAt ? { refreshTokenExpiresAt } : {}),
   }
+  const planUpdate = await readPlanUpdate({ ...priorOauth, ...rotation }, store)
 
-  let planUpdate = await readPlanUpdate(credentials.claudeAiOauth, store)
-  if (planUpdate) {
-    const rotated = credentials.claudeAiOauth
-    credentials.claudeAiOauth = { ...rotated, ...planUpdate.fields, planCheckedAt: planUpdate.checkedAt }
-    if (planUpdate.fields.seatTier === null) delete credentials.claudeAiOauth.seatTier
-    // A grant can arrive larger than the old one. Never let optional fields
-    // push it over the transport limit, or retry after an uncertain write.
-    if (store.fitsWrite?.(credentials) === false) {
-      credentials.claudeAiOauth = rotated
-      planUpdate = null
-    }
+  try {
+    return await withClaudeCredentialPublication(store, async () => {
+      const current = await (store.readAuthoritative?.("publication") ?? store.read())
+      const currentOauth = current?.claudeAiOauth
+      if (!current || !currentOauth || currentOauth.accessToken !== previousAccessToken || currentOauth.refreshToken !== refreshToken) {
+        claudeLog("token_refresh.publication_skipped", { reason: currentOauth ? "grant-changed" : "unverified", sentRefreshTokenId })
+        return false
+      }
+      const rotated = { ...current, claudeAiOauth: { ...currentOauth, ...rotation } }
+      const enriched = planUpdate ? withPlanUpdate(rotated, planUpdate) : undefined
+      const persistPlan = enriched !== undefined && store.fitsWrite?.(enriched) !== false
+      const replacement = persistPlan ? enriched : rotated
+      if (!(await store.write(replacement))) return false
+      if (typeof accessToken === "string" && accessToken.length > 0 && accessToken !== previousAccessToken) notifyClaudeRenewal()
+      invalidateCredentialFacts(store.refreshKey)
+      claudeLog("token_refresh.success", {
+        pid: process.pid,
+        sentRefreshTokenId,
+        refreshTokenId: refreshTokenId(renewedToken),
+        expiresAt: typeof expiresAt === "number" ? expiresAt : undefined,
+        refreshTokenExpiresAt,
+        backfilledPlan: Object.keys((persistPlan && planUpdate?.fields) || {}),
+      })
+      const { refreshTokenExpiresAt: renewedDeadline } = replacement.claudeAiOauth
+      recordInBackground(() => noteRefreshSucceeded(store.refreshKey, { refreshTokenExpiresAt: renewedDeadline, refreshToken: renewedToken }))
+      return true
+    })
+  } catch (error) {
+    if (!(error instanceof ClaudeCredentialPublicationError)) throw error
+    claudeLog("token_refresh.publication_skipped", { reason: "publication-lock-unavailable", sentRefreshTokenId })
+    return false
   }
-
-  const written = await store.write(credentials)
-  if (!written) return false
-  if (typeof accessToken === "string" && accessToken.length > 0 && accessToken !== previousAccessToken) notifyClaudeRenewal()
-  invalidateCredentialFacts(store.refreshKey)
-
-  // Logged so it is observable whether Anthropic ever rolls the refresh-token
-  // window — undefined here means the renewal countdown stays anchored to the
-  // last interactive login.
-  claudeLog("token_refresh.success", {
-    pid: process.pid,
-    sentRefreshTokenId,
-    refreshTokenId: refreshTokenId(renewedToken),
-    expiresAt: typeof expiresAt === "number" ? expiresAt : undefined,
-    refreshTokenExpiresAt,
-    backfilledPlan: Object.keys(planUpdate?.fields ?? {}),
-  })
-  const { refreshTokenExpiresAt: renewedDeadline } = credentials.claudeAiOauth
-  recordInBackground(() => noteRefreshSucceeded(store.refreshKey, { refreshTokenExpiresAt: renewedDeadline, refreshToken: renewedToken }))
-  return true
 }
 
 /**

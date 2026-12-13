@@ -621,6 +621,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
 ## Browser sign-in custody
 
 - Claude browser reauthentication and profile creation keep draft PKCE state on the issuing instance. Background link minting, status reads and GET previews do not acquire a restart claim. Explicit POST on the issued confirmation link, or a locally valid completion before the exchange, claims the flow. An admitted exchange holds its claim through credential persistence and, for a profile add, slot publication. The link's waiting TTL does not terminate an exchange already admitted. See [browser login](../../docs/profiles.md#from-the-web-ui-re-authenticate-a-profile-without-a-terminal).
+- Browser renewal verifies the new credential's account UUID and organization UUID before writing. A verified match renews the requested profile; a unique, locally owned match elsewhere renews only that profile and returns a warning identifying the original profile for retry. Display names and email alone never authorize a credential write. Unknown, unverified or ambiguous identities leave the existing profiles unchanged. Profile creation and sign-in outside Meridian's browser renewal are separate operations.
 
 ## Profile catalog
 
