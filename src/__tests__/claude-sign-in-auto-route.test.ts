@@ -21,7 +21,7 @@ it("confirms an exact local or relayed browser before issuing the same loopback 
   }
   const previous = Object.fromEntries(Object.keys(fixtureEnv).map(key => [key, process.env[key]]))
   const originalFetch = globalThis.fetch
-  const events: Array<{ event: string; callback: { id: string; url: string; redirect: { url: string } } }> = []
+  const events: Array<{ event: string; callback: { url: string } }> = []
   const issued: string[] = []
   let close: (() => Promise<void>) | undefined
   try {
@@ -32,11 +32,17 @@ it("confirms an exact local or relayed browser before issuing the same loopback 
     globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : input.toString())
       if (url.href === HOOK) {
-        events.push(await new Request(url, init).json())
+        const event = await new Request(url.href, init).json()
+        if (typeof event !== "object" || !event || !("event" in event) || typeof event.event !== "string"
+          || !("callback" in event) || typeof event.callback !== "object" || !event.callback
+          || !("url" in event.callback) || typeof event.callback.url !== "string") {
+          throw new Error("Invalid fixture callback event")
+        }
+        events.push({ event: event.event, callback: { url: event.callback.url } })
         return new Response(null, { status: 204 })
       }
       if (url.pathname === "/v1/oauth/token" && url.hostname === "platform.claude.com") {
-        const grant = await new Request(url, init).json() as { redirect_uri: string }
+        const grant = await new Request(url.href, init).json() as { redirect_uri: string }
         issued.push(grant.redirect_uri)
         return Response.json({ access_token: "fixture-access", refresh_token: "fixture-refresh", expires_in: 3600 })
       }
@@ -46,7 +52,7 @@ it("confirms an exact local or relayed browser before issuing the same loopback 
     const proxy = createProxyServer({ port: 38641, host: "127.0.0.1", silent: true,
       profiles: [{ id: "existing", claudeConfigDir: fixture }] })
     close = proxy.closeBackend
-    const call = (path: string, init?: RequestInit) => proxy.app.fetch(new Request(new URL(path, PROXY), init))
+    const call = (path: string, init?: RequestInit) => proxy.app.fetch(new Request(new URL(path, PROXY).href, init))
     const authenticated = { "x-api-key": fixtureEnv.MERIDIAN_API_KEY }
     const begin = await call("/profiles/add/start", { method: "POST", headers: { ...authenticated, "Content-Type": "application/json", host: "meridian.example.invalid" }, body: JSON.stringify({ profile: "new-seat" }) })
     expect(begin.status).toBe(200)
