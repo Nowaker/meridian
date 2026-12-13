@@ -82,7 +82,9 @@ import { plog, setProxyDiagnosticSink, setProxyLogSilent } from "./operationalLo
 import { AdmissionHold, parseDrainOptions, type AdmissionReservation } from "./admissionHold"
 import { DrainBodyError, readDrainBody } from "./drainBody"
 import { SignInFence, SignInFencedError, signInFenceBody, signInFenced } from "./signInFence"
-import { CLAUDE_SIGN_IN_RELAY, claudeSignInRelayUrl, relayClaudeSignIn } from "./claudeSignInRelay"
+import { CLAUDE_SIGN_IN_RELAY, claudeSignInRelayUrl, handleClaudeSignInRelay, isClaudeRelayMode } from "./claudeSignInRelay"
+import { claudeLoopbackProbeMarker, createClaudeCallbackRelay } from "./claudeCallbackRelay"
+import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
@@ -296,8 +298,8 @@ import { getSetting, setSetting, saveSettings, TELEMETRY_SETTING_LIMITS, type Me
 import { headerSettingsResponse, healthHostname, permitsLocalBrowserWrite } from "../headerSettings"
 import { claudeExecutableSettingsResponse } from "./claudeExecutableSettings"
 import { createClaudeProbeOwner } from "./claudeProbeOwnership"
-import { startProfileLogin, completeProfileLogin, completeProfileLoginFromCallback, getProfileLoginStatus, profileLoginAuthorization } from "./profileLogin"
-import { startProfileAdd, completeProfileAdd, profileAddAuthorization } from "./profileAdd"
+import { startProfileLogin, completeProfileLogin, completeProfileLoginFromCallback, getProfileLoginStatus, profileLoginSignIn } from "./profileLogin"
+import { startProfileAdd, completeProfileAdd, completeProfileAddFromCallback, getProfileAddStatus, profileAddSignIn } from "./profileAdd"
 import { claudeSignInExpired } from "./claudeSignIn"
 import { profileStartBody, profileLoginCompleteBody, profileAddCompleteBody } from "./profileOAuthBody"
 import { filterBetasForProfile, getBetaPolicyFromEnv } from "./betas"
@@ -14155,14 +14157,39 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // /status is how the page learns which happened. Decisions live in
   // profileLogin.ts.
 
+  const claudeSignInLog = createClaudeSignInLog(plog)
+  const claudeCallbackRelay = createClaudeCallbackRelay({
+    registry: oauthCallbacks,
+    handleCallback: query => handleClaudeCallback(query, "relay"),
+  })
+
   app.on(["GET", "POST"], `${CLAUDE_SIGN_IN_RELAY}/:mode/:id`, c => {
     const mode = c.req.param("mode")
     const id = c.req.param("id")
+    if (mode === "probe" && c.req.method === "GET") {
+      c.header("Cache-Control", "no-store")
+      c.header("Referrer-Policy", "no-referrer")
+      const host = new URL(c.req.url).hostname
+      const flow = host === "localhost" || host === "127.0.0.1"
+        ? profileLoginSignIn(id, signInFence) ?? profileAddSignIn(id, signInFence)
+        : undefined
+      return flow?.signIn.active && flow.loopbackRedirectUri && new URL(c.req.url).search === ""
+        ? c.text(claudeLoopbackProbeMarker(id)) : c.text("Not found", 404)
+    }
+    if (!isClaudeRelayMode(mode)) return c.text("Not found", 404)
     if (c.req.method === "POST" && draining) return drainingResponse()
-    return relayClaudeSignIn(c.req.raw, () => {
-      if (mode === "add") return profileAddAuthorization(id, signInFence)
-      if (mode === "paste" || mode === "redirect") return profileLoginAuthorization(id, mode, signInFence)
-      return undefined
+    const flowKind = mode.startsWith("add") ? "add" : "renew"
+    const lookup = () => flowKind === "add" ? profileAddSignIn(id, signInFence) : profileLoginSignIn(id, signInFence)
+    return handleClaudeSignInRelay(c.req.raw, {
+      id, mode, flow: lookup, shutdown: shutdownAdmission.signal,
+      prepare: flow => claudeCallbackRelay.prepare({
+        flowId: id, state: flow.state, redirectUri: flow.loopbackRedirectUri,
+        expiresAt: flow.signIn.expiresAt, publicBaseUrl: normalizePublicUrl(env("PUBLIC_URL")),
+      }),
+      started: (flow, chosenMode, decision) => {
+        claudeSignInLog.start({ id, state: flow.state, flow: flowKind, profile: flow.profileId,
+          mode: chosenMode, decision, expiresAt: flow.signIn.expiresAt })
+      },
     })
   })
 
@@ -14189,7 +14216,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       })
       return c.json({ error: result.message, code: result.code }, result.status as 400)
     }
-    plog(`[PROXY] Profile login started for "${result.profileId}" (mode=${result.mode}, expires in ${Math.round((result.expiresAt - Date.now()) / 1000)}s)`)
     c.header("Cache-Control", "no-store")
     const pasteAuthorizeUrl = claudeSignInRelayUrl(c.req.raw, "paste", result.loginId)
     const loopbackAuthorizeUrl = result.loopbackAuthorizeUrl ? claudeSignInRelayUrl(c.req.raw, "redirect", result.loginId) : undefined
@@ -14199,6 +14225,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       authorizeUrl: result.mode === "redirect" ? loopbackAuthorizeUrl ?? pasteAuthorizeUrl : pasteAuthorizeUrl,
       pasteAuthorizeUrl,
       ...(loopbackAuthorizeUrl ? { loopbackAuthorizeUrl } : {}),
+      ...(loopbackAuthorizeUrl ? { autoAuthorizeUrl: claudeSignInRelayUrl(c.req.raw, "auto", result.loginId) } : {}),
       ...(result.loopbackProbeUrl ? { loopbackProbeUrl: result.loopbackProbeUrl } : {}),
       expiresAt: result.expiresAt,
       profile: result.profileId,
@@ -14301,7 +14328,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!body.loginId) {
       return c.json({ error: "Missing 'loginId' in request body", code: "invalid_request" }, 400)
     }
-    const result = await completeProfileLogin({ loginId: body.loginId, input: body.code ?? "", signInFence })
+    const pending = profileLoginSignIn(body.loginId, signInFence)
+    const completion = completeProfileLogin({ loginId: body.loginId, input: body.code ?? "", signInFence })
+    if (pending && !profileLoginSignIn(body.loginId, signInFence)) claudeSignInLog.exchanging(body.loginId)
+    const result = await completion
+    if (pending && (result.ok || getProfileLoginStatus(body.loginId, Date.now(), signInFence)?.status === "failed")) {
+      claudeSignInLog.start({ id: body.loginId, state: pending.state, flow: "renew", profile: pending.profileId,
+        mode: "hosted", decision: "direct_paste", expiresAt: pending.signIn.expiresAt })
+      claudeSignInLog.complete(body.loginId, "paste", result)
+      claudeCallbackRelay.close(body.loginId, result.ok ? "completed" : "failed")
+    }
     if (!result.ok) {
       // The paste itself is never logged — it is a one-time credential.
       claudeLog("profile.login_failed", { reason: result.code })
@@ -14320,7 +14356,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       profile: result.profileId,
       userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
     })
-    plog(`[PROXY] Profile login completed for "${result.profileId}"`)
     return c.json({
       success: true,
       profile: result.profileId,
@@ -14335,35 +14370,51 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // redirect URIs are `http://localhost/callback` and
   // `http://127.0.0.1/callback`. Its security review is in
   // proxy-settings-auth.test.ts beside the allowlist entry.
-  app.get("/callback", async (c) => {
+  app.get("/callback", async c => {
     c.header("Cache-Control", "no-store")
     c.header("Referrer-Policy", "no-referrer")
-    const result = await completeProfileLoginFromCallback({
-      state: c.req.query("state"),
-      code: c.req.query("code"),
-      error: c.req.query("error"),
-      errorDescription: c.req.query("error_description"),
-      signInFence,
-    })
+    const page = await handleClaudeCallback(new URL(c.req.url).searchParams, "redirect")
+    return c.html(page.html, page.status as 200)
+  })
+
+  async function handleClaudeCallback(query: URLSearchParams, via: "redirect" | "relay") {
+    const [state, extraState] = query.getAll("state")
+    const flowId = extraState === undefined ? claudeSignInLog.callbackId(state ?? null) : undefined
+    if (flowId && (profileLoginSignIn(flowId, signInFence) || profileAddSignIn(flowId, signInFence))) {
+      claudeSignInLog.exchanging(flowId)
+    }
+    const callback = { state: extraState === undefined ? state : undefined, code: query.get("code") ?? undefined,
+      error: query.get("error") ?? undefined, signInFence }
+    const renewal = await completeProfileLoginFromCallback(callback)
+    const added = !renewal.ok && renewal.code === "expired_login"
+      ? await completeProfileAddFromCallback(callback) : undefined
+    const result = added && (added.ok || added.code !== "expired_add") ? added : renewal
+    if (result.ok || result.code !== "expired_login") {
+      claudeSignInLog.complete(flowId, via, result)
+      if (flowId) claudeCallbackRelay.close(flowId, result.ok ? "completed" : "failed")
+    }
+    const publicBase = via === "relay" ? normalizePublicUrl(env("PUBLIC_URL")) : null
+    const backHref = publicBase ? new URL("profiles", `${publicBase}/`).href : "/profiles"
     if (!result.ok) {
       // Neither the code nor the state is logged — both are one-time
       // credentials for this login.
       claudeLog("profile.login_failed", { reason: result.code, via: "callback" })
-      plog(`[PROXY] Profile login callback failed: ${result.code}`)
-      return c.html(renderLoginCallbackPage({ ok: false, message: result.message }), result.status as 400)
+      return { status: result.status, html: renderLoginCallbackPage({ ok: false, message: result.message, backHref }) }
     }
+    const isAdd = "claudeConfigDir" in result
+    if (isAdd) invalidateDiskProfileCache()
     expireAuthStatusCache()
     clearSignedInProfileFacts(result.profileId)
-    refreshClaudeFactsAfterLogin(result.profileId, undefined, true)
-    claudeLog("profile.login_completed", { profile: result.profileId, via: "callback" })
-    plog(`[PROXY] Profile login completed for "${result.profileId}" (browser redirect)`)
-    return c.html(renderLoginCallbackPage({
+    refreshClaudeFactsAfterLogin(result.profileId, isAdd ? result.claudeConfigDir : undefined, !isAdd)
+    claudeLog(isAdd ? "profile.add_completed" : "profile.login_completed", { profile: result.profileId, via })
+    const requested = "requestedProfileId" in result ? result.requestedProfileId : undefined
+    return { status: 200, html: renderLoginCallbackPage({
       ok: true,
       profileId: result.profileId,
-      okMessage: result.warning,
-      ...(result.requestedProfileId ? { backHref: `/profiles#${encodeURIComponent(result.requestedProfileId)}` } : {}),
-    }))
-  })
+      okMessage: "warning" in result ? result.warning : undefined,
+      backHref: requested ? `${backHref}#${encodeURIComponent(requested)}` : backHref,
+    }) }
+  }
 
   // --- Profile creation routes (browser-completable OAuth) ---
   //
@@ -14383,7 +14434,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (body.profile && chatGptProfiles?.profiles().some(p => p.id === body.profile)) {
       return c.json({ error: `Profile "${body.profile}" already exists: it is a ChatGPT seat.`, code: "profile_exists" }, 400)
     }
-    const result = startProfileAdd({ profiles: finalConfig.profiles, profileId: body.profile ?? "", signInFence })
+    const result = startProfileAdd({ profiles: finalConfig.profiles, profileId: body.profile ?? "", signInFence,
+      hostHeader: c.req.header("host"), forwardedFor: c.req.header("x-forwarded-for"), serverPort: finalConfig.port })
     if (!result.ok) {
       claudeLog("profile.add_refused", {
         profile: body.profile?.slice(0, 64) ?? null,
@@ -14392,14 +14444,27 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       })
       return c.json({ error: result.message, code: result.code }, result.status as 400)
     }
-    plog(`[PROXY] Profile creation started for "${result.profileId}" (expires in ${Math.round((result.expiresAt - Date.now()) / 1000)}s)`)
     c.header("Cache-Control", "no-store")
+    const pasteAuthorizeUrl = claudeSignInRelayUrl(c.req.raw, "add", result.addId)
+    const loopbackAuthorizeUrl = result.loopbackAuthorizeUrl ? claudeSignInRelayUrl(c.req.raw, "add-redirect", result.addId) : undefined
     return c.json({
       addId: result.addId,
-      authorizeUrl: claudeSignInRelayUrl(c.req.raw, "add", result.addId),
+      mode: result.mode,
+      authorizeUrl: pasteAuthorizeUrl,
+      pasteAuthorizeUrl,
+      ...(loopbackAuthorizeUrl ? { loopbackAuthorizeUrl,
+        autoAuthorizeUrl: claudeSignInRelayUrl(c.req.raw, "add-auto", result.addId), loopbackProbeUrl: result.loopbackProbeUrl } : {}),
       expiresAt: result.expiresAt,
       profile: result.profileId,
     })
+  })
+
+  app.get("/profiles/add/status", c => {
+    c.header("Cache-Control", "no-store")
+    const addId = c.req.query("addId")
+    if (!addId) return c.json({ error: "Missing 'addId' query parameter", code: "invalid_request" }, 400)
+    const status = getProfileAddStatus(addId, Date.now(), signInFence)
+    return status ? c.json(status) : c.json({ error: claudeSignInExpired.message, code: "expired_add" }, 410)
   })
 
   app.post("/profiles/add/complete", async (c) => {
@@ -14412,7 +14477,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!body.addId) {
       return c.json({ error: "Missing 'addId' in request body", code: "invalid_request" }, 400)
     }
-    const result = await completeProfileAdd({ addId: body.addId, input: body.code ?? "", signInFence })
+    const pending = profileAddSignIn(body.addId, signInFence)
+    const completion = completeProfileAdd({ addId: body.addId, input: body.code ?? "", signInFence })
+    if (pending && !profileAddSignIn(body.addId, signInFence)) claudeSignInLog.exchanging(body.addId)
+    const result = await completion
+    if (pending && (result.ok || getProfileAddStatus(body.addId, Date.now(), signInFence)?.status === "failed")) {
+      claudeSignInLog.start({ id: body.addId, state: pending.state, flow: "add", profile: pending.profileId,
+        mode: "hosted", decision: "direct_paste", expiresAt: pending.signIn.expiresAt })
+      claudeSignInLog.complete(body.addId, "paste", result)
+      claudeCallbackRelay.close(body.addId, result.ok ? "completed" : "failed")
+    }
     if (!result.ok) {
       // The paste itself is never logged — it is a one-time credential.
       claudeLog("profile.add_failed", { reason: result.code })
@@ -14433,7 +14507,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       profile: result.profileId,
       userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
     })
-    plog(`[PROXY] Profile "${result.profileId}" created from the web UI`)
     return c.json({ success: true, profile: result.profileId })
   })
 
@@ -15541,6 +15614,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     antigravity?.beginDrain?.()
     // Closes the sign-in listener and tells relays to stop forwarding to it.
     chatGptLoginClosed = chatGptLogin?.close()
+    claudeSignInLog.close()
+    claudeCallbackRelay.closeAll("shutdown")
     oauthCallbacks.closeAll("shutdown")
   }
   let backendClosePromise: Promise<void> | undefined

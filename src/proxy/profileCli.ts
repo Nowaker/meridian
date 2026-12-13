@@ -38,6 +38,7 @@ import { getSetting, setSetting } from "../settings"
 import { publishProfileConfig, readProfileConfigForUpdate, withProfileConfigLock, withProfileConfigLockSync } from "./profileConfigStore"
 import { createPlatformCredentialStore, type CredentialsFile, type CredentialStore } from "./tokenRefresh"
 import { noteAuthLogin } from "./authLifecycle"
+import { logClaudeSignInEnd, logClaudeSignInStart } from "./claudeSignInLog"
 
 const OAUTH_AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize"
 export const OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
@@ -467,7 +468,8 @@ async function recordCliLogin(configDir: string | undefined): Promise<void> {
   await noteAuthLogin(store.refreshKey, { refreshTokenExpiresAt: oauth?.refreshTokenExpiresAt, refreshToken: oauth?.refreshToken })
 }
 
-async function completeManualOAuthLogin(configDir: string): Promise<boolean> {
+async function completeManualOAuthLogin(profileId: string, configDir: string): Promise<boolean> {
+  logClaudeSignInStart(console.log, "cli", profileId, "hosted", "headless")
   const session = createManualOAuthSession()
   console.log("\x1b[33m⚠ Headless OAuth login: open this URL in a browser:\x1b[0m")
   console.log()
@@ -478,6 +480,7 @@ async function completeManualOAuthLogin(configDir: string): Promise<boolean> {
   const input = promptLine("Paste code:")
   const parsed = parseAuthorizationCodeInput(input)
   if (!parsed) {
+    logClaudeSignInEnd(console.log, "cli", profileId, "paste", { ok: false, code: "no_code" })
     console.error("\x1b[31m✗ No authorization code received.\x1b[0m")
     return false
   }
@@ -489,21 +492,24 @@ async function completeManualOAuthLogin(configDir: string): Promise<boolean> {
     codeVerifier: session.codeVerifier,
     claudeConfigDir: configDir,
   })
-  if (result.ok) return true
+  if (result.ok) {
+    logClaudeSignInEnd(console.log, "cli", profileId, "paste", result)
+    return true
+  }
+  logClaudeSignInEnd(console.log, "cli", profileId, "paste", { ok: false, code: result.reason })
 
   switch (result.reason) {
     case "state_mismatch":
       console.error("\x1b[31m✗ OAuth state mismatch. Please retry the login.\x1b[0m")
       break
     case "request_failed":
-      console.error(`\x1b[31m✗ OAuth token exchange failed: ${result.detail}\x1b[0m`)
+      console.error("\x1b[31m✗ Could not reach Anthropic to complete the sign-in.\x1b[0m")
       break
     case "http_error":
       console.error(`\x1b[31m✗ OAuth token exchange failed (${result.status}).\x1b[0m`)
-      if (result.detail) console.error(`  ${result.detail}`)
       break
     case "invalid_response":
-      console.error(`\x1b[31m✗ OAuth token response was invalid: ${result.detail}\x1b[0m`)
+      console.error("\x1b[31m✗ OAuth token response was invalid.\x1b[0m")
       break
     case "missing_tokens":
       console.error("\x1b[31m✗ OAuth token response did not include the required tokens.\x1b[0m")
@@ -513,6 +519,16 @@ async function completeManualOAuthLogin(configDir: string): Promise<boolean> {
       break
   }
   return false
+}
+
+function runNativeClaudeLogin(profileId: string, executable: string, configDir: string | undefined, options: AuthLoginOptions): boolean {
+  // The subprocess chooses and owns its browser redirect. Its exit status
+  // cannot tell Meridian whether the user used the native paste fallback.
+  logClaudeSignInStart(console.log, "cli", profileId, "delegated", "native_cli")
+  const result = spawnSync(executable, ["auth", "login"], { env: buildAuthLoginEnv(configDir, options), stdio: "inherit" })
+  const ok = result.status === 0
+  logClaudeSignInEnd(console.log, "cli", profileId, "delegated", ok ? { ok: true } : { ok: false, code: "native_cli_failed" })
+  return ok
 }
 
 export type ProfileSlotFailureReason = "invalid_id" | "already_exists" | "write_failed"
@@ -673,7 +689,7 @@ export async function profileAdd(id: string, options: AuthLoginOptions = {}): Pr
   console.log()
 
   if (options.headless) {
-    const success = await completeManualOAuthLogin(configDir)
+    const success = await completeManualOAuthLogin(id, configDir)
     if (!success) {
       console.error("\x1b[31m✗ Login failed.\x1b[0m")
       process.exit(1)
@@ -687,12 +703,7 @@ export async function profileAdd(id: string, options: AuthLoginOptions = {}): Pr
       console.error("  Install via: npm install -g @anthropic-ai/claude-code, or set MERIDIAN_CLAUDE_PATH=/path/to/claude")
       process.exit(1)
     }
-    const result = spawnSync(resolvedAuth.path, ["auth", "login"], {
-      env: buildAuthLoginEnv(configDir, options),
-      stdio: "inherit",
-    })
-
-    if (result.status !== 0) {
+    if (!runNativeClaudeLogin(id, resolvedAuth.path, configDir, options)) {
       console.error("\x1b[31m✗ Login failed.\x1b[0m")
       process.exit(1)
     }
@@ -965,7 +976,7 @@ export async function profileLogin(id: string, options: AuthLoginOptions = {}): 
   console.log()
 
   if (options.headless) {
-    const success = await completeManualOAuthLogin(profile.claudeConfigDir ?? getProfileDir(id))
+    const success = await completeManualOAuthLogin(id, profile.claudeConfigDir ?? getProfileDir(id))
     if (!success) {
       console.error("\x1b[31m✗ Login failed.\x1b[0m")
       process.exit(1)
@@ -978,12 +989,7 @@ export async function profileLogin(id: string, options: AuthLoginOptions = {}): 
       console.error("  Install via: npm install -g @anthropic-ai/claude-code, or set MERIDIAN_CLAUDE_PATH=/path/to/claude")
       process.exit(1)
     }
-    const result = spawnSync(resolvedLogin.path, ["auth", "login"], {
-      env: buildAuthLoginEnv(profile.claudeConfigDir, options),
-      stdio: "inherit",
-    })
-
-    if (result.status !== 0) {
+    if (!runNativeClaudeLogin(id, resolvedLogin.path, profile.claudeConfigDir, options)) {
       console.error("\x1b[31m✗ Login failed.\x1b[0m")
       process.exit(1)
     }

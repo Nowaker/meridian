@@ -1778,6 +1778,10 @@ function retireLoginLink(login) {
 function loginHrefFor(id) {
   var link = loginLinks[id];
   if (!link) return '';
+  if (link.direct) return link.loopback;
+  // The confirmation page behind it finds the way back from the browser that
+  // opens it, so it needs no guess made by this page.
+  if (link.auto) return link.auto;
   return (loopbackOk && link.loopback) ? link.loopback : link.hosted;
 }
 
@@ -1819,6 +1823,8 @@ async function mintLoginLink(id) {
   if (data.mode === 'redirect') loopbackOk = true;
   loginLinks[id] = {
     loginId: data.loginId,
+    auto: data.autoAuthorizeUrl || null,
+    direct: data.mode === 'redirect' && !!data.loopbackAuthorizeUrl,
     hosted: data.pasteAuthorizeUrl,
     loopback: data.loopbackAuthorizeUrl || null,
     probeUrl: data.loopbackProbeUrl || null,
@@ -1855,7 +1861,7 @@ async function ensureLoginLinks(profiles) {
   if (loopbackOk === null) {
     var probe = null;
     for (var id in loginLinks) {
-      if (loginLinks[id].probeUrl) { probe = loginLinks[id].probeUrl; break; }
+      if (loginLinks[id].probeUrl && !loginLinks[id].auto) { probe = loginLinks[id].probeUrl; break; }
     }
     loopbackOk = probe ? await loopbackReachable(probe) : false;
   }
@@ -1894,7 +1900,10 @@ function openLoginPanel(id, link) {
   var slot = loginSlot(id);
   if (!slot) return;
   activeLogin = { profile: id, loginId: link.loginId, pasteUrl: link.hosted };
-  if (loopbackOk && link.loopback) {
+  if (link.auto && !link.direct) {
+    slot.innerHTML = renderAutoPanel(id, link);
+    bindPasteInput(slot);
+  } else if (loopbackOk && link.loopback) {
     slot.innerHTML = renderWaitingPanel(id, link.loopback, link.hosted);
   } else {
     slot.innerHTML = renderPastePanel(id, link.hosted,
@@ -1962,15 +1971,36 @@ function renderOauthPanel(o) {
     +     '<a class="login-reopen" href="' + esc(o.authorizeUrl) + '" target="_blank" rel="noopener noreferrer">open it again</a>'
     +     ' if it was blocked.</li>'
     +   '<li>' + o.accountStep + '</li>'
-    +   '<li>Paste the code Claude shows you below — or the whole callback URL from the address bar.</li>'
+    +   '<li>' + (o.waiting ? SIGN_IN_RETURNS_STEP : 'Paste the code Claude shows you below — or the whole callback URL from the address bar.') + '</li>'
     + '</ol>'
     + '<div class="login-row">'
     +   '<input class="login-input" type="text" ' + PROFILE_INPUT_ATTRS + ' placeholder="code, or https://platform.claude.com/oauth/code/callback?code=…">'
     +   '<button class="login-btn login-submit" onclick="' + o.onSubmit + '">' + o.submitLabel + '</button>'
     +   '<button class="switch-btn current login-cancel" style="margin-top:0" onclick="' + o.onCancel + '">Cancel</button>'
+    +   (o.alternativeUrl ? '<a class="login-reopen" href="' + attr(o.alternativeUrl) + '" target="_blank" rel="noopener noreferrer">Get a code instead</a>' : '')
     + '</div>'
-    + '<div class="login-msg"></div>'
+    + (o.waiting ? '<div class="login-msg busy">Waiting for you to finish signing in\\u2026</div>' : '<div class="login-msg"></div>')
     + '</div>';
+}
+
+// A same-browser confirmation decides whether Claude can come back here by
+// itself; when it cannot, Claude shows a code, so the paste box is open from
+// the start rather than behind a second sign-in.
+var SIGN_IN_RETURNS_STEP = 'Claude sends you back here and this page finishes by itself. If Claude shows a code instead, '
+  + 'or the tab ends on an address that does not load, paste the code or that whole address below.';
+
+function renderAutoPanel(id, link) {
+  return renderOauthPanel({
+    title: 'Sign in as ' + esc(id),
+    authorizeUrl: link.auto,
+    accountStep: 'Make sure you are signed into the right Claude account for this profile. '
+      + 'Right-click either link to sign in from a private window or another browser.',
+    waiting: true,
+    alternativeUrl: link.hosted,
+    submitLabel: 'Complete login',
+    onSubmit: 'submitLogin()',
+    onCancel: 'cancelLogin()',
+  });
 }
 
 function renderPastePanel(id, authorizeUrl, note) {
@@ -2090,6 +2120,10 @@ async function submitLogin() {
 
   if (!res.ok) {
     if (activeLogin !== login) return;
+    if (data.code === 'expired_login') {
+      await checkLoginStatus();
+      return;
+    }
     setLoginMsg(data.error || 'Login failed.', 'err');
     var cancelBtn = slot ? slot.querySelector('.login-cancel') : null;
     if (cancelBtn) cancelBtn.disabled = false;
@@ -2246,18 +2280,26 @@ function restorePendingAdd() {
       || typeof add.addId !== 'string' || !add.addId || typeof add.authorizeUrl !== 'string'
       || typeof add.expiresAt !== 'number' || !Number.isFinite(add.expiresAt)
       || add.expiresAt <= Date.now()) throw new Error('Invalid pending sign-in');
-    var url = new URL(add.authorizeUrl);
-    if (url.origin !== window.location.origin || url.pathname !== '/sign-in/claude/add/' + encodeURIComponent(add.addId))
+    var addRelay = function (href, modes) {
+      var url = new URL(href);
+      return url.origin === window.location.origin && modes.some(function (mode) {
+        return url.pathname === '/sign-in/claude/' + mode + '/' + encodeURIComponent(add.addId);
+      });
+    };
+    if (!addRelay(add.authorizeUrl, ['add', 'add-auto', 'add-redirect'])
+      || (add.pasteUrl !== undefined && (typeof add.pasteUrl !== 'string' || !addRelay(add.pasteUrl, ['add']))))
       throw new Error('Invalid authorization URL');
     if (!addSlot()) return false;
     resetAddForm(add.profile);
-    activeAdd = { profile: add.profile, addId: add.addId, authorizeUrl: add.authorizeUrl, expiresAt: add.expiresAt };
+    activeAdd = { profile: add.profile, addId: add.addId, authorizeUrl: add.authorizeUrl,
+      pasteUrl: add.pasteUrl, watch: add.watch === true, expiresAt: add.expiresAt };
     savePendingAdd(activeAdd);
     setAddFormLocked(true);
     var flow = addFlow();
-    flow.innerHTML = renderAddPanel(activeAdd.profile, activeAdd.authorizeUrl);
+    flow.innerHTML = renderAddPanel(activeAdd);
     var input = flow.querySelector('.login-input');
     if (input) input.addEventListener('keydown', function (e) { if (e.key === 'Enter') submitAdd(); });
+    if (activeAdd.watch) scheduleAddPoll();
     return true;
   } catch (error) {
     savePendingAdd(null);
@@ -2288,6 +2330,7 @@ function renderAddForm(prefill) {
 }
 
 function resetAddForm(prefill) {
+  stopAddPoll();
   stopChatGptConnectPoll();
   activeAdd = null;
   activeChatGptConnect = null;
@@ -2305,12 +2348,14 @@ function resetAddForm(prefill) {
   }
 }
 
-function renderAddPanel(id, authorizeUrl) {
+function renderAddPanel(add) {
   return renderOauthPanel({
-    title: 'Create ' + esc(id),
-    authorizeUrl: authorizeUrl,
+    title: 'Create ' + esc(add.profile),
+    authorizeUrl: add.authorizeUrl,
     accountStep: 'Sign in with the Claude account this profile should use \\u2014 if a different account is already '
       + 'signed in at claude.ai, sign out there first, or Claude will reuse it without asking.',
+    waiting: add.watch,
+    alternativeUrl: add.pasteUrl && add.pasteUrl !== add.authorizeUrl ? add.pasteUrl : '',
     submitLabel: 'Create profile',
     onSubmit: 'submitAdd()',
     onCancel: 'cancelAdd()',
@@ -2321,6 +2366,7 @@ async function startAdd() {
   var name = addName();
   if (!name) { setAddFormMsg('Name the profile first.', 'err'); return; }
   setAddFormMsg('Starting\\u2026', 'busy');
+  setAddFormLocked(true);
 
   var res, data;
   try {
@@ -2331,31 +2377,79 @@ async function startAdd() {
     });
     data = await res.json();
   } catch (err) {
+    setAddFormLocked(false);
     setAddFormMsg('Could not reach Meridian.', 'err');
     return;
   }
 
   // The form is left standing on a refusal, name and all: every refusal here
   // is about the name, and retyping it to fix a typo is the wrong ask.
-  if (!res.ok) { setAddFormMsg(data.error || 'Could not start.', 'err'); return; }
+  if (!res.ok) { setAddFormLocked(false); setAddFormMsg(data.error || 'Could not start.', 'err'); return; }
 
   setAddFormMsg('', '');
-  setAddFormLocked(true);
-  activeAdd = { profile: name, addId: data.addId, authorizeUrl: data.authorizeUrl, expiresAt: data.expiresAt };
+  // A server that confirms the sign-in in the browser that opens it also
+  // reports when it is finished; an older one only takes the pasted code.
+  var chosenUrl = (data.mode === 'redirect' && data.loopbackAuthorizeUrl) || data.autoAuthorizeUrl || data.authorizeUrl;
+  activeAdd = { profile: name, addId: data.addId, authorizeUrl: chosenUrl,
+    pasteUrl: data.pasteAuthorizeUrl || data.authorizeUrl, watch: chosenUrl !== (data.pasteAuthorizeUrl || data.authorizeUrl), expiresAt: data.expiresAt };
   var retained = savePendingAdd(activeAdd);
   var flow = addFlow();
-  flow.innerHTML = renderAddPanel(name, data.authorizeUrl);
+  flow.innerHTML = renderAddPanel(activeAdd);
   if (!retained) setPanelMsg(flow, 'Keep this page open while signing in; this browser cannot retain the pending form.', 'err');
   var codeInput = flow.querySelector('.login-input');
   if (codeInput) {
     codeInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') submitAdd(); });
     codeInput.focus();
   }
-  window.open(data.authorizeUrl, '_blank', 'noopener');
+  if (activeAdd.watch) scheduleAddPoll();
+  window.open(activeAdd.authorizeUrl, '_blank', 'noopener');
+}
+
+var addPollTimer = null;
+
+function scheduleAddPoll() {
+  stopAddPoll();
+  addPollTimer = setTimeout(checkAddStatus, 1500);
+}
+
+function stopAddPoll() {
+  if (addPollTimer) clearTimeout(addPollTimer);
+  addPollTimer = null;
+}
+
+async function checkAddStatus() {
+  var add = activeAdd;
+  if (!add || add.spent || add.finished) return;
+  var res, data;
+  try {
+    res = await fetch('/profiles/add/status?addId=' + encodeURIComponent(add.addId), { cache: 'no-store' });
+    data = await res.json();
+  } catch (err) {
+    if (activeAdd === add) scheduleAddPoll();
+    return;
+  }
+  if (activeAdd !== add || add.spent || add.finished) return;
+  if (res.ok && data.status === 'waiting') { scheduleAddPoll(); return; }
+  if (res.ok && data.status === 'completed') { finishAdd(add, data.profileId); return; }
+  add.spent = true;
+  savePendingAdd(null);
+  setPanelMsg(addFlow(), data.error || 'Could not create the profile.', 'err');
+}
+
+// The poll and a paste can both report one sign-in; it is applied once, and a
+// form already reset for another add is left alone.
+function finishAdd(add, createdProfile) {
+  if (add.finished) return;
+  add.finished = true;
+  if (activeAdd === add) resetAddForm('');
+  meridianCardStatus.beginUpdate(createdProfile || add.profile);
+  if (window.meridianHeaderRefresh) window.meridianHeaderRefresh();
+  refresh();
 }
 
 async function submitAdd() {
-  if (!activeAdd || activeAdd.spent) return;
+  var add = activeAdd;
+  if (!add || add.spent || add.finished || add.submitting) return;
   var flow = addFlow();
   var input = flow ? flow.querySelector('.login-input') : null;
   var value = input ? input.value.trim() : '';
@@ -2364,22 +2458,33 @@ async function submitAdd() {
   var buttons = flow ? flow.querySelectorAll('button') : [];
   for (var i = 0; i < buttons.length; i++) buttons[i].disabled = true;
   setPanelMsg(flow, 'Creating\\u2026', 'busy');
+  add.submitting = true;
 
   var res, data;
   try {
     res = await fetch('/profiles/add/complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ addId: activeAdd.addId, code: value })
+      body: JSON.stringify({ addId: add.addId, code: value })
     });
     data = await res.json();
   } catch (err) {
+    add.submitting = false;
+    if (activeAdd !== add) return;
     setPanelMsg(flow, 'Could not reach Meridian.', 'err');
     for (var j = 0; j < buttons.length; j++) buttons[j].disabled = false;
     return;
   }
+  add.submitting = false;
 
   if (!res.ok) {
+    if (activeAdd !== add || add.finished) return;
+    if (data.code === 'expired_add' && add.watch) {
+      var cancel = flow ? flow.querySelector('.login-cancel') : null;
+      if (cancel) cancel.disabled = false;
+      await checkAddStatus();
+      return;
+    }
     setPanelMsg(flow, data.error || 'Could not create the profile.', 'err');
     var cancelBtn = flow ? flow.querySelector('.login-cancel') : null;
     if (cancelBtn) cancelBtn.disabled = false;
@@ -2390,17 +2495,14 @@ async function submitAdd() {
     } else {
       // The code is spent. Keep the panel so the reason stays readable —
       // Cancel is the way back to the form.
-      activeAdd.spent = true;
+      add.spent = true;
+      stopAddPoll();
       savePendingAdd(null);
     }
     return;
   }
 
-  var created = activeAdd ? activeAdd.profile : null;
-  resetAddForm('');
-  if (created) meridianCardStatus.beginUpdate(created);
-  if (window.meridianHeaderRefresh) window.meridianHeaderRefresh();
-  refresh();
+  finishAdd(add, data.profile);
 }
 
 function cancelAdd() {

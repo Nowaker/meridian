@@ -344,7 +344,8 @@ src/
 │   ├── authLifecycle.ts       ← Per-credential login history: logins, renewals, logouts (leaf, I/O)
 │   ├── profileLogin.ts        ← Browser re-authentication state, redirect/paste completion and status
 │   ├── profileAdd.ts          ← Browser profile creation and isolated credential persistence
-│   ├── claudeSignInRelay.ts    ← Same-instance confirmation links and explicit Claude OAuth activation
+│   ├── claudeSignInRelay.ts    ← Same-instance confirmation, browser probe and explicit Claude OAuth activation
+│   ├── claudeCallbackRelay.ts  ← Per-port callback relays and per-flow probe/state custody
 │   ├── profileOAuthBody.ts    ← Runtime schemas for browser OAuth request bodies (pure)
 │   ├── statusProbe.ts         ← Asks a busy port whether it is Meridian, and collects what / shows
 │   ├── agentDefs.ts           ← Subagent definition extraction from tool descriptions
