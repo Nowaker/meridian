@@ -16,12 +16,9 @@
  * redirect is the one alternative to the code-display page that will be
  * accepted — an origin like `meridian.example.com` cannot be registered.
  *
- * That is also the flow's limit: a redirect to loopback only comes back to
- * Meridian when the browser is on the same host (directly, or through an SSH
- * port-forward, since the forward makes the same loopback address reach it).
- * A browser on another machine keeps the paste flow, which is why both
- * authorize URLs are minted from ONE PKCE challenge and either may be
- * completed — the same thing Claude Code does with its manual/automatic pair.
+ * A browser needs a path back through its own loopback, directly, through a
+ * port forward, or through an operator's callback relay. Both authorize URLs
+ * are minted from one PKCE challenge so paste can still finish the same login.
  *
  * This is a leaf module — no imports from server.ts or session/.
  */
@@ -82,6 +79,7 @@ interface PendingLogin {
   loopbackAuthorizeUrl?: string
   /** Present only when this login was started with a usable loopback origin. */
   loopbackRedirectUri?: string
+  decision: "direct" | "forwarded" | "probe" | "unavailable"
 }
 
 interface FinishedLogin {
@@ -171,12 +169,10 @@ export interface StartLoginSuccess {
    */
   loopbackAuthorizeUrl?: string
   /**
-   * Status URL for THIS login on the loopback origin, for the page to probe.
+   * Legacy status URL for THIS login on the loopback origin.
    *
-   * Deliberately the status route rather than something like `/health`: a 200
-   * from it proves the browser can reach loopback AND that what answers there
-   * is the same instance holding this login. Anything else on that port
-   * answers 410 and the page keeps the paste flow.
+   * Kept for clients that do their own probe. The auto confirmation builds a
+   * separate, status-free probe that does not require the configured API key.
    */
   loopbackProbeUrl?: string
   expiresAt: number
@@ -516,8 +512,9 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
   // answers on (`X-Forwarded-For`). Possible is everything else with a port to
   // guess at. The first picks the mode; the second is offered for the page to
   // probe.
-  const certainLoopbackUri = resolveLoopbackRedirectUri(params.hostHeader)
-    ?? (clientIsOnThisHost(params.forwardedFor) ? loopbackRedirectUriForPort(params.serverPort) : undefined)
+  const directLoopbackUri = resolveLoopbackRedirectUri(params.hostHeader)
+  const forwardedLoopbackUri = clientIsOnThisHost(params.forwardedFor) ? loopbackRedirectUriForPort(params.serverPort) : undefined
+  const certainLoopbackUri = directLoopbackUri ?? forwardedLoopbackUri
   const loopbackRedirectUri = certainLoopbackUri ?? loopbackRedirectUriForPort(params.serverPort)
   const pasteAuthorizeUrl = buildAuthorizeUrl({
     codeChallenge: pkce.codeChallenge,
@@ -545,6 +542,7 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
     pasteAuthorizeUrl,
     loopbackAuthorizeUrl,
     loopbackRedirectUri,
+    decision: directLoopbackUri ? "direct" : forwardedLoopbackUri ? "forwarded" : loopbackRedirectUri ? "probe" : "unavailable",
   })
 
   return {
@@ -562,12 +560,12 @@ export function startProfileLogin(params: StartLoginParams): StartLoginSuccess |
   }
 }
 
-export function profileLoginAuthorization(loginId: string, mode: LoginMode, owner: SignInFence, now = Date.now()) {
+export function profileLoginSignIn(loginId: string, owner: SignInFence, now = Date.now()) {
   prune(now)
   const pending = pendingLogins.get(loginId)
   if (!pending || pending.signIn.owner !== owner) return undefined
-  const authorizeUrl = mode === "redirect" ? pending.loopbackAuthorizeUrl : pending.pasteAuthorizeUrl
-  return authorizeUrl ? { authorizeUrl, signIn: pending.signIn } : undefined
+  const { profileId, state, signIn, pasteAuthorizeUrl, loopbackAuthorizeUrl, loopbackRedirectUri, decision } = pending
+  return { profileId, state, signIn, pasteAuthorizeUrl, loopbackAuthorizeUrl, loopbackRedirectUri, decision }
 }
 
 /**

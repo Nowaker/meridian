@@ -48,13 +48,13 @@ an unused profile directory. Profiles created by Meridian already have an explic
 directory. While a token exchange is running, status polling continues to report
 the login as waiting; duplicate completions cannot redeem the code again.
 
-Meridian checks the account and organization UUIDs before replacing a browser profile's credentials. If you sign in as another account already verified on this instance, Meridian renews only that profile and offers to retry the one you chose. If it cannot verify a unique destination, it writes nothing. Use **Add a profile** to connect an account this Meridian does not already know. Sign-ins performed directly by Claude Code do not go through this check.
+Meridian checks the account and organization UUIDs before replacing a browser profile's credentials. If you sign in as another account already verified on this instance, Meridian renews only that profile and offers to retry the one you chose. If it cannot verify a unique destination, it writes nothing. Older cached account facts that cannot be tied to the stored credential are not proof: when that credential has already expired, use **Add a profile** to establish a new sign-in rather than overwriting it. Sign-ins performed directly by Claude Code do not go through this check.
 
 **It is an ordinary link, and that is deliberate.** The browser's context menu can open it in an incognito or private window, or copy it to a different browser or profile. The opaque link returns to the issuing Meridian instance first. Opening or previewing it does not start anything; **Continue to Claude** activates that sign-in and redirects to the provider. The verifier never leaves Meridian. Treat the link as a short-lived sign-in handle: keep it private. If Meridian restarted or the link expired, return to the profile's card and start a new sign-in.
 
-That works whenever the **browser** is on the machine Meridian runs on — including through an SSH port-forward, and including when you reached the UI by some other name such as a LAN or tailnet hostname. What matters is the browser's position, not the URL in its address bar, so the page settles it by measurement: before opening the sign-in tab it asks the browser to reach Meridian on loopback, and takes the redirect flow only if that answers.
+That works when the **browser** can return the callback to the same Meridian, whether it is on the server itself, has an SSH port-forward, or has an authorized callback relay. For a sign-in opened under another hostname, the confirmation tab checks its own loopback after you click **Continue to Claude**. It does not rely on a probe from the tab or browser that minted the link. The check needs no Meridian API key and confirms the exact sign-in, not just that the port answers.
 
-A browser on a *different* machine cannot reach it, the check fails in under two seconds, and the panel asks for the code instead. Either form is accepted: the **bare code** Claude shows you, or the **whole callback URL** from the address bar (`https://platform.claude.com/oauth/code/callback?code=…&state=…`), which is usually easier to copy. The redirect flow also offers **Paste a code instead** as a manual fallback, which does not restart anything — both sign-in URLs belong to the same login.
+If loopback is unreachable, the port is occupied, the browser blocks local-network access, or there is no listener to check, the confirmation uses Anthropic's hosted code page instead. In Chrome, grant **Local network access** once for the Meridian site origin to enable HTTPS-to-loopback automation. If a permission prompt outlasts the check, grant it and start a fresh sign-in, or finish the current one by pasting. Paste the **bare code** Claude shows or the **whole callback URL** from the address bar. If Claude already tried a loopback redirect that failed, you can paste that whole address too. Both authorize links belong to one sign-in; only one completion is accepted.
 
 **Why the browser sometimes has to be on the same host.** Anthropic publishes the Claude Code client's registration at [`https://claude.ai/oauth/claude-code-client-metadata`](https://claude.ai/oauth/claude-code-client-metadata), and it declares exactly three ways back:
 
@@ -62,15 +62,16 @@ A browser on a *different* machine cannot reach it, the check fails in under two
 "redirect_uris": ["http://localhost/callback", "http://127.0.0.1/callback"]
 ```
 
-plus the hosted code-display page, `https://platform.claude.com/oauth/code/callback`. The loopback pair is the [RFC 8252 §7.3](https://datatracker.ietf.org/doc/html/rfc8252#section-7.3) convention, where the port is not part of the match — which is why Meridian can use whichever port you reached it on. A redirect URI belonging to *your* hostname cannot be added to Anthropic's registration, so it would be rejected at the authorize step; the paste flow is what remains for that case.
+plus the hosted code-display page, `https://platform.claude.com/oauth/code/callback`. The loopback pair is the [RFC 8252 §7.3](https://datatracker.ietf.org/doc/html/rfc8252#section-7.3) convention: a client can choose the loopback port, but it must keep the registered host and path. Claude Code uses a port chosen at sign-in. Meridian never sends a third-party relay URL as `redirect_uri`.
+
+For a browser on another machine, configure a trusted HTTPS `MERIDIAN_PUBLIC_URL` and an [OAuth callback event hook](configuration.md#event-hooks). On explicit confirmation, the hook can open the announced port on the browser's machine. It forwards the exact loopback probe and `/callback` GET to the announced `.../callback/<id>` base, keeping the path, query and response headers. The relay does not handle provider pages, and a hook receipt alone never selects redirect mode. Without a working relay on that browser's machine, use paste or forward the port yourself.
 
 For scripting, use the same login routes and confirmation relay:
 
 ```bash
 # mode is "redirect" when the Host you call with is a loopback address, else "paste".
-# In "paste" mode the reply also carries loopbackAuthorizeUrl + loopbackProbeUrl:
-# fetch the probe, and if it answers {"status":"waiting"} you can use the
-# loopback URL after all — that is exactly what the web UI does.
+# Prefer autoAuthorizeUrl in a browser when offered. authorizeUrl keeps the
+# original mode; pasteAuthorizeUrl explicitly chooses the hosted code flow.
 # → {"loginId":"…","mode":"redirect","authorizeUrl":"…","pasteAuthorizeUrl":"…","expiresAt":…,"profile":"work"}
 curl -X POST http://127.0.0.1:3456/profiles/login/start \
   -H 'Content-Type: application/json' -d '{"profile":"work"}'
@@ -90,7 +91,7 @@ If a different profile was renewed, completion and status also return `requested
 Details worth knowing:
 
 - The confirmation relay requires no API key. Its handle must match an unexpired sign-in minted by the same instance; GET is passive and POST confirms it. A [restart fence](configuration.md#fencing-sign-ins-before-a-restart) stops new activations but does not block already active sign-ins from completing.
-- The loopback check the page runs is that login's own `/profiles/login/status` URL, so a reply proves both that the browser can reach loopback *and* that what answered is the instance holding this login. Anything else listening on the port answers 410 and the paste flow stands.
+- The automatic confirmation uses a no-store, status-free probe for the exact pending handle. The ordinary status route still requires the configured API key and keeps its existing response.
 - A login is **single-use** and expires **10 minutes** after it starts. `state` must match the login it was started with, exactly as the CLI requires; on the redirect path that `state` is what identifies the login at all.
 - `GET /callback` is deliberately **not** behind `MERIDIAN_API_KEY` — Anthropic's redirect carries no key. It acts only on an unguessable, single-use `state` minted by `/profiles/login/start`, which *is* gated, and answers 410 to anything else.
 - Only **claude-max** profiles have this flow. `api` and `oauth-token` profiles are refused with the reason — replace an OAuth token with `meridian profile remove <name> && meridian profile add <name> --oauth-token`.
@@ -102,8 +103,8 @@ Details worth knowing:
 A new Claude account can be added from the Profiles page without a shell on the Meridian host. Under **Add a profile**, type a name and click **Add profile**:
 
 1. Meridian validates the name and opens a confirmation in a new tab. Click **Continue to Claude** to start the sign-in.
-2. Sign in to the Claude account this profile should use. Claude shows you a code.
-3. Paste it back — the **bare code** or the **whole callback URL**, exactly as for a re-login.
+2. Sign in to the Claude account this profile should use. If the browser can return the callback, Meridian creates the profile automatically and the Add form updates.
+3. If Claude shows you a code instead, paste the **bare code** or the **whole callback URL**, exactly as for a re-login.
 
 The profile appears in the list with its own exclusive directory under
 `~/.config/meridian/profiles/.add-*/`, recorded as `claudeConfigDir` in
@@ -116,6 +117,9 @@ the winner's credentials.
 curl -X POST http://127.0.0.1:3456/profiles/add/start \
   -H 'Content-Type: application/json' -d '{"profile":"work"}'
 
+# automatic flow, when offered: open autoAuthorizeUrl and confirm it
+curl 'http://127.0.0.1:3456/profiles/add/status?addId=…'
+
 # `code` accepts the bare code or the full callback URL
 curl -X POST http://127.0.0.1:3456/profiles/add/complete \
   -H 'Content-Type: application/json' -d '{"addId":"…","code":"…"}'
@@ -125,7 +129,7 @@ curl -X POST http://127.0.0.1:3456/profiles/add/complete \
 uses an exclusive directory; the `profiles.json` entry is written only once it
 succeeds and the name is still available. Rejected attempts remove their own
 directory and never change the winning profile's credentials. On macOS, the
-existing credential-store API cannot delete an unreferenced Keychain item left
+  existing credential-store API cannot delete an unreferenced Keychain item left
 by a rejected creation. Just start again with an available name.
 
 **Who can do this.** These routes inherit `/profiles/*`'s `requireAuth`, so they are behind `MERIDIAN_API_KEY` **when that key is set**. When it is not set - the default - the only thing standing between this page and account changes is whatever reaches the port: bind Meridian to loopback, or to a private network you trust. The page also supports renaming through its separate rename route, and removal through the trash can on each card.
