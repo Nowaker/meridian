@@ -43,8 +43,20 @@ WITH coverage AS MATERIALIZED (
       OR (category = 'error' AND level = 'error' AND (
         message = request_id || ' stream_handler_failed ' || @legacy
         OR (instr(message, request_id || ' sdk_termination reason=unknown ') = 1
-          AND (substr(message, -length(@legacyRaw)) = @legacyRaw
-            OR instr(substr(message, length(request_id) + 1), @legacyRaw || ' envelope=') > 0))
+          AND EXISTS (
+            SELECT 1 FROM (
+              SELECT
+                -- The stream envelope has no quotes; trim back to the last JSON closing quote.
+                rtrim(message, 'abcdefghijklmnopqrstuvwxyz0123456789_=/ ') AS fields,
+                instr(substr(message, length(request_id) + 1), @legacyRaw || ' stderr="') AS stderrMarker
+            )
+            WHERE (fields = message
+              OR substr(message, length(fields) + 1) GLOB ' envelope=open blocks=[0-9]* text=[0-9]* tools=[0-9]*/[0-9]*'
+              OR substr(message, length(fields) + 1) GLOB ' envelope=unopened blocks=[0-9]* text=[0-9]* tools=[0-9]*/[0-9]*')
+              AND (substr(fields, -length(@legacyRaw)) = @legacyRaw
+                OR (stderrMarker > 0
+                  AND json_valid(substr(fields, length(request_id) + stderrMarker + length(@legacyRaw || ' stderr=')))))
+          ))
       ))
     )
 ), confirmed AS MATERIALIZED (

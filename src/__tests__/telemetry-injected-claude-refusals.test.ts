@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import Database from "libsql"
+import { extractSdkTermination, formatSdkTermination } from "../proxy/errors"
 import { injectedClaudeRefusalMarker } from "../telemetry/injectedClaudeRefusals"
 import { createTelemetryRoutes } from "../telemetry/routes"
 import { createSqliteStores } from "../telemetry/sqlite"
@@ -10,6 +11,8 @@ import type { DiagnosticLog, RequestMetric } from "../telemetry/types"
 
 const UNTIL = Date.UTC(2026, 11, 12)
 const SINCE = UNTIL - 86_400_000
+const LEGACY_REFUSAL = "HTTP 401 Unauthorized: injected Claude access was refused"
+const STREAM_ENVELOPE = " envelope=unopened blocks=0 text=0 tools=0/0"
 
 let dir: string
 let db: Database.Database
@@ -109,6 +112,23 @@ it("pairs a persisted recovery marker with the finalized profile even when its m
   expect(stores.telemetry.countInjectedClaudeRefusals?.(UNTIL)).toEqual([{ profileId: "work", count: 1 }])
 })
 
+it.each([
+  ["raw at end", "non-stream", false],
+  ["raw then envelope", "stream", false],
+  ["raw then stderr at end", "non-stream", true],
+  ["raw then stderr then envelope", "stream", true],
+] as const)("counts a persisted legacy refusal with %s", (_shape, mode, hasStderr) => {
+  coverWindow()
+  const abort = { cause: "none", aborted: false } as const
+  const stderr = hasStderr ? '\nSubprocess stderr: synthetic "quote" and \\ and envelope=open' : ""
+  const termination = extractSdkTermination(LEGACY_REFUSAL + stderr)
+  const envelope = mode === "stream" ? STREAM_ENVELOPE : ""
+  metric("legacy-shape", "work", { mode })
+  legacy("legacy-shape", { message: `legacy-shape ${formatSdkTermination(termination, { model: "opus", abort })}${envelope}` })
+
+  expect(stores.telemetry.countInjectedClaudeRefusals?.(UNTIL)).toEqual([{ profileId: "work", count: 1 }])
+})
+
 it("ignores out-of-window, non-Claude, unrelated and non-definite refusal evidence", () => {
   coverWindow()
   metric("old-metric", "old-metric", { timestamp: SINCE - 1 })
@@ -135,6 +155,13 @@ it("ignores out-of-window, non-Claude, unrelated and non-definite refusal eviden
   legacy("quote", { message: 'quote sdk_termination reason=unknown raw="unrelated: injected Claude access was refused"' })
   metric("source-quote", "source-quote")
   legacy("source-quote", { message: 'source-quote sdk_termination reason=unknown source= raw="HTTP 401 Unauthorized: injected Claude access was refused" abort=none raw="HTTP 401 Unauthorized: invalid key"' })
+  const quoted = `synthetic raw=${JSON.stringify(LEGACY_REFUSAL)} stderr="not a field"${STREAM_ENVELOPE}`
+  metric("quoted-fields", "quoted-fields")
+  legacy("quoted-fields", { message: `quoted-fields ${formatSdkTermination({ reason: "unknown", rawTail: quoted, stderrTail: quoted }, {
+    abort: { cause: "none", aborted: false },
+  })}${STREAM_ENVELOPE}` })
+  metric("malformed-stderr", "malformed-stderr")
+  legacy("malformed-stderr", { message: `malformed-stderr sdk_termination reason=unknown abort=none raw=${JSON.stringify(LEGACY_REFUSAL)} stderr="unfinished${STREAM_ENVELOPE}` })
   metric("untrusted-log-kind", "untrusted-log-kind")
   legacy("untrusted-log-kind", { category: "session" })
   metric("wrong-profile", "other-hop", { status: 200, error: null })
