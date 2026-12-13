@@ -435,10 +435,8 @@ export async function runCli(
         case "verified": {
           const { loggedIn, subscriptionType } = probe.status
           if (!loggedIn) {
-            console.error("\x1b[31m✗ Not logged in to Claude.\x1b[0m Run: claude login")
-            process.exit(1)
-          }
-          if (subscriptionType !== "max") {
+            console.error("\x1b[33m⚠ Not logged in to Claude.\x1b[0m Run: claude login, or sign in from the Profiles page (/profiles).")
+          } else if (subscriptionType !== "max") {
             console.error(`\x1b[33m⚠ Claude subscription: ${subscriptionType || "unknown"} (Max recommended)\x1b[0m`)
           }
           break
