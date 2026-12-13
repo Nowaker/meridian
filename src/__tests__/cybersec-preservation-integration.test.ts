@@ -6,7 +6,9 @@
  * activation, the routing settings and telemetry following that decision.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { rmSync } from "node:fs"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
@@ -50,7 +52,6 @@ const { resetCvpAccessCacheForTests } = await import("../proxy/cvpAccess")
 const { CYBERSEC_PRESERVATION_HEADER, resolveCybersecPreservation } = await import("../proxy/managedExclusionEvidence")
 const { __setFetchOAuthUsageOverride } = await import("../proxy/oauthUsage")
 const { rateLimitStore } = await import("../proxy/rateLimitStore")
-const { configPath } = await import("../configDir")
 const { setSetting } = await import("../settings")
 
 // team is the CVP holder the supervisor keeps for cybersec work.
@@ -63,30 +64,22 @@ const PROFILES = [
 
 const realFetch = globalThis.fetch
 const savedEnv: Record<string, string | undefined> = {}
-const ENV_KEYS = ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_CLAUDE_EXTRA_USAGE"]
+const ENV_KEYS = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_CLAUDE_EXTRA_USAGE"]
+let configDir: string
 let turn = 0
 
 beforeEach(async () => {
+  for (const key of ENV_KEYS) savedEnv[key] = process.env[key]
+  configDir = mkdtempSync(join(tmpdir(), "meridian-preservation-"))
+  process.env.MERIDIAN_CONFIG_DIR = configDir
   served = []
   failTokens = new Set()
-  rmSync(configPath("cvp-access.json"), { force: true })
-  rmSync(configPath("organizations.json"), { force: true })
   resetCvpAccessCacheForTests()
   clearAccountModels()
   rateLimitStore.clear()
   await clearSessionCache()
   resetActiveProfile()
-  setSetting("activeProfile", undefined)
-  setSetting("routingExcludedProfiles", [])
-  setSetting("routingManagedExcludedProfiles", [])
-  setSetting("routingHeldProfiles", [])
-  setSetting("routingManagedReasons", undefined)
-  setSetting("cvpProfileOrder", undefined)
-  setSetting("cvpActiveProfile", undefined)
-  setSetting("cvpManagedExcludedProfiles", undefined)
-  setSetting("cybersecPreservationDefault", undefined)
   __setFetchOAuthUsageOverride(async () => null)
-  for (const key of ENV_KEYS) savedEnv[key] = process.env[key]
   process.env.MERIDIAN_ROUTING = "active+priority"
   process.env.MERIDIAN_PROFILE_ORDER = "team,max,team2,solo"
   delete process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
@@ -102,15 +95,14 @@ beforeEach(async () => {
 
 afterEach(() => {
   globalThis.fetch = realFetch
+  __setFetchOAuthUsageOverride(null)
+  rateLimitStore.clear()
+  resetActiveProfile()
   for (const [key, value] of Object.entries(savedEnv)) {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
-  __setFetchOAuthUsageOverride(null)
-  rateLimitStore.clear()
-  resetActiveProfile()
-  setSetting("activeProfile", undefined)
-  setSetting("cybersecPreservationDefault", undefined)
+  rmSync(configDir, { recursive: true, force: true })
 })
 
 type TestApp = ReturnType<typeof createProxyServer>["app"]
