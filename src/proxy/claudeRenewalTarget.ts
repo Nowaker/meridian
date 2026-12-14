@@ -131,7 +131,7 @@ type Identity = { readonly accountUuid: string; readonly organizationUuid: strin
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 function verifiedUuid(value: string | null | undefined): string | undefined {
-  return value && UUID.test(value) ? value : undefined
+  return value && UUID.test(value) ? value.toLowerCase() : undefined
 }
 
 function verifiedPair(evidence: { readonly accountUuid?: string | null; readonly organizationUuid?: string | null } | undefined): Identity | undefined {
@@ -140,11 +140,11 @@ function verifiedPair(evidence: { readonly accountUuid?: string | null; readonly
   return accountUuid && organizationUuid ? { accountUuid, organizationUuid } : undefined
 }
 
-function freshIdentity({ tokenIdentity, profileIdentity }: RedeemedLogin): Identity | undefined {
+function freshIdentity({ tokenIdentity, profileIdentity }: RedeemedLogin): Identity | "conflict" | undefined {
   for (const key of ["accountUuid", "organizationUuid"] as const) {
     const token = verifiedUuid(tokenIdentity[key])
     const profile = verifiedUuid(profileIdentity[key])
-    if (token && profile && token !== profile) return undefined
+    if (token && profile && token !== profile) return "conflict"
   }
   return verifiedPair(profileIdentity) ?? verifiedPair(tokenIdentity)
 }
@@ -155,15 +155,7 @@ type IdentityLookup = {
   readonly now: number
 }
 
-/**
- * The account a profile holds, best evidence first: the organization record
- * read for exactly the stored bearer, a live read of a still-valid bearer, and
- * then the profile's last recorded account. Renewing an expired login is the
- * common case, and its record is often bound to an older bearer or to none
- * (a record copied from another machine), yet it still names the account the
- * profile was signed in to.
- */
-async function storedIdentity(candidate: Candidate, lookup: IdentityLookup): Promise<Identity | undefined> {
+async function credentialIdentity(candidate: Candidate, lookup: IdentityLookup): Promise<Identity | undefined> {
   const record = lookup.records[candidate.binding.id]
   const oauth = candidate.credentials?.claudeAiOauth
   if (typeof oauth?.accessToken === "string" && oauth.accessToken && Number.isFinite(oauth.expiresAt)) {
@@ -177,7 +169,7 @@ async function storedIdentity(candidate: Candidate, lookup: IdentityLookup): Pro
       if (live) return live
     }
   }
-  return verifiedPair(record)
+  return undefined
 }
 
 function matches(want: Identity, actual: Identity | undefined): boolean {
@@ -193,21 +185,18 @@ export async function publishClaudeRenewal(observed: ObservedTargets, redeemed: 
   const requested = candidates.find(candidate => candidate.binding.id === requestedId)
   if (!requested || !currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
 
-  // Only positive evidence that the login belongs to another account refuses
-  // or reroutes a renewal. Missing evidence renews the profile the user asked
-  // for, as renewal did before this guard: a lookup that failed is not a reason
-  // to leave an account signed out.
   const identity = freshIdentity(redeemed)
+  if (identity === "conflict") return renewalRefusal("renewal_identity_unverified")
   let selected = requested
   if (!identity) {
     claudeLog("renewal.identity_unverified", { profile: requestedId, missing: "fresh" })
   } else {
     const lookup = { records: organizationNames(), fetchFn: options.fetchFn, now: options.now ?? Date.now() }
-    const priorIdentity = await storedIdentity(requested, lookup)
+    const priorIdentity = await credentialIdentity(requested, lookup) ?? verifiedPair(lookup.records[requestedId])
     if (!currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
     if (!matches(identity, priorIdentity)) {
       const alternatives = await Promise.all(candidates.filter(candidate => candidate !== requested).map(async candidate =>
-        matches(identity, await storedIdentity(candidate, lookup)) ? candidate : undefined))
+        matches(identity, await credentialIdentity(candidate, lookup)) ? candidate : undefined))
       if (!currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
       const [match, competing] = alternatives.filter(candidate => candidate !== undefined)
       if (competing) return renewalRefusal("renewal_identity_ambiguous")

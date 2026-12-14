@@ -93,7 +93,7 @@ function accountProfile(identity: ProviderIdentity): Response {
   })
 }
 
-function mockGrantFor(account: string, profileResponse: () => Response) {
+function mockGrantFor(account: string, profileResponse: () => Response, tokenIdentity?: ProviderIdentity) {
   const issued = {
     accessToken: `fixture-${account}-new-access`,
     refreshToken: `fixture-${account}-new-refresh`,
@@ -113,6 +113,10 @@ function mockGrantFor(account: string, profileResponse: () => Response) {
           refresh_token: issued.refreshToken,
           expires_at: issued.expiresAt,
           scope: "user:inference user:profile",
+          ...(tokenIdentity ? {
+            account: { uuid: tokenIdentity.accountUuid },
+            organization: { uuid: tokenIdentity.organizationUuid },
+          } : {}),
         })
       }
       if (request.url === "https://api.anthropic.com/api/oauth/profile" && request.method === "GET") {
@@ -200,13 +204,36 @@ const refusals = [
     extraProfile: { ...accountB, id: "account-b-duplicate" },
     code: "renewal_identity_ambiguous",
   },
+  {
+    reason: "disagreement between the fresh token and profile account UUIDs",
+    response: () => accountProfile(accountA),
+    tokenIdentity: { ...accountA, accountUuid: accountB.accountUuid },
+    code: "renewal_identity_unverified",
+  },
+  {
+    reason: "disagreement between the fresh token and profile organization UUIDs",
+    response: () => accountProfile(accountA),
+    tokenIdentity: { ...accountA, organizationUuid: accountB.organizationUuid },
+    code: "renewal_identity_unverified",
+  },
+  {
+    reason: "a known requested-account mismatch with only a historical match for the alternative",
+    response: () => accountProfile(accountB),
+    staleAlternative: true,
+    code: "renewal_identity_mismatch",
+  },
 ]
 
 it.each(refusals)("leaves every credential untouched on $reason", async scenario => {
-  const profiles = [seedExpiredProfile(accountA, now - 120_000), seedExpiredProfile(accountB, now - 60_000)]
+  const a = seedExpiredProfile(accountA, now - 120_000)
+  const b = seedExpiredProfile(accountB, now - 60_000)
+  if (scenario.staleAlternative) {
+    writeFileSync(b.path, JSON.stringify({ claudeAiOauth: { ...b.oauth, accessToken: "fixture-b-replaced-expired-bearer" } }))
+  }
+  const profiles = [a, { ...b, before: readFileSync(b.path) }]
   if (scenario.extraProfile) profiles.push(seedExpiredProfile(scenario.extraProfile, now - 30_000))
-  const { response, code } = scenario
-  const { fetchFn } = mockGrantFor("refused", response)
+  const { response, code, tokenIdentity } = scenario
+  const { fetchFn } = mockGrantFor("refused", response, tokenIdentity)
 
   const result = await completeRenewal(profiles.map(item => item.profile), fetchFn)
 
