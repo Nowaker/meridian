@@ -12,6 +12,7 @@ import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManaged
 import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
 import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAccessRefusal } from "./injectedClaudeRefresh"
 import { injectedTokenRoutes } from "./injectedTokenRoutes"
+import { ensureTokenRouteSecret } from "./tokenRouteSecret"
 import { chatGptSeatBlocksInjection, withInjectedChatGptSeats } from "./chatgpt/injectedSource"
 import { resolveChatGptSource } from './chatgpt/config'
 import { startRenewalSchedule } from './chatgpt/owned'
@@ -12871,6 +12872,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   // --- Profile management routes ---
 
+  // Created now so the processes that push and receive tokens find it before
+  // their first call; the routes refuse while it is unusable.
+  try {
+    ensureTokenRouteSecret()
+  } catch (error) {
+    if (!(error instanceof Error)) throw error
+    console.error(`[PROXY] Token route secret unavailable: ${error.message}`)
+  }
   const tokenRoutes = injectedTokenRoutes({
     tokens: injectedTokens,
     async exportOwn() {

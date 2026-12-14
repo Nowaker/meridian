@@ -9,6 +9,7 @@ import * as tokens from "../proxy/tokenRefresh"
 import { createOwnedCredentialStore, installModelsMock } from "./modelsMock"
 import { installSdkMock } from "./sdkMock"
 import { saveSettings } from "../settings"
+import { ensureTokenRouteSecret, TOKEN_ROUTE_SECRET_HEADER } from "../proxy/tokenRouteSecret"
 
 const seatId = "user-fixture__ws-catalog"
 const claudeSecret = "claude-access-catalog-sentinel"
@@ -200,7 +201,7 @@ test("access token export admits only a direct loopback client and contains no r
   const { app } = createProxyServer({ silent: true, profiles: [{ id: "own", claudeConfigDir: dir },
     { id: "key", type: "api", apiKey }, { id: "setup", oauthToken: setupToken }] })
   const fetchExport = (host: string, peer: string, headers: Record<string, string> = {}) => app.fetch(
-    new Request(`http://${host}/profiles/access-tokens`, { headers: { host, ...headers } }),
+    new Request(`http://${host}/profiles/access-tokens`, { headers: { host, [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret(), ...headers } }),
     { incoming: { socket: { remoteAddress: peer } } },
   )
   const response = await fetchExport("127.0.0.1:3899", "127.0.0.1")
@@ -228,7 +229,7 @@ test("a push saves only known, unexpired borrowed seats, then replaces the entir
   plantChatGpt()
   const { app } = createProxyServer({ silent: true, profiles: [{ id: "own", claudeConfigDir: own }, { id: "borrowed", claudeConfigDir: borrowed }] })
   const push = (body: unknown) => app.fetch(new Request("http://127.0.0.1:3899/profiles/injected-tokens", {
-    method: "POST", headers: { host: "127.0.0.1:3899", "content-type": "application/json" }, body: JSON.stringify(body),
+    method: "POST", headers: { host: "127.0.0.1:3899", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() }, body: JSON.stringify(body),
   }), loopback)
   const token = { accessToken: "synthetic-injected-catalog-fixture", expiresAt }
   const empty = { version: 1, generatedAt: "2026-12-07T12:00:00Z", source: "fixture-master", claude: [], chatgpt: [] }
@@ -248,7 +249,7 @@ test("a push saves only known, unexpired borrowed seats, then replaces the entir
   expect(loaded.find(entry => entry.id === "borrowed")).toMatchObject({ credentialSource: "injected", injectedExpiresAt: expiresAt,
     injectedSource: "fixture-master", loggedIn: false, loginState: "needs_login" })
   expect(loaded.find(entry => entry.id === "new-seat")).toMatchObject({ credentialSource: "injected", loggedIn: false, loginState: "needs_login" })
-  const exported = await app.fetch(new Request("http://127.0.0.1:3899/profiles/access-tokens", { headers: { host: "127.0.0.1:3899" } }), loopback)
+  const exported = await app.fetch(new Request("http://127.0.0.1:3899/profiles/access-tokens", { headers: { host: "127.0.0.1:3899", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() } }), loopback)
   expect((await exported.text()).includes(token.accessToken)).toBe(false)
   expect((await push({ ...empty, claude: [{ id: "borrowed", ...token, refreshToken: "must-never-enter" }] })).status).toBe(400)
   expect((await push({ ...empty, source: "x".repeat(1_048_576) })).status).toBe(413)
@@ -279,7 +280,7 @@ test("ChatGPT retires a refused injection, prefers a live local seat, and accept
   }, { preconnect: originalFetch.preconnect }))
   const proxy = createProxyServer({ silent: true })
   const { app } = proxy
-  const headers = { host: "localhost:3981", "content-type": "application/json" }
+  const headers = { host: "localhost:3981", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() }
   const push = () => app.fetch(new Request("http://localhost:3981/profiles/injected-tokens", { method: "POST", headers,
     body: JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), claude: [],
       chatgpt: [{ name: "chat-seat", accountUserId: seatId, accountId: account.accountId, email: account.email, accessToken: borrowed, expiresAt }] }),
@@ -343,7 +344,7 @@ test("the first ChatGPT push enables dispatch metadata without an owned store or
   const before = await (await health()).json()
   expect(Object.hasOwn(before as object, "chatgpt")).toBe(false)
   const res = await app.fetch(new Request("http://localhost:3899/profiles/injected-tokens", {
-    method: "POST", headers: { host: "localhost:3899", "content-type": "application/json" }, body: JSON.stringify({
+    method: "POST", headers: { host: "localhost:3899", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() }, body: JSON.stringify({
       version: 1, generatedAt: new Date().toISOString(), claude: [],
       chatgpt: [{ name: "later", accountUserId: "user-later", accountId: "workspace", email: null, accessToken: "synthetic-later", expiresAt }],
     }),

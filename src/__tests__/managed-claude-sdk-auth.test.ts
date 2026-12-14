@@ -12,6 +12,7 @@ import { createOwnedCredentialStore } from "./modelsMock"
 import type { ProfileConfig } from "../proxy/profiles"
 import { managedClaudeSdkChild } from "./managedClaudeSdkChild"
 import { updateAdapterFeatures } from "../proxy/sdkFeatures"
+import { ensureTokenRouteSecret, TOKEN_ROUTE_SECRET_HEADER } from "../proxy/tokenRouteSecret"
 
 const sqliteWitness = process.env.SDK_AUTH_SQLITE_WITNESS === "1"
 if (sqliteWitness) {
@@ -231,7 +232,7 @@ function injectedPush(accessToken: string, expiresAt: number, source = "syntheti
 
 async function pushInjected(accessToken: string, expiresAt: number): Promise<Response> {
   return proxy.app.fetch(new Request("http://localhost/profiles/injected-tokens", {
-    method: "POST", headers: { host: "localhost", "content-type": "application/json" },
+    method: "POST", headers: { host: "localhost", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
     body: JSON.stringify(injectedPush(accessToken, expiresAt)),
   }), { incoming: { socket: { remoteAddress: "127.0.0.1" } } })
 }

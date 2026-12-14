@@ -7,6 +7,7 @@ import { assistantMessage } from "./helpers"
 import { installLoggerMock } from "./loggerMock"
 import { installModelsMock } from "./modelsMock"
 import { installSdkMock } from "./sdkMock"
+import { ensureTokenRouteSecret, TOKEN_ROUTE_SECRET_HEADER } from "../proxy/tokenRouteSecret"
 
 const work = { id: "capacity-work", claudeConfigDir: join(tmpdir(), "capacity-work") }
 const other = { id: "capacity-other", claudeConfigDir: join(tmpdir(), "capacity-other") }
@@ -156,7 +157,7 @@ test.each(["own", "unknown", "injected", "missing", "excluded", "spent"] as cons
     const app = createApp()
     if (alternate === "injected") {
       const push = await app.fetch(new Request("http://127.0.0.1/profiles/injected-tokens", {
-        method: "POST", headers: { host: "127.0.0.1", "content-type": "application/json" },
+        method: "POST", headers: { host: "127.0.0.1", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
         body: JSON.stringify({ version: 1, generatedAt: new Date(now).toISOString(), claude: [
           { id: other.id, accessToken: "synthetic-injected", expiresAt: now + HOUR },
         ], chatgpt: [] }),

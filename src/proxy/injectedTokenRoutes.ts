@@ -2,6 +2,7 @@ import type { Context } from "hono"
 import { getConnInfo } from "@hono/node-server/conninfo"
 import { isCredentialsReadOnly } from "./credentialsMode"
 import { isLoopbackHost, isLoopbackPeer } from "./inflight"
+import { TOKEN_ROUTE_SECRET_FILE, TOKEN_ROUTE_SECRET_HEADER, tokenRouteSecretMatches } from "./tokenRouteSecret"
 import { MAX_TOKEN_PUSH_BYTES, readAccessTokenPush, type AccessTokenPush, type InjectedAccessTokens } from "./injectedAccessTokens"
 
 type Refusal = { readonly id: string; readonly reason: string } | { readonly name: string; readonly reason: string }
@@ -24,7 +25,16 @@ export function injectedTokenRoutes(deps: {
   readonly acceptChatGpt: (accountUserId: string) => string | undefined
 }) {
   const loopback = (c: Context) => {
-    return trustedLoopback(c) ? undefined : c.json({ code: "loopback_required", error: "Use a direct, non-browser connection to this machine's loopback address." }, 403)
+    if (!trustedLoopback(c)) return c.json({ code: "loopback_required", error: "Use a direct, non-browser connection to this machine's loopback address." }, 403)
+    let matches: boolean
+    try {
+      matches = tokenRouteSecretMatches(c.req.header(TOKEN_ROUTE_SECRET_HEADER))
+    } catch (error) {
+      if (!(error instanceof Error)) throw error
+      console.error(`[PROXY] Token route secret unavailable: ${error.message}`)
+      return c.json({ code: "token_secret_unavailable", error: "This Meridian's token route secret file is unusable; see its log." }, 503)
+    }
+    return matches ? undefined : c.json({ code: "token_secret_required", error: `Send this instance's ${TOKEN_ROUTE_SECRET_FILE} from its config directory in ${TOKEN_ROUTE_SECRET_HEADER}.` }, 403)
   }
   return {
     async export(c: Context): Promise<Response> {
