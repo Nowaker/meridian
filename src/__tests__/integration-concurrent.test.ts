@@ -138,8 +138,11 @@ describe("Integration: Concurrent independent headerless requests", () => {
         const resources = database.all<{ record: string }>("SELECT record FROM lifecycle_resources ORDER BY key")
           .map(({ record }) => JSON.parse(record) as OwnedResource)
         ownership.push({ stage, resources })
-        expect(resources.map(resource => resource.locator.sessionId).sort())
-          .toEqual(fixtures.map(fixture => fixture.sdkTarget).sort())
+        const expectedSessionIds = fixtures.map(({ index, sdkTarget }) => {
+          if (typeof sdkTarget !== "string" || sdkTarget.length === 0) throw new Error(`SDK writer ${index} has no session ID`)
+          return sdkTarget
+        })
+        expect(resources.map(resource => resource.locator.sessionId).sort()).toEqual(expectedSessionIds.sort())
         for (const resource of resources) {
           expect(resource.locator.configDir).toBe(claudeDirectory)
           expect(resource.locator.projectDir).toBe(workingDirectory)
@@ -244,7 +247,6 @@ describe("Integration: Concurrent independent headerless requests", () => {
         const earlyResponse = await bounded(Promise.race([barrier.promise, ...responses]), "all three SDK writers")
         if (earlyResponse) throw new Error(`HTTP ${earlyResponse.status} before all three SDK writers entered`)
         expect(activeQueries).toBe(3)
-        expect(fixtures.every(fixture => typeof fixture.sdkTarget === "string" && fixture.sdkTarget.length > 0)).toBe(true)
         expect(new Set(fixtures.map(fixture => fixture.sdkTarget)).size).toBe(3)
         phase = "held transcript ownership"
         const database = peekStoreDatabase(sessionDirectory)
