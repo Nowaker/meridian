@@ -44,6 +44,7 @@ describe("profile login routes", () => {
   let originalFetch: typeof globalThis.fetch
   let tempDir: string
   let previousMeridianConfig: string | undefined
+  let previousAllowedHosts: string | undefined
   let app: ReturnType<typeof createProxyServer>["app"]
 
   function seedPersonalRenewal(): void {
@@ -92,6 +93,8 @@ describe("profile login routes", () => {
     tempDir = mkdtempSync(join(tmpdir(), "meridian-login-route-"))
     previousMeridianConfig = process.env.MERIDIAN_CONFIG_DIR
     process.env.MERIDIAN_CONFIG_DIR = join(tempDir, "meridian")
+    previousAllowedHosts = process.env.MERIDIAN_ALLOWED_HOSTS
+    process.env.MERIDIAN_ALLOWED_HOSTS = "meridian.example.com, .ts.nowaker.net"
     mkdirSync(join(tempDir, "personal"), { recursive: true })
     resetPendingLogins()
     // The server is built with an explicit profile list; keep disk discovery
@@ -121,6 +124,8 @@ describe("profile login routes", () => {
     delete process.env.MERIDIAN_API_KEY
     if (previousMeridianConfig === undefined) delete process.env.MERIDIAN_CONFIG_DIR
     else process.env.MERIDIAN_CONFIG_DIR = previousMeridianConfig
+    if (previousAllowedHosts === undefined) delete process.env.MERIDIAN_ALLOWED_HOSTS
+    else process.env.MERIDIAN_ALLOWED_HOSTS = previousAllowedHosts
     rmSync(tempDir, { recursive: true, force: true })
   })
 

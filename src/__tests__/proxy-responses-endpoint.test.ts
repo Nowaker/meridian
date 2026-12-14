@@ -224,7 +224,7 @@ describe("/v1/responses (#475)", () => {
       `data: ${JSON.stringify({ type: "message_stop" })}`,
     ]
     app.fetch = (req, env, executionCtx) => {
-      if (req.url === "http://internal/v1/messages") {
+      if (req.url === "http://localhost/v1/messages") {
         return Promise.resolve(new Response(`${internalFrames.join("\n\n")}\n\n`, {
           status: 200,
           headers: { "Content-Type": "text/event-stream" },

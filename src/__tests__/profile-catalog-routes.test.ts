@@ -28,7 +28,7 @@ const claudeSlot = { id: "team", type: "claude-max", aliases: ["old-team"], emai
   subscriptionType: "pro", rateLimitTier: "default_claude_pro", planLabel: "Personal Pro" }
 const chatGptSlot = { name: "chat-seat", aliases: ["old-seat"], accountUserId: seatId, accountId: "ws-catalog", email: "imported-chatgpt@example.test", planLabel: "Business Premium" }
 const payload = { version: 1, generatedAt: "2026-12-07T12:00:00Z", hostname: "fixture", claude: [claudeSlot], chatgpt: [chatGptSlot] }
-const keyList = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_CHATGPT_CREDENTIALS", "MERIDIAN_CHATGPT_STORE_PATH", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_API_KEY"] as const
+const keyList = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_CHATGPT_CREDENTIALS", "MERIDIAN_CHATGPT_STORE_PATH", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_API_KEY", "MERIDIAN_ALLOWED_HOSTS"] as const
 let savedEnv: Map<string, string | undefined>
 let root: string
 let localAuthEmail: string | undefined
@@ -168,6 +168,7 @@ test("live facts replace cached Claude facts and a connected ChatGPT seat replac
 })
 
 test("POST does not accept a remote no-Origin client or a foreign web page", async () => {
+  process.env.MERIDIAN_ALLOWED_HOSTS = "catalog.example.test"
   const app = makeApp()
   const nonLoopback = { incoming: { socket: { remoteAddress: "192.0.2.12" } } }
   const foreignPage = await importCatalog(app, payload, { origin: "https://elsewhere.example.test" })

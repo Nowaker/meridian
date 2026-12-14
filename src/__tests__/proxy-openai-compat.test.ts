@@ -701,7 +701,7 @@ describe("POST /v1/chat/completions — session-keyed continuity for the generic
     const innerRequests: InnerRequest[] = []
     const originalFetch = app.fetch.bind(app)
     app.fetch = (req, env, executionCtx) => {
-      if (req.url === "http://internal/v1/messages") innerRequests.push(req.clone())
+      if (req.url === "http://localhost/v1/messages") innerRequests.push(req.clone())
       return originalFetch(req, env, executionCtx)
     }
     return innerRequests
@@ -790,7 +790,7 @@ describe("POST /v1/chat/completions — session-keyed continuity for the generic
     const response = await app.fetch(new Request("http://localhost/v1/chat/completions", {
       method: "OPTIONS",
       headers: {
-        Origin: "https://example.com",
+        Origin: "http://localhost",
         "Access-Control-Request-Method": "POST",
         "Access-Control-Request-Headers": "content-type,x-session-id",
       },
@@ -1098,7 +1098,7 @@ describe("POST /v1/chat/completions — streaming", () => {
       `data: ${JSON.stringify({ type: "message_stop" })}`,
     ]
     app.fetch = (req, env, executionCtx) => {
-      if (req.url === "http://internal/v1/messages") {
+      if (req.url === "http://localhost/v1/messages") {
         return Promise.resolve(new Response(`${internalFrames.join("\n\n")}\n\n`, {
           status: 200,
           headers: { "Content-Type": "text/event-stream" },
@@ -1147,7 +1147,7 @@ describe("POST /v1/chat/completions — streaming", () => {
       `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}`,
     ]
     app.fetch = (req, env, executionCtx) => {
-      if (req.url === "http://internal/v1/messages") {
+      if (req.url === "http://localhost/v1/messages") {
         return Promise.resolve(new Response(`${internalFrames.join("\n\n")}\n\n`, {
           status: 200,
           headers: { "Content-Type": "text/event-stream" },
@@ -1198,7 +1198,7 @@ describe("POST /v1/chat/completions — streaming", () => {
         `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}`,
       ]
       app.fetch = (req, env, executionCtx) => {
-        if (req.url === "http://internal/v1/messages") {
+        if (req.url === "http://localhost/v1/messages") {
           return Promise.resolve(new Response(`${internalFrames.join("\n\n")}\n\n`, {
             status: 200,
             headers: { "Content-Type": "text/event-stream" },

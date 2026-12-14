@@ -1558,13 +1558,15 @@ describe("owned mode signs its own seats in", () => {
       expect(await attempt({ host: "127.0.0.1:3456", origin: "https://elsewhere.example" }, "127.0.0.1")).toEqual([403, 403, 403])
       saveSettings({ publicUrl: undefined })
 
-      // With a key, the key is the authentication, from anywhere.
+      // With a key, the key is the authentication, from anywhere it is served.
       process.env.MERIDIAN_API_KEY = "test-management-key"
+      process.env.MERIDIAN_ALLOWED_HOSTS = "meridian.example"
       expect(await attempt({ host: "meridian.example" }, "192.168.1.20")).toEqual([401, 401, 401])
       expect(await attempt({ host: "meridian.example", "x-api-key": "test-management-key" }, "192.168.1.20")).toEqual([200, 200, 200])
       expect(await attempt({ host: "meridian.example", "x-api-key": "test-management-key", origin: "https://elsewhere.example" }, "192.168.1.20")).toEqual([403, 403, 403])
     } finally {
       delete process.env.MERIDIAN_API_KEY
+      delete process.env.MERIDIAN_ALLOWED_HOSTS
       saveSettings({ publicUrl: undefined })
     }
   })

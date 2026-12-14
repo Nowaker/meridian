@@ -43,7 +43,7 @@ import { createClaudeBackend } from './upstream/claude'
 import { providerForModel } from './upstream/provider'
 import { completeUpstreamResponse } from './upstream/completion'
 import { Hono } from "hono"
-import { cors } from "hono/cors"
+import { originGuard } from "./originGuard"
 import { stream } from "hono/streaming"
 import { serve, createAdaptorServer } from "@hono/node-server"
 import { getConnInfo } from "@hono/node-server/conninfo"
@@ -2036,7 +2036,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const app = new Hono()
   const signInFence = new SignInFence()
 
-  app.use("*", cors())
+  app.use("*", originGuard())
 
   // Optional API key auth — protects all routes except / and /health
   // when MERIDIAN_API_KEY is set. No-op when unset.
@@ -13731,7 +13731,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       let response: Response | undefined
       for (const model of CHATGPT_WARM_MODELS) {
         void response?.body?.cancel().catch(() => {})
-        response = await app.fetch(new Request("http://internal/v1/responses", {
+        response = await app.fetch(new Request("http://localhost/v1/responses", {
           method: "POST",
           headers: warmHeaders,
           body: JSON.stringify(chatGptWarmBody(model)),
@@ -13760,7 +13760,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (apiKey) headers["x-api-key"] = apiKey
     const authorization = c.req.header("authorization")
     if (authorization) headers.authorization = authorization
-    return app.fetch(new Request("http://internal/v1/messages", {
+    return app.fetch(new Request("http://localhost/v1/messages", {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -14884,7 +14884,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token
-    const internalReq = new Request("http://internal/v1/messages", {
+    const internalReq = new Request("http://localhost/v1/messages", {
       method: "POST",
       headers: internalHeaders,
       body: JSON.stringify(anthropicBody),
@@ -15087,7 +15087,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token
-    const internalReq = new Request("http://internal/v1/messages", {
+    const internalReq = new Request("http://localhost/v1/messages", {
       method: "POST",
       headers: internalHeaders,
       body: JSON.stringify(anthropicBody),

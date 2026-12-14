@@ -203,7 +203,9 @@ describe("model catalog SDK context override", () => {
 describe("/health build provenance", () => {
   it("refreshes local status behind the existing optional API-key gate", async () => {
     const previous = process.env.MERIDIAN_API_KEY
+    const previousHosts = process.env.MERIDIAN_ALLOWED_HOSTS
     process.env.MERIDIAN_API_KEY = "test-local-build-key"
+    process.env.MERIDIAN_ALLOWED_HOSTS = "tailnet-proxy"
     try {
       const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
       expect((await app.fetch(new Request("http://tailnet-proxy/build-status"))).status).toBe(401)
@@ -213,6 +215,8 @@ describe("/health build provenance", () => {
     } finally {
       if (previous === undefined) delete process.env.MERIDIAN_API_KEY
       else process.env.MERIDIAN_API_KEY = previous
+      if (previousHosts === undefined) delete process.env.MERIDIAN_ALLOWED_HOSTS
+      else process.env.MERIDIAN_ALLOWED_HOSTS = previousHosts
     }
   })
 

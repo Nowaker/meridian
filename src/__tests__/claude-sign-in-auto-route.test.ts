@@ -77,7 +77,7 @@ it("confirms an exact local or relayed browser before issuing the same loopback 
       const res = await call(url, { headers: { Origin: PROXY } })
       expect(res.status).toBe(200)
       expect(res.headers.get("Cache-Control")).toBe("no-store")
-      expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*")
+      expect(res.headers.get("Access-Control-Allow-Origin")).toBe(PROXY)
       expect(await res.text()).toBe(marker)
     }
     expect((await call(relayedProbe + "-other", { headers: { Origin: PROXY } })).status).toBe(404)

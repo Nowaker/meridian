@@ -35,6 +35,7 @@ for (const backend of ["claude", "antigravity"] as const) describe(`${backend} h
   let accountCheck: () => Promise<void>
   let savedConfigDir: string | undefined
   let savedKey: string | undefined
+  let savedAllowedHosts: string | undefined
 
   function create() {
     if (backend === "claude") {
@@ -57,6 +58,7 @@ for (const backend of ["claude", "antigravity"] as const) describe(`${backend} h
     dir = mkdtempSync(join(tmpdir(), "meridian-header-consent-"))
     savedConfigDir = process.env.MERIDIAN_CONFIG_DIR
     savedKey = process.env.MERIDIAN_API_KEY
+    savedAllowedHosts = process.env.MERIDIAN_ALLOWED_HOSTS
     process.env.MERIDIAN_CONFIG_DIR = dir
     delete process.env.MERIDIAN_API_KEY
     authLookup = async () => null
@@ -68,6 +70,8 @@ for (const backend of ["claude", "antigravity"] as const) describe(`${backend} h
     close = undefined
     if (savedConfigDir === undefined) delete process.env.MERIDIAN_CONFIG_DIR
     else process.env.MERIDIAN_CONFIG_DIR = savedConfigDir
+    if (savedAllowedHosts === undefined) delete process.env.MERIDIAN_ALLOWED_HOSTS
+    else process.env.MERIDIAN_ALLOWED_HOSTS = savedAllowedHosts
     if (savedKey === undefined) delete process.env.MERIDIAN_API_KEY
     else process.env.MERIDIAN_API_KEY = savedKey
     rmSync(dir, { recursive: true, force: true })
@@ -173,6 +177,7 @@ for (const backend of ["claude", "antigravity"] as const) describe(`${backend} h
 
   it("permits preserved public Host behind HTTPS termination without trusting forwarding headers", async () => {
     process.env.MERIDIAN_API_KEY = "owned-header-key"
+    process.env.MERIDIAN_ALLOWED_HOSTS = "meridian.example"
     const write = (target: string, origin: string, forwarding?: string) => app.fetch(new Request(target + "/settings/api/header", {
       method: "PUT", headers: { "x-api-key": "owned-header-key", Origin: origin, "Content-Type": "application/json",
         ...(forwarding ? { "X-Forwarded-Host": forwarding, "X-Forwarded-Proto": "https" } : {}) },
