@@ -81,7 +81,8 @@ beforeEach(() => {
   setSetting(EXCLUSIONS, [])
   const clock = spyOn(Date, "now").mockImplementation(() => now)
   const store = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(options => makeStore(options?.claudeConfigDir))
-  const network = spyOn(globalThis, "fetch").mockImplementation(async () => { throw new Error("Unexpected network in health fixture") })
+  const refuseNetwork = () => { throw new Error("Unexpected network in health fixture") }
+  const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => refuseNetwork(), { preconnect: refuseNetwork }))
   restoreFixture = () => {
     network.mockRestore()
     store.mockRestore()
@@ -104,9 +105,15 @@ function createApp(profiles: ProfileConfig[] = [work, other]) {
 }
 type TestApp = ReturnType<typeof createApp>
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 async function health(app: TestApp) {
   const response = await app.fetch(new Request("http://localhost/health"))
-  return { status: response.status, body: await response.json() }
+  const body: unknown = await response.json()
+  if (!isJsonObject(body)) throw new Error("Expected /health to return a JSON object")
+  return { status: response.status, body }
 }
 
 async function refuse(app: TestApp, profile: typeof work, failure: Refusal, model = "claude-sonnet-4-6") {
