@@ -96,7 +96,7 @@ class RateLimitStore {
    * explicitly so callers (and tests) can control the capture timestamp used
    * for newest-first ordering in {@link getAll}.
    */
-  record(profileId: string, info: ProviderRateLimitInfo | undefined | null, observedAt: number = Date.now()): void {
+  record(profileId: string, info: ProviderRateLimitInfo | undefined | null, observedAt: number = Date.now()): RateLimitEntry | undefined {
     if (!info || typeof info !== "object") return
     const key: RateLimitBucketKey = info.rateLimitType ?? "default"
     let buckets = this.byProfile.get(profileId)
@@ -106,12 +106,14 @@ class RateLimitStore {
     }
     // Normalize units here, at the single boundary where SDK data enters, so no
     // consumer has to remember that the SDK speaks seconds (#708).
-    buckets.set(key, {
+    const entry = {
       ...info,
       resetsAt: toEpochMs(info.resetsAt),
       overageResetsAt: toEpochMs(info.overageResetsAt),
       observedAt,
-    })
+    }
+    buckets.set(key, entry)
+    return entry
   }
 
   /** Snapshot one profile's entries, newest-first by observedAt. */

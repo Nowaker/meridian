@@ -155,8 +155,7 @@ export interface DeadClaudeLogin {
  * `claude auth status`, so /health can ask it of every profile on every poll.
  * An unreadable store proves nothing and answers null.
  */
-export async function deadClaudeLogin(store: CredentialStore, now = Date.now()): Promise<DeadClaudeLogin | null> {
-  const stored = await readStoredCredentialSnapshot(store)
+export async function deadClaudeLogin(store: CredentialStore, stored: StoredCredentialSnapshot, now = Date.now()): Promise<DeadClaudeLogin | null> {
   if (stored.presence === "unknown") return null
   const record = observeCredentialInBackground(store.refreshKey, stored)
   if (stored.presence === "present" && !storedLoginLoggedOut(record, stored, now)) return null

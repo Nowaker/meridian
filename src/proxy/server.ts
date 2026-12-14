@@ -279,6 +279,7 @@ import {
   type WeeklyUsageReading,
 } from "./routing"
 import { diagnoseLimit, type LimitDiagnosis } from "./limitDetection"
+import { claudeAccountIsSpent, NO_ROUTABLE_CLAUDE_PROFILE, type ClaudeRefusalEvidence } from "./claudeRoutability"
 import {
   SpentStore,
   FailoverEventLog,
@@ -2176,6 +2177,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // percentages of its last successful read (measured: `5h 67% / 7d 7%` while
   // every request through it was being refused).
   const spentProfiles = new SpentStore()
+  const claudeRefusalEvidence = new WeakMap<object, ClaudeRefusalEvidence>()
   const profileFactsRefresh = new ProfileFactsRefresh()
   const failoverEvents = new FailoverEventLog()
 
@@ -2251,11 +2253,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const usageReserves = (): UsageReserveMap => readUsageReserves(getSetting("usageReserves"))
 
   /** The window a Claude profile's usage reserve holds it back on, from its newest reading; null when none does. */
-  function claudeReserveHold(profileId: string, reserves: UsageReserveMap, now = Date.now()): UsageReserveState | null {
+  function claudeReserveHold(profileId: string, reserves: UsageReserveMap, now = Date.now(), refresh = true): UsageReserveState | null {
     const reserve = reserves[profileId]
     if (!reserve || profileId === forcedProfileId()) return null
     const snapshot = peekOAuthUsage(profileId)
-    if (!snapshot || now - snapshot.fetchedAt > USAGE_RESERVE_READING_MAX_AGE_MS) refreshReserveReading(profileId)
+    if (refresh && (!snapshot || now - snapshot.fetchedAt > USAGE_RESERVE_READING_MAX_AGE_MS)) refreshReserveReading(profileId)
     return usageReserveHold(newestClaudeWindows(snapshot, rateLimitStore.getAll(profileId)), reserve, now)
   }
 
@@ -2340,6 +2342,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     routing: RoutingMode
     internalHop: boolean
     sessionKey?: string | null
+    evidence?: ClaudeRefusalEvidence
   }): LimitDiagnosis | null {
     if (!opts.profileId) return null
     const diagnosis = diagnoseLimit({
@@ -2349,6 +2352,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       windows: peekOAuthUsage(opts.profileId)?.windows,
     })
     const record = spentProfiles.record(opts.profileId, diagnosis, opts.message)
+    if (opts.evidence) claudeRefusalEvidence.set(record, opts.evidence)
     failoverEvents.append({
       kind: "refused",
       profile: opts.profileId,
@@ -2484,6 +2488,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   /** A Claude account answered work: the pool has capacity again, so an open incident closes. */
   function noteClaudeServed(profileId: string, requestId: string, routing: RoutingMode | undefined): void {
+    const spent = spentProfiles.get(profileId)
+    if (spent) claudeRefusalEvidence.delete(spent)
     const recovered = failoverEvents.served({ profile: profileId, requestId, routing: routing ?? "active" })
     if (recovered) claudeLog("routing.pool_recovered", { incidentId: recovered.incidentId, profile: profileId })
   }
@@ -3124,6 +3130,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     options: HandleMessagesOptions,
   ) => {
     const requestStartAt = requestMeta.queueEnteredAt
+    let refusalEvidence: ClaudeRefusalEvidence | undefined
     const routingRequire = routingRequireOf(c.req.header(ROUTING_REQUIRE_HEADER))
     const cybersecPreservation = cybersecPreservationTelemetry(c.req.raw.headers)
     const attribution = isMeridianWarm(c.req.raw.headers) ? meridianWarmAttribution : readClientAttribution(c.req.raw.headers)
@@ -4383,6 +4390,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const profileCredentialStore = injected.injection || (accessOnlyEnabled && profileEnv.CLAUDE_CODE_OAUTH_TOKEN)
           ? undefined : credentialStoreForProfile(profile)
         requestMeta.claudeSdkCredentialStore = accessOnlyEnabled ? profileCredentialStore : undefined
+        const refusalForAttempt = async (): Promise<ClaudeRefusalEvidence | undefined> => {
+          const borrowed = requestMeta.injectedClaude
+          if (borrowed) return { attemptStartedAt: Date.now(), credential: { kind: "injected", id: borrowed.generation } }
+          if (!profileCredentialStore) return undefined
+          const digest = (await readStoredCredentialSnapshot(profileCredentialStore)).accessTokenDigest
+          return digest ? { attemptStartedAt: Date.now(), credential: { kind: "own", id: digest } } : undefined
+        }
+        const rememberRateLimit = (info: Parameters<typeof rateLimitStore.record>[1]) => {
+          const event = rateLimitStore.record(profile.id, info)
+          if (refusalEvidence && event?.status === "rejected") refusalEvidence = { ...refusalEvidence, sdkRejection: event }
+        }
 
         // Drops transport metadata some clients pass through `system`.
         let systemContext = extractSystemText(body.system)
@@ -6553,13 +6571,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     advisorModel,
                   }, requestAbort.controller)
                   attemptMaxTurns = attemptQuery.options.maxTurns
+                  refusalEvidence = await refusalForAttempt()
                   for await (const event of runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "non_stream", managedSdkAttemptLocators())) {
                     // Capture Claude Max subscription quota updates emitted by
                     // the SDK as rate_limit_event. We snapshot them in this
                     // profile's slot of the (per-profile-scoped) rate limit
                     // store so /v1/usage/quota can return the latest live state.
                     if ((event as any).type === "rate_limit_event") {
-                      rateLimitStore.record(profile.id, (event as any).rate_limit_info)
+                      rememberRateLimit((event as any).rate_limit_info)
                     }
                     // Only count real assistant content — not SDK error messages
                     // (which arrive as type:"assistant" with an error field set).
@@ -8016,10 +8035,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     }, requestAbort.controller)
                     attemptMaxTurns = attemptQuery.options.maxTurns
                     lastAttemptMaxTurns = attemptMaxTurns
+                    refusalEvidence = await refusalForAttempt()
                     for await (const event of runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "stream", managedSdkAttemptLocators())) {
                       // Same SDK rate-limit capture as the non-stream path.
                       if ((event as any).type === "rate_limit_event") {
-                        rateLimitStore.record(profile.id, (event as any).rate_limit_info)
+                        rememberRateLimit((event as any).rate_limit_info)
                       }
                       if ((event as any).type === "stream_event") {
                         didYieldClientEvent = true
@@ -9686,6 +9706,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     routing: routingMode,
                     internalHop: Boolean(options.forcedProfileId),
                     sessionKey: adapter.getSessionId(c, body),
+                    evidence: refusalEvidence,
                   })
                 : null
 
@@ -10530,6 +10551,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               message: errMsg,
               routing: attributedRoutingMode ?? getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing")),
               internalHop: Boolean(options.forcedProfileId),
+              evidence: refusalEvidence,
             })
           : null
 
@@ -12564,22 +12586,28 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // (deadClaudeLogin); a profile with no OAuth store or serving on an
   // injected token counts as live. The active profile's store comes in from
   // /health, which already opened it.
-  const claudeLoginHealth = async (active: { readonly id: string; readonly store: CredentialStore | undefined }) => {
+  const claudeLoginHealth = async (active: {
+    readonly id: string
+    readonly store: CredentialStore | undefined
+    readonly access: Awaited<ReturnType<typeof claudeInjection>>
+  }) => {
     const listed = listProfiles(finalConfig.profiles, finalConfig.defaultProfile)
     const ids = listed.length > 0 ? listed.map(profile => profile.id) : [undefined]
     const judged = await Promise.all(ids.map(async id => {
       const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id)
       const store = profile.id === active.id ? active.store : credentialStoreForProfile(profile)
-      const dead = store && !(await claudeInjection(profile)).injection
-        ? await deadClaudeLogin(store).catch(() => null)
-        : null
-      return dead ? [{ profile: profile.id, reason: dead.reason, firstUnauthedAt: dead.since ?? null }] : []
+      const access = profile.id === active.id ? active.access : await claudeInjection(profile)
+      const stored = store && !access.injection ? await readStoredCredentialSnapshot(store) : undefined
+      const dead = store && stored ? await deadClaudeLogin(store, stored).catch(() => null) : null
+      return { profile, access, stored, dead }
     }))
-    const claudeLogins = { profiles: judged.length, dead: judged.flat() }
+    const claudeLogins = { profiles: judged.length, dead: judged.flatMap(({ profile, dead }) => dead
+      ? [{ profile: profile.id, reason: dead.reason, firstUnauthedAt: dead.since ?? null }] : []) }
     const named = claudeLogins.dead
       .map(login => `${login.profile} (${login.reason === "refresh_rejected" ? "refresh refused" : "signed out"})`)
       .join(", ")
     return {
+      judged,
       allDead: claudeLogins.dead.length === claudeLogins.profiles,
       named,
       fields: {
@@ -12588,6 +12616,61 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           ? { warning: `Claude logins that cannot authenticate: ${named}` } : {}),
       },
     }
+  }
+  const claudeRoutabilityFields = (logins: Awaited<ReturnType<typeof claudeLoginHealth>>, healthProfileId: string, loginState: ProfileLoginState) => {
+    const profiles = getEffectiveProfiles(finalConfig.profiles)
+    const mode = getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing"))
+    if (mode !== "active" && mode !== ACTIVE_PRIORITY) return {}
+    const pool = mode === ACTIVE_PRIORITY && profiles.length > 1
+    const preserve = cybersecPreservationDefault()
+    const routingAccess = evaluateRoutingProfileAccess({
+      profiles,
+      defaultProfile: finalConfig.defaultProfile,
+      purpose: "work",
+      excludedProfileIds: userRoutingExcludedProfileIds(),
+      managedExcludedProfileIds: managedRoutingExcludedProfileIdsFor(preserve),
+      heldProfileIds: routingHeldProfileIdsFor(profiles),
+    })
+    const unavailable = { claudeRoutability: NO_ROUTABLE_CLAUDE_PROFILE }
+    if (routingAccess.access.kind !== "allowed") return unavailable
+    const ids = routingAccess.access.eligibleProfileIds
+    const now = Date.now()
+    const reserves = usageReserves()
+    const reserved = new Set(ids.filter(id => claudeReserveHold(id, reserves, now, false) !== null))
+    const candidates = ids.filter(id => !reserved.has(id))
+    const evidenceFor = (id: string) => logins.judged.find(entry => entry.profile.id === id)
+    let current = candidates
+    if (!pool) {
+      const active = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile).id
+      const selected = ids.includes(active) ? active
+        : preserve && cybersecPreservedProfileIds().has(active) ? resolvePriorityOrder([...ids], priorityProfileOrderSetting()).order[0]
+        : ids[0]
+      const access = selected === undefined ? undefined : evidenceFor(selected)?.access
+      if (selected !== undefined && !reserved.has(selected) && !(access?.known && !access.injection && !forcedProfileId())) {
+        current = [selected]
+      }
+    }
+    const allBlocked = current.every(id => {
+      const entry = evidenceFor(id)
+      if (!entry) return false
+      const { access, stored, dead, profile } = entry
+      if (access.known && !access.injection) return true
+      if (!access.injection && (dead || (id === healthProfileId && loginState === "needs_login"))) return true
+      if (profile.type !== "claude-max" || (!access.injection &&
+        (stored?.presence !== "present" || (id === healthProfileId && loginState !== "authenticated")))) return false
+      const spent = spentProfiles.get(id)
+      const evidence = spent && claudeRefusalEvidence.get(spent)
+      const tokenDigest = stored?.accessTokenDigest
+      const currentCredential = evidence?.credential.kind === "injected"
+        ? access.injection?.generation : tokenDigest
+      return claudeAccountIsSpent({
+        now,
+        sdk: rateLimitStore.getAll(id),
+        oauth: tokenDigest ? peekSuccessfulOAuthUsage(id, tokenDigest) : undefined,
+        refusal: spent && evidence && evidence.credential.id === currentCredential ? { spent, evidence } : undefined,
+      })
+    })
+    return allBlocked ? unavailable : {}
   }
   app.get("/health", async (c) => {
     c.header("Cache-Control", "no-store")
@@ -12639,7 +12722,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const access = await claudeInjection(healthProfile)
       const injected = access.injection
       if (!servesClaude(auth) && !injected) return replyHealth(c, null, 200)
-      const logins = await claudeLoginHealth({ id: healthProfile.id, store: healthStore })
+      const logins = await claudeLoginHealth({ id: healthProfile.id, store: healthStore, access })
+      const routability = claudeRoutabilityFields(logins, healthProfile.id, loginState)
       if (logins.allDead) {
         return replyHealth(c, {
           status: "unhealthy",
@@ -12651,6 +12735,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           error: `No Claude login can authenticate: ${logins.named}. Run: claude login`,
           auth: { loggedIn: false, loginState: "needs_login", credentialSource: null },
           ...logins.fields,
+          ...routability,
         }, 503)
       }
       if (injected) {
@@ -12664,6 +12749,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           auth: { loggedIn: true, loginState: "needs_login", credentialSource: "injected", injectedExpiresAt: injected.expiresAt },
           mode: envBool("PASSTHROUGH") ? "passthrough" : "internal",
           ...logins.fields,
+          ...routability,
         }, 200)
       }
       if (loginState === "needs_login" || access.known) {
@@ -12677,6 +12763,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           error: "Not logged in. Run: claude login",
           auth: { loggedIn: false, loginState: "needs_login", credentialSource: null },
           ...logins.fields,
+          ...routability,
         }, 503)
       }
       // A remembered negative answer the latest check could not confirm is
@@ -12695,6 +12782,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           auth: { loggedIn: null, loginState, credentialSource: null },
           mode: envBool("PASSTHROUGH") ? "passthrough" : "internal",
           ...logins.fields,
+          ...routability,
         }, 200)
       }
       // Resolved Claude executable + which step produced it. Diagnostic
@@ -12764,6 +12852,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         },
         ...(sessionGcBacklog ? { sessionGc: sessionGcBacklog } : {}),
         ...logins.fields,
+        ...routability,
       }, 200)
     } catch {
       if (!servesClaude(null)) return replyHealth(c, null, 200)
