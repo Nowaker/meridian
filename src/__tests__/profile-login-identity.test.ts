@@ -194,12 +194,6 @@ const refusals = [
     response: () => accountProfile({ ...accountA, organizationUuid: otherAccount.organizationUuid }),
     code: "renewal_identity_mismatch",
   },
-  { reason: "unavailable fresh identity", response: () => new Response(null, { status: 503 }), code: "renewal_identity_unverified" },
-  {
-    reason: "malformed fresh identity",
-    response: () => Response.json({ account: { uuid: accountA.accountUuid }, organization: { uuid: 123 } }),
-    code: "renewal_identity_unverified",
-  },
   {
     reason: "two other profiles holding the verified account",
     response: () => accountProfile(accountB),
@@ -226,19 +220,51 @@ it.each(refusals)("leaves every credential untouched on $reason", async scenario
   })
 })
 
-it("refuses to renew from identity evidence for a bearer replaced before sign-in at the same expiry", async () => {
-  const a = seedExpiredProfile(accountA, now - 120_000)
-  const replacement = JSON.stringify({ claudeAiOauth: { ...a.oauth, accessToken: "fixture-different-expired-bearer" } })
-  writeFileSync(a.path, replacement)
-  const { fetchFn } = mockGrantFor("a", () => accountProfile(accountA))
-
-  const result = await completeRenewal([a.profile], fetchFn)
-
-  expect({ ...result, credentials: readFileSync(a.path, "utf-8") }).toMatchObject({
-    credentials: replacement,
-    completion: { ok: false, code: "renewal_identity_unverified" },
-    status: { status: "failed", profileId: a.profile.id, code: "renewal_identity_unverified" },
+async function expectRenewedAsRequested(profiles: SeededProfile[], fetchFn: typeof fetch, issued: { accessToken: string }) {
+  const [a, ...others] = profiles
+  const result = await completeRenewal(profiles.map(item => item.profile), fetchFn)
+  expect(result).toEqual({
+    completion: { ok: true, profileId: a!.profile.id },
+    status: { status: "completed", profileId: a!.profile.id },
   })
+  expect((await createPlatformCredentialStore(a!.profile).read())?.claudeAiOauth.accessToken).toBe(issued.accessToken)
+  for (const other of others) expect(readFileSync(other.path)).toEqual(other.before)
+}
+
+const unverifiedFresh = [
+  { reason: "unavailable fresh identity", response: () => new Response(null, { status: 503 }) },
+  { reason: "malformed fresh identity", response: () => Response.json({ account: { uuid: accountA.accountUuid }, organization: { uuid: 123 } }) },
+]
+
+it.each(unverifiedFresh)("renews the requested profile on $reason, since nothing proves a different account", async ({ response }) => {
+  const profiles = [seedExpiredProfile(accountA, now - 120_000), seedExpiredProfile(accountB, now - 60_000)]
+  const { fetchFn, issued } = mockGrantFor("a", response)
+  await expectRenewedAsRequested(profiles, fetchFn, issued)
+})
+
+it("renews from the profile's last known account when its stored bearer is no longer the one that record was read for", async () => {
+  const a = seedExpiredProfile(accountA, now - 120_000)
+  writeFileSync(a.path, JSON.stringify({ claudeAiOauth: { ...a.oauth, accessToken: "fixture-different-expired-bearer" } }))
+  const { fetchFn, issued } = mockGrantFor("a", () => accountProfile(accountA))
+  await expectRenewedAsRequested([{ ...a, before: readFileSync(a.path) }], fetchFn, issued)
+})
+
+it("renews an expired login whose organization record carries no credential binding (copied from another machine)", async () => {
+  const a = seedExpiredProfile(accountA, now - 120_000)
+  const file = join(root, "meridian", "organizations.json")
+  const records = JSON.parse(readFileSync(file, "utf-8")) as Record<string, Record<string, unknown>>
+  delete records[accountA.id]!["credentialBinding"]
+  writeFileSync(file, JSON.stringify(records))
+  const { fetchFn, issued } = mockGrantFor("a", () => accountProfile(accountA))
+  await expectRenewedAsRequested([a], fetchFn, issued)
+})
+
+it("renews the requested profile when nothing is known about its account and no other profile holds the new one", async () => {
+  const a = seedExpiredProfile(accountA, now - 120_000)
+  const b = seedExpiredProfile(accountB, now - 60_000)
+  rmSync(join(root, "meridian", "organizations.json"))
+  const { fetchFn, issued } = mockGrantFor("a", () => accountProfile(otherAccount))
+  await expectRenewedAsRequested([a, b], fetchFn, issued)
 })
 
 it.each(["credential", "configured directory"] as const)("leaves all stores intact when the matched profile's %s changes during exchange", async change => {

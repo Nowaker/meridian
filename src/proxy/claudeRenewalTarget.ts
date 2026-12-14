@@ -3,6 +3,7 @@ import { basename, dirname, join } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { configPath } from "../configDir"
 import { withClaudeCredentialPublication } from "./claudeCredentialPublication"
+import { claudeLog } from "../logger"
 import { isCredentialsReadOnly } from "./credentialsMode"
 import { fetchOAuthProfile } from "./oauthPlan"
 import { extractAccountIdentity, organizationNames, organizationRecordMatchesCredential, rememberOrganization, type OrganizationRecord } from "./organizationName"
@@ -154,17 +155,29 @@ type IdentityLookup = {
   readonly now: number
 }
 
+/**
+ * The account a profile holds, best evidence first: the organization record
+ * read for exactly the stored bearer, a live read of a still-valid bearer, and
+ * then the profile's last recorded account. Renewing an expired login is the
+ * common case, and its record is often bound to an older bearer or to none
+ * (a record copied from another machine), yet it still names the account the
+ * profile was signed in to.
+ */
 async function storedIdentity(candidate: Candidate, lookup: IdentityLookup): Promise<Identity | undefined> {
-  const oauth = candidate.credentials?.claudeAiOauth
-  if (typeof oauth?.accessToken !== "string" || !oauth.accessToken || !Number.isFinite(oauth.expiresAt)) return undefined
   const record = lookup.records[candidate.binding.id]
-  const exactCredential = organizationRecordMatchesCredential(record, oauth.expiresAt, {
-    storeKey: candidate.binding.key, accessToken: oauth.accessToken,
-  })
-  const cached = exactCredential ? verifiedPair(record) : undefined
-  if (cached || oauth.expiresAt <= lookup.now) return cached
-  const profile = await fetchOAuthProfile(oauth.accessToken, lookup.fetchFn, false)
-  return verifiedPair(extractAccountIdentity(profile?.body))
+  const oauth = candidate.credentials?.claudeAiOauth
+  if (typeof oauth?.accessToken === "string" && oauth.accessToken && Number.isFinite(oauth.expiresAt)) {
+    const exactCredential = organizationRecordMatchesCredential(record, oauth.expiresAt, {
+      storeKey: candidate.binding.key, accessToken: oauth.accessToken,
+    })
+    const cached = exactCredential ? verifiedPair(record) : undefined
+    if (cached) return cached
+    if (oauth.expiresAt > lookup.now) {
+      const live = verifiedPair(extractAccountIdentity((await fetchOAuthProfile(oauth.accessToken, lookup.fetchFn, false))?.body))
+      if (live) return live
+    }
+  }
+  return verifiedPair(record)
 }
 
 function matches(want: Identity, actual: Identity | undefined): boolean {
@@ -180,20 +193,28 @@ export async function publishClaudeRenewal(observed: ObservedTargets, redeemed: 
   const requested = candidates.find(candidate => candidate.binding.id === requestedId)
   if (!requested || !currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
 
+  // Only positive evidence that the login belongs to another account refuses
+  // or reroutes a renewal. Missing evidence renews the profile the user asked
+  // for, as renewal did before this guard: a lookup that failed is not a reason
+  // to leave an account signed out.
   const identity = freshIdentity(redeemed)
-  if (!identity) return renewalRefusal("renewal_identity_unverified")
-  const lookup = { records: organizationNames(), fetchFn: options.fetchFn, now: options.now ?? Date.now() }
-  const priorIdentity = await storedIdentity(requested, lookup)
   let selected = requested
-  if (!currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
-  if (!matches(identity, priorIdentity)) {
-    const alternatives = await Promise.all(candidates.filter(candidate => candidate !== requested).map(async candidate =>
-      matches(identity, await storedIdentity(candidate, lookup)) ? candidate : undefined))
+  if (!identity) {
+    claudeLog("renewal.identity_unverified", { profile: requestedId, missing: "fresh" })
+  } else {
+    const lookup = { records: organizationNames(), fetchFn: options.fetchFn, now: options.now ?? Date.now() }
+    const priorIdentity = await storedIdentity(requested, lookup)
     if (!currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
-    const [match, competing] = alternatives.filter(candidate => candidate !== undefined)
-    if (competing) return renewalRefusal("renewal_identity_ambiguous")
-    if (!match) return renewalRefusal(priorIdentity ? "renewal_identity_mismatch" : "renewal_identity_unverified")
-    selected = match
+    if (!matches(identity, priorIdentity)) {
+      const alternatives = await Promise.all(candidates.filter(candidate => candidate !== requested).map(async candidate =>
+        matches(identity, await storedIdentity(candidate, lookup)) ? candidate : undefined))
+      if (!currentRoster(target, roster)) return renewalRefusal("renewal_target_changed")
+      const [match, competing] = alternatives.filter(candidate => candidate !== undefined)
+      if (competing) return renewalRefusal("renewal_identity_ambiguous")
+      if (match) selected = match
+      else if (priorIdentity) return renewalRefusal("renewal_identity_mismatch")
+      else claudeLog("renewal.identity_unverified", { profile: requestedId, missing: "stored" })
+    }
   }
   if (sharedStore(selected.binding, roster)) return renewalRefusal("renewal_shared_store")
 
@@ -215,8 +236,10 @@ export async function publishClaudeRenewal(observed: ObservedTargets, redeemed: 
 
       const profileId = selected.binding.id
       const { accessToken, expiresAt } = redeemed.credentials.claudeAiOauth
-      rememberOrganization(profileId, { ...identity, name: redeemed.profileIdentity.name, email: redeemed.profileIdentity.email },
-        expiresAt, { storeKey: store.refreshKey, accessToken })
+      if (identity) {
+        rememberOrganization(profileId, { ...identity, name: redeemed.profileIdentity.name, email: redeemed.profileIdentity.email },
+          expiresAt, { storeKey: store.refreshKey, accessToken })
+      }
       return { ok: true as const, profileId, ...(profileId === requestedId ? {} : {
         requestedProfileId: requestedId,
         warning: `You signed in as ${profileId}, so ${profileId} was renewed instead. ${requestedId} still needs renewal.`,
