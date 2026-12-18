@@ -3574,7 +3574,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // A policy reason covers an account but proves nothing spent:
               // some account must prove capacity for the pool to be exhausted.
               if (pool.length > 0 && pool.every(({ id }) => !manual.has(id) && !held.has(id) && managed.has(id) && fleetEvidence.profiles.has(id)) &&
-                pool.some(({ id }) => fleetEvidence.reasons.get(id) !== POLICY_PRESERVED_REASON)) {
+                pool.some(({ id }) => fleetEvidence.reasons.get(id) === "spent")) {
                 refusal.error.route_refusal = { version: 1, phase: "before_inference", sent: false,
                   provider: "claude", model: attestedModel, reason: "quota_exhausted" }
               }
