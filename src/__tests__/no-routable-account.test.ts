@@ -580,6 +580,7 @@ describe("the pool incident on /profiles/events", () => {
 describe("no_routable_account when the supervisor's exclusions empty the pool", () => {
   it.each([
     ["fresh full fleet evidence", 0, "spent", 200, true],
+    ["fresh policy-only fleet evidence (no receipt)", 0, "usage-reserve", 200, false],
     ["stale fleet evidence", 120_001, "spent", 200, false],
     ["hand hold", 0, "held", 400, false],
     ["needs login", 0, "logged-out", 400, false],
