@@ -221,14 +221,14 @@ test("access token export admits only a direct loopback client and contains no r
   }
 })
 
-test("token export and push acceptance read the own credential through the store's cache", async () => {
+test("token export and push acceptance see a credential replaced outside Meridian past a stale cached read", async () => {
   const dir = join(root, "own")
   plantClaude(dir)
-  let authoritativeReads = 0
+  const staleCachedRead = { claudeAiOauth: { accessToken: "synthetic-stale-cached-access", refreshToken: "", expiresAt: 1 } }
   restore()
   const store = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(opts => {
     const owned = createOwnedCredentialStore(root, opts?.claudeConfigDir)
-    return { ...owned, readAuthoritative: () => { authoritativeReads++; return owned.read() } }
+    return { ...owned, read: async () => staleCachedRead, readAuthoritative: () => owned.read() }
   })
   restore = () => store.mockRestore()
   const { app } = createProxyServer({ silent: true, profiles: [{ id: "own", claudeConfigDir: dir }] })
@@ -242,7 +242,6 @@ test("token export and push acceptance read the own credential through the store
       claude: [{ id: "own", accessToken: "synthetic-injected-cache-fixture", expiresAt }], chatgpt: [] }),
   }), loopback)
   expect(await pushed.json()).toMatchObject({ ignored: [{ id: "own", reason: "own_credential" }] })
-  expect(authoritativeReads).toBe(0)
 })
 
 test("a push saves only known, unexpired borrowed seats, then replaces the entire 0600 set", async () => {

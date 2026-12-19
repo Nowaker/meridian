@@ -12938,7 +12938,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, p.id)
         const store = credentialStoreForProfile(profile)
         if (!store) return undefined
-        const saved = await store.read()
+        const saved = await (store.readAuthoritative?.() ?? store.read())
         return ownClaudeAccess(p.id, saved?.claudeAiOauth, Date.now())
       }))
       const chatgpt = ownChatGptSource?.mode === "owned" ? ownChatGptSource.usagePool().pool?.accounts ?? [] : []
