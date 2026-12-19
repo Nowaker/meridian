@@ -1,4 +1,4 @@
-const POSITIVE_TTL_MS = 5_000
+const POSITIVE_TTL_MS = 5 * 60_000
 const INITIAL_BACKOFF_MS = 5 * 60_000
 const MAX_BACKOFF_MS = 60 * 60_000
 const UNAVAILABLE = Object.freeze({ kind: "unavailable" as const })

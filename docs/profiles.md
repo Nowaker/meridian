@@ -206,6 +206,8 @@ While a CLI recheck is pending, the Profiles page can keep showing a previously 
 
 When the CLI check gives no answer, a successful local usage read less than five minutes old for the exact, unexpired access token is separate evidence that the sign-in works. These are display rules only: they run no extra check and do not change health checks, routing, or activation.
 
+On macOS, Meridian reads each profile's Keychain item at most once every five minutes. A login or token renewal Meridian performs shows at once. One made outside Meridian, such as `claude login` in a terminal, shows within five minutes, or at once after the profile's **Refresh** or a request that the account refuses.
+
 ### Login history
 
 Claude Code wipes `.credentials.json` once a refresh is refused, and with it

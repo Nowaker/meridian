@@ -4,7 +4,7 @@
  * happened, gives each part its own budget, and says CVP access is learned
  * from claude.ai rather than read here.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import type { FetchOAuthUsageOpts, OAuthUsageSnapshot } from "../proxy/oauthUsage"
 import type { ClaudeAuthStatus } from "../proxy/models"
 import { installSdkMock } from "./sdkMock"
@@ -42,6 +42,7 @@ const { rateLimitStore } = await import("../proxy/rateLimitStore")
 const { resetActiveProfile } = await import("../proxy/profiles")
 const { clearAccountModels } = await import("../proxy/accountModels")
 const { forgetCvpAccess } = await import("../proxy/cvpAccess")
+const tokens = await import("../proxy/tokenRefresh")
 
 let usageCalls: FetchOAuthUsageOpts[] = []
 let modelCalls: string[] = []
@@ -123,6 +124,25 @@ describe("POST /profiles/:id/refresh", () => {
     expect(rechecks).toEqual(["work"])
     expect(usageCalls).toHaveLength(1)
     expect(usageCalls[0]).toMatchObject({ profileId: "work", claudeConfigDir: "/tmp/meridian-refresh-all-work", force: true })
+  })
+
+  it("re-reads the stored credential past the Keychain cache, so a login made outside Meridian shows at once", async () => {
+    let authoritativeReads = 0
+    const credentials = { claudeAiOauth: { accessToken: "synthetic-refresh-route-access", refreshToken: "synthetic-refresh-route-grant", expiresAt: Date.now() + 3_600_000 } }
+    const store = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(() => ({
+      refreshKey: "keychain:refresh-route-fixture",
+      read: async () => credentials,
+      readAuthoritative: async () => { authoritativeReads++; return credentials },
+      write: async () => { throw new Error("Refresh must not write credentials") },
+    }))
+    try {
+      const body = await refresh(app(), "work") as Body & { loginState?: string }
+
+      expect(body.loginState).toBe("authenticated")
+      expect(authoritativeReads).toBe(1)
+    } finally {
+      store.mockRestore()
+    }
   })
 
   it("re-lists the account's models past their cache", async () => {

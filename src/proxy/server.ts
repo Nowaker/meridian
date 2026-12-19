@@ -12938,7 +12938,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, p.id)
         const store = credentialStoreForProfile(profile)
         if (!store) return undefined
-        const saved = await (store.readAuthoritative?.() ?? store.read())
+        const saved = await store.read()
         return ownClaudeAccess(p.id, saved?.claudeAiOauth, Date.now())
       }))
       const chatgpt = ownChatGptSource?.mode === "owned" ? ownChatGptSource.usagePool().pool?.accounts ?? [] : []
@@ -13648,15 +13648,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
 
   // The login part: `claude auth status` again, waited for; the stored
-  // credential read the way /profiles/list reads it; and the account read
-  // again, so a login that now holds another account drops what Meridian
-  // knew about the previous one before the other parts read it afresh.
+  // credential read past the Keychain cache, which also refreshes what
+  // /profiles/list reads; and the account read again, so a login that now
+  // holds another account drops what Meridian knew about the previous one
+  // before the other parts read it afresh.
   async function recheckClaudeLogin(target: ClaudeRefreshTarget) {
     const { account } = target
     const authKey = target.id !== "default" ? target.id : undefined
     const auth = await authOwner.run(() => recheckClaudeAuthStatus(authKey, Object.keys(account.env).length > 0 ? account.env : undefined))
     const store = credentialStoreForProfile(account)
-    const stored = store ? await readStoredCredentialSnapshot(store) : undefined
+    const stored = store ? await readStoredCredentialSnapshot(store, "authoritative") : undefined
     const presence = stored?.presence ?? "unknown"
     const lifecycle = store && stored ? observeCredentialInBackground(store.refreshKey, stored) : undefined
     const check = getAuthCacheInfo(authKey)

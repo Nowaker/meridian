@@ -221,6 +221,30 @@ test("access token export admits only a direct loopback client and contains no r
   }
 })
 
+test("token export and push acceptance read the own credential through the store's cache", async () => {
+  const dir = join(root, "own")
+  plantClaude(dir)
+  let authoritativeReads = 0
+  restore()
+  const store = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(opts => {
+    const owned = createOwnedCredentialStore(root, opts?.claudeConfigDir)
+    return { ...owned, readAuthoritative: () => { authoritativeReads++; return owned.read() } }
+  })
+  restore = () => store.mockRestore()
+  const { app } = createProxyServer({ silent: true, profiles: [{ id: "own", claudeConfigDir: dir }] })
+  const headers = { host: "127.0.0.1:3899", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() }
+
+  const exported = await app.fetch(new Request("http://127.0.0.1:3899/profiles/access-tokens", { headers }), loopback)
+  expect(await exported.json()).toMatchObject({ claude: [{ id: "own", accessToken: claudeSecret }] })
+  const pushed = await app.fetch(new Request("http://127.0.0.1:3899/profiles/injected-tokens", {
+    method: "POST", headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ version: 1, generatedAt: "2026-12-07T12:00:00Z", source: "fixture-master",
+      claude: [{ id: "own", accessToken: "synthetic-injected-cache-fixture", expiresAt }], chatgpt: [] }),
+  }), loopback)
+  expect(await pushed.json()).toMatchObject({ ignored: [{ id: "own", reason: "own_credential" }] })
+  expect(authoritativeReads).toBe(0)
+})
+
 test("a push saves only known, unexpired borrowed seats, then replaces the entire 0600 set", async () => {
   const own = join(root, "own")
   const borrowed = join(root, "borrowed")

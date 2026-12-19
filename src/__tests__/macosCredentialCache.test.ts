@@ -102,12 +102,12 @@ describe("macOS credential read cache", () => {
     expect(readCount()).toBe(1)
   })
 
-  test("uses the positive cache only for a brief interval", async () => {
+  test("serves a positive read for five minutes, then reads the Keychain again", async () => {
     const { cache, advance, resolve, readCount } = fixture(available(1))
     await cache.read()
     resolve(available(2))
 
-    advance(4_999)
+    advance(5 * MINUTE - 1)
     expect(await cache.read()).toEqual(available(1))
     advance(1)
     expect(await cache.read()).toEqual(available(2))

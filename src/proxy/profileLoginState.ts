@@ -133,7 +133,7 @@ export function storedLoginLoggedOut(
 }
 
 export async function liveOwnClaudeCredential(store: CredentialStore, now = Date.now()): Promise<boolean> {
-  const stored = await readStoredCredentialSnapshot(store, "authoritative")
+  const stored = await readStoredCredentialSnapshot(store)
   if (stored.presence !== "present" || !stored.refreshTokenId) return false
   const previous = authLifecycleFor(store.refreshKey)
   // Reconcile an out-of-band sign-in without waiting for /profiles/list to persist it.
