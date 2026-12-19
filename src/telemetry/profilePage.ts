@@ -1421,7 +1421,7 @@ function render(data, quotaData, viewOnly) {
     if (update && update.state === 'updating') anyUpdating = true;
     const nameLink = '<a class="profile-name" href="#' + attr(encodeURIComponent(p.id)) + '" title="Link to this profile">' + esc(p.id) + '</a>';
     const duplicate = meridianCardStatus.duplicateBadgeHtml(p, 'profile-badge');
-    const release = p.forced ? '<button type="button" class="link-btn forced-release" onclick="releaseForcedProfile()">release</button>' : '';
+    const release = p.forced ? '<button type="button" class="link-btn forced-release" onclick="releaseForcedProfile(' + attr(JSON.stringify(p.id)) + ')">release</button>' : '';
     const feedback = meridianCardStatus.updateHtml(update) + renderLoginWarning(p) + meridianProfileActions.outcomeHtml(p.id) + renderProfileConfirmation(p);
     const loginHtml = '<div class="login-slot" id="login-slot-' + attr(p.id) + '"' + (loginPanelOpen(p.id) ? ' data-patch-own' : '') + '></div>';
     if (tableMode) {
@@ -1720,8 +1720,8 @@ function switchProfile(id) {
   return meridianProfileActions.activate(id, refresh);
 }
 
-function releaseForcedProfile() {
-  return meridianProfileActions.release(refresh);
+function releaseForcedProfile(id) {
+  return meridianProfileActions.release(refresh, id);
 }
 
 function refreshProfile(id) {

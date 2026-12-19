@@ -226,6 +226,7 @@ afterEach(() => {
   saveSettings({
     chatGptActiveSeat: undefined, chatGptProfileNames: undefined, chatGptProfileAliases: undefined, profileOrder: undefined,
     routingExcludedProfiles: undefined, routingManagedExcludedProfiles: undefined, routingHeldProfiles: undefined, usageReserves: undefined, chatgpt: undefined, hooks: undefined, publicUrl: undefined,
+    routingManagedReasons: undefined, allowForcingForbiddenProfile: undefined, forcedActiveProfile: undefined, forcedActiveChatGptProfile: undefined,
   })
   globalThis.fetch = realFetch
   delete process.env.MERIDIAN_CHATGPT_CREDENTIALS
@@ -792,6 +793,111 @@ describe("ChatGPT seats on the profile surface", () => {
     const held = await post(app, "/profiles/active", { profile: "seat1-pace-1" })
     expect(held.status).toBe(409)
     expect(((await held.json()) as { error: { type: string } }).error.type).toBe("profile_held")
+  })
+
+  describe("forcing a seat a supervisor keeps out", () => {
+    type Refusal = { kind: string; profile: string; reason: string; forceable: boolean; forceAllowed: boolean; forced?: { profile: string } }
+    type Reply = { success?: boolean; activeProfile?: string; provider?: string; code?: string; refusal?: Refusal; forced?: { profile: string; seat: string; forcedAt: number; until: number } }
+    type Forced = { profile: string; seat: string; forcedAt: number; until: number } | null
+    const activate = async (app: App, body: Record<string, unknown>) => {
+      const res = await post(app, "/profiles/active", body)
+      return { status: res.status, body: await res.json() as Reply }
+    }
+    const routing = (app: App) => get<{ forcedActiveProfile: Forced; forcedActiveChatGptProfile: Forced; capabilities: string[] }>(app, "/settings/api/routing")
+    const unpinnedSeat = async (app: App) => {
+      upstreamCalls = []
+      await (await app.fetch(responses(LUNA))).text()
+      return upstreamCalls.map(c => c.accountId)
+    }
+    const FLEET_REASON = "Vibeterm's fleet policy: its weekly window is spent"
+
+    it("forces it on the same terms as a Claude profile, and routes unpinned work to it", async () => {
+      writePool([account(0), account(1)])
+      saveSettings({ chatGptActiveSeat: "user-1__workspace-1", routingManagedExcludedProfiles: ["seat0-pace-0"], routingManagedReasons: { "seat0-pace-0": FLEET_REASON } })
+      const { app } = await server("follow-external")
+      expect(await unpinnedSeat(app)).toEqual(["workspace-1"])
+
+      const refused = await activate(app, { profile: "seat0-pace-0" })
+      expect(refused.status).toBe(409)
+      expect(refused.body.refusal).toMatchObject({ kind: "managed_excluded", profile: "seat0-pace-0", forceable: true, forceAllowed: false, reason: FLEET_REASON })
+      expect((await activate(app, { profile: "seat0-pace-0", force: true })).body.code).toBe("force_disabled")
+
+      saveSettings({ allowForcingForbiddenProfile: true })
+      expect((await activate(app, { profile: "seat0-pace-0" })).body.refusal).toMatchObject({ forceable: true, forceAllowed: true })
+      const forced = await activate(app, { profile: "seat0-pace-0", force: true })
+      expect(forced.status).toBe(200)
+      expect(forced.body).toMatchObject({ success: true, activeProfile: "seat0-pace-0", provider: "chatgpt", forced: { profile: "seat0-pace-0", seat: "user-0__workspace-0" } })
+      expect(forced.body.forced!.until - forced.body.forced!.forcedAt).toBe(5 * 3_600_000)
+
+      const settings = await routing(app)
+      expect(settings.forcedActiveChatGptProfile).toEqual(forced.body.forced!)
+      expect(settings.forcedActiveProfile).toBeNull()
+      expect(settings.capabilities).toContain("forced-active-chatgpt-profile")
+      const list = await get<ListBody & { forcedActiveChatGptProfile: Forced }>(app, "/profiles/list")
+      expect(list.forcedActiveChatGptProfile).toEqual(forced.body.forced!)
+      expect(list.profiles.find(p => p.id === "seat0-pace-0")?.forced).toEqual({ forcedAt: forced.body.forced!.forcedAt, until: forced.body.forced!.until })
+      expect(list.profiles.find(p => p.id === "seat1-pace-1")?.forced).toBeNull()
+      expect(list.activeProfiles?.chatgpt).toBe("seat0-pace-0")
+      expect(await unpinnedSeat(app)).toEqual(["workspace-0"])
+
+      // Moving off it takes releasing the force, as for a Claude profile.
+      const away = await activate(app, { profile: "seat1-pace-1" })
+      expect(away.status).toBe(409)
+      expect(away.body).toMatchObject({ code: "profile_forced", refusal: { kind: "forced_elsewhere", forced: { profile: "seat0-pace-0" } } })
+
+      const released = await post(app, "/profiles/forced/release", { profile: "seat0-pace-0" })
+      expect(await released.json()).toMatchObject({ success: true, released: "seat0-pace-0" })
+      expect((await routing(app)).forcedActiveChatGptProfile).toBeNull()
+      expect(await unpinnedSeat(app)).toEqual(["workspace-1"])
+    })
+
+    it("forces past a hold and a usage reserve too, and lifts the reserve for the forced seat", async () => {
+      writePool([account(0), account(1)])
+      saveSettings({ allowForcingForbiddenProfile: true, chatGptActiveSeat: "user-1__workspace-1", routingHeldProfiles: ["seat0-pace-0"] })
+      const { app } = await server("follow-external")
+      expect((await activate(app, { profile: "seat0-pace-0" })).body.refusal).toMatchObject({ kind: "held", forceAllowed: true })
+      expect((await activate(app, { profile: "seat0-pace-0", force: true })).status).toBe(200)
+      expect(await unpinnedSeat(app)).toEqual(["workspace-0"])
+    })
+
+    it("never forces past the user's own exclusion", async () => {
+      writePool([account(0), account(1)])
+      saveSettings({ allowForcingForbiddenProfile: true, routingExcludedProfiles: ["seat0-pace-0"] })
+      const { app } = await server("follow-external")
+      const own = await activate(app, { profile: "seat0-pace-0", force: true })
+      expect(own.status).toBe(409)
+      expect(own.body.refusal).toMatchObject({ kind: "excluded", forceable: false })
+      expect((await routing(app)).forcedActiveChatGptProfile).toBeNull()
+    })
+
+    it("ends when forcing is turned off, and leaves a Claude force alone", async () => {
+      writePool([account(0), account(1)])
+      saveSettings({ allowForcingForbiddenProfile: true, chatGptActiveSeat: "user-1__workspace-1", routingManagedExcludedProfiles: ["seat0-pace-0"] })
+      const { app } = await server("follow-external")
+      expect((await activate(app, { profile: "seat0-pace-0", force: true })).status).toBe(200)
+      const off = await app.fetch(new Request("http://localhost/settings/api/routing", {
+        method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ allowForcingForbiddenProfile: false }),
+      }))
+      expect(off.status).toBe(200)
+      expect((await routing(app)).forcedActiveChatGptProfile).toBeNull()
+      expect(await unpinnedSeat(app)).toEqual(["workspace-1"])
+    })
+
+    it("is not in effect once the pointer has left the seat or the force has run out", async () => {
+      writePool([account(0), account(1)])
+      const now = Date.now()
+      saveSettings({
+        allowForcingForbiddenProfile: true, chatGptActiveSeat: "user-1__workspace-1", routingManagedExcludedProfiles: ["seat0-pace-0"],
+        forcedActiveChatGptProfile: { profile: "seat0-pace-0", seat: "user-0__workspace-0", forcedAt: now, until: now + 3_600_000 },
+      })
+      const { app } = await server("follow-external")
+      expect((await routing(app)).forcedActiveChatGptProfile).toBeNull()
+      expect(await unpinnedSeat(app)).toEqual(["workspace-1"])
+
+      saveSettings({ chatGptActiveSeat: "user-0__workspace-0", forcedActiveChatGptProfile: { profile: "seat0-pace-0", seat: "user-0__workspace-0", forcedAt: now - 2, until: now - 1 } })
+      expect((await routing(app)).forcedActiveChatGptProfile).toBeNull()
+      expect(await unpinnedSeat(app)).toEqual(["workspace-1"])
+    })
   })
 
   it("never serves unpinned work from an excluded seat, even when the others refuse", async () => {

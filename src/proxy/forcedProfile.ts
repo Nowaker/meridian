@@ -1,6 +1,8 @@
 /**
- * A Claude profile the user made active although a supervisor keeps it out
- * of work, and the words a refused activation is explained in.
+ * A profile the user made active although a supervisor keeps it out of work,
+ * and the words a refused activation is explained in. A Claude profile and a
+ * ChatGPT seat are forced on the same terms; each pool keeps its own force,
+ * because each has its own active pointer.
  *
  * Leaf module: no imports. The rules are in profiles-routing.spec.md
  * ("Forcing a forbidden profile").
@@ -14,26 +16,30 @@ const MANAGED_REASON_MAX_LENGTH = 300
 
 export interface ForcedProfile {
   readonly profile: string
+  /** A ChatGPT seat's seat id (accountUserId); absent for a Claude profile. */
+  readonly seat?: string
   readonly forcedAt: number
   readonly until: number
 }
 
-export function forcedProfileFor(profile: string, now: number): ForcedProfile {
-  return { profile, forcedAt: now, until: now + FORCED_PROFILE_HOLD_MS }
+export function forcedProfileFor(profile: string, now: number, seat?: string): ForcedProfile {
+  return { profile, ...(seat === undefined ? {} : { seat }), forcedAt: now, until: now + FORCED_PROFILE_HOLD_MS }
 }
 
 /** The saved force while it holds; null when there is none, it expired, or it is malformed. */
 export function liveForcedProfile(value: unknown, now: number): ForcedProfile | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const { profile, forcedAt, until } = value as Record<string, unknown>
+  const { profile, seat, forcedAt, until } = value as Record<string, unknown>
   if (typeof profile !== "string" || profile === "") return null
   if (typeof forcedAt !== "number" || typeof until !== "number" || !Number.isFinite(until)) return null
-  return now < until ? { profile, forcedAt, until } : null
+  if (now >= until) return null
+  return typeof seat === "string" && seat !== "" ? { profile, seat, forcedAt, until } : { profile, forcedAt, until }
 }
 
-/** A supervisor's list, less the profile the user forced. */
-export function withoutForcedProfile(ids: readonly string[], forced: string | null): string[] {
-  return forced === null ? [...ids] : ids.filter(id => id !== forced)
+/** A supervisor's list, less the profiles the user forced (a Claude profile, a ChatGPT seat by id or seat id). */
+export function withoutForcedProfile(ids: readonly string[], forced: string | readonly string[] | null): string[] {
+  const lifted = forced === null ? [] : typeof forced === "string" ? [forced] : forced
+  return lifted.length === 0 ? [...ids] : ids.filter(id => !lifted.includes(id))
 }
 
 /** `routingManagedReasons`: per profile id, why the supervisor keeps it out. */
@@ -88,12 +94,11 @@ export function describeActivationRefusal(input: {
   /** The message the route has always answered with. */
   readonly detail?: string
   readonly allowForcing: boolean
-  readonly seat?: boolean
   readonly forced?: ForcedProfile
   readonly targetBlocker?: ActivationRefusal
 }): ActivationRefusal {
   const { kind, profile } = input
-  const forceable = FORCEABLE.has(kind) && !input.seat
+  const forceable = FORCEABLE.has(kind)
   const forceAllowed = forceable && input.allowForcing
   const base = { kind, profile, forceable, forceAllowed }
   const forceHours = FORCED_PROFILE_HOLD_MS / 3_600_000
@@ -139,9 +144,6 @@ export function describeActivationRefusal(input: {
       reason = `${sourceReason} Release that force to switch.`
       break
     }
-  }
-  if (input.seat && FORCEABLE.has(kind)) {
-    reason += " Only a Claude profile can be forced; this is a ChatGPT seat."
   }
   const forceNote = forceAllowed
     ? `Activate anyway makes "${profile}" the active profile for up to ${forceHours} hours, or until you release it; the supervisor cannot switch away from it meanwhile.`

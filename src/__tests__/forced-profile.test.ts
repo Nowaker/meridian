@@ -78,10 +78,16 @@ describe("describeActivationRefusal", () => {
     expect(reserve.reason).toContain("a is at its 5-hour reserve")
   })
 
-  it("never forces a ChatGPT seat", () => {
-    const refusal = describeActivationRefusal({ kind: "managed_excluded", profile: "seat", seat: true, allowForcing: true })
-    expect(refusal.forceable).toBe(false)
-    expect(refusal.reason).toContain("Claude profile")
+  it("judges a ChatGPT seat by the same rules, keeping the supervisor's reason as written", () => {
+    const refusal = describeActivationRefusal({ kind: "managed_excluded", profile: "seat", supervisorReason: "weekly window spent", allowForcing: true })
+    expect(refusal).toMatchObject({ forceable: true, forceAllowed: true, reason: "weekly window spent" })
+  })
+
+  it("keeps a forced seat's seat id and drops a malformed one", () => {
+    const forced = forcedProfileFor("seat0", 1_000, "user-0__ws-0")
+    expect(forced).toEqual({ profile: "seat0", seat: "user-0__ws-0", forcedAt: 1_000, until: 1_000 + FORCED_PROFILE_HOLD_MS })
+    expect(liveForcedProfile(forced, 2_000)).toEqual(forced)
+    expect(liveForcedProfile({ ...forced, seat: 3 }, 2_000)).toEqual(forcedProfileFor("seat0", 1_000))
   })
 
   it("explains a profile forced elsewhere and carries the force", () => {
