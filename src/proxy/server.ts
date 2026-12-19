@@ -11555,6 +11555,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const credits = chatGptBackend.seatCreditState(seat)
       return (!credits.planSpent || credits.servingOnCredits) && chatGptBackend.reserveHold(seat) === null
     }
+    // When the first seat that cannot take work now may again: a bench, or the
+    // spent window or reserve its usage reading names, since a seat nobody
+    // sends work to is never benched.
+    const opensAt = [
+      ...benched.map(mark => mark.until),
+      ...eligible.filter(seat => !takesWork(seat.id)).map(seat => chatGptBackend?.seatOpensAt(seat.id) ?? null),
+    ].filter((at): at is number => at !== null && at > Date.now())
     return {
       mode: source.mode,
       serving: source.isServing(),
@@ -11565,7 +11572,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       planTiers,
       activePlanTier: profiles.find(profile => profile.id === activeId)?.planTier ?? null,
       benched: benched.length,
-      ...(benched.length > 0 ? { nextSeatFreeAt: new Date(Math.min(...benched.map(mark => mark.until))).toISOString() } : {}),
+      ...(opensAt.length > 0 ? { nextSeatFreeAt: new Date(Math.min(...opensAt)).toISOString() } : {}),
     }
   }
 

@@ -222,6 +222,12 @@ export interface ChatGptBackend<Ctx> extends UpstreamBackend<Ctx> {
   seatCreditState(seat: string): ChatGptSeatCreditState
   /** The window a seat's usage reserve holds it back on, from its newest reading; null when none does. */
   reserveHold(seat: string): UsageReserveState | null
+  /**
+   * The soonest the seat may take work again, from what keeps it out now: its
+   * bench, its spent plan window, or its usage reserve. Null when nothing
+   * known holds it back, or nothing says when it lets go.
+   */
+  seatOpensAt(seat: string): number | null
   /** Drop everything learned about a removed seat: observed windows, credits, refusals, bench. */
   forgetSeat(seat: string): void
 }
@@ -351,6 +357,17 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
     return declared ? usageReserveHold(newestWindows(seat), declared.reserve, now()) : null
   }
 
+  /** When the seat's spent plan window resets, by the newer of its usage reading and its last response; null when none is spent. */
+  const planResetOf = (seat: string): number | null => {
+    const seen = observed.get(seat)
+    const resets = [
+      ...(options.planWindows?.(seat)?.windows ?? []).flatMap(window => window.utilization !== null && window.utilization >= 1 &&
+        window.resetsAt !== null && window.resetsAt > now() ? [window.resetsAt] : []),
+      ...(seen ? [chatGptCooldownUntil(seen.rateLimit, seen.at)] : []).filter((at): at is number => at !== null && at > now()),
+    ]
+    return resets.length > 0 ? Math.min(...resets) : null
+  }
+
   /** `seats` in the owner's rotation for `model`: its active seat first, then store order. */
   const inOwnerOrder = (seats: readonly string[], model: string | undefined): string[] => {
     const views = source.seats(model)
@@ -374,6 +391,12 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
     provider: "chatgpt",
     observedLimits: () => observed,
     reserveHold,
+    seatOpensAt(seat) {
+      const bench = exhaustion.snapshot().find(mark => mark.id === seat)?.until
+      const opens = [bench, planResetOf(seat), reserveHold(seat)?.opensAt]
+        .filter((at): at is number => typeof at === "number" && at > now())
+      return opens.length > 0 ? Math.min(...opens) : null
+    },
     planSeatAvailable(seat, model) {
       return source.candidateSeats(model).includes(seat) && !(source.reserveSeats?.(model) ?? []).includes(seat) &&
         !exhaustion.isExhausted(seat) && !refusesModel(seat, model) && !readingSpent(seat) && reserveHold(seat) === null
@@ -730,15 +753,6 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
       // Why each seat this turn could reach did not serve it, and when it
       // may again: what a pool refusal names, as a Claude pool's does.
-      const planResetOf = (seat: string): number | null => {
-        const seen = observed.get(seat)
-        const resets = [
-          ...(options.planWindows?.(seat)?.windows ?? []).flatMap(window => window.utilization !== null && window.utilization >= 1 &&
-            window.resetsAt !== null && window.resetsAt > now() ? [window.resetsAt] : []),
-          ...(seen ? [chatGptCooldownUntil(seen.rateLimit, seen.at)] : []).filter((at): at is number => at !== null && at > now()),
-        ]
-        return resets.length > 0 ? Math.min(...resets) : null
-      }
       const benchedMarks = new Map(exhaustion.snapshot().map(mark => [mark.id, mark]))
       const refusedSeats = new Map(refusals.map(refusal => [refusal.seat, refusal]))
       const unroutable = listed.map((seat): NoRoutableProfile => {

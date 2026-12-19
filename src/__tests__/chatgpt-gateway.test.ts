@@ -1454,6 +1454,25 @@ describe("ChatGPT seats on the profile surface", () => {
     const health = await get<{ chatgpt: { accounts: number; eligible: number; ready: number } }>(app, "/health")
     expect(health.chatgpt).toMatchObject({ accounts: 3, eligible: 3, ready: 2 })
   })
+
+  it("names in /health when the first seat that cannot take work opens, from its plan windows when nothing is benched", async () => {
+    resetCodexUsageCache()
+    const resetIn = (seconds: number) => Math.floor(NOW / 1000) + seconds
+    writePool([account(0, { accessToken: seatToken(0), planType: "pro" }), account(1, { accessToken: seatToken(1), planType: "pro" })])
+    wham = (url, authorization) => {
+      if (!url.endsWith("/wham/usage")) return undefined
+      const n = authorization === `Bearer ${seatToken(0)}` ? 0 : 1
+      return Response.json({ user_id: `user-${n}`, account_id: `workspace-${n}`, plan_type: "pro", rate_limit: n === 0
+        ? { primary_window: { used_percent: 100, limit_window_seconds: 18_000, reset_at: resetIn(7200) },
+            secondary_window: { used_percent: 40, limit_window_seconds: 604_800, reset_at: resetIn(5 * 86_400) } }
+        : { primary_window: { used_percent: 100, limit_window_seconds: 604_800, reset_at: resetIn(3 * 86_400) } } })
+    }
+    const { app } = await server("follow-external")
+    await get(app, "/v1/usage/quota/all")
+    const health = await get<{ chatgpt: { ready: number; benched: number; nextSeatFreeAt?: string } }>(app, "/health")
+    expect(health.chatgpt).toMatchObject({ ready: 0, benched: 0, nextSeatFreeAt: new Date(resetIn(7200) * 1000).toISOString() })
+    expect(upstreamCalls).toEqual([])
+  })
 })
 
 describe("owned mode signs its own seats in", () => {
