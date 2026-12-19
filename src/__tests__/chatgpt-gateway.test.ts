@@ -1455,6 +1455,66 @@ describe("ChatGPT seats on the profile surface", () => {
     expect(health.chatgpt).toMatchObject({ accounts: 3, eligible: 3, ready: 2 })
   })
 
+  describe("a seat benched for its spent week, after the week renews", () => {
+    const resetIn = (seconds: number) => Math.floor(NOW / 1000) + seconds
+    const week = (used: number, resetInS: number) => ({ used_percent: used, limit_window_seconds: 604_800, reset_at: resetIn(resetInS) })
+
+    /** Bench seat 0 on a 429 for its spent week, then read usage again later with `after` as seat 0's reading. */
+    async function benchThenRead(after: () => Response) {
+      resetCodexUsageCache()
+      writePool([account(0, { accessToken: seatToken(0), planType: "pro" }), account(1, { accessToken: seatToken(1), planType: "pro" })])
+      respond = call => call.accountId === "workspace-0"
+        ? rateLimited(codexWindows([{ minutes: 10080, used: 100, resetInS: 3 * 86_400 }]))
+        : completed()
+      const { app } = await server("follow-external")
+      const { prompt_cache_key: _conversation, ...uncached } = LUNA
+      const first = await app.fetch(responses({ ...uncached, stream: false }))
+      expect(first.status).toBe(200)
+      expect(upstreamCalls.map(c => c.accountId)).toEqual(["workspace-0", "workspace-1"])
+      expect((await get<{ chatgpt: { benched: number } }>(app, "/health")).chatgpt.benched).toBe(1)
+
+      // The provider renews the week; a later usage reading says so.
+      respond = () => completed()
+      wham = (url, authorization) => {
+        if (!url.endsWith("/wham/usage")) return undefined
+        if (authorization === `Bearer ${seatToken(0)}`) return after()
+        return Response.json({ user_id: "user-1", account_id: "workspace-1", plan_type: "pro", rate_limit: { primary_window: week(10, 5 * 86_400) } })
+      }
+      resetCodexUsageCache()
+      const clock = Date.now
+      Date.now = () => clock() + 60_000
+      try {
+        await get(app, "/v1/usage/quota/all")
+        const health = await get<{ chatgpt: { ready: number; benched: number; nextSeatFreeAt?: string } }>(app, "/health")
+        const second = await app.fetch(responses({ ...uncached, stream: false }))
+        expect(second.status).toBe(200)
+        return { health: health.chatgpt, served: upstreamCalls.at(-1)!.accountId }
+      } finally {
+        Date.now = clock
+      }
+    }
+
+    it("takes work again once a newer reading shows the week renewed", async () => {
+      const { health, served } = await benchThenRead(() => Response.json({ user_id: "user-0", account_id: "workspace-0", plan_type: "pro",
+        rate_limit: { primary_window: week(0, 7 * 86_400) } }))
+      expect(health).toMatchObject({ ready: 2, benched: 0 })
+      expect(health.nextSeatFreeAt).toBeUndefined()
+      expect(served).toBe("workspace-0")
+    })
+
+    it("stays benched when the newer reading names no window, or still a spent one", async () => {
+      const empty = await benchThenRead(() => Response.json({ user_id: "user-0", account_id: "workspace-0", plan_type: "pro" }))
+      expect(empty.health).toMatchObject({ ready: 1, benched: 1 })
+      expect(Date.parse(empty.health.nextSeatFreeAt!)).toBeGreaterThan(Date.now() + 2 * 86_400_000)
+      expect(empty.served).toBe("workspace-1")
+      upstreamCalls = []
+      const spent = await benchThenRead(() => Response.json({ user_id: "user-0", account_id: "workspace-0", plan_type: "pro",
+        rate_limit: { primary_window: week(100, 3 * 86_400) } }))
+      expect(spent.health).toMatchObject({ ready: 1, benched: 1 })
+      expect(spent.served).toBe("workspace-1")
+    })
+  })
+
   it("names in /health when the first seat that cannot take work opens, from its plan windows when nothing is benched", async () => {
     resetCodexUsageCache()
     const resetIn = (seconds: number) => Math.floor(NOW / 1000) + seconds

@@ -228,6 +228,13 @@ export interface ChatGptBackend<Ctx> extends UpstreamBackend<Ctx> {
    * known holds it back, or nothing says when it lets go.
    */
   seatOpensAt(seat: string): number | null
+  /**
+   * Drop every quota bench a newer reading has overtaken: one taken after the
+   * bench that names the seat's windows and none of them spent, so the window
+   * that benched it has renewed. A read that failed (no newer reading) or named
+   * no window proves nothing and leaves the bench.
+   */
+  releaseRenewedBenches(): void
   /** Drop everything learned about a removed seat: observed windows, credits, refusals, bench. */
   forgetSeat(seat: string): void
 }
@@ -379,18 +386,47 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
   const lastServedOnCredits = new Map<string, boolean>()
 
+  /** When each seat's quota bench was last set, so only a reading taken later can lift it. */
+  const quotaBenchedAt = new Map<string, number>()
+  const markQuotaBench = (seat: string, until: number, reason: "rate_limited" | "quota_spent") => {
+    exhaustion.mark(seat, until, reason)
+    quotaBenchedAt.set(seat, now())
+  }
+
   const bench = (seat: string, kind: ChatGptFailureKind, rateLimit: ChatGptRateLimit | null): number => {
     const until = kind === "requires_reauth"
       ? now() + REAUTH_COOLDOWN_MS
       : chatGptCooldownUntil(rateLimit, now()) ?? now() + DEFAULT_COOLDOWN_MS
-    exhaustion.mark(seat, until, kind)
+    if (kind === "rate_limited") markQuotaBench(seat, until, kind)
+    else exhaustion.mark(seat, until, kind)
     return until
+  }
+
+  const renewedSince = (seat: string, benchedAt: number): boolean => {
+    const read = options.planWindows?.(seat) ?? null
+    const seen = observed.get(seat)
+    const newest = Math.max(read?.at ?? 0, seen?.at ?? 0)
+    if (newest <= benchedAt) return false
+    const fromHeaders = seen !== undefined && seen.at >= (read?.at ?? 0)
+    const namesWindows = fromHeaders || (read?.windows ?? []).some(window => window.utilization !== null)
+    return namesWindows && !readingSpent(seat)
+  }
+
+  const releaseRenewedBenches = (): void => {
+    for (const mark of exhaustion.snapshot()) {
+      if (mark.reason !== "rate_limited" && mark.reason !== "quota_spent") continue
+      const benchedAt = quotaBenchedAt.get(mark.id)
+      if (benchedAt === undefined || !renewedSince(mark.id, benchedAt)) continue
+      exhaustion.forget(mark.id)
+      quotaBenchedAt.delete(mark.id)
+    }
   }
 
   return {
     provider: "chatgpt",
     observedLimits: () => observed,
     reserveHold,
+    releaseRenewedBenches,
     seatOpensAt(seat) {
       const bench = exhaustion.snapshot().find(mark => mark.id === seat)?.until
       const opens = [bench, planResetOf(seat), reserveHold(seat)?.opensAt]
@@ -403,6 +439,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
     },
 
     forgetSeat(seat) {
+      quotaBenchedAt.delete(seat)
       observed.delete(seat)
       observedCredits.delete(seat)
       lastServedOnCredits.delete(seat)
@@ -513,6 +550,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       // does one its usage reserve holds back while its plan has quota left.
       // A seat whose plan is spent outright has nothing left to keep, so its
       // credits serve as its policy says. A warm is not held back.
+      releaseRenewedBenches()
       const benched = new Map(exhaustion.snapshot().map(mark => [mark.id, mark.reason]))
       if ([...benched.values()].includes("requires_reauth")) {
         // A local credential's 401 is not evidence against the injected bearer replacing it.
@@ -681,7 +719,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
           if (!sniffed.failure) {
             const until = chatGptCooldownUntil(rateLimit, now())
-            if (until !== null) exhaustion.mark(seat, until, "quota_spent")
+            if (until !== null) markQuotaBench(seat, until, "quota_spent")
             if (cacheKey) affinity.set(cacheKey, { profileId: seat, requestId: undefined })
             lastServedOnCredits.set(seat, onCredits)
             settle(seat)
