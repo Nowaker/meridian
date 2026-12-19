@@ -74,3 +74,28 @@ export function codexBindingWindow(windows: readonly CodexUsageWindow[]): CodexU
   }
   return best
 }
+
+/**
+ * How close to its full width a 0% window's countdown may be and still count
+ * as not started. A cold window reports "now + width", so its countdown is the
+ * whole width at the moment of the read; request latency and clock skew eat a
+ * little of that. A window used for less than this reads cold for that long,
+ * which costs nothing: it was started a moment ago either way.
+ */
+const NOT_STARTED_SLACK_MS = 60_000
+
+/**
+ * Whether a window has not been drawn from since it last reset.
+ *
+ * A rolling ChatGPT window starts at its first request, so an untouched one
+ * reports a reset of "now plus the window" that moves forward on every read.
+ * Reporting that as a reset would tell the warmer the window is running when
+ * it is cold - so it is reported the way Claude reports a cold window, with no
+ * reset at all. A window used even fractionally has a shorter countdown.
+ */
+export function isWindowNotStarted(window: CodexUsageWindow, readAt: number): boolean {
+  if (window.utilization !== 0 || window.resetsAt === null) return false
+  const width = window.limitWindowSeconds
+  if (typeof width !== "number" || !Number.isFinite(width) || width <= 0) return false
+  return window.resetsAt - readAt >= width * 1000 - NOT_STARTED_SLACK_MS
+}

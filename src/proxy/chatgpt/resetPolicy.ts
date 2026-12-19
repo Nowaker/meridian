@@ -45,7 +45,7 @@
  */
 
 import type { CodexResetCredit, CodexUsageWindow } from "../codex/types"
-import { codexBindingWindow } from "../codex/windows"
+import { codexBindingWindow, isWindowNotStarted } from "../codex/windows"
 import { isIntactRefusal, mayTryAutomatically, redemptionGain, RESET_RETRY_AFTER_REFUSAL_MS, resetCreditKey, type ResetAttempt, type ResetDecision } from "./resetRedeem"
 
 export interface ResetAutoRedeemSettings {
@@ -145,7 +145,7 @@ function span(ms: number): string {
 export function planSeatReset(input: SeatResetInput): SeatResetPlan {
   const { seat, settings, now } = input
   const window = codexBindingWindow(input.windows)
-  const binding = window ? { type: window.type, utilization: window.utilization, resetsAt: window.resetsAt } : null
+  const binding = window ? { type: window.type, utilization: window.utilization, resetsAt: isWindowNotStarted(window, now) ? null : window.resetsAt } : null
   const bySeat = input.attempts.filter(a => a.seat === seat)
   const credits = (input.credits ?? []).flatMap(c => c.id ? [{ creditKey: resetCreditKey(seat, c.id), expiresAt: c.expiresAt }] : [])
   const attemptsOf = (key: string) => bySeat.filter(a => a.creditKey === key)

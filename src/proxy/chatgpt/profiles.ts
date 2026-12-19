@@ -24,7 +24,7 @@
 import { createHash } from "node:crypto"
 import { describeCodexPlan, normalizeCodexPlanSlug } from "../codex/plan"
 import type { CodexResetCredits, CodexUsageEntry, CodexUsageWindow } from "../codex/types"
-import { codexWindowLabel } from "../codex/windows"
+import { codexWindowLabel, isWindowNotStarted } from "../codex/windows"
 import type { ChatGptRenewal } from "./credentials"
 import type { ChatGptCredentialMode, ChatGptSeatView, SeatUnavailableReason } from "./source"
 import type { ChatGptRateLimit, ChatGptUsageWindow } from "./windows"
@@ -51,15 +51,6 @@ export const SEVEN_DAY_WINDOW = "seven_day"
 
 const FIVE_HOUR_SECONDS = 5 * 3600
 const SEVEN_DAY_SECONDS = 7 * 86400
-
-/**
- * How close to its full width a 0% window's countdown may be and still count
- * as not started. A cold window reports "now + width", so its countdown is the
- * whole width at the moment of the read; request latency and clock skew eat a
- * little of that. A window used for less than this reads cold for that long,
- * which costs nothing: it was started a moment ago either way.
- */
-const NOT_STARTED_SLACK_MS = 60_000
 
 const PROFILE_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/
 
@@ -549,22 +540,6 @@ export function observedUsageWindows(observed: ObservedRateLimit | undefined): C
         limitWindowSeconds: width,
       }
     })
-}
-
-/**
- * Whether a window has not been drawn from since it last reset.
- *
- * A rolling ChatGPT window starts at its first request, so an untouched one
- * reports a reset of "now plus the window" that moves forward on every read.
- * Reporting that as a reset would tell the warmer the window is running when
- * it is cold - so it is reported the way Claude reports a cold window, with no
- * reset at all. A window used even fractionally has a shorter countdown.
- */
-export function isWindowNotStarted(window: CodexUsageWindow, readAt: number): boolean {
-  if (window.utilization !== 0 || window.resetsAt === null) return false
-  const width = window.limitWindowSeconds
-  if (typeof width !== "number" || !Number.isFinite(width) || width <= 0) return false
-  return window.resetsAt - readAt >= width * 1000 - NOT_STARTED_SLACK_MS
 }
 
 function toProfileWindows(windows: readonly CodexUsageWindow[], readAt: number): ProfileWindow[] {

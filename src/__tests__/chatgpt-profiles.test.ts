@@ -14,12 +14,12 @@ import {
   chatGptResetsView,
   chatGptTokenState,
   findChatGptProfile,
-  isWindowNotStarted,
   observedUsageWindows,
   planChatGptRename,
   profileWindowType,
   seatWindows,
 } from "../proxy/chatgpt/profiles"
+import { isWindowNotStarted } from "../proxy/codex/windows"
 import { chatGptRefusalDiagnosis, chatGptWarmBody, createChatGptProfileSurface } from "../proxy/chatgpt/profileSurface"
 import type { ChatGptCredentialSource, ChatGptSeatView } from "../proxy/chatgpt/source"
 import type { CodexUsageEntry } from "../proxy/codex/types"

@@ -34,6 +34,11 @@ const attempt = (id: string, outcome: ResetAttempt["outcome"], at: number): Rese
 })
 
 describe("planSeatReset", () => {
+  it("names no reset for a binding week nobody has drawn from since it renewed, as the seat's card does", () => {
+    expect(planSeatReset(input({ windows: [weekly(0, 7 * DAY)] })).binding).toEqual({ type: "7d", utilization: 0, resetsAt: null })
+    expect(planSeatReset(input({ windows: [weekly(0, 6 * DAY)] })).binding).toEqual({ type: "7d", utilization: 0, resetsAt: NOW + 6 * DAY })
+  })
+
   it("redeems at once a seat that is out and renews after the reset's deadline", () => {
     const plan = planSeatReset(input({ windows: [weekly(1, 4 * DAY)] }))
     expect(plan).toMatchObject({ trigger: "usage", due: true, earliestRedeemAt: NOW, deadlineAt: NOW + 2 * DAY - 2 * HOUR, decision: "pending" })
