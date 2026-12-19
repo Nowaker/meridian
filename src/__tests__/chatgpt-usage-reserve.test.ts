@@ -148,8 +148,10 @@ describe("a ChatGPT seat its usage reserve holds back", () => {
     expect(response.status).toBe(429)
     // Three days to the reset, clamped to the longest wait a client is told.
     expect(response.headers.get("retry-after")).toBe("86400")
-    const body = await response.json() as { error: { type: string; message: string } }
+    const body = await response.json() as { error: { type: string; code: string; message: string } }
     expect(body.error.type).toBe("rate_limit_error")
+    // The refusal a client parks on, so the turn resumes once the reserve opens.
+    expect(body.error.code).toBe("no_routable_account")
     expect(body.error.message).toContain("user-0 (weekly at 96%, capped at 95%)")
     expect(h.calls).toEqual([])
     expect(h.events[0]).toMatchObject({ status: 429, error: "chatgpt_usage_reserve" })

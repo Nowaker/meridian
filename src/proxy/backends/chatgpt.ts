@@ -40,7 +40,8 @@ import { seatWindows } from "../chatgpt/profiles"
 import type { ChatGptCredentialSource, SeatUnavailableReason } from "../chatgpt/source"
 import type { RequestAttribution } from "../../telemetry/types"
 import { retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
-import { chatGptRefusalBinding, chatGptRefusalPoolKey, chatGptRouteRefusalResponse, type ChatGptRefusalInput, type ChatGptRouteRefusalReason } from "../chatgpt/routeRefusal"
+import { chatGptNoRoutableResponse, chatGptRefusalBinding, chatGptRefusalPoolKey, type ChatGptRefusalInput, type ChatGptRouteRefusalReason } from "../chatgpt/routeRefusal"
+import type { NoRoutableProfile, NoRoutableReason } from "../profileHealth"
 import {
   describeUsageReserveHold,
   soonestOpening,
@@ -181,6 +182,8 @@ export interface ChatGptBackendOptions<Ctx> {
    */
   creditsPolicy?: (seat: string) => ChatGptCreditsPolicy
   routeRefusalProof?: (input: ChatGptRefusalInput, context: Ctx) => { readonly reason: ChatGptRouteRefusalReason; readonly resetAt: number | null } | undefined
+  /** The profile id a seat is known by, for the seats a refusal names. */
+  profileId?: (seat: string) => string
   /** A seat's plan windows from the last usage read, with when it was taken; null when never read. */
   planWindows?: (seat: string) => { windows: readonly CodexUsageWindow[]; at: number } | null
   /**
@@ -459,7 +462,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       const stampedSpent = source.reserveSeats?.(model) ?? []
       const listed = route.kind === "pinned" ? [route.seat] : inOwnerOrder([...source.candidateSeats(model), ...stampedSpent], model)
       const routable = route.kind === "pool" ? listed.filter(seat => !route.excluded.has(seat)) : listed
-      if (routable.length < listed.length) reasons.add("excluded")
+      if (route.kind === "pool" && listed.some(seat => route.excluded.has(seat))) reasons.add("excluded")
+      const anotherSeatHasModel = () => listed.some(seat => !refusesModel(seat, model))
 
       // A seat nobody has read yet may be drained already, and the backend
       // would bill its credits without being asked. Read once, bounded,
@@ -571,13 +575,16 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       let spentKind: ChatGptFailureKind | undefined
       let modelRefusal: { seat: string; status: number; text: string; headers: Headers } | undefined
       // A seat that refused this model sits it out (MODEL_REFUSAL_MS). It is
-      // asked again only when no other seat was, so a model that every seat
-      // refuses still gets the backend's own answer, not "unavailable".
+      // asked again only when no listed seat may have the model, so a model
+      // every seat refuses still gets the backend's own answer, and one that
+      // waits on a seat routing keeps out parks without asking again.
       const queue: Array<{ seat: string; onCredits: boolean }> = []
       const sittingOut: Array<{ seat: string; onCredits: boolean }> = []
       const enqueue = (seat: string, onCredits: boolean) => (refusesModel(seat, model) ? sittingOut : queue).push({ seat, onCredits })
       for (const seat of seats) enqueue(seat, onCreditsNow.has(seat))
       const dispatched = new Set<string>()
+      const credentialRefused = new Set<string>()
+      const askSittingOut = !anotherSeatHasModel()
       let reserveQueued = false
       for (let next = 0; ; next++) {
         if (next === queue.length && !reserveQueued) {
@@ -585,14 +592,14 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           for (const seat of await creditReserve(dispatched)) enqueue(seat, true)
           for (const seat of lateFree) enqueue(seat, false)
         }
-        if (next === queue.length && dispatched.size === 0 && sittingOut.length > 0) queue.push(sittingOut.shift()!)
+        if (next === queue.length && askSittingOut && dispatched.size === 0 && sittingOut.length > 0) queue.push(sittingOut.shift()!)
         if (next === queue.length) break
         const { seat, onCredits } = queue[next]!
         let credential = await source.credentials(seat, { model, spendCredits: onCredits })
         // An expired token may have been rotated by its owner since the last
         // read: look once more before giving up on the seat.
         if (!credential.ok && credential.reason === "expired") credential = await source.credentials(seat, { model, reread: true, spendCredits: onCredits })
-        if (!credential.ok) { reasons.add(credential.reason); continue }
+        if (!credential.ok) { reasons.add(credential.reason); credentialRefused.add(seat); continue }
         let authAttemptStartedAt = now()
         dispatched.add(seat)
 
@@ -714,16 +721,55 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       }
       settle(null)
 
-      // A quota refusal is returned as the provider sent it, keeping its
-      // status and stated wait. A refused credential is not: its body means
-      // nothing actionable to the client, the reason below does.
-      if (spent && spentKind !== "requires_reauth") {
+      // Why each seat this turn could reach did not serve it, and when it
+      // may again: what a pool refusal names, as a Claude pool's does.
+      const planResetOf = (seat: string): number | null => {
+        const seen = observed.get(seat)
+        const resets = [
+          ...(options.planWindows?.(seat)?.windows ?? []).flatMap(window => window.utilization !== null && window.utilization >= 1 &&
+            window.resetsAt !== null && window.resetsAt > now() ? [window.resetsAt] : []),
+          ...(seen ? [chatGptCooldownUntil(seen.rateLimit, seen.at)] : []).filter((at): at is number => at !== null && at > now()),
+        ]
+        return resets.length > 0 ? Math.min(...resets) : null
+      }
+      const benchedMarks = new Map(exhaustion.snapshot().map(mark => [mark.id, mark]))
+      const refusedSeats = new Map(refusals.map(refusal => [refusal.seat, refusal]))
+      const unroutable = listed.map((seat): NoRoutableProfile => {
+        const named = (reason: NoRoutableReason, resetsAt: number | null) => ({ id: options.profileId?.(seat) ?? seat, reason, resetsAt })
+        if (route.kind === "pool" && route.excluded.has(seat)) return named("excluded", planResetOf(seat))
+        const refusal = refusedSeats.get(seat)
+        if (refusal) return named(refusal.kind === "requires_reauth" ? "logged_out" : "spent", refusal.until)
+        if (refusesModel(seat, model)) return named("model_benched", modelRefusedUntil.get(reserveKey(seat, model)) ?? null)
+        if (credentialRefused.has(seat)) return named("logged_out", null)
+        const hold = reserveHeld.get(seat)
+        if (hold) return named("reserve_held", hold.opensAt)
+        const mark = benchedMarks.get(seat)
+        if (mark) return named(mark.reason === "requires_reauth" ? "logged_out" : "spent", mark.until)
+        return named("spent", planResetOf(seat))
+      })
+      if (route.kind === "pool") {
+        for (const view of source.seats(model)) {
+          if (listed.includes(view.id)) continue
+          const reason: NoRoutableReason = view.reason === "disabled" || view.reason === "excluded" ? "excluded"
+            : view.reason === undefined || view.reason === "cooling_down" || view.reason === "quota_exhausted" || view.reason === "reserved" ? "spent"
+              : "logged_out"
+          unroutable.push({ id: options.profileId?.(view.id) ?? view.id, reason, resetsAt: reason === "spent" ? planResetOf(view.id) : null })
+        }
+      }
+      // A pool turn that a seat could take once one frees parks the client:
+      // only a pool needing sign-ins everywhere is an error to show instead.
+      const parks = route.kind === "pool" && !inbound.signal.aborted && unroutable.some(profile => profile.reason !== "logged_out")
+
+      // A quota refusal of a pinned seat is returned as the provider sent it,
+      // keeping its status and stated wait. A refused credential is not: its
+      // body means nothing actionable to the client, the reason below does.
+      if (spent && spentKind !== "requires_reauth" && !parks) {
         report({ status: spent.status, error: spentKind ?? "refused" })
         return spent
       }
       void spent?.body?.cancel().catch(() => {})
 
-      if (modelRefusal) {
+      if (modelRefusal && !(parks && anotherSeatHasModel())) {
         report({ status: modelRefusal.status, seat: modelRefusal.seat, error: "request_refused" })
         return refusalResponse(modelRefusal.status, modelRefusal.text, modelRefusal.headers)
       }
@@ -739,7 +785,20 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           newerSeatEvidence: (seat, at) => (observed.get(seat)?.at ?? 0) > at || (observedCredits.get(seat)?.at ?? 0) > at ||
             refusesModel(seat, model) || (reserveRefusedUntil.get(reserveKey(seat, model)) ?? 0) > now(),
         }, request.context)
-        if (proof) return fail(chatGptRouteRefusalResponse(refusalBinding, proof, now()), "chatgpt_no_routable_account")
+        if (proof) {
+          return fail(chatGptNoRoutableResponse({ requestId, profiles: unroutable, now: now(), attested: { binding: refusalBinding, proof } }),
+            "chatgpt_no_routable_account")
+        }
+      }
+      const reserveDetail = reserveHeld.size === 0 ? undefined : `Held back by a usage reserve: ${[...reserveHeld]
+        .map(([seat, hold]) => `${options.usageReserve?.(seat)?.profile ?? seat} (${describeUsageReserveHold(hold)})`)
+        .join("; ")}. The rest of each window is kept for use elsewhere, so this request was not sent.`
+      if (parks) {
+        const response = chatGptNoRoutableResponse({
+          requestId, profiles: unroutable, now: now(), detail: reserveDetail, retryAfter: spent?.headers.get("retry-after"),
+        })
+        const reserveOnly = unroutable.every(profile => profile.reason === "reserve_held" || profile.reason === "excluded")
+        return fail(response, reserveDetail && reserveOnly ? "chatgpt_usage_reserve" : "chatgpt_pool_exhausted")
       }
       // No seat at all is a sign-in to do, not an outage to wait out.
       const auth = reasons.has("expired") || reasons.has("requires_reauth") || source.seats().length === 0
@@ -747,15 +806,11 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         && [...reasons].every(r => r === "quota_exhausted" || r === "cooling_down" || r === "reserved")
       // Every seat left was held back by its usage reserve: a rate limit,
       // named, and timed by the soonest a reserve or a bench lets one back in.
-      if (quota && reserveHeld.size > 0) {
-        const named = [...reserveHeld]
-          .map(([seat, hold]) => `${options.usageReserve?.(seat)?.profile ?? seat} (${describeUsageReserveHold(hold)})`)
-          .join("; ")
+      if (quota && reserveDetail) {
         const benchedUntil = exhaustion.snapshot().filter(mark => routable.includes(mark.id)).map(mark => mark.until)
         const opens = [soonestOpening([...reserveHeld.values()]), ...benchedUntil].filter((at): at is number => at !== null)
         const seconds = retryAfterSeconds({ status: 429, resetAtMs: opens.length > 0 ? Math.min(...opens) : null, now: now() })
-        const text = `${message} Held back by a usage reserve: ${named}. The rest of each window is kept for use elsewhere, so this request was not sent.`
-        return fail(errorResponse(429, "rate_limit_error", text, retryAfterHeaders(seconds)), "chatgpt_usage_reserve")
+        return fail(errorResponse(429, "rate_limit_error", `${message} ${reserveDetail}`, retryAfterHeaders(seconds)), "chatgpt_usage_reserve")
       }
       const response = auth
         ? errorResponse(401, "authentication_error", message)

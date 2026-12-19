@@ -1,7 +1,7 @@
 import type { CodexUsageEntry } from "../codex/types"
 import type { CodexPoolResult } from "../codex/pool"
 import { createHash } from "node:crypto"
-import { NO_ROUTABLE_ACCOUNT_CODE } from "../profileHealth"
+import { NO_ROUTABLE_ACCOUNT_CODE, earliestOpening, noRoutableSummary, type NoRoutableProfile } from "../profileHealth"
 import { capacityObservationIsFresh, type ManagedExclusionEvidence } from "../managedExclusionEvidence"
 import { retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
 import type { UsageReserveState } from "../usageReserve"
@@ -66,8 +66,10 @@ export function proveChatGptRouteRefusal(input: ChatGptRefusalInput, fleet: {
   if (allManaged && (!managed || !capacityObservationIsFresh(managed.observedAt, now) ||
       seats.some(seat => !input.excluded.has(seat)))) return
   const entries = new Map(fleet.entries.map(entry => [entry.id, entry]))
+  // Each seat is proven on its own evidence. A fleet whose seats are out for
+  // different proven reasons attests `reserve_held` when any of them only
+  // keeps capacity back: the route could open before every plan resets.
   let reason: ChatGptRouteRefusalReason | undefined
-  let fleetProtection: string | undefined
   const resets: number[] = []
   for (const seat of seats) {
     if (!input.listed.has(seat)) return
@@ -76,21 +78,19 @@ export function proveChatGptRouteRefusal(input: ChatGptRefusalInput, fleet: {
     if (!entry?.plan || entry.fetchedAt === null || entry.stale || entry.error !== null || entry.failure !== null ||
         evidence?.identityConfirmed !== true || evidence.planType === null || evidence.fetchedAt !== entry.fetchedAt ||
         !capacityObservationIsFresh(entry.fetchedAt, now) || fleet.blocked(seat) ||
-        input.newerSeatEvidence(seat, entry.fetchedAt) ||
-        !fleet.routeOffered(entry.plan.slug)) return
+        input.newerSeatEvidence(seat, entry.fetchedAt)) return
+    // A seat whose plan does not offer this route could not serve it on any
+    // quota, whatever routing says about it.
+    if (!fleet.routeOffered(entry.plan.slug)) continue
 
     const profile = fleet.profile(seat)
     const managedReason = allManaged && profile ? managed?.reasons.get(profile) : undefined
     if (allManaged && !managedReason) return
-    if (fleetProtection !== undefined && fleetProtection !== managedReason) return
-    fleetProtection = managedReason
     const reserve = fleet.currentReserve(seat)
     const localReserve = input.reserveHeld.has(seat)
     if (localReserve && !reserve) return
     const protectedCapacity = managedReason ? managedReason !== "spent" : localReserve
-    const nextReason = protectedCapacity ? "reserve_held" : "quota_exhausted"
-    if (reason !== undefined && reason !== nextReason) return
-    reason = nextReason
+    if (reason !== "reserve_held") reason = protectedCapacity ? "reserve_held" : "quota_exhausted"
 
     const reset = chatGptPlanExhaustedUntil(entry, now)
     if (protectedCapacity) {
@@ -106,18 +106,39 @@ export function proveChatGptRouteRefusal(input: ChatGptRefusalInput, fleet: {
   return reason ? { reason, resetAt: resets.length > 0 ? Math.min(...resets) : null } : undefined
 }
 
-export function chatGptRouteRefusalResponse(
-  binding: NonNullable<ReturnType<typeof chatGptRefusalBinding>>,
-  proof: { readonly reason: ChatGptRouteRefusalReason; readonly resetAt: number | null },
-  now: number,
-): Response {
+export const NO_ROUTABLE_CHATGPT_PREFIX = "No routable ChatGPT account: "
+
+/**
+ * The answer to a pool turn no ChatGPT seat can take: the same
+ * `no_routable_account` error a Claude pool gives, which a client parks on
+ * and resumes once a seat frees. With `attested`, the pre-dispatch proof for
+ * the exact request is added (`route_refusal` and its marker header), which
+ * is what lets a client move the turn to another provider instead.
+ */
+export function chatGptNoRoutableResponse(input: {
+  readonly requestId: string
+  readonly profiles: readonly NoRoutableProfile[]
+  readonly now: number
+  /** Said after the per-seat summary, such as which usage reserve holds a seat back. */
+  readonly detail?: string
+  /** The provider's own wait, kept over Meridian's estimate when a seat stated one. */
+  readonly retryAfter?: string | null
+  readonly attested?: {
+    readonly binding: NonNullable<ReturnType<typeof chatGptRefusalBinding>>
+    readonly proof: { readonly reason: ChatGptRouteRefusalReason; readonly resetAt: number | null }
+  }
+}): Response {
+  const { attested, profiles } = input
+  const resetAtMs = attested ? attested.proof.resetAt : earliestOpening(profiles)
   return Response.json({ error: {
-    type: "rate_limit_error", code: NO_ROUTABLE_ACCOUNT_CODE, request_id: binding.requestId,
-    message: "No routable ChatGPT account can serve this request before dispatch.",
-    route_refusal: { version: 1, phase: "before_inference", sent: false, provider: "chatgpt",
-      model: binding.model, variant: binding.variant, reason: proof.reason },
+    type: "rate_limit_error", code: NO_ROUTABLE_ACCOUNT_CODE, request_id: attested?.binding.requestId ?? input.requestId,
+    message: `${NO_ROUTABLE_CHATGPT_PREFIX}${noRoutableSummary("no seat can take this request", profiles)}${input.detail ? ` ${input.detail}` : ""}`,
+    reset_at: resetAtMs === null ? null : new Date(resetAtMs).toISOString(),
+    profiles: profiles.map(p => ({ id: p.id, reason: p.reason, resets_at: p.resetsAt === null ? null : new Date(p.resetsAt).toISOString() })),
+    ...(attested ? { route_refusal: { version: 1, phase: "before_inference", sent: false, provider: "chatgpt",
+      model: attested.binding.model, variant: attested.binding.variant, reason: attested.proof.reason } } : {}),
   } }, { status: 429, headers: {
-    "cache-control": "no-store", "x-meridian-route-refusal": "1",
-    ...retryAfterHeaders(retryAfterSeconds({ status: 429, resetAtMs: proof.resetAt, now })),
+    "cache-control": "no-store", ...(attested ? { "x-meridian-route-refusal": "1" } : {}),
+    ...(input.retryAfter ? { "retry-after": input.retryAfter } : retryAfterHeaders(retryAfterSeconds({ status: 429, resetAtMs, now: input.now }))),
   } })
 }

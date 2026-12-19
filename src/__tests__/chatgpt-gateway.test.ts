@@ -953,19 +953,19 @@ describe("ChatGPT seats on the profile surface", () => {
     { name: "Terra high", model: "gpt-6.1-terra", effort: "high", marker: "1", status: 429, upstream: 0 },
     { name: "Luna Fast low", model: "gpt-6-luna-fast", effort: "low", marker: "1", status: 429, upstream: 0 },
     { name: "managed weekly reserve", marker: "1", status: 429, upstream: 0, managed: "fresh" },
-    { name: "stale managed proof", marker: null, status: 503, upstream: 0, managed: "stale" },
-    { name: "partial managed proof", marker: null, status: 503, upstream: 0, managed: "partial" },
-    { name: "mixed managed reasons", marker: null, status: 503, upstream: 0, managed: "mixed" },
-    { name: "managed label with unknown usage", marker: null, status: 503, upstream: 0, managed: "unknown" },
-    { name: "revoked managed proof cannot replay", marker: null, status: 503, upstream: 0, managed: "revoked" },
+    { name: "stale managed proof", marker: null, status: 429, parks: true, upstream: 0, managed: "stale" },
+    { name: "partial managed proof", marker: null, status: 429, parks: true, upstream: 0, managed: "partial" },
+    { name: "mixed managed reasons", marker: "1", status: 429, upstream: 0, managed: "mixed" },
+    { name: "managed label with unknown usage", marker: null, status: 429, parks: true, upstream: 0, managed: "unknown" },
+    { name: "revoked managed proof cannot replay", marker: null, status: 429, parks: true, upstream: 0, managed: "revoked" },
     { name: "a paid credit lane", marker: null, status: 200, upstream: 1, allowedCredits: true },
     { name: "unknown allowed credits", marker: null, status: 429, upstream: 0, allowedCredits: true, creditReading: {} },
     { name: "known empty allowed credits", marker: "1", status: 429, upstream: 0, allowedCredits: true,
       creditReading: { has_credits: false, unlimited: false, overage_limit_reached: false, balance: "0" } },
     { name: "an eligible loaner", marker: null, status: 200, upstream: 1, loaner: true },
     { name: "a quota stamp masking near-expiry auth", marker: null, status: 429, upstream: 0, nearExpiry: true },
-    { name: "a model-specific cooldown", marker: null, status: 503, upstream: 0, modelCooldown: true },
-    { name: "a manual hold", marker: null, status: 503, upstream: 0, manual: true },
+    { name: "a model-specific cooldown", marker: null, status: 429, parks: true, upstream: 0, modelCooldown: true },
+    { name: "a manual hold", marker: null, status: 429, parks: true, upstream: 0, manual: true },
     { name: "billing-capped credits", marker: null, status: 429, upstream: 0, allowedCredits: true,
       creditReading: { has_credits: true, unlimited: false, overage_limit_reached: true, balance: "0" } },
     { name: "an explicit seat pin", marker: null, status: 429, upstream: 0, pin: true },
@@ -1058,9 +1058,16 @@ describe("ChatGPT seats on the profile surface", () => {
       })
       expect(response.status).toBe(testCase.status)
       expect(response.headers.get("x-meridian-route-refusal")).toBe(testCase.marker)
-      if (testCase.marker || "forged" in testCase) {
+      if (testCase.marker) {
         expect(response.headers.get("content-type")).toStartWith("application/json")
         expect(await response.json()).toMatchObject(refusal)
+      } else if ("parks" in testCase || "forged" in testCase) {
+        // Unattested, yet still the refusal a client parks on: the provider's
+        // own lookalike body is never what reaches it.
+        const { error } = await response.json() as { error: Record<string, unknown> }
+        expect(error).toMatchObject({ type: "rate_limit_error", code: "no_routable_account" })
+        expect(error.message).toStartWith("No routable ChatGPT account: ")
+        expect(error).not.toHaveProperty("route_refusal")
       } else {
         await response.text()
       }
@@ -1250,6 +1257,62 @@ describe("ChatGPT seats on the profile surface", () => {
       windows: { seven_day: { floor: 95, ceiling: 95, allowance: 95, held: true } },
     })
     expect(quota.profiles.find(p => p.id === "seat1-pace-1")).not.toHaveProperty("reserve")
+  })
+
+  describe("a pool turn no seat can take parks the client instead of failing it", () => {
+    type Parked = { error: { type: string; code: string; message: string; reset_at: string | null; profiles: Array<{ id: string; reason: string; resets_at: string | null }> } }
+    const expectParked = async (res: Response) => {
+      expect(res.status).toBe(429)
+      expect(res.headers.get("x-meridian-route-refusal")).toBeNull()
+      const body = await res.json() as Parked
+      expect(body.error).toMatchObject({ type: "rate_limit_error", code: "no_routable_account" })
+      expect(body.error.message).toStartWith("No routable ChatGPT account: ")
+      return body.error
+    }
+
+    it("when routing keeps every seat out", async () => {
+      writePool([account(0), account(1)])
+      saveSettings({ routingManagedExcludedProfiles: ["seat0-pace-0", "seat1-pace-1"] })
+      const { app } = await server("follow-external")
+      const error = await expectParked(await app.fetch(responses(LUNA)))
+      expect(error.profiles.map(p => [p.id, p.reason])).toEqual([["seat0-pace-0", "excluded"], ["seat1-pace-1", "excluded"]])
+      expect(upstreamCalls).toHaveLength(0)
+    })
+
+    it("when every seat it asked is spent, with the soonest reset", async () => {
+      writePool([account(0), account(1)])
+      respond = call => rateLimited(codexWindows([{ minutes: 10080, used: 100, resetInS: call.accountId === "workspace-0" ? 7200 : 3600 }]))
+      const { app } = await server("follow-external")
+      const res = await app.fetch(responses(LUNA))
+      expect(res.headers.get("retry-after")).not.toBeNull()
+      const error = await expectParked(res)
+      expect(error.profiles.map(p => [p.id, p.reason])).toEqual([["seat0-pace-0", "spent"], ["seat1-pace-1", "spent"]])
+      expect(Date.parse(error.reset_at!)).toBeLessThan(Date.now() + 3700_000)
+      expect(upstreamCalls.map(c => c.accountId)).toEqual(["workspace-0", "workspace-1"])
+    })
+
+    it("when the only seat left refuses the model and another seat's plan has it, without asking that seat again", async () => {
+      writePool([account(0), account(1)])
+      saveSettings({ routingManagedExcludedProfiles: ["seat0-pace-0"] })
+      respond = () => new Response(JSON.stringify({ detail: "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account." }),
+        { status: 400, headers: { "content-type": "application/json" } })
+      const { app } = await server("follow-external")
+      for (let turn = 0; turn < 2; turn++) {
+        const error = await expectParked(await app.fetch(responses({ ...LUNA, model: "gpt-6.2-sol" })))
+        expect(error.profiles.map(p => [p.id, p.reason])).toEqual([["seat0-pace-0", "excluded"], ["seat1-pace-1", "model_benched"]])
+      }
+      expect(upstreamCalls.map(c => c.accountId)).toEqual(["workspace-1"])
+    })
+
+    it("still ends the turn on the backend's answer when every seat refuses the model", async () => {
+      writePool([account(0), account(1)])
+      const detail = "The 'gpt-5.4-nano' model is not supported when using Codex with a ChatGPT account."
+      respond = () => new Response(JSON.stringify({ detail }), { status: 400, headers: { "content-type": "application/json" } })
+      const { app } = await server("follow-external")
+      const res = await app.fetch(responses({ ...LUNA, model: "gpt-5.4-nano" }))
+      expect(res.status).toBe(400)
+      await res.text()
+    })
   })
 })
 
