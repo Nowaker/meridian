@@ -84,12 +84,15 @@ export interface MeridianSettings {
   routingManagedReasons?: Record<string, string>
   /**
    * The boss's override: `POST /profiles/active` with `force: true` may
-   * activate a Claude profile a supervisor keeps out (managed exclusion, hold
-   * or usage reserve). Off unless switched on in Settings, Routing.
+   * activate a Claude profile or a ChatGPT seat a supervisor keeps out
+   * (managed exclusion, hold or usage reserve). Off unless switched on in
+   * Settings, Routing.
    */
   allowForcingForbiddenProfile?: boolean
-  /** The profile forced active and until when (proxy/forcedProfile.ts). */
+  /** The Claude profile forced active and until when (proxy/forcedProfile.ts). */
   forcedActiveProfile?: ForcedProfile
+  /** The ChatGPT seat forced active, with its seat id, and until when; apart from the Claude force because its pointer is. */
+  forcedActiveChatGptProfile?: ForcedProfile
   /**
    * Per profile id, how far work may take its 5-hour and weekly windows
    * (proxy/usageReserve.ts). Written by a supervisor through

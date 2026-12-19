@@ -78,8 +78,8 @@ var meridianProfileActions = (function () {
     return choice ? activate(id, done, Object.assign({}, consent, choice)) : false;
   }
 
-  async function release(done) {
-    var r = await post('/profiles/forced/release');
+  async function release(done, id) {
+    var r = await post('/profiles/forced/release', id ? { profile: id } : {});
     if (!r.ok) await meridianDialog.fail('Could not release the forced profile', r.data, r.status === 0 ? 'Could not reach Meridian.' : 'Meridian refused (HTTP ' + r.status + ').');
     refreshHeader();
     if (done) await done();

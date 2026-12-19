@@ -183,26 +183,38 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   `excluded`, `held`, `usage_reserve`, `needs_login`, `following` or
   `forced_elsewhere`. With `allowForcingForbiddenProfile` on (a boolean set
   through `PUT /settings/api/routing`, same-origin only, off by default),
-  `{profile, force: true}` activates a Claude profile kept out only by the
-  supervisor (managed exclusion, hold or usage reserve) and saves
-  `forcedActiveProfile {profile, forcedAt, until}`, five hours out. The
-  user's own `routingExcludedProfiles`, a missing login, follow mode and
-  ChatGPT seats are never forced; a force while the setting is off answers 409
-  `force_disabled`. While a force holds and its profile is the active pointer,
-  that profile is read out of `routingManagedExcludedProfiles`,
-  `routingHeldProfiles` and its usage reserve everywhere they are judged (the
-  pointer reconcile, unpinned dispatch, failover), while the lists themselves
-  keep what the supervisor wrote; `cvpManagedExcludedProfiles` is untouched.
+  `{profile, force: true}` activates a profile kept out only by the
+  supervisor (managed exclusion, hold or usage reserve) and saves the force,
+  five hours out: `forcedActiveProfile {profile, forcedAt, until}` for a
+  Claude profile, `forcedActiveChatGptProfile {profile, seat, forcedAt,
+  until}` for a ChatGPT seat. A ChatGPT seat is forced on exactly the Claude
+  terms below; its force is saved apart because its active pointer
+  (`chatGptActiveSeat`) is, so a seat force and a Claude force hold together
+  and neither releases the other. The user's own `routingExcludedProfiles`, a
+  missing login and follow mode are never forced; a force while the setting is
+  off answers 409 `force_disabled`. While a force holds and its profile is its
+  pool's active pointer, that profile (a seat also by its seat id) is read out
+  of `routingManagedExcludedProfiles`, `routingHeldProfiles` and its usage
+  reserve everywhere they are judged (the pointer reconcile, unpinned dispatch,
+  failover, a seat's route-refusal proof, which is not offered while a seat is
+  forced), while the lists themselves keep what the supervisor wrote;
+  `cvpManagedExcludedProfiles` is untouched.
   A switch away from a live force without `releaseForce: true` answers 409 `profile_forced` (`refusal.kind: "forced_elsewhere"`, with `forceable` and `forceAllowed` both false). If the target is also blocked only by a supervisor exclusion, hold or usage reserve and forcing is enabled, the same refusal names both reasons, includes the source force in `refusal.forced`, and adds `releaseAndForce: true`, even on a `force: true` request. Confirming that combined action sends `releaseForce: true` and `force: true` together in a same-origin request.
   Release consent can also carry `releaseForceFor: {profile, forcedAt}` from the displayed force. A supplied value must contain a non-empty profile string and a finite timestamp number or the Claude switch returns 400. With `releaseForce: true`, the pair must match the live force on another profile both before and after the auth check; a mismatch returns a fresh 409 `profile_forced` describing that force. If no force stands in the way, activation continues under the ordinary rules. Omitting `releaseForceFor` retains the plain boolean behavior. The route changes the pointer and releases or replaces the old force only after the login and current policy checks pass; a refused switch leaves both unchanged.
   Before startup reconciliation, a CLI restart with `MERIDIAN_PROFILES` clears an unexpired saved force if forcing is off or the saved `activeProfile` differs from the force's profile. Selecting that profile as an ordinary fallback cannot then revive the force. For a matching force with forcing enabled, the CLI restores the local active pointer in memory only if the profile's exact ID is configured. An existing local active pointer, follow mode or a personal exclusion prevents restoration. A matching force is neither rewritten nor renewed. Disk discovery and programmatic startup are unchanged.
-  The force also ends at `until`, on `POST /profiles/forced/release`, and when the setting is
-  turned off; each puts the ordinary rules back at once, so the pointer moves
-  off a profile the supervisor still keeps out. `GET /settings/api/routing`
-  reports `allowForcingForbiddenProfile`, `routingManagedReasons` and
-  `forcedActiveProfile` (null unless live) and lists `forced-active-profile`
-  and `managed-exclusion-reasons` in `capabilities`; `/profiles/list` adds
-  `forcedActiveProfile` and per entry `forced {forcedAt, until}` or null.
+  The force also ends at `until`, on `POST /profiles/forced/release`
+  (optional `{profile}`, a Claude profile or a seat by id or seat id, names
+  the force to end; without it every force ends; the answer carries `released`,
+  the first profile released or null, and `releasedProfiles`), and when the
+  setting is turned off; each puts the ordinary rules back at once, so the
+  pointer moves off a profile the supervisor still keeps out. `GET
+  /settings/api/routing` reports `allowForcingForbiddenProfile`,
+  `routingManagedReasons`, `forcedActiveProfile` and
+  `forcedActiveChatGptProfile` (each null unless live) and lists
+  `forced-active-profile`, `forced-active-chatgpt-profile` and
+  `managed-exclusion-reasons` in `capabilities`; `/profiles/list` adds
+  `forcedActiveProfile`, `forcedActiveChatGptProfile` and per entry
+  `forced {forcedAt, until}` or null.
 - **Refreshing a profile's usage on request.** `POST /profiles/:id/usage/refresh`
   (API key, same-origin browser writes) reads the profile's usage now: a
   Claude profile through the OAuth usage cache with `force` (the 429 cooldown

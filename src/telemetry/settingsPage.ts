@@ -830,19 +830,20 @@ async function loadRouting() {
         + '</li>').join('')
     + '</ol></div>';
   // Forcing: the boss may activate a profile a supervisor keeps out of work.
-  var forced = cfg.forcedActiveProfile;
+  var forcedNow = [cfg.forcedActiveProfile, cfg.forcedActiveChatGptProfile].filter(Boolean);
   h += '<div id="routing-force" style="margin-top:14px">' + settingRowHtml({
     label: 'Allow forcing a forbidden profile',
     forId: 'routing-allow-force',
     controlHtml: '<input type="checkbox" id="routing-allow-force"' + (cfg.allowForcingForbiddenProfile ? ' checked' : '') + '>',
-    desc: 'When a routing supervisor (such as Vibeterm\u2019s fleet policy) keeps a Claude profile out of work, through its managed exclusions, its held list or a usage reserve, '
+    desc: 'When a routing supervisor (such as Vibeterm\u2019s fleet policy) keeps a Claude profile or a ChatGPT seat out of work, through its managed exclusions, its held list or a usage reserve, '
       + 'activating that profile on Home or Profiles offers \u201cActivate anyway\u201d. A forced profile stays active for up to five hours, or until you release it, and the supervisor '
       + 'cannot switch away from it meanwhile. Your own exclusions and a missing login are never forced past. Off by default.',
     statusHtml: [
       nowLine(cfg.allowForcingForbiddenProfile ? 'allowed' : 'off'),
-      forced
-        ? 'Forced now: <code>' + telemetryEsc(forced.profile) + '</code> until ' + telemetryEsc(new Date(forced.until).toLocaleString())
-          + ' <button type="button" class="reset-btn" id="routing-release-force">Release</button>'
+      forcedNow.length
+        ? 'Forced now: ' + forcedNow.map(function (forced) {
+            return '<code>' + telemetryEsc(forced.profile) + '</code>' + (forced.seat ? ' (ChatGPT)' : '') + ' until ' + telemetryEsc(new Date(forced.until).toLocaleString());
+          }).join(', ') + ' <button type="button" class="reset-btn" id="routing-release-force">Release</button>'
         : '',
     ],
   }) + '</div>';
