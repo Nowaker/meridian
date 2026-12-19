@@ -182,6 +182,8 @@ export interface ChatGptBackendOptions<Ctx> {
    */
   creditsPolicy?: (seat: string) => ChatGptCreditsPolicy
   routeRefusalProof?: (input: ChatGptRefusalInput, context: Ctx) => { readonly reason: ChatGptRouteRefusalReason; readonly resetAt: number | null } | undefined
+  /** True only when current evidence shows the seat's plan does not offer `model`; unknown is false. */
+  planLacksModel?: (seat: string, model: string) => boolean
   /** The profile id a seat is known by, for the seats a refusal names. */
   profileId?: (seat: string) => string
   /** A seat's plan windows from the last usage read, with when it was taken; null when never read. */
@@ -461,9 +463,14 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       // below says why it cannot serve, if it cannot.
       const stampedSpent = source.reserveSeats?.(model) ?? []
       const listed = route.kind === "pinned" ? [route.seat] : inOwnerOrder([...source.candidateSeats(model), ...stampedSpent], model)
-      const routable = route.kind === "pool" ? listed.filter(seat => !route.excluded.has(seat)) : listed
+      // A seat whose plan lacks the model is never asked for it, unless no
+      // listed seat's plan has it: then the backend's own refusal answers.
+      const lacksModel = new Set(route.kind === "pool" && model && options.planLacksModel
+        ? listed.filter(seat => options.planLacksModel!(seat, model)) : [])
+      if (lacksModel.size === listed.length) lacksModel.clear()
+      const routable = route.kind === "pool" ? listed.filter(seat => !route.excluded.has(seat) && !lacksModel.has(seat)) : listed
       if (route.kind === "pool" && listed.some(seat => route.excluded.has(seat))) reasons.add("excluded")
-      const anotherSeatHasModel = () => listed.some(seat => !refusesModel(seat, model))
+      const anotherSeatHasModel = () => listed.some(seat => !refusesModel(seat, model) && !lacksModel.has(seat))
 
       // A seat nobody has read yet may be drained already, and the backend
       // would bill its credits without being asked. Read once, bounded,
@@ -736,6 +743,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       const refusedSeats = new Map(refusals.map(refusal => [refusal.seat, refusal]))
       const unroutable = listed.map((seat): NoRoutableProfile => {
         const named = (reason: NoRoutableReason, resetsAt: number | null) => ({ id: options.profileId?.(seat) ?? seat, reason, resetsAt })
+        if (lacksModel.has(seat)) return named("model_benched", null)
         if (route.kind === "pool" && route.excluded.has(seat)) return named("excluded", planResetOf(seat))
         const refusal = refusedSeats.get(seat)
         if (refusal) return named(refusal.kind === "requires_reauth" ? "logged_out" : "spent", refusal.until)

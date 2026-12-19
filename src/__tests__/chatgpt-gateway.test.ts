@@ -1304,6 +1304,32 @@ describe("ChatGPT seats on the profile surface", () => {
       expect(upstreamCalls.map(c => c.accountId)).toEqual(["workspace-1"])
     })
 
+    it("skips a seat whose plan lacks the model up front, and still serves the models it has", async () => {
+      resetCodexUsageCache()
+      writePool([account(0, { accessToken: seatToken(0), planType: "pro" }), account(1, { accessToken: seatToken(1), planType: "free" })])
+      catalog = () => Response.json({ models: [
+        { slug: "gpt-6.2-sol", visibility: "list", available_in_plans: ["pro"], supported_reasoning_levels: [{ effort: "low" }] },
+        { slug: LUNA.model, visibility: "list", available_in_plans: ["pro", "free"], supported_reasoning_levels: [{ effort: "low" }] },
+      ] })
+      wham = (url, authorization) => {
+        if (!url.endsWith("/wham/usage")) return undefined
+        const n = authorization === `Bearer ${seatToken(0)}` ? 0 : 1
+        return Response.json({ user_id: `user-${n}`, account_id: `workspace-${n}`, plan_type: n === 0 ? "pro" : "free",
+          rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 604_800, reset_at: Math.floor(NOW / 1000) + 3600 } } })
+      }
+      saveSettings({ routingManagedExcludedProfiles: ["seat0-pace-0"] })
+      const { app } = await server("follow-external")
+      await (await app.fetch(new Request("http://localhost/v1/models"))).json()
+      await get(app, "/v1/usage/quota/all")
+      const error = await expectParked(await app.fetch(responses({ ...LUNA, model: "gpt-6.2-sol", reasoning: { effort: "low" } })))
+      expect(error.profiles.map(p => [p.id, p.reason])).toEqual([["seat0-pace-0", "excluded"], ["seat1-pace-1", "model_benched"]])
+      expect(upstreamCalls).toHaveLength(0)
+      const luna = await app.fetch(responses({ ...LUNA, reasoning: { effort: "low" } }))
+      expect(luna.status).toBe(200)
+      await luna.text()
+      expect(upstreamCalls.map(c => c.accountId)).toEqual(["workspace-1"])
+    })
+
     it("still ends the turn on the backend's answer when every seat refuses the model", async () => {
       writePool([account(0), account(1)])
       const detail = "The 'gpt-5.4-nano' model is not supported when using Codex with a ChatGPT account."

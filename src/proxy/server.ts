@@ -11305,6 +11305,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if (pending) await Promise.race([pending, new Promise(resolve => setTimeout(resolve, CHATGPT_QUOTA_WAIT_MS))])
     },
     creditsPolicy: (seat) => effectiveCreditsPolicy(getChatGptFeatures(), seat).policy,
+    planLacksModel: (seat, model) => chatGptCatalog?.seatLacksModel(seat, model) ?? false,
     profileId: (seat) => chatGptProfiles?.profileIdFor(seat) ?? seat,
     routeRefusalProof: (input, c) => {
       if (forcedProfileId() || chatGptBodyOverrides.has(c) || !chatGptSource.isServing() || !chatGptProfiles || !chatGptCatalog || !chatGptUsage) return

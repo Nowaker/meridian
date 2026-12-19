@@ -133,6 +133,8 @@ export interface ChatGptModelCatalog {
   entries(): CatalogModel[]
   view(): ChatGptModelCatalogView
   routeOffered(model: string, effort: string, plan: string): boolean
+  /** True only when the fresh catalog lists `model` without the seat's plan; anything unknown is false. */
+  seatLacksModel(seat: string, model: string): boolean
   /** Re-read the catalog when due. Concurrent calls share one read; undefined when not due. */
   refresh(): Promise<void> | undefined
 }
@@ -167,10 +169,13 @@ export function createChatGptModelCatalog(options: ChatGptModelCatalogOptions): 
   let retryAt = 0
   let running: Promise<void> | undefined
 
+  const planOf = (seat: { id: string; planType?: string | null }, fresher: ReadonlyMap<string, string | null>): string | null =>
+    fresher.get(seat.id) ?? seat.planType ?? null
+
   const seatPlans = (): Set<string> => {
     const fresher = options.planTypes?.() ?? new Map<string, string | null>()
     return new Set(source.seats()
-      .map(seat => fresher.get(seat.id) ?? seat.planType)
+      .map(seat => planOf(seat, fresher))
       .filter((plan): plan is string => typeof plan === "string"))
   }
 
@@ -218,6 +223,12 @@ export function createChatGptModelCatalog(options: ChatGptModelCatalogOptions): 
     return !catalog || catalog.clientVersion !== clientVersion.current() || at - catalog.fetchedAt >= CATALOG_TTL_MS
   }
 
+  const current = () => {
+    const at = now()
+    return catalog && at >= catalog.fetchedAt && at - catalog.fetchedAt < CATALOG_TTL_MS &&
+      catalog.clientVersion === clientVersion.current() && retryAt === 0 ? catalog : null
+  }
+
   const entries = (): CatalogModel[] => {
     if (!catalog) return fallback.map(slug => ({ slug, displayName: slug, contextWindow: null, plans: null }))
     return offeredModels(catalog.models, seatPlans())
@@ -227,10 +238,14 @@ export function createChatGptModelCatalog(options: ChatGptModelCatalogOptions): 
     entries,
     models: () => entries().map(model => model.slug),
     routeOffered(model, effort, plan) {
-      const at = now()
-      return !!catalog && at >= catalog.fetchedAt && at - catalog.fetchedAt < CATALOG_TTL_MS &&
-        catalog.clientVersion === clientVersion.current() && retryAt === 0 && catalog.models.some(entry =>
-          entry.slug === model && entry.plans?.includes(plan) && entry.efforts?.includes(effort))
+      return current()?.models.some(entry =>
+        entry.slug === model && entry.plans?.includes(plan) && entry.efforts?.includes(effort)) === true
+    },
+    seatLacksModel(seat, model) {
+      const view = source.seats().find(candidate => candidate.id === seat)
+      const plan = view && planOf(view, options.planTypes?.() ?? new Map())
+      const plans = plan ? current()?.models.find(entry => entry.slug === model)?.plans : undefined
+      return !!plans && !plans.includes(plan!)
     },
     view() {
       const plans: Record<string, string[]> = {}
