@@ -11515,12 +11515,21 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const profiles = chatGptProfiles?.profiles() ?? []
     for (const profile of profiles) planTiers[profile.planTier ?? "unknown"]++
     const activeId = chatGptProfiles?.activeProfileId()
+    // Ready means unpinned work could go there now: not benched, not kept out
+    // by routing, not spent or held back by its usage reserve.
+    const route = chatGptProfiles?.route(undefined, "work")
+    const routedOut = route?.kind === "pool" ? route.excluded : new Set<string>()
+    const takesWork = (seat: string) => {
+      if (benchedIds.has(seat) || routedOut.has(seat) || !chatGptBackend) return !benchedIds.has(seat) && !routedOut.has(seat)
+      const credits = chatGptBackend.seatCreditState(seat)
+      return (!credits.planSpent || credits.servingOnCredits) && chatGptBackend.reserveHold(seat) === null
+    }
     return {
       mode: source.mode,
       serving: source.isServing(),
       accounts: seats.length,
       eligible: eligible.length,
-      ready: eligible.filter(seat => !benchedIds.has(seat.id)).length,
+      ready: eligible.filter(seat => takesWork(seat.id)).length,
       unavailable,
       planTiers,
       activePlanTier: profiles.find(profile => profile.id === activeId)?.planTier ?? null,

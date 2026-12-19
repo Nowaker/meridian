@@ -1340,6 +1340,14 @@ describe("ChatGPT seats on the profile surface", () => {
       await res.text()
     })
   })
+
+  it("counts in /health only the seats routing lets take work", async () => {
+    writePool([account(0), account(1), account(2)])
+    saveSettings({ routingManagedExcludedProfiles: ["seat1-pace-1"] })
+    const { app } = await server("follow-external")
+    const health = await get<{ chatgpt: { accounts: number; eligible: number; ready: number } }>(app, "/health")
+    expect(health.chatgpt).toMatchObject({ accounts: 3, eligible: 3, ready: 2 })
+  })
 })
 
 describe("owned mode signs its own seats in", () => {
