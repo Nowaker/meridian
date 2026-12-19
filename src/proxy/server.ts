@@ -11539,6 +11539,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const reason = seat.reason ?? (loginStates.get(seat.id) === "needs_login" ? "requires_reauth" : null)
       if (reason) unavailable[reason] = (unavailable[reason] ?? 0) + 1
     }
+    chatGptBackend?.releaseRenewedBenches()
     const benched = chatGptExhaustion.snapshot()
     const injectedIds = new Set(seats.filter(seat => seat.injected).map(seat => seat.id))
     const benchedIds = new Set(benched.filter(mark => mark.reason !== "requires_reauth" || !injectedIds.has(mark.id)).map(mark => mark.id))
@@ -13209,6 +13210,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const routingModeNow = getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing"))
     // Additive (priority spec): pool order + live exhaustion state so UIs
     // (meridian home, pylon's switcher) can render the pool.
+    chatGptBackend?.releaseRenewedBenches()
     const priorityInfo = isPoolRouting(routingModeNow)
       ? {
           profileOrder: resolvePriorityOrder(orderableProfileIds(), priorityProfileOrderSetting()).order,
