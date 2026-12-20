@@ -1,6 +1,5 @@
 import type { Context } from "hono"
 import { getConnInfo } from "@hono/node-server/conninfo"
-import { isCredentialsReadOnly } from "./credentialsMode"
 import { isLoopbackHost, isLoopbackPeer } from "./inflight"
 import { TOKEN_ROUTE_SECRET_FILE, TOKEN_ROUTE_SECRET_HEADER, tokenRouteSecretMatches } from "./tokenRouteSecret"
 import { MAX_TOKEN_PUSH_BYTES, readAccessTokenPush, type AccessTokenPush, type InjectedAccessTokens } from "./injectedAccessTokens"
@@ -57,7 +56,6 @@ export function injectedTokenRoutes(deps: {
     async replace(c: Context): Promise<Response> {
       const refused = loopback(c)
       if (refused) return refused
-      if (isCredentialsReadOnly()) return c.json({ code: "credentials_readonly", error: "MERIDIAN_CREDENTIALS_READONLY forbids writing injected credentials." }, 403)
       const parsed = await readAccessTokenPush(c.req.raw)
       if (!parsed.ok) return parsed.oversized
         ? c.json({ code: "too_large", error: "Access token push exceeds the transfer limit." }, 413)

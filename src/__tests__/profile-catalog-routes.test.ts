@@ -276,12 +276,30 @@ test("a push saves only known, unexpired borrowed seats, then replaces the entir
   expect((await exported.text()).includes(token.accessToken)).toBe(false)
   expect((await push({ ...empty, claude: [{ id: "borrowed", ...token, refreshToken: "must-never-enter" }] })).status).toBe(400)
   expect((await push({ ...empty, source: "x".repeat(1_048_576) })).status).toBe(413)
-  process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
-  expect((await push(empty)).status).toBe(403)
-  expect((await list(app)).profiles.find(entry => entry.id === "borrowed")).toMatchObject({ credentialSource: "injected" })
-  delete process.env.MERIDIAN_CREDENTIALS_READONLY
   expect((await push(empty)).status).toBe(200)
   expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ claude: [], chatgpt: [] })
+})
+
+test("a read-only standby accepts and serves pushed access tokens but still writes no credential", async () => {
+  const own = join(root, "own")
+  const borrowed = join(root, "borrowed")
+  plantClaude(own)
+  mkdirSync(borrowed)
+  process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+  const { app } = createProxyServer({ silent: true, profiles: [{ id: "own", claudeConfigDir: own }, { id: "borrowed", claudeConfigDir: borrowed }] })
+  const token = { accessToken: "synthetic-injected-readonly-fixture", expiresAt }
+  const pushed = await app.fetch(new Request("http://127.0.0.1:3899/profiles/injected-tokens", {
+    method: "POST", headers: { host: "127.0.0.1:3899", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
+    body: JSON.stringify({ version: 1, generatedAt: "2026-12-07T12:00:00Z", source: "fixture-master", chatgpt: [],
+      claude: [{ id: "own", ...token }, { id: "borrowed", ...token }] }),
+  }), loopback)
+
+  expect(pushed.status).toBe(200)
+  expect(await pushed.json()).toMatchObject({ accepted: { claude: ["borrowed"] }, ignored: [{ id: "own", reason: "own_credential" }] })
+  expect((await list(app)).profiles.find(entry => entry.id === "borrowed")).toMatchObject({ credentialSource: "injected", injectedExpiresAt: expiresAt })
+  expect(await tokens.createPlatformCredentialStore({ claudeConfigDir: borrowed }).write(credential)).toBe(false)
+  expect(existsSync(join(borrowed, ".credentials.json"))).toBe(false)
+  expect((await importCatalog(app)).status).toBe(403)
 })
 
 test("ChatGPT retires a refused injection, prefers a live local seat, and accepts an injection for the dead local seat", async () => {
