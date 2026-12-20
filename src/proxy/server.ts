@@ -196,6 +196,7 @@ import { detectAdapter } from "./adapters/detect"
 import { rootSessionIdOf } from "./adapter"
 import { buildQueryOptions, isCliThinkingDisplay, promptCachingDisabled, passthroughThinking, resolveQueryConfigDir, singleTurnCapLiftRaisesBudget, type QueryContext } from "./query"
 import { resolveTranscriptRetention } from "./transcriptRetention"
+import { conversationRetentionSettings, measureTranscripts, type TranscriptMeasurement } from "./conversationRetention"
 import {
   canonicalConfigDir,
   cleanupDue,
@@ -378,6 +379,7 @@ import {
   sessionStoreWritesSettled,
   type StoredSessionGeneration,
   DEFAULT_PROFILE_COPY_GRACE_MS,
+  listExpiredConversations,
 } from "./sessionStore"
 import {
   abandonFork,
@@ -391,6 +393,7 @@ import {
   publishPinnedTranscript as publishTranscript,
   registerLiveTranscript,
   releaseJoinedTranscriptLease,
+  releaseExpiredConversations,
   releaseSupersededProfileCopies,
   runGc as runSessionGc,
   type GcBacklog,
@@ -1227,6 +1230,42 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
+  // Conversation retention (conversationRetention.ts). Walking every root's
+  // projects/ costs a stat per transcript, so sizes are re-measured at most
+  // every CONVERSATION_RETENTION_MEASURE_MS; the age limit needs no walk.
+  const CONVERSATION_RETENTION_MEASURE_MS = 10 * 60_000
+  let transcriptMeasurement: { at: number; result: TranscriptMeasurement } | undefined
+  const releaseExpiredConversationMappings = async (): Promise<void> => {
+    try {
+      const settings = conversationRetentionSettings()
+      if (settings.maxIdleMs <= 0 && settings.maxBytesPerRoot <= 0) return
+      let measure: TranscriptMeasurement["measure"] = () => undefined
+      if (settings.maxBytesPerRoot > 0) {
+        if (!transcriptMeasurement || Date.now() - transcriptMeasurement.at >= CONVERSATION_RETENTION_MEASURE_MS) {
+          const roots = new Set(collectSessionGcPins().map((pin) => pin.configDir))
+          transcriptMeasurement = { at: Date.now(), result: await measureTranscripts(roots) }
+        }
+        measure = transcriptMeasurement.result.measure
+      }
+      // Release mutates the process's current store: skip a sweep that outlived
+      // a setSessionStoreDir rather than release from a store it was not made for.
+      if (getSessionStoreDir() !== sessionStoreDir) return
+      const retention = {
+        profileIds: getEffectiveProfiles(finalConfig.profiles).map((profile) => profile.id),
+        ...settings,
+        measure,
+        isConversationActive: (conversationId: string) => processSessionTurns.isActive(`session:${conversationId}`),
+      }
+      // From the cached store: the common sweep with nothing to release takes no lock.
+      if (listExpiredConversations({ ...retention, maxUnpinnedTranscripts: Number.MAX_SAFE_INTEGER }).length === 0) return
+      const released = await releaseExpiredConversations(retention, sessionGcOptions, crossProcessSessionTurns)
+      if (released > 0) claudeLog("session.conversations_expired", { released })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      claudeLog("session.conversation_retention_failed", { error: message })
+    }
+  }
+
   const reportSessionGcSaturation = (): void => {
     const backlog = sessionGcBacklog
     if (!backlog?.saturated || Date.now() - sessionGcSaturationLoggedAt < SESSION_GC_SATURATION_LOG_INTERVAL_MS) return
@@ -1239,6 +1278,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (sessionGcRunning) return sessionGcRunning
     sessionGcRunning = (async () => {
       if (profileCopyPruningEnabled) await pruneSupersededProfileCopies()
+      await releaseExpiredConversationMappings()
       // A run claims a bounded number of deletions. While retired transcripts
       // are still due and runs make progress, the next run follows at once
       // rather than a full interval later, up to a bounded sweep length.

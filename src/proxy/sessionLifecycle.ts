@@ -38,6 +38,9 @@ import {
   getSessionStoreDir,
   pruneSupersededProfileCopies,
   listSupersededProfileConversations,
+  listExpiredConversations,
+  pruneExpiredConversations,
+  type ConversationRetentionOptions,
   type ProfileCopyPruneOptions,
 } from "./sessionStore"
 import { CrossProcessTurnCoordinator, type CrossProcessTurnLease } from "./session/crossProcessTurnCoordinator"
@@ -824,8 +827,34 @@ export async function releaseSupersededProfileCopies(
   options: SessionLifecycleOptions = {},
   turnCoordinator = new CrossProcessTurnCoordinator(join(options.storeDir ?? getSessionStoreDir(), "turn-locks")),
 ): Promise<number> {
+  return releaseFencedMappings("profile-copy pruning", copies, listSupersededProfileConversations,
+    pruneSupersededProfileCopies, options, turnCoordinator)
+}
+
+/**
+ * Remove the mappings conversation retention selects (idle age, each config
+ * root's size cap), paced and fenced exactly as releaseSupersededProfileCopies.
+ * Returns mappings removed.
+ */
+export async function releaseExpiredConversations(
+  retention: Omit<ConversationRetentionOptions, "maxUnpinnedTranscripts">,
+  options: SessionLifecycleOptions = {},
+  turnCoordinator = new CrossProcessTurnCoordinator(join(options.storeDir ?? getSessionStoreDir(), "turn-locks")),
+): Promise<number> {
+  return releaseFencedMappings("conversation retention", retention, listExpiredConversations,
+    pruneExpiredConversations, options, turnCoordinator)
+}
+
+async function releaseFencedMappings<B extends { isConversationActive: (conversationId: string) => boolean }>(
+  purpose: string,
+  base: B,
+  listConversations: (selection: B & { maxUnpinnedTranscripts: number }) => string[],
+  prune: (selection: B & { maxUnpinnedTranscripts: number }) => Promise<number>,
+  options: SessionLifecycleOptions,
+  turnCoordinator: CrossProcessTurnCoordinator,
+): Promise<number> {
   const maxPending = option(options.maxPending, DEFAULT_MAX_PENDING, "maxPending")
-  if (!options.pinProvider) throw new SessionLifecycleError("profile-copy pruning requires an authoritative pin provider")
+  if (!options.pinProvider) throw new SessionLifecycleError(`${purpose} requires an authoritative pin provider`)
   return withSidecarLock(options, async paths => {
     // Recover unrecorded retirements from an earlier failed publication before
     // granting more capacity; a pin-provider/write failure must precede pruning.
@@ -833,8 +862,8 @@ export async function releaseSupersededProfileCopies(
     const sidecar = await readSidecar(paths)
     const budget = Math.floor(maxPending / 2) - pendingResourceCount(sidecar)
     if (budget <= 0) return 0
-    const selection = { ...copies, maxUnpinnedTranscripts: budget }
-    const conversations = listSupersededProfileConversations(selection).slice(0, 64)
+    const selection = { ...base, maxUnpinnedTranscripts: budget }
+    const conversations = listConversations(selection).slice(0, 64)
     const leases: CrossProcessTurnLease[] = []
     const fenced = new Set<string>()
     try {
@@ -846,8 +875,8 @@ export async function releaseSupersededProfileCopies(
         leases.push(lease)
         fenced.add(conversation)
       }
-      const removed = await pruneSupersededProfileCopies({ ...selection,
-        isConversationActive: id => !fenced.has(id) || copies.isConversationActive(id),
+      const removed = await prune({ ...selection,
+        isConversationActive: id => !fenced.has(id) || base.isConversationActive(id),
       })
       if (removed) await reconcileUnderLock([], options, paths)
       return removed

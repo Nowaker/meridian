@@ -2223,6 +2223,143 @@ export async function pruneSupersededProfileCopies(options: ProfileCopyPruneOpti
   return pruned
 }
 
+/** A pinned transcript's size, and the config root whose cap it counts toward. */
+export interface TranscriptSize {
+  root: string
+  bytes: number
+}
+
+export interface ConversationRetentionOptions {
+  /** Configured profile IDs; a `${id}:` prefix names the conversation's copy under that profile. */
+  profileIds: Iterable<string>
+  /** Release a mapping unused for longer than this; 0 turns the age limit off. */
+  maxIdleMs: number
+  /** Most bytes the mapped transcripts of one config root may hold; 0 turns the cap off. */
+  maxBytesPerRoot: number
+  /** A mapping used within this window is never released. */
+  graceMs: number
+  /** Size of a pinned transcript, or undefined when it could not be measured (then it counts toward no cap). */
+  measure: (locator: TranscriptLocator) => TranscriptSize | undefined
+  /** Most transcripts the released mappings may stop pinning in this call. */
+  maxUnpinnedTranscripts: number
+  /** A conversation with a request arrived or running keeps its mappings. */
+  isConversationActive: (conversationId: string) => boolean
+}
+
+function conversationIdOf(key: string, profileIds: ReadonlySet<string>): string {
+  const separator = key.indexOf(":")
+  return separator > 0 && key.slice(0, separator) !== "default" && profileIds.has(key.slice(0, separator))
+    ? key.slice(separator + 1) : key
+}
+
+function pinnedTranscripts(session: StoredSession): TranscriptLocator[] {
+  const pins: TranscriptLocator[] = []
+  if (session.currentTranscript && session.currentTranscript.sessionId === session.claudeSessionId) pins.push(session.currentTranscript)
+  if (session.previousTranscript && session.previousTranscript.sessionId === session.previousClaudeSessionId) pins.push(session.previousTranscript)
+  return pins
+}
+
+/**
+ * Mappings to release, oldest first: those idle past `maxIdleMs`, then, in a
+ * config root whose mapped transcripts exceed `maxBytesPerRoot`, the least
+ * recently used until the rest fit. A transcript two mappings pin counts once
+ * and is freed only when both are released. Mappings used within the grace
+ * window, of an active conversation, or a priority route depends on are never
+ * chosen, so a root they alone fill stays over its cap.
+ */
+function selectExpiredConversations(
+  document: SessionStoreDocument,
+  options: ConversationRetentionOptions,
+  now: number,
+): string[] {
+  if (options.maxIdleMs <= 0 && options.maxBytesPerRoot <= 0) return []
+  const profileIds = new Set(options.profileIds)
+  const protectedKeys = new Set(document.meta.version === PRIORITY_STORE_META_VERSION
+    ? [
+        ...Object.values(document.meta.priorityAssignments).map((assignment) => assignment.mappingKey),
+        ...Object.values(document.meta.priorityRollbackMappings).map((rollback) => rollback.mappingKey),
+      ]
+    : [])
+  const lastUsed = (key: string): number => document.sessions[key]!.lastUsedAt || 0
+
+  // Each measured transcript once, with how many mappings pin it.
+  const files = new Map<string, TranscriptSize & { holders: number }>()
+  const rootBytes = new Map<string, number>()
+  const filesOf = new Map<string, string[]>()
+  for (const [key, session] of Object.entries(document.sessions)) {
+    const keys: string[] = []
+    for (const locator of pinnedTranscripts(session)) {
+      const size = options.measure(locator)
+      if (!size) continue
+      const fileKey = `${size.root}\u0000${locator.sessionId}`
+      keys.push(fileKey)
+      const file = files.get(fileKey)
+      if (file) { file.holders++; continue }
+      files.set(fileKey, { ...size, holders: 1 })
+      rootBytes.set(size.root, (rootBytes.get(size.root) ?? 0) + size.bytes)
+    }
+    filesOf.set(key, keys)
+  }
+  const release = (key: string): void => {
+    for (const fileKey of filesOf.get(key) ?? []) {
+      const file = files.get(fileKey)!
+      if (--file.holders === 0) rootBytes.set(file.root, rootBytes.get(file.root)! - file.bytes)
+    }
+  }
+
+  const eligible = Object.keys(document.sessions)
+    .filter((key) => now - lastUsed(key) > options.graceMs && !protectedKeys.has(key)
+      && !options.isConversationActive(conversationIdOf(key, profileIds)))
+    .sort((left, right) => lastUsed(left) - lastUsed(right))
+  const victims: string[] = []
+  for (const key of eligible) {
+    const idle = options.maxIdleMs > 0 && now - lastUsed(key) > options.maxIdleMs
+    const overCap = options.maxBytesPerRoot > 0 && (filesOf.get(key) ?? [])
+      .some((fileKey) => rootBytes.get(files.get(fileKey)!.root)! > options.maxBytesPerRoot)
+    if (!idle && !overCap) continue
+    release(key)
+    victims.push(key)
+  }
+
+  let remaining = options.maxUnpinnedTranscripts
+  return victims.filter((key) => {
+    const cost = pinnedTranscriptCount(document.sessions[key]!)
+    if (cost > remaining) return false
+    remaining -= cost
+    return true
+  })
+}
+
+/** Candidate conversations only; callers must fence turns before deleting their mappings. */
+export function listExpiredConversations(options: ConversationRetentionOptions): string[] {
+  const profileIds = new Set(options.profileIds)
+  return [...new Set(selectExpiredConversations(currentDocument(), { ...options, profileIds }, Date.now())
+    .map((key) => conversationIdOf(key, profileIds)))]
+}
+
+/**
+ * Remove the mappings conversation retention selects. Removal unpins their
+ * transcripts; lifecycle reconciliation retires them through the normal
+ * bounded backlog and session GC deletes them. A conversation that returns
+ * after its mapping is gone is replayed from the history the client sends.
+ * Returns the number of mappings removed.
+ */
+export async function pruneExpiredConversations(options: ConversationRetentionOptions): Promise<number> {
+  options = { ...options, profileIds: new Set(options.profileIds) }
+  if (selectExpiredConversations(currentDocument(), options, Date.now()).length === 0) return 0
+  let pruned = 0
+  await mutateStore(({ sessions, meta }) => {
+    const victims = selectExpiredConversations({ sessions, meta }, options, Date.now())
+    for (const key of victims) {
+      delete sessions[key]
+      advanceKeySlot(key, meta)
+    }
+    pruned = victims.length
+    return pruned > 0
+  })
+  return pruned
+}
+
 /** Look up recovery information for a session key.
  *  Returns the current and previous Claude session IDs, plus derived
  *  file paths and CLI commands for conversation recovery. */

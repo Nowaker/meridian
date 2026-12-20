@@ -52,6 +52,9 @@ const overrides = {
   MERIDIAN_SESSION_GC_GRACE_MS: "3600000",
   MERIDIAN_ROUTING: "manual",
   MERIDIAN_PASSTHROUGH: "0",
+  // These fixtures are days old; conversation retention would release them.
+  MERIDIAN_TRANSCRIPT_MAX_IDLE_HOURS: "0",
+  MERIDIAN_TRANSCRIPT_MAX_PROFILE_MB: "0",
 }
 
 beforeEach(async () => {

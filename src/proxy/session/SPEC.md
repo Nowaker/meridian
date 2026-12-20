@@ -383,6 +383,15 @@ Pi side call can lack a reminder-only block the conversation's turns carry
 writes nothing back and is never marked interrupted (`interruptCandidateOf`
 skips side requests), so the positions it resumed in never reach the mapping.
 
+## Conversation retention
+
+A mapping pins its conversation's transcripts until it is removed, and nothing removed mappings but the 10,000-entry store bound, so profile config directories grew with every conversation held (mini, 2026-12-19: 5 GiB, ~0.3 GB/h). Conversation retention (`conversationRetention.ts`, on by default) releases mappings on every session GC sweep: idle past `MERIDIAN_TRANSCRIPT_MAX_IDLE_HOURS` (72), then, per canonical config root whose mapped transcripts exceed `MERIDIAN_TRANSCRIPT_MAX_PROFILE_MB` (1024 MiB), least recently used first until the rest fit.
+
+- *Built on profile-copy pruning.* Selection lives in `sessionStore.ts` beside `selectSupersededProfileCopies`; release goes through the same fenced path (`releaseFencedMappings` in `sessionLifecycle.ts`): turn leases taken with `tryAcquireIdle`, half of the pending backlog left for admission, reconciliation retiring what the removed mappings stop pinning, session GC deleting it after the retired grace. Deletion still happens only through the lifecycle, never by walking the filesystem.
+- *Kept:* mappings used within the grace (`MERIDIAN_TRANSCRIPT_RETENTION_GRACE_MS`, 1 h), of a conversation active in this process or holding a cross-process turn lock, and priority-route authorities.
+- *Sizes* come from a walk of each pinned root's `projects/` (transcript plus sidecar, by session id, roots canonicalized), cached for 10 minutes. A file two mappings pin counts once and is freed only when its last holder goes; an unmeasured file counts toward no cap. Over-cap roots that only protected mappings fill stay over the cap.
+- *Why a default rather than opt-in like Claude Code's cleanup:* it deletes only transcripts Meridian itself mapped, through its own lifecycle, and a released conversation degrades to replay rather than losing client history.
+
 ## Known limitations
 
 - **Container host identity.** Inside containers the derived `hostId` changes on
@@ -413,6 +422,7 @@ skips side requests), so the positions it resumed in never reach the mapping.
   (`x-meridian-system-prompt-reset`) to take effect.
 - **A conversation returning to a pruned profile copy replays** instead of
   resuming (only with `MERIDIAN_SESSION_PROFILE_COPY_PRUNE=1`).
+- **A conversation returning after conversation retention released it replays** instead of resuming: by default after 72 idle hours, or sooner when its profile's mapped transcripts exceed 1 GiB.
 - **Windows writer-lease recovery** for a crashed proxy waits for a host reboot,
   because an executor's death does not prove its descendants gone.
 - **Retention cleanup can race a resume** (only with opt-in transcript

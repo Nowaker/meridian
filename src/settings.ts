@@ -159,6 +159,19 @@ export interface MeridianSettings {
    * request; see proxy/transcriptRetention.ts.
    */
   transcriptRetentionDays?: number
+  /**
+   * Conversation retention (proxy/conversationRetention.ts): release a
+   * conversation's mapping, and the transcripts it pins, once unused for this
+   * many hours. Default 72; 0 is off. MERIDIAN_TRANSCRIPT_MAX_IDLE_HOURS wins.
+   */
+  transcriptMaxIdleHours?: number
+  /**
+   * Conversation retention: most MiB of mapped transcripts one profile's
+   * config directory may hold; the least recently used conversations are
+   * released past it. Default 1024; 0 is off.
+   * MERIDIAN_TRANSCRIPT_MAX_PROFILE_MB wins.
+   */
+  transcriptMaxProfileMb?: number
   /** Ask the npm registry once a day whether a newer Meridian is published.
    *  Off unless switched on: an instance only reaches a third party on a timer
    *  because someone asked it to. The header shows the running version either
