@@ -7,6 +7,7 @@ import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
 import { installModelsMock } from "./modelsMock"
+import { decidedByNote, refusalOrigin } from "../proxy/refusalOrigin"
 
 type QueryCall = {
   readonly oauthToken?: string
@@ -88,6 +89,9 @@ const RENAMED_PROFILES = [
 ]
 
 type TestApp = ReturnType<typeof createProxyServer>["app"]
+/** What a refusal from an unbound test server (port 0) names as deciding it. */
+const DECIDED_BY = refusalOrigin(0)
+const WORK_EXCLUDED = `Profile "work" is excluded from work routing ${decidedByNote(DECIDED_BY)}`
 
 function createTestApp(): TestApp {
   return createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" }).app
@@ -411,7 +415,8 @@ describe("work routing exclusions", () => {
       type: "error",
       error: {
         type: "profile_excluded",
-        message: "Profile \"work\" is excluded from work routing",
+        message: WORK_EXCLUDED,
+        decided_by: DECIDED_BY,
       },
     })
     expect(queryCalls).toHaveLength(0)
@@ -515,7 +520,8 @@ describe("work routing exclusions", () => {
       type: "error",
       error: {
         type: "profile_excluded",
-        message: "Profile \"work\" is excluded from work routing",
+        message: WORK_EXCLUDED,
+        decided_by: DECIDED_BY,
       },
       // Additive: why, in words, for the page's dialog.
       refusal: expect.objectContaining({ kind: "excluded", profile: "work", forceable: false }),
@@ -540,7 +546,8 @@ describe("work routing exclusions", () => {
       type: "error",
       error: {
         type: "profile_excluded",
-        message: "Profile \"work\" is excluded from work routing",
+        // The OpenAI translation keeps the type and message; the message names the deciding Meridian.
+        message: WORK_EXCLUDED,
       },
     })
     expect(queryCalls).toHaveLength(0)
@@ -563,7 +570,7 @@ describe("work routing exclusions", () => {
     expect(await response.json()).toEqual({
       error: {
         type: "profile_excluded",
-        message: "Profile \"work\" is excluded from work routing",
+        message: WORK_EXCLUDED,
         code: null,
       },
     })

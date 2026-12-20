@@ -42,6 +42,7 @@ import type { RequestAttribution } from "../../telemetry/types"
 import { retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
 import { chatGptNoRoutableResponse, chatGptRefusalBinding, chatGptRefusalPoolKey, type ChatGptRefusalInput, type ChatGptRouteRefusalReason } from "../chatgpt/routeRefusal"
 import type { NoRoutableProfile, NoRoutableReason } from "../profileHealth"
+import { decidedByNote, refusalOrigin, type RefusalOrigin } from "../refusalOrigin"
 import {
   describeUsageReserveHold,
   soonestOpening,
@@ -186,6 +187,8 @@ export interface ChatGptBackendOptions<Ctx> {
   planLacksModel?: (seat: string, model: string) => boolean
   /** The profile id a seat is known by, for the seats a refusal names. */
   profileId?: (seat: string) => string
+  /** The Meridian a refusal names as deciding it; without it, this machine and instance with no port. */
+  refusalOrigin?: () => RefusalOrigin
   /** A seat's plan windows from the last usage read, with when it was taken; null when never read. */
   planWindows?: (seat: string) => { windows: readonly CodexUsageWindow[]; at: number } | null
   /**
@@ -256,8 +259,9 @@ const MAX_CONVERSATIONS = 5_000
 
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "cache-control", "retry-after"] as const
 
-function errorResponse(status: number, type: string, message: string, headers: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify({ error: { type, message, code: null } }), {
+function errorResponse(status: number, type: string, message: string, headers: Record<string, string> = {}, origin?: RefusalOrigin): Response {
+  const error = origin ? { type, message: `${message} ${decidedByNote(origin)}`, code: null, decided_by: origin } : { type, message, code: null }
+  return new Response(JSON.stringify({ error }), {
     status,
     headers: { "content-type": "application/json", ...headers },
   })
@@ -324,6 +328,7 @@ function refusalResponse(status: number, text: string, headers: Headers): Respon
 export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): ChatGptBackend<Ctx> {
   const dispatch: UpstreamFetch = options.fetchImpl ?? ((url, init) => fetch(url, init))
   const now = options.now ?? Date.now
+  const decidedBy = options.refusalOrigin ?? (() => refusalOrigin(undefined))
   const { source, exhaustion, hooks } = options
   const affinity = new AssignmentStore(MAX_CONVERSATIONS)
   const observed = new Map<string, ObservedSeatLimits>()
@@ -846,7 +851,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
             refusesModel(seat, model) || (reserveRefusedUntil.get(reserveKey(seat, model)) ?? 0) > now(),
         }, request.context)
         if (proof) {
-          return fail(chatGptNoRoutableResponse({ requestId, profiles: unroutable, now: now(), attested: { binding: refusalBinding, proof } }),
+          return fail(chatGptNoRoutableResponse({ requestId, profiles: unroutable, now: now(), decidedBy: decidedBy(), attested: { binding: refusalBinding, proof } }),
             "chatgpt_no_routable_account")
         }
       }
@@ -855,7 +860,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         .join("; ")}. The rest of each window is kept for use elsewhere, so this request was not sent.`
       if (parks) {
         const response = chatGptNoRoutableResponse({
-          requestId, profiles: unroutable, now: now(), detail: reserveDetail, retryAfter: spent?.headers.get("retry-after"),
+          requestId, profiles: unroutable, now: now(), decidedBy: decidedBy(), detail: reserveDetail, retryAfter: spent?.headers.get("retry-after"),
         })
         const reserveOnly = unroutable.every(profile => profile.reason === "reserve_held" || profile.reason === "excluded")
         return fail(response, reserveDetail && reserveOnly ? "chatgpt_usage_reserve" : "chatgpt_pool_exhausted")
@@ -870,11 +875,11 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         const benchedUntil = exhaustion.snapshot().filter(mark => routable.includes(mark.id)).map(mark => mark.until)
         const opens = [soonestOpening([...reserveHeld.values()]), ...benchedUntil].filter((at): at is number => at !== null)
         const seconds = retryAfterSeconds({ status: 429, resetAtMs: opens.length > 0 ? Math.min(...opens) : null, now: now() })
-        return fail(errorResponse(429, "rate_limit_error", `${message} ${reserveDetail}`, retryAfterHeaders(seconds)), "chatgpt_usage_reserve")
+        return fail(errorResponse(429, "rate_limit_error", `${message} ${reserveDetail}`, retryAfterHeaders(seconds), decidedBy()), "chatgpt_usage_reserve")
       }
       const response = auth
-        ? errorResponse(401, "authentication_error", message)
-        : quota ? errorResponse(429, "rate_limit_error", message) : errorResponse(503, "overloaded_error", message)
+        ? errorResponse(401, "authentication_error", message, {}, decidedBy())
+        : quota ? errorResponse(429, "rate_limit_error", message, {}, decidedBy()) : errorResponse(503, "overloaded_error", message, {}, decidedBy())
       return fail(response, auth ? "chatgpt_auth_unavailable" : quota ? "chatgpt_quota_exhausted" : "chatgpt_unavailable")
     },
   }

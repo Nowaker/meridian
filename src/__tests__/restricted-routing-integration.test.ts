@@ -397,7 +397,7 @@ describe("pins carrying restricted", () => {
     expect(response.status).toBe(403)
     const body = await response.json() as { error: { type: string; message: string } }
     expect(body.error.type).toBe("profile_has_cvp")
-    expect(body.error.message).toBe('Profile "team" holds CVP access, which restricted work never reaches')
+    expect(body.error.message).toMatch(/^Profile "team" holds CVP access, which restricted work never reaches \(decided by Meridian /)
     expect(served).toEqual([])
   })
 
