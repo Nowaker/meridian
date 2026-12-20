@@ -3796,18 +3796,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 outside: outsideRestricted,
               }),
             })
-            const fleetEvidence = freshFleetEvidence()
-            if (attestedModel && fleetEvidence) {
+            if (attestedModel) {
               const pool = routingPool
               const managed = new Set(canonicalRoutingExcludedProfileIds(pool, generalManaged))
               const manual = new Set(canonicalRoutingExcludedProfileIds(pool, userRoutingExcludedProfileIds()))
-              const held = new Set(routingHeldProfileIds())
+              const held = new Set(canonicalRoutingExcludedProfileIds(pool, routingHeldProfileIds()))
+              const fleetEvidence = freshFleetEvidence()
               // A policy reason covers an account but proves nothing spent:
               // some account must prove capacity for the pool to be exhausted.
-              if (pool.length > 0 && pool.every(({ id }) => !manual.has(id) && !held.has(id) && managed.has(id) && fleetEvidence.profiles.has(id)) &&
-                pool.some(({ id }) => fleetEvidence.reasons.get(id) === "spent")) {
-                refusal.error.route_refusal = { version: 1, phase: "before_inference", sent: false,
-                  provider: "claude", model: attestedModel, reason: "quota_exhausted" }
+              if (pool.length > 0 && pool.every(({ id }) => !manual.has(id) && !held.has(id) && managed.has(id))) {
+                const reason = fleetEvidence && pool.every(({ id }) => fleetEvidence.profiles.has(id)) &&
+                  pool.some(({ id }) => fleetEvidence.reasons.get(id) === "spent")
+                  ? "quota_exhausted" : plainWork ? "managed_pool_blocked" : undefined
+                if (reason) {
+                  refusal.error.route_refusal = { version: 1, phase: "before_inference", sent: false,
+                    provider: "claude", model: attestedModel, reason }
+                  const response = noRoutableAccountResponse(refusal)
+                  if (reason === "managed_pool_blocked") response.headers.set("x-meridian-route-refusal", "1")
+                  return response
+                }
               }
             }
             return noRoutableAccountResponse(refusal)

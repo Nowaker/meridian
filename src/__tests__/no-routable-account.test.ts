@@ -28,7 +28,9 @@ installSdkMock(() => ({
     const dir = params.options?.env?.CLAUDE_CONFIG_DIR ?? "default"
     const sessionId = resolveMockSdkSessionId(params.options, "test-session")
     return (async function* () {
-      if ([...failingDirs].some((f) => dir.includes(f))) throw new Error(SESSION_LIMIT)
+      if ([...failingDirs].some((f) => dir.includes(f))) {
+        throw Object.assign(new Error(SESSION_LIMIT), { headers: new Headers({ "x-meridian-route-refusal": "1" }) })
+      }
       yield { ...assistantMessage([{ type: "text", text: "ok from " + dir }]), session_id: sessionId }
     })()
   },
@@ -599,6 +601,61 @@ describe("the pool incident on /profiles/events", () => {
 })
 
 describe("no_routable_account when the supervisor's exclusions empty the pool", () => {
+  const requestId = "542acae5-5ad5-4a5b-8a40-6b78a9ea3e47"
+
+  it("marks a request-bound managed refusal without fleet evidence or an SDK call", async () => {
+    setSetting("routingManagedExcludedProfiles", ["work", "personal", "spare"])
+    const refused = await post(createTestApp(), { stream: true, attest: true, requestId })
+
+    expect(refused.status).toBe(429)
+    expect(refused.headers.get("content-type")).toBe("application/json")
+    expect(refused.headers.get("x-meridian-route-refusal")).toBe("1")
+    expect(await errorOf(refused)).toMatchObject({
+      code: "no_routable_account", request_id: requestId,
+      route_refusal: { version: 1, phase: "before_inference", sent: false,
+        provider: "claude", model: "claude-sonnet-4-5", reason: "managed_pool_blocked" },
+    })
+    expect(sdkCalls).toBe(0)
+  })
+
+  it("does not relay the marker from an SDK error when a seat can dispatch", async () => {
+    setSetting("routingManagedExcludedProfiles", ["personal", "spare"])
+    failingDirs.add("nr-work")
+    const refused = await post(createTestApp(), { attest: true, requestId })
+
+    expect(refused.status).toBe(429)
+    expect(sdkCalls).toBeGreaterThan(0)
+    expect(refused.headers.get("x-meridian-route-refusal")).toBeNull()
+    expect((await errorOf(refused)).route_refusal).toBeUndefined()
+  })
+
+  it("dispatches work pinned to a managed-excluded seat without the marker", async () => {
+    setSetting("routingManagedExcludedProfiles", ["work", "personal", "spare"])
+    const response = await post(createTestApp(), { attest: true, requestId, profile: "work" })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toContain("nr-work")
+    expect(sdkCalls).toBe(1)
+    expect(response.headers.get("x-meridian-route-refusal")).toBeNull()
+  })
+
+  // Older clients that already opt in see a new reason in the test above;
+  // peers that do not opt in must still get the legacy refusal contract.
+  it.each([
+    ["a legacy client with a request ID but no opt-in", { requestId }],
+    ["invalid request ID", { attest: true, requestId: "not-a-uuid" }],
+    ["restricted", { attest: true, requestId, require: "restricted" }],
+  ] as const)("keeps the unmarked refusal for %s", async (_name, opts) => {
+    setSetting("routingManagedExcludedProfiles", ["work", "personal", "spare"])
+    const refused = await post(createTestApp(), opts)
+    expect(refused.status).toBe(429)
+    expect(refused.headers.get("x-meridian-route-refusal")).toBeNull()
+    const error = await errorOf(refused)
+    expect(Object.keys(error).sort()).toEqual([...CONTRACT_FIELDS, "retry_after"].sort())
+    expectContractShape(error)
+    expect(sdkCalls).toBe(0)
+  })
+
   it.each([
     ["fresh full fleet evidence", 0, "spent", 200, true],
     ["fresh policy-only fleet evidence (no receipt)", 0, "usage-reserve", 200, false],
@@ -616,8 +673,8 @@ describe("no_routable_account when the supervisor's exclusions empty the pool", 
     expect(refused.status).toBe(429)
     const error = await errorOf(refused)
     expect(error.code).toBe("no_routable_account")
-    if (attests) expect(error.route_refusal).toMatchObject({ sent: false, reason: "quota_exhausted" })
-    else expect(error.route_refusal).toBeUndefined()
+    expect(error.route_refusal).toMatchObject({ sent: false, reason: attests ? "quota_exhausted" : "managed_pool_blocked" })
+    expect(refused.headers.get("x-meridian-route-refusal")).toBe(attests ? null : "1")
     expect(sdkCalls).toBe(0)
   })
 
@@ -630,11 +687,13 @@ describe("no_routable_account when the supervisor's exclusions empty the pool", 
       rateLimitStore.record("work", { status: "rejected", rateLimitType: "five_hour", utilization: 1, resetsAt })
       const app = createTestApp()
 
-      const res = await post(app, { content: `managed exclusion ${routing}` })
+      const res = await post(app, { content: `managed exclusion ${routing}`, attest: true, requestId })
 
       expect(res.status).toBe(429)
       expect(res.headers.get("retry-after")).not.toBeNull()
       const error = await errorOf(res)
+      expect(error.route_refusal).toBeUndefined()
+      expect(res.headers.get("x-meridian-route-refusal")).toBeNull()
       expectContractShape(error)
       expect(error.profiles!.map(p => [p.id, p.reason]).sort()).toEqual([["personal", "excluded"], ["spare", "excluded"], ["work", "excluded"]])
       // A profile's known usage reset, else null.
@@ -711,14 +770,14 @@ describe("cybersec-preserved managed exclusion evidence", () => {
     expect(sdkCalls).toBe(0)
   })
 
-  it("still blocks the attestation for a managed-excluded holder carrying no reason", async () => {
+  it("attests only the managed block when a managed-excluded seat carries no reason", async () => {
     const app = createTestApp()
     expect((await putEvidence(app, ["work", "personal", "spare"], { work: "cybersec-preserved", spare: "spent" })).status).toBe(200)
 
     const res = await post(app, ATTEST)
 
     expect(res.status).toBe(429)
-    expect((await errorOf(res)).route_refusal).toBeUndefined()
+    expect((await errorOf(res)).route_refusal).toMatchObject({ reason: "managed_pool_blocked" })
     expect(sdkCalls).toBe(0)
   })
 
@@ -729,7 +788,7 @@ describe("cybersec-preserved managed exclusion evidence", () => {
     const res = await post(app, ATTEST)
 
     expect(res.status).toBe(429)
-    expect((await errorOf(res)).route_refusal).toBeUndefined()
+    expect((await errorOf(res)).route_refusal).toMatchObject({ reason: "managed_pool_blocked" })
   })
 
   it("rejects the whole payload on an unknown reason beside it", async () => {
@@ -741,7 +800,7 @@ describe("cybersec-preserved managed exclusion evidence", () => {
     expect(update.status).toBe(400)
     const res = await post(app, ATTEST)
     expect(res.status).toBe(429)
-    expect((await errorOf(res)).route_refusal).toBeUndefined()
+    expect((await errorOf(res)).route_refusal).toMatchObject({ reason: "managed_pool_blocked" })
   })
 
   it("never makes a preserved holder routable for unflagged work", async () => {
