@@ -304,6 +304,18 @@ function meridianProviderBaseURL(value: unknown): unknown {
   return provider.settings.baseURL
 }
 
+/**
+ * Providers other than "anthropic"/"meridian" that route through Meridian
+ * (Vibeterm's generated anthropic-meridian, openai-meridian, anthropic-cybersec
+ * and anthropic-restricted) say so with `settings.meridian: true`, so they get
+ * the same session affinity, agent identity and priority attestation.
+ */
+export function isMarkedMeridianProvider(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  const provider = isRecord(value.data) ? value.data : value
+  return isRecord(provider.settings) && provider.settings.meridian === true
+}
+
 function isLegacyMeridianBaseURL(baseURL: unknown): boolean {
   if (typeof baseURL !== "string") return false
   try {
@@ -725,12 +737,26 @@ const MeridianV2Plugin = {
       return pending
     }
 
+    const markedProviders = new Map<string, { marked: Promise<boolean>; expiresAt: number }>()
+    const isMarked = (providerID: string): Promise<boolean> => {
+      const cached = markedProviders.get(providerID)
+      if (cached && cached.expiresAt > Date.now()) return cached.marked
+      const marked = withTimeout(catalog.provider.get({ providerID }), LOOKUP_TIMEOUT_MS)
+        .then(isMarkedMeridianProvider, () => false)
+      markedProviders.set(providerID, { marked, expiresAt: Date.now() + AGENT_CACHE_TTL_MS })
+      return marked
+    }
+    // The scoped registrations serve the built-in ids; the unscoped one serves only marked providers.
+    const scoped = (providerID: string) => MERIDIAN_PROVIDERS.has(providerID)
+    const marked = async (providerID: string) => !MERIDIAN_PROVIDERS.has(providerID) && await isMarked(providerID)
+
     const apply = async (
       input: { sessionID: string; agent: string; model: { providerID: string }; kind?: string },
       headers: MutableHeaders,
+      accepts: (providerID: string) => boolean | Promise<boolean>,
       refreshTraits = false,
     ): Promise<ResolvedAgentMetadata | undefined> => {
-      if (!MERIDIAN_PROVIDERS.has(String(input.model.providerID))) return undefined
+      if (!(await accepts(String(input.model.providerID)))) return undefined
       const agent = String(input.agent)
       const metadata = await resolveAgentTraits(agent, refreshTraits)
       applyMeridianV2Headers(headers, {
@@ -777,32 +803,36 @@ const MeridianV2Plugin = {
       }
     }
 
+    const register = async (accepts: (providerID: string) => boolean | Promise<boolean>, providerID?: string) => {
+      const options = providerID === undefined ? undefined : { providerID }
+      registered.push(await context.session.hook("model.request", async (input) => {
+        // Apply lineage/tier identity early, but never emit the routing
+        // attestation before the final HTTP boundary.
+        await apply({ ...input, kind: requestKind(input) }, input.headers, accepts)
+      }, options))
+      registered.push(await context.session.hook("http.request", async (input) => {
+        // Re-read exact visibility/mode at the final boundary. The model-hook
+        // cache is capability-only and must never authorize a stale visible
+        // primary after a config reload.
+        const kind = requestKind(input)
+        const metadata = await apply({ ...input, kind }, input.request.headers, accepts, true)
+        if (!metadata) return
+        const humanTurn = await resolveHumanTurn(input, input.request.headers, metadata, kind)
+        if (!humanTurn) return
+        const token = createPriorityAttestation({
+          generation: stable ? "oc2v2016" : "oc2b18314",
+          sessionId: String(input.sessionID),
+          agentId: String(input.agent),
+          humanMessageId: humanTurn.id,
+          issuedAt: humanTurn.issuedAt,
+        })
+        if (token) setHeader(input.request.headers, PRIORITY_ATTESTATION_HEADER, token)
+      }, options))
+    }
+
     try {
-      for (const providerID of MERIDIAN_PROVIDERS) {
-        registered.push(await context.session.hook("model.request", async (input) => {
-          // Apply lineage/tier identity early, but never emit the routing
-          // attestation before the final HTTP boundary.
-          await apply({ ...input, kind: requestKind(input) }, input.headers)
-        }, { providerID }))
-        registered.push(await context.session.hook("http.request", async (input) => {
-          // Re-read exact visibility/mode at the final boundary. The model-hook
-          // cache is capability-only and must never authorize a stale visible
-          // primary after a config reload.
-          const kind = requestKind(input)
-          const metadata = await apply({ ...input, kind }, input.request.headers, true)
-          if (!metadata) return
-          const humanTurn = await resolveHumanTurn(input, input.request.headers, metadata, kind)
-          if (!humanTurn) return
-          const token = createPriorityAttestation({
-            generation: stable ? "oc2v2016" : "oc2b18314",
-            sessionId: String(input.sessionID),
-            agentId: String(input.agent),
-            humanMessageId: humanTurn.id,
-            issuedAt: humanTurn.issuedAt,
-          })
-          if (token) setHeader(input.request.headers, PRIORITY_ATTESTATION_HEADER, token)
-        }, { providerID }))
-      }
+      for (const providerID of MERIDIAN_PROVIDERS) await register(scoped, providerID)
+      await register(marked)
     } catch (error) {
       // Setup never returns its cleanup on this path, so the discovery
       // subscription and its poll loop would otherwise outlive the failure.

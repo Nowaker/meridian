@@ -235,9 +235,13 @@ async function installHooks(options: {
   failHttpRegistration?: boolean
   disposed?: string[]
   subscribeSignals?: Array<AbortSignal | undefined>
+  providerSettings?: Record<string, Record<string, unknown>>
 } = {}) {
   let modelHook: HookCallback | undefined
   let httpHook: HookCallback | undefined
+  let markedModelHook: HookCallback | undefined
+  let markedHttpHook: HookCallback | undefined
+  const providerLookups: string[] = []
   const disposed = options.disposed ?? []
   const lookups: string[] = []
   const sessionLookups: string[] = []
@@ -249,7 +253,10 @@ async function installHooks(options: {
     catalog: {
       transform: async () => ({ dispose: async () => { disposed.push("catalog:transform") } }),
       provider: {
-        get: async () => ({ settings: {} }),
+        get: async ({ providerID }: { providerID: string }) => {
+          providerLookups.push(providerID)
+          return { settings: options.providerSettings?.[providerID] ?? {} }
+        },
       },
       reload: async () => {},
     },
@@ -280,6 +287,8 @@ async function installHooks(options: {
       hook: async (name: string, callback: HookCallback, hookOptions?: HookOptions) => {
         registrations.push({ name, providerID: hookOptions?.providerID })
         if (hookOptions?.providerID === "anthropic" && name === "model.request") modelHook = callback
+        if (hookOptions?.providerID === undefined && name === "model.request") markedModelHook = callback
+        if (hookOptions?.providerID === undefined && name === "http.request") markedHttpHook = callback
         if (hookOptions?.providerID === "anthropic" && name === "http.request") {
           if (options.failHttpRegistration) throw new Error("http hook unavailable")
           httpHook = callback
@@ -300,6 +309,15 @@ async function installHooks(options: {
       if (!httpHook) throw new Error("http.request hook was not registered")
       return httpHook
     },
+    markedModel: () => {
+      if (!markedModelHook) throw new Error("unscoped model.request hook was not registered")
+      return markedModelHook
+    },
+    markedHttp: () => {
+      if (!markedHttpHook) throw new Error("unscoped http.request hook was not registered")
+      return markedHttpHook
+    },
+    providerLookups,
     cleanup: () => {
       if (typeof cleanup !== "function") throw new Error("plugin setup did not return cleanup")
       return cleanup()
@@ -352,19 +370,62 @@ describe("plugin/meridian-v2.ts V2 hook registration", () => {
       "catalog:transform",
       "meridian:http.request",
       "meridian:model.request",
+      "unscoped:http.request",
+      "unscoped:model.request",
     ])
   })
 
-  test("scopes every hook registration to a Meridian provider", async () => {
+  test("scopes the built-in providers and serves marked providers through one unscoped pair", async () => {
     const hooks = await installHooks()
     expect(hooks.registrations).toEqual([
       { name: "model.request", providerID: "anthropic" },
       { name: "http.request", providerID: "anthropic" },
       { name: "model.request", providerID: "meridian" },
       { name: "http.request", providerID: "meridian" },
+      { name: "model.request", providerID: undefined },
+      { name: "http.request", providerID: undefined },
     ])
-    expect(hooks.registrations.every(registration => registration.providerID !== undefined)).toBe(true)
     await hooks.cleanup()
+  })
+
+  test("the unscoped pair rewrites a marked provider and leaves built-in and unmarked ones alone", async () => {
+    const key = Buffer.alloc(32, 13)
+    const saved = process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY
+    process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY = key.toString("base64url")
+    const hooks = await installHooks({
+      traits: { build: { mode: "primary", hidden: false } },
+      sessionInfo: { id: "ses_real" },
+      contextMessages: [{ id: "msg_human", type: "user", time: { created: Date.now() } }],
+      providerSettings: { "anthropic-cybersec": { baseURL: "http://127.0.0.1:3456/v1", meridian: true }, openai: { baseURL: "http://127.0.0.1:3456/v1" } },
+    })
+    try {
+      const marked: ModelHookInput = { sessionID: "ses_real", agent: "build", model: { providerID: "anthropic-cybersec" }, headers: {} }
+      await hooks.markedModel()(marked)
+      expect(marked.headers["x-session-affinity"]).toBe("ses_real")
+      expect(marked.headers["x-opencode-agent-name"]).toBe("build")
+      const request = new Request("http://127.0.0.1/v1/messages")
+      await hooks.markedHttp()({ sessionID: "ses_real", agent: "build", model: { providerID: "anthropic-cybersec" }, request })
+      expect(request.headers.get("x-session-affinity")).toBe("ses_real")
+      expect(verifyPriorityAttestation(request.headers.get(PRIORITY_ATTESTATION_HEADER) ?? undefined, key)?.agentId).toBe("build")
+
+      const pinned = new Request("http://127.0.0.1/v1/messages", { headers: { "X-Meridian-Profile": "work" } })
+      await hooks.markedHttp()({ sessionID: "ses_real", agent: "build", model: { providerID: "anthropic-cybersec" }, request: pinned })
+      expect(pinned.headers.get("x-session-affinity")).toBe("ses_real")
+      expect(pinned.headers.get(PRIORITY_ATTESTATION_HEADER)).toBeNull()
+
+      const lookupsBefore = hooks.lookups.length
+      for (const providerID of ["openai", "anthropic", "meridian"]) {
+        const input: ModelHookInput = { sessionID: "ses_real", agent: "build", model: { providerID }, headers: coreHeaders("ses_original") }
+        await hooks.markedModel()(input)
+        expect(input.headers["x-opencode-agent-name"]).toBeUndefined()
+      }
+      expect(hooks.lookups.length).toBe(lookupsBefore)
+      expect(hooks.providerLookups.filter(id => id === "anthropic" || id === "meridian")).toEqual([])
+    } finally {
+      await hooks.cleanup()
+      if (saved === undefined) delete process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY
+      else process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY = saved
+    }
   })
 
   test("retries a transient trait lookup at the final request boundary", async () => {

@@ -59,9 +59,10 @@ test("OpenCode 2.0.16 host loads without catalog and keeps model, title, and sig
           kind: string
           model: { providerID: string }
           request: Request
-        }) => Promise<void>, options: { providerID: string }) => {
-          hooks.set(`${options.providerID}:${name}`, callback)
-          return { dispose: async () => { disposed.push(`${options.providerID}:${name}`) } }
+        }) => Promise<void>, options?: { providerID?: string }) => {
+          const key = `${options?.providerID ?? "unscoped"}:${name}`
+          hooks.set(key, callback)
+          return { dispose: async () => { disposed.push(key) } }
         },
       },
     }
