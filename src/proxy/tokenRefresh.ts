@@ -243,7 +243,7 @@ function macosStoreFor(service: string): CredentialStore {
     }
   }
 
-  const cache = createMacosCredentialCache<KeychainCredential>({ async read() {
+  const cache = createMacosCredentialCache<KeychainCredential>({ expiresAt: ({ credentials }) => validStoredExpiry(credentials.claudeAiOauth?.expiresAt), async read() {
     const result = await readMacosCredential(item, options)
     const parsed = result.ok ? parseKeychainValue(result.value) : null
     if (parsed) return { kind: "available", value: parsed }

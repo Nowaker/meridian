@@ -114,6 +114,78 @@ describe("macOS credential read cache", () => {
     expect(readCount()).toBe(2)
   })
 
+  test("keeps a read only until fifteen minutes before its access token expires, then re-reads every thirty seconds", async () => {
+    let wall = 1_000_000
+    let now = 0
+    let expiresAt = wall + 18 * MINUTE
+    let reads = 0
+    const cache = createMacosCredentialCache<{ expiresAt: number }>({
+      now: () => now,
+      wallNow: () => wall,
+      expiresAt: value => value.expiresAt,
+      read: async () => { reads++; return { kind: "available", value: { expiresAt } } },
+    })
+    const advance = (ms: number) => { now += ms; wall += ms }
+
+    await cache.read()
+    advance(3 * MINUTE - 1)
+    await cache.read()
+    expect(reads).toBe(1)
+    advance(1)
+    await cache.read()
+    expect(reads).toBe(2)
+    advance(30_000 - 1)
+    await cache.read()
+    expect(reads).toBe(2)
+    advance(1)
+    expiresAt = wall + 8 * 60 * MINUTE
+    expect(await cache.read()).toEqual({ kind: "available", value: { expiresAt } })
+    expect(reads).toBe(3)
+    advance(5 * MINUTE - 1)
+    await cache.read()
+    expect(reads).toBe(3)
+  })
+
+  test("a token expired more than five minutes ago, as a dead login keeps it, goes back to the five-minute cache", async () => {
+    let now = 0
+    let wall = 10 * MINUTE
+    let reads = 0
+    const cache = createMacosCredentialCache<{ expiresAt: number }>({
+      now: () => now,
+      wallNow: () => wall,
+      expiresAt: value => value.expiresAt,
+      read: async () => { reads++; return { kind: "available", value: { expiresAt: 6 * MINUTE } } },
+    })
+    await cache.read()
+    now += 30_000
+    wall += 30_000
+    await cache.read()
+    expect(reads).toBe(2)
+    now += 4 * MINUTE
+    wall += 4 * MINUTE
+    await cache.read()
+    expect(reads).toBe(3)
+    now += 5 * MINUTE - 1
+    wall += 5 * MINUTE - 1
+    await cache.read()
+    expect(reads).toBe(3)
+  })
+
+  test("a value without an access-token expiry keeps the five-minute cache", async () => {
+    let now = 0
+    let reads = 0
+    const cache = createMacosCredentialCache<{ expiresAt?: number }>({
+      now: () => now,
+      wallNow: () => 0,
+      expiresAt: value => value.expiresAt,
+      read: async () => { reads++; return { kind: "available", value: {} } },
+    })
+    await cache.read()
+    now += 5 * MINUTE - 1
+    await cache.read()
+    expect(reads).toBe(1)
+  })
+
   test("bypasses a warm cache for authoritative reads and publishes the fresh value", async () => {
     const { cache, resolve, readCount } = fixture(available(1))
     await cache.read()

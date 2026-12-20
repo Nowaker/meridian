@@ -221,27 +221,41 @@ test("access token export admits only a direct loopback client and contains no r
   }
 })
 
-test("token export and push acceptance see a credential replaced outside Meridian past a stale cached read", async () => {
+function tokenRouteFixture(read: (owned: tokens.CredentialStore) => tokens.CredentialStore["read"]) {
   const dir = join(root, "own")
   plantClaude(dir)
-  const staleCachedRead = { claudeAiOauth: { accessToken: "synthetic-stale-cached-access", refreshToken: "", expiresAt: 1 } }
+  let authoritativeReads = 0
   restore()
   const store = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(opts => {
     const owned = createOwnedCredentialStore(root, opts?.claudeConfigDir)
-    return { ...owned, read: async () => staleCachedRead, readAuthoritative: () => owned.read() }
+    return { ...owned, read: read(owned), readAuthoritative: () => { authoritativeReads++; return owned.read() } }
   })
   restore = () => store.mockRestore()
   const { app } = createProxyServer({ silent: true, profiles: [{ id: "own", claudeConfigDir: dir }] })
   const headers = { host: "127.0.0.1:3899", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() }
+  return {
+    authoritativeReads: () => authoritativeReads,
+    exported: async () => await (await app.fetch(new Request("http://127.0.0.1:3899/profiles/access-tokens", { headers }), loopback)).json(),
+    pushed: async () => await (await app.fetch(new Request("http://127.0.0.1:3899/profiles/injected-tokens", {
+      method: "POST", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ version: 1, generatedAt: "2026-12-07T12:00:00Z", source: "fixture-master",
+        claude: [{ id: "own", accessToken: "synthetic-injected-cache-fixture", expiresAt }], chatgpt: [] }),
+    }), loopback)).json(),
+  }
+}
 
-  const exported = await app.fetch(new Request("http://127.0.0.1:3899/profiles/access-tokens", { headers }), loopback)
-  expect(await exported.json()).toMatchObject({ claude: [{ id: "own", accessToken: claudeSecret }] })
-  const pushed = await app.fetch(new Request("http://127.0.0.1:3899/profiles/injected-tokens", {
-    method: "POST", headers: { ...headers, "content-type": "application/json" },
-    body: JSON.stringify({ version: 1, generatedAt: "2026-12-07T12:00:00Z", source: "fixture-master",
-      claude: [{ id: "own", accessToken: "synthetic-injected-cache-fixture", expiresAt }], chatgpt: [] }),
-  }), loopback)
-  expect(await pushed.json()).toMatchObject({ ignored: [{ id: "own", reason: "own_credential" }] })
+test("token export and push acceptance of a live own credential read only through the store's cache", async () => {
+  const routes = tokenRouteFixture(owned => owned.read)
+  expect(await routes.exported()).toMatchObject({ claude: [{ id: "own", accessToken: claudeSecret }] })
+  expect(await routes.pushed()).toMatchObject({ ignored: [{ id: "own", reason: "own_credential" }] })
+  expect(routes.authoritativeReads()).toBe(0)
+})
+
+test("push acceptance re-reads past a stale cached read before it takes an injection for the own profile", async () => {
+  const staleCachedRead = { claudeAiOauth: { accessToken: "synthetic-stale-cached-access", refreshToken: "", expiresAt: 1 } }
+  const routes = tokenRouteFixture(() => async () => staleCachedRead)
+  expect(await routes.pushed()).toMatchObject({ ignored: [{ id: "own", reason: "own_credential" }] })
+  expect(routes.authoritativeReads()).toBe(1)
 })
 
 test("a push saves only known, unexpired borrowed seats, then replaces the entire 0600 set", async () => {

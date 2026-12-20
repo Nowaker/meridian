@@ -634,10 +634,13 @@ function profileIdsForCredentialKey(config: ProxyConfig, key: string, purpose: "
     .map(resolved => resolved.id)
 }
 
+const PROFILE_RENEWAL_LEAD_MS = 20 * 60_000
+const INJECTION_PUSH_WAIT_MS = 60_000
+
 async function ensureFreshTokenForProfiles(config: ProxyConfig, injected: InjectedAccessTokens): Promise<void> {
   const profiles = getEffectiveProfiles(config.profiles)
   if (profiles.length === 0) {
-    await ensureFreshToken(undefined, undefined, true).catch(() => {})
+    await ensureFreshToken(undefined, PROFILE_RENEWAL_LEAD_MS, true).catch(() => {})
     return
   }
 
@@ -652,7 +655,7 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig, injected: Inject
     if (store) {
       if (store.refreshKey !== undefined) macosMaintainedKeys?.add(store.refreshKey)
       if (injected.claude(profile.id).known && !await liveOwnClaudeCredential(store)) continue
-      await ensureFreshToken(store, undefined, !adopted.has(profile.id)).catch(() => false)
+      await ensureFreshToken(store, PROFILE_RENEWAL_LEAD_MS, !adopted.has(profile.id)).catch(() => false)
     } else if (macosMaintainedKeys && usesDefaultCredentialFallback(resolved)) {
       needsDefaultFallback = true
     }
@@ -660,7 +663,7 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig, injected: Inject
   if (macosMaintainedKeys && needsDefaultFallback) {
     const store = createPlatformCredentialStore()
     if (store.refreshKey === undefined || !macosMaintainedKeys.has(store.refreshKey)) {
-      await ensureFreshToken(store, undefined, true).catch(() => false)
+      await ensureFreshToken(store, PROFILE_RENEWAL_LEAD_MS, true).catch(() => false)
     }
   }
 }
@@ -3687,6 +3690,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             profiles,
           }))
         }
+        const refuseInjectionExpired = (profileIds: readonly string[]): Response => {
+          claudeLog("injected_access.unavailable", { reason: "no_usable_snapshot", profiles: profileIds })
+          const resetsAt = Date.now() + INJECTION_PUSH_WAIT_MS
+          return noRoutableAccountResponse(noRoutableAccount({
+            requestId: requestMeta.requestId,
+            sessionKey: null,
+            routing: routingMode,
+            lead: "the access token pushed for each profile has expired or was refused, and no newer push has arrived",
+            reason: "awaiting_push",
+            lastTried: null,
+            profiles: profileIds.map(id => ({ id, reason: "awaiting_push", resetsAt })),
+          }))
+        }
         if (restrictedIds && restrictedIds.size === 0) {
           return refuseNoRestricted(null, "every profile holds CVP access, which restricted work never reaches",
             poolIds.map(id => ({ id, reason: "no_restricted", resetsAt: null })))
@@ -3797,9 +3813,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               const access = await claudeInjection(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id))
               return !access.known || access.injection ? id : undefined
             }))).filter(id => id !== undefined)
-            if (eligibleOrder.length === 0) {
-              return c.json({ type: "error", error: { type: "authentication_error", message: "No eligible Claude access is available; wait for a new push or sign in here." } }, 401)
-            }
+            if (eligibleOrder.length === 0) return refuseInjectionExpired(eligibleForModel)
             // Upstream's opt-in weekly reserve (#1484) passes a holding profile
             // over unless every eligible one holds.
             const weeklyHolds = currentWeeklyReserveHolds(eligibleOrder)
@@ -4255,10 +4269,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             break
           }
         }
-        if (injected.known && !injected.injection) {
-          claudeLog("injected_access.unavailable", { reason: "no_usable_snapshot" })
-          return c.json({ type: "error", error: { type: "authentication_error", message: "Injected Claude access is unavailable; wait for a new push or sign in here." } }, 401)
-        }
+        if (injected.known && !injected.injection) return refuseInjectionExpired([profile.id])
         requestMeta.injectedClaude = injected.injection
         const authStatus = await getInstanceAuthStatus(
           profile.id !== "default" ? profile.id : undefined,
@@ -12939,7 +12950,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, p.id)
         const store = credentialStoreForProfile(profile)
         if (!store) return undefined
-        const saved = await (store.readAuthoritative?.() ?? store.read())
+        const saved = await store.read()
         return ownClaudeAccess(p.id, saved?.claudeAiOauth, Date.now())
       }))
       const chatgpt = ownChatGptSource?.mode === "owned" ? ownChatGptSource.usagePool().pool?.accounts ?? [] : []

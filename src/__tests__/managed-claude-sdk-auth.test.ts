@@ -328,7 +328,7 @@ test.each([
   expect(metric).toMatchObject({ status, profileId: "fixture-profile" })
   expect(diagnosticLog.getRecent({ category: "auth" }).some(log => log.requestId === metric?.requestId)).toBe(false)
   if (status === 401) {
-    expect((await request()).status).toBe(401)
+    expect((await request()).status).toBe(429)
     expect(launches).toEqual(["first"])
   }
 })
@@ -494,7 +494,7 @@ test.each([false, true])("injected Claude access stays isolated; 401 disables it
   expect(await health.json()).toMatchObject({ status: "healthy", auth: { loggedIn: true, loginState: "needs_login", credentialSource: "injected" } })
   const rejected = await request(stream)
   expect(rejected.text.includes(initial)).toBe(false)
-  expect((await request()).status).toBe(401)
+  expect((await request()).status).toBe(429)
   expect(launches).toEqual(["first"])
   expect((await pushInjected(renewed, Date.now() + 60_000)).status).toBe(200)
   expect((await request()).status).toBe(200)
@@ -502,12 +502,22 @@ test.each([false, true])("injected Claude access stays isolated; 401 disables it
   expect(requests).toBe(0)
 })
 
-test("an injected token is refused before SDK dispatch after its expiry", async () => {
+test("an injected token is refused before SDK dispatch after its expiry, as a refusal the client parks on until the next push", async () => {
   const expiry = Date.now() + 60_000
   expect((await pushInjected(initial, expiry)).status).toBe(200)
   installDemandFixture("exit 9")
   setSystemTime(new Date(expiry + 1))
-  expect((await request()).status).toBe(401)
+  const response = await proxy.app.fetch(new Request("http://localhost/v1/messages", {
+    method: "POST", headers: { "content-type": "application/json", "x-meridian-profile": "fixture-profile" },
+    body: JSON.stringify(makeRequest({ stream: false })),
+  }))
+  expect(response.status).toBe(429)
+  expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(0)
+  expect(Number(response.headers.get("retry-after"))).toBeLessThanOrEqual(60)
+  const body = await response.json() as { error: { code: string; message: string; profiles: { id: string; reason: string }[] } }
+  expect(body.error.code).toBe("no_routable_account")
+  expect(body.error.message.startsWith("No routable Claude account: ")).toBe(true)
+  expect(body.error.profiles).toEqual([expect.objectContaining({ id: "fixture-profile", reason: "awaiting_push" })])
   expect(launches).toEqual([])
   expect(existsSync(join(root, "demands"))).toBe(false)
   expect(requests).toBe(0)

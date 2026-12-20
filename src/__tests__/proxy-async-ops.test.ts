@@ -285,6 +285,7 @@ setCredentialStorePlatformForTests("linux")
     interface MaintenanceFixture {
       readonly reads: readonly string[]
       readonly schedulerStarts: ReadonlyArray<Parameters<typeof tokens.startBackgroundRefresh>>
+      readonly renewalLeads: ReadonlyArray<number | undefined>
       readonly start: (profiles?: ProfileConfig[]) => Promise<void>
       readonly tick: () => Promise<void>
     }
@@ -329,6 +330,7 @@ setCredentialStorePlatformForTests("linux")
         await run({
           reads,
           get schedulerStarts() { return scheduler.mock.calls },
+          get renewalLeads() { return sweep.mock.calls.map(call => call[1]) },
           async start(profiles) {
             proxies.push(await startProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles }))
           },
@@ -364,6 +366,15 @@ setCredentialStorePlatformForTests("linux")
         await fixture.start()
         expect(fixture.reads).toEqual([expected])
         expect(fixture.schedulerStarts).toEqual([])
+      })
+    })
+
+    it("renews a profile's token twenty minutes before it expires, ahead of the export's fifteen-minute check", async () => {
+      await observeMaintenance("darwin", async fixture => {
+        await fixture.start([{ id: "named", claudeConfigDir: join(configDir, "named") }])
+        await fixture.tick()
+        expect(fixture.renewalLeads.length).toBeGreaterThan(0)
+        expect(new Set(fixture.renewalLeads)).toEqual(new Set([20 * 60_000]))
       })
     })
 

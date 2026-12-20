@@ -156,6 +156,7 @@ export type NoRoutableReason =
   | "no_restricted"
   | "extra_usage_off"
   | "logged_out"
+  | "awaiting_push"
 
 export interface NoRoutableProfile {
   id: string
