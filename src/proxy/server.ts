@@ -61,6 +61,8 @@ import { IdleStallCeilingError, IdleStallTracker, idleStallRequestKey } from "./
 import { resolveSessionGcLimits } from "./sessionGcLimits"
 import { isClientStop, linkRequestAbort, type RequestAbortLink } from "./requestAbort"
 import { processSessionTree, truncateSessionKey, type SessionTreeRegistration } from "./sessionTree"
+import { StageClock, acceptRequestId, currentStageClock, formatFirstTokenTiming, formatPostFlushTiming, runWithStageClock, sdkStageObserver, serverTimingComment, stageStart, stageTelemetry, timeStage, withStageHeaders } from "./stageClock"
+import { stageWaitMs, upstreamStartMs, upstreamTtftMs } from "../telemetry/stages"
 import {
   CacheKeepaliveScheduler,
   cacheKeepaliveAccountBlock,
@@ -476,6 +478,15 @@ const UPSTREAM_IDLE_MAX_CONSECUTIVE = envInt("UPSTREAM_IDLE_MAX_CONSECUTIVE", 3)
 // requests to finish (after beginDrain() stops admitting new ones) before it
 // closes the HTTP server anyway. Plugins that already call close() for
 // graceful shutdown (see the Stable API Contract) get this drain for free.
+/** Record a Claude request's metric with the stages its clock measured. */
+function recordRequestMetric(metric: RequestMetric): void {
+  telemetryStore.record({ ...metric, ...stageTelemetry(currentStageClock()) })
+}
+
+const STAGE_TIMED_ROUTES = [
+  "/v1/messages", "/messages", "/v1/responses", "/v1/chat/completions", "/v1/images/generations", "/v1/images/edits",
+] as const
+
 const SHUTDOWN_GRACE_MS = envInt("SHUTDOWN_GRACE_MS", 30_000)
 // Cleanup after the HTTP drain (GC sweep, backend close, ChatGPT release) does
 // fsyncs and joins child processes, which take seconds on a loaded host; two
@@ -1635,7 +1646,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     let finished = false
     let httpEnabled = trackHttp
     const owner: ClaudeAdmissionOwner = {
-      requestId: c.req.header("x-request-id") || randomUUID(),
+      requestId: currentStageClock()?.requestId ?? acceptRequestId(c.req.header("x-request-id")) ?? randomUUID(),
       enteredAt: Date.now(),
       abort,
       abortLink,
@@ -1763,9 +1774,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // bottleneck" precisely under the load that makes clients cancel.
     const acquireStartedAt = Date.now()
     const leaveSdkQueue = requestMeta.inflight?.enterQueue()
+    currentStageClock()?.beginAttempt()
     let lease: SemaphoreLease
     try {
-      lease = await sdkSemaphore.acquire(signal)
+      lease = await timeStage("meridian.queue", () => sdkSemaphore.acquire(signal), "sdk")
     } catch (error) {
       requestMeta.sdkQueueWaitMs += Date.now() - acquireStartedAt
       throw error
@@ -1778,8 +1790,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const keepalive = requestMeta.cacheKeepalive
     const store = requestMeta.claudeSdkCredentialStore
     const injection = requestMeta.injectedClaude
-    const custody = injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined } }
-      : store ? { managedAccess: { store } } : undefined
+    const stageClock = currentStageClock()
+    const custody = injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined }, stageClock }
+      : store ? { managedAccess: { store }, stageClock } : { stageClock }
     if (!keepalive) {
       try {
         yield* runGatedSdkQuery(params, signal, lease, mode, activeLocators, custody)
@@ -1841,8 +1854,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean } } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly stageClock?: StageClock } = {},
   ) {
+    // Explicit, not read from AsyncLocalStorage: a keepalive beat's timer
+    // inherits the context of the turn that scheduled it.
+    const clock = custody.stageClock
+    const stages = sdkStageObserver(clock, params.options?.includePartialMessages === true)
     // The sweep reserves its own root; its child must not preempt itself.
     const releaseSdkRoot = mode === TRANSCRIPT_SWEEP_MODE ? undefined : markSdkRootBusy(params.options)
     let sdkQuery: ReturnType<typeof query> | undefined
@@ -1858,17 +1875,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if ((custody.managedAccess || injection) && process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE === "1") {
         throw new ManagedClaudeSdkUnavailable("process-gate")
       }
+      const endTranscriptLock = clock?.start("meridian.lock.transcript")
       for (const locator of activeLocators) {
         await ensureTranscriptJournaled(locator, admissionLifecycleOptions)
       }
       if (activeLocators.length > 0) {
         activeTranscriptLease = await acquireActiveTranscriptLease(activeLocators, admissionLifecycleOptions)
       }
+      endTranscriptLock?.()
       signal.throwIfAborted()
       // Unit SDK doubles never create an OS child. Production and real E2E runs
       // always use the gated exact-incarnation writer path.
       if (process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE !== "1") {
         const writerLease = activeTranscriptLease
+        const endProcessGate = clock?.start("meridian.lock.process-gate")
         processGate = await createSdkProcessGate(
           join(getSessionStoreDir(), "sdk-process-gates"),
           (executor, recoverableAfterCrash) => writerLease
@@ -1876,6 +1896,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             : Promise.resolve(),
           params.options?.stderr,
         )
+        endProcessGate?.()
+        const endCredentials = clock?.start("meridian.account", "credentials")
         if (injection) {
           const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, injection.id)
           if (profile.id !== injection.id || (await claudeInjection(profile)).injection?.generation !== injection.generation) {
@@ -1886,6 +1908,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         } else if (custody.managedAccess) {
           managedAccess = await prepareManagedClaudeSdkAccess(custody.managedAccess.store)
         }
+        endCredentials?.()
         params.options ??= {}
         const gate = processGate
         const access = managedAccess
@@ -1899,6 +1922,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       const upstreamEnv = sanitizeClaudeEgressEnv(params.options?.env)
       if (upstreamEnv !== params.options?.env) (params.options ??= {}).env = upstreamEnv
+      stages.begin()
       sdkQuery = query(params)
       if (custody.observeUpstream === false) {
         yield* sdkQuery
@@ -1913,6 +1937,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         claudeReachability,
         { includePartialMessages: params.options?.includePartialMessages === true },
       )) {
+        stages.observe(message)
         if (injection && message.type === "system" && message.subtype === "api_retry") {
           lastRetryReported401 = message.error === "authentication_failed" && message.error_status === 401 && answeredOverHttp(message)
         }
@@ -1938,6 +1963,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       throw error
     } finally {
+      stages.finish()
       try {
         // Production Query objects expose close(); test doubles and older SDK
         // shims may be plain async generators whose iterator return() is
@@ -2072,8 +2098,34 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   const app = new Hono()
   const signInFence = new SignInFence()
+  const peerAddress = (c: Context): string | undefined => {
+    try {
+      return getConnInfo(c).remote.address
+    } catch (error) {
+      // Served by something other than @hono/node-server (app.fetch): no peer.
+      if (error instanceof Error) return undefined
+      throw error
+    }
+  }
 
   app.use("*", originGuard())
+
+  // Stage timings (src/proxy/SPEC.md, "Stage timings"): one clock per client
+  // request, its id echoed and its stages sent as Server-Timing on every
+  // answer, refusals and 401s included. An internal hop is part of the
+  // request that made it: it shares that clock, and its Response is left
+  // untouched because callers look it up by identity.
+  for (const path of STAGE_TIMED_ROUTES) {
+    app.use(path, async (c, next) => {
+      const internalHop = c.req.header("x-meridian-internal-hop") === internalHopToken
+      const outer = currentStageClock()
+      if (outer && internalHop) return next()
+      const clock = new StageClock(acceptRequestId(c.req.header("x-request-id")) ?? randomUUID())
+      clock.clientAddress = peerAddress(c)
+      await runWithStageClock(clock, () => next())
+      if (!internalHop) c.res = withStageHeaders(c.res, clock)
+    })
+  }
 
   // Optional API key auth — protects all routes except / and /health
   // when MERIDIAN_API_KEY is set. No-op when unset.
@@ -3608,6 +3660,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // session key is the assignment key, so a session and its
         // subagent/fork requests land on one account even when a subagent
         // carries a session key of its own.
+        const endAccountStage = stageStart("meridian.account")
         const routingMode = getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing"))
         attributedRoutingMode = routingMode
         // An excluded account must not serve work, however the request reached
@@ -4279,6 +4332,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           profile.id !== "default" ? profile.id : undefined,
           Object.keys(profile.env).length > 0 ? profile.env : undefined
         )
+        endAccountStage()
         // Opaque tag clients can send to distinguish concurrent request flows
         // from the same conversation (e.g., pylon's main chat vs. memory-extract fork vs. subagent).
         // Logged for observability; fork-*/subagent-* values also skip fingerprint cache (see below).
@@ -5174,7 +5228,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // conflict can be separated from ordinary request-validation errors.
           const conflictTotalMs = Date.now() - requestStartAt
           const conflictQueueWaitMs = totalQueueWaitMs(requestMeta)
-          telemetryStore.record({
+          recordRequestMetric({
             ...attribution,
             requestId: requestMeta.requestId,
             clientSessionId: requestMeta.clientSessionId,
@@ -7348,7 +7402,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             passthrough
           )
           if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
-          telemetryStore.record({
+          recordRequestMetric({
             ...attribution,
             requestId: requestMeta.requestId,
             clientSessionId: requestMeta.clientSessionId,
@@ -7654,9 +7708,33 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
             claudeLog("upstream.start", { mode: "stream", model })
 
+            // The stages that finish after the headers went out reach the
+            // client as SSE comments (SPEC: proxy -> Stage timings).
+            const streamStageClock = currentStageClock()
+            let stageStartCommentSent = false
+            let stageTokenCommentSent = false
+            const stageCommentFor = (source: string): Uint8Array | undefined => {
+              if (!streamStageClock) return undefined
+              if (!stageStartCommentSent && source.includes("message_start")) {
+                stageStartCommentSent = true
+                return encoder.encode(serverTimingComment(formatPostFlushTiming(streamStageClock)))
+              }
+              if (stageStartCommentSent && !stageTokenCommentSent && source.includes("content_block_delta")) {
+                stageTokenCommentSent = true
+                const timing = formatFirstTokenTiming(streamStageClock)
+                return timing ? encoder.encode(serverTimingComment(timing)) : undefined
+              }
+              return undefined
+            }
+
             const safeEnqueue = (payload: Uint8Array, source: string): boolean => {
               if (streamClosed) return false
               try {
+                const stageComment = stageCommentFor(source)
+                if (stageComment) {
+                  controller.enqueue(stageComment)
+                  bytesSent += stageComment.byteLength
+                }
                 controller.enqueue(payload)
                 // The proxy's heartbeat is an SSE comment, not a turn frame.
                 if (requestMeta.injectedClaude && source !== "heartbeat") injectedReplayBarrier ??= "stream_output"
@@ -7981,7 +8059,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 resetAtMs: observedResetAtMs(profile.id, Date.now()) })
               const totalMs = Date.now() - requestStartAt
               const queueWaitMs = totalQueueWaitMs(requestMeta)
-              observeStreamFailure(() => telemetryStore.record({
+              observeStreamFailure(() => recordRequestMetric({
                 ...attribution,
                 requestId: requestMeta.requestId, timestamp: Date.now(), adapter: adapter.name, routingRequire, ...cybersecPreservation,
                 clientSessionId: requestMeta.clientSessionId,
@@ -9577,7 +9655,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   passthrough
                 )
                 if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
-                telemetryStore.record({
+                recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
                   clientSessionId: requestMeta.clientSessionId,
@@ -10131,7 +10209,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 const recoverTotalMs = Date.now() - requestStartAt
                 const recoverQueueWaitMs = totalQueueWaitMs(requestMeta)
                 if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
-                telemetryStore.record({
+                recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
                   clientSessionId: requestMeta.clientSessionId,
@@ -10287,7 +10365,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 const cappedTotalMs = Date.now() - requestStartAt
                 const cappedQueueWaitMs = totalQueueWaitMs(requestMeta)
                 if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
-                telemetryStore.record({
+                recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
                   clientSessionId: requestMeta.clientSessionId,
@@ -10368,7 +10446,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // (the success path's record call never runs when this catch fires).
               const streamErrTotalMs = Date.now() - requestStartAt
               const streamErrQueueWaitMs = totalQueueWaitMs(requestMeta)
-              telemetryStore.record({
+              recordRequestMetric({
                 ...attribution,
                 requestId: requestMeta.requestId,
                 clientSessionId: requestMeta.clientSessionId,
@@ -10615,7 +10693,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
         const errorQueueWaitMs = totalQueueWaitMs(requestMeta)
         const errorTotalMs = Date.now() - requestStartAt
-        telemetryStore.record({
+        recordRequestMetric({
           ...attribution,
           requestId: requestMeta.requestId,
           clientSessionId: requestMeta.clientSessionId,
@@ -10898,7 +10976,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // Pure parsing/identity is sufficient to cancel an already-arrived held
       // request. No conversation-store read, turn lease, plugin or SDK work precedes this
       // gate. Acceptance was decided synchronously by the reservation release.
-      if (owner.reservation) await owner.reservation.ready
+      if (owner.reservation) await timeStage("meridian.admit", () => owner.reservation!.ready)
       if (owner.decision === "shutdown") {
         finishRequest()
         return trackedResponse(drainingResponse())
@@ -10927,7 +11005,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // such as the eviction a cancelled stream leaves behind, must be
         // visible to it, as it was when a write finished before anything else
         // could run. Snapshot and turn registration stay one synchronous step.
-        await sessionStoreWritesSettled()
+        await timeStage("meridian.lock.store-writes", () => sessionStoreWritesSettled())
         sharedSessionRevisionsAtArrival = readSessionStoreGenerationSnapshot(
           agentSessionId,
           [...arrivalProfileIds],
@@ -10947,8 +11025,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           const acquireSignal = AbortSignal.any([c.req.raw.signal, turnWatchdogAbort.signal])
           const leaveTurnQueue = inflightEntry.enterQueue()
           try {
-            sessionTurnLease = await processSessionTurns.acquire(turnKey, acquireSignal)
-            crossProcessTurnLease = await crossProcessSessionTurns.acquire(turnKey, acquireSignal)
+            sessionTurnLease = await timeStage("meridian.queue", () => processSessionTurns.acquire(turnKey, acquireSignal), "session")
+            crossProcessTurnLease = await timeStage("meridian.lock.session-xproc", () => crossProcessSessionTurns.acquire(turnKey, acquireSignal))
           } finally {
             leaveTurnQueue()
           }
@@ -10964,7 +11042,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // "clients give up waiting on the session lock" is exactly the
             // symptom this whole feature can cause.
             const cancelledWaitMs = Date.now() - queueEnteredAt
-            telemetryStore.record({
+            recordRequestMetric({
               ...readClientAttribution(c.req.raw.headers),
               requestId,
               clientSessionId,
@@ -11273,6 +11351,28 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     })
   }
 
+  // The legacy phase columns, read off the turn's stages so a ChatGPT row
+  // says where its time went like a Claude row does.
+  const chatGptStageColumns = (event: ChatGptTurnEvent) => {
+    const stages = event.stages ?? []
+    if (stages.length === 0) {
+      return { queueWaitMs: 0, proxyOverheadMs: 0, upstreamDurationMs: event.durationMs, totalDurationMs: event.durationMs }
+    }
+    const waitMs = stageWaitMs(stages)
+    const upstreamAt = upstreamStartMs(stages)
+    const totalMs = Math.max(event.durationMs, ...stages.map(span => span.start + span.dur))
+    const ttft = upstreamTtftMs(stages)
+    return {
+      queueWaitMs: waitMs,
+      proxyOverheadMs: upstreamAt === undefined ? Math.max(0, totalMs - waitMs) : Math.max(0, upstreamAt - waitMs),
+      upstreamDurationMs: upstreamAt === undefined ? 0 : Math.max(0, totalMs - upstreamAt),
+      totalDurationMs: totalMs,
+      stages,
+      ...(ttft !== undefined ? { upstreamTtftMs: ttft } : {}),
+      ...(event.clientAddress ? { clientAddress: event.clientAddress } : {}),
+    }
+  }
+
   const recordChatGptTurn = (event: ChatGptTurnEvent, notes: ChatGptTurnNotes | undefined): void => {
     const usage = event.usage
     const decoration = decorateChatGptTurn(event, notes, chatGptPricing)
@@ -11298,11 +11398,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       isResume: false,
       isPassthrough: true,
       status: event.status,
-      queueWaitMs: 0,
-      proxyOverheadMs: 0,
+      ...chatGptStageColumns(event),
       ttfbMs: event.ttfbMs,
-      upstreamDurationMs: event.durationMs,
-      totalDurationMs: event.durationMs,
       contentBlocks: 0,
       textEvents: 0,
       error: decoration.error,
@@ -11669,7 +11766,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const reservation = admissionHold.reserve(c.req.raw.signal,
           reason => reason !== "aborted" && reason !== "shutdown" && !draining && !c.req.raw.signal.aborted)
         if (reservation) {
-          const reason = await reservation.ready
+          const reason = await timeStage("meridian.admit", () => reservation.ready)
           if (draining || reason === "shutdown") {
             uncount()
             return drainingResponse(shape)

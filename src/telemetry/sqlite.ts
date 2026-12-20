@@ -1,6 +1,6 @@
 import Database from "libsql"
 import { statSync } from "node:fs"
-import type { RequestMetric, TelemetrySummary, ITelemetryStore, IDiagnosticLogStore, DiagnosticLog, TelemetryRetention } from "./types"
+import type { RequestMetric, TelemetrySummary, ITelemetryStore, IDiagnosticLogStore, DiagnosticLog, TelemetryRetention, StageSpan } from "./types"
 import { CACHE_KEEPALIVE_REQUEST_SOURCE, computeSummary } from "./percentiles"
 import { getPricingOverrides } from "./pricingStore"
 import { countInjectedClaudeRefusals, INJECTED_CLAUDE_REFUSAL_WINDOW_MS } from "./injectedClaudeRefusals"
@@ -59,7 +59,10 @@ CREATE TABLE IF NOT EXISTS metrics (
   client_version       TEXT,
   client_installation  TEXT,
   client_device        TEXT,
-  purpose              TEXT
+  purpose              TEXT,
+  stages               TEXT,
+  upstream_ttft_ms     REAL,
+  client_address       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_ts    ON metrics(timestamp);
 CREATE INDEX IF NOT EXISTS idx_metrics_model ON metrics(model);
@@ -94,6 +97,9 @@ const METRICS_MIGRATIONS = [
   "ALTER TABLE metrics ADD COLUMN client_installation TEXT",
   "ALTER TABLE metrics ADD COLUMN client_device TEXT",
   "ALTER TABLE metrics ADD COLUMN purpose TEXT",
+  "ALTER TABLE metrics ADD COLUMN stages TEXT",
+  "ALTER TABLE metrics ADD COLUMN upstream_ttft_ms REAL",
+  "ALTER TABLE metrics ADD COLUMN client_address TEXT",
 ]
 
 const LOGS_SCHEMA = `
@@ -179,7 +185,8 @@ class SqliteTelemetryStore implements ITelemetryStore {
         route_kind, route_group_id, route_attempt, route_refused_bucket,
         reasoning_output_tokens, fallback_from_model, routing_require,
         cybersec_preservation, cybersec_preservation_source,
-        client_name, client_version, client_installation, client_device, purpose
+        client_name, client_version, client_installation, client_device, purpose,
+        stages, upstream_ttft_ms, client_address
       ) VALUES (
         @requestId, @timestamp, @adapter, @requestSource, @model, @requestModel, @resolvedModel, @mode,
         @isResume, @isPassthrough, @lineageType,
@@ -192,7 +199,8 @@ class SqliteTelemetryStore implements ITelemetryStore {
         @routeKind, @routeGroupId, @routeAttempt, @routeRefusedBucket,
         @reasoningOutputTokens, @fallbackFromModel, @routingRequire,
         @cybersecPreservation, @cybersecPreservationSource,
-        @clientName, @clientVersion, @clientInstallation, @clientDevice, @purpose
+        @clientName, @clientVersion, @clientInstallation, @clientDevice, @purpose,
+        @stages, @upstreamTtftMs, @clientAddress
       )
     `)
 
@@ -259,6 +267,9 @@ class SqliteTelemetryStore implements ITelemetryStore {
         clientInstallation: metric.client?.installation ?? null,
         clientDevice: metric.client?.device ?? null,
         purpose: metric.purpose ?? null,
+        stages: metric.stages && metric.stages.length > 0 ? JSON.stringify(metric.stages) : null,
+        upstreamTtftMs: metric.upstreamTtftMs ?? null,
+        clientAddress: metric.clientAddress ?? null,
       })
     } catch (err) {
       this.coverage.lastLossAt = Date.now()
@@ -530,6 +541,23 @@ function rowToMetric(r: Record<string, unknown>): RequestMetric {
       },
     } : {}),
     ...(typeof purpose === "string" ? { purpose } : {}),
+    ...parseStages(r.stages),
+    ...(typeof r.upstream_ttft_ms === "number" ? { upstreamTtftMs: r.upstream_ttft_ms } : {}),
+    ...(typeof r.client_address === "string" ? { clientAddress: r.client_address } : {}),
+  }
+}
+
+function parseStages(raw: unknown): { stages?: StageSpan[] } {
+  if (typeof raw !== "string" || raw.length === 0) return {}
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return {}
+    const stages = parsed.filter((span): span is StageSpan =>
+      typeof span === "object" && span !== null && typeof span.name === "string" &&
+      typeof span.start === "number" && typeof span.dur === "number" && typeof span.attempt === "number")
+    return stages.length > 0 ? { stages } : {}
+  } catch {
+    return {}
   }
 }
 

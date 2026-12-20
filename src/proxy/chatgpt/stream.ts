@@ -42,6 +42,8 @@ export interface SniffedChatGptResponse {
   readonly failure: ChatGptFailure | null
   /** Every byte the response would have delivered, consumed frames included. */
   readonly body: ReadableStream<Uint8Array>
+  /** The sniff ended on the model's first output frame, which arrived just now. */
+  readonly sawOutput?: boolean
 }
 
 type ByteChunk =
@@ -224,6 +226,7 @@ export async function sniffChatGptFailure(res: Response): Promise<SniffedChatGpt
   let frames = 0
   let failure: ChatGptFailure | null = null
   let exhausted = false
+  let sawOutput = false
 
   scan: for (;;) {
     let chunk: ByteChunk
@@ -256,7 +259,7 @@ export async function sniffChatGptFailure(res: Response): Promise<SniffedChatGpt
         failure = { kind: "stream_failed", status: res.status }
         break scan
       }
-      if (kind === "output") break scan
+      if (kind === "output") { sawOutput = true; break scan }
     }
 
     if (bytes >= MAX_SNIFF_BYTES || frames >= MAX_SNIFF_FRAMES) break
@@ -269,5 +272,6 @@ export async function sniffChatGptFailure(res: Response): Promise<SniffedChatGpt
   return {
     failure: null,
     body: exhausted ? replay(consumed) : replayThenContinue(consumed, reader),
+    ...(sawOutput ? { sawOutput } : {}),
   }
 }

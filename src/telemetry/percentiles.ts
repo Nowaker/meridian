@@ -4,6 +4,7 @@
 
 import type { CacheKeepaliveSummary, RequestMetric, PhaseTiming, TelemetrySummary } from "./types"
 import { computeCostEstimate, type ModelPricing } from "./pricing"
+import { stageTotalsByName } from "./stages"
 
 export function computePercentiles(values: number[]): PhaseTiming {
   if (values.length === 0) return { p50: 0, p95: 0, p99: 0, min: 0, max: 0, avg: 0 }
@@ -19,6 +20,19 @@ export function computePercentiles(values: number[]): PhaseTiming {
     max: sorted[sorted.length - 1]!,
     avg: Math.round(sum / sorted.length),
   }
+}
+
+function summarizeStages(metrics: readonly RequestMetric[]): TelemetrySummary["stages"] {
+  const byName = new Map<string, number[]>()
+  for (const metric of metrics) {
+    for (const [name, total] of stageTotalsByName(metric.stages ?? [])) {
+      const values = byName.get(name) ?? []
+      values.push(total)
+      byName.set(name, values)
+    }
+  }
+  return Object.fromEntries([...byName].sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, values]) => [name, { ...computePercentiles(values), count: values.length }]))
 }
 
 /** `requestSource` of a prompt-cache keepalive beat (proxy/cacheKeepalive.ts). */
@@ -87,6 +101,8 @@ export function computeSummary(
       ttfb: emptyPhase,
       upstreamDuration: emptyPhase,
       totalDuration: emptyPhase,
+      upstreamTtft: emptyPhase,
+      stages: {},
       byModel: {},
       byMode: {},
       tokenUsage: {
@@ -168,6 +184,8 @@ export function computeSummary(
     ttfb: ttfbs.length > 0 ? computePercentiles(ttfbs) : { p50: 0, p95: 0, p99: 0, min: 0, max: 0, avg: 0 },
     upstreamDuration: computePercentiles(upstreams),
     totalDuration: computePercentiles(totals),
+    upstreamTtft: computePercentiles(metrics.flatMap(m => m.upstreamTtftMs === undefined ? [] : [m.upstreamTtftMs])),
+    stages: summarizeStages(metrics),
     byModel: Object.fromEntries(
       Object.entries(byModel).map(([k, v]) => [k, { count: v.count, avgTotalMs: Math.round(v.totalMs / v.count) }])
     ),

@@ -198,6 +198,8 @@ Record what Meridian did and show it to the operator:
   nothing, so a range before the first request is empty, not truncated. The
   bucketing is pure (`timeseries.ts`); the route only parses and reads.
 
+- **Stage timings are stored, not derived.** A row's `stages` column holds the request's stage spans as JSON (`{name, detail?, start, dur, attempt}`, every attempt kept), with `upstream_ttft_ms` and `client_address` beside it; all three are additive nullable columns, so older rows and readers are unchanged. `/telemetry/summary` adds `upstreamTtft` and `stages` (per-name percentiles with a count, a request's repeated entries of one name added first). A ChatGPT row's `queue_wait_ms`, `proxy_overhead_ms` and `upstream_duration_ms` are read off its stages (waits, Meridian time before upstream, and the rest); a row without stages keeps the old meaning. The arithmetic lives in `stages.ts`; the contract is `proxy` → *Stage timings*.
+
 User-facing behavior is documented in `MONITORING.md`.
 
 ## Known limitations

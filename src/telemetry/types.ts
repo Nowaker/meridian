@@ -46,6 +46,22 @@ export interface RouteHop {
   refusedBucket?: string
 }
 
+/**
+ * One measured stage of a request (proxy/stageClock.ts). `meridian.*` stages
+ * are disjoint and sequential; `meridian-info.*` ones are totals or overlap
+ * them and are never summed.
+ */
+export interface StageSpan {
+  name: string
+  /** What a repeated name measured this time, e.g. "session" or "sdk" for a queue. */
+  detail?: string
+  /** Ms from the request's arrival to the stage's start. */
+  start: number
+  dur: number
+  /** Upstream attempt it belongs to, 1-based; 0 is before the first attempt. */
+  attempt: number
+}
+
 export type RequestClient = {
   readonly name: string
   readonly version?: string
@@ -228,6 +244,17 @@ export interface RequestMetric extends RequestAttribution {
   /** ChatGPT only: the model the client asked for, when a Fallback Model
    *  retry served this request on `model` instead. */
   fallbackFromModel?: string
+
+  /** Where the request spent its time, stage by stage (proxy/stageClock.ts).
+   *  Absent on rows written before stages were recorded. */
+  stages?: StageSpan[]
+
+  /** The served attempt's model time to first content token, measured from
+   *  the request being sent upstream. Absent when no content arrived. */
+  upstreamTtftMs?: number
+
+  /** The client's network address as Meridian's socket saw it. */
+  clientAddress?: string
 }
 
 export interface PhaseTiming {
@@ -316,6 +343,11 @@ export interface TelemetrySummary {
   ttfb: PhaseTiming
   upstreamDuration: PhaseTiming
   totalDuration: PhaseTiming
+  /** The model's own time to first token (RequestMetric.upstreamTtftMs). */
+  upstreamTtft: PhaseTiming
+  /** Per stage name, over the requests that recorded it; a request's repeated
+   *  entries of one name are added first. */
+  stages: Record<string, PhaseTiming & { count: number }>
 
   /** Breakdown by model */
   byModel: Record<string, { count: number; avgTotalMs: number }>

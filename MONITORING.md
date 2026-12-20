@@ -222,6 +222,14 @@ With no measured input, there is no defined rate. A low `inputTokens` value alon
 
 Prompt caching is controlled upstream. Session persistence preserves conversation mappings and SDK transcripts; it does not guarantee that an upstream prompt cache stays warm. Meridian stabilizes tool registration order, but changes to the prompt, model, account, or history can still reduce reuse.
 
+## Where a Slow First Byte Went
+
+Every model request gets a request ID and a stage breakdown. Send your own `x-request-id` (1-128 characters of letters, digits and `._:-`, a UUID qualifies) to find the request later; Meridian echoes the ID it used on every response.
+
+The `Server-Timing` response header lists Meridian's stages so far. Entries named `meridian.*` follow one another without overlap, so adding them up gives the time Meridian spent before the provider answered; entries named `meridian-info.*` are totals or overlapping measurements and are not added. For example, `meridian.admit;dur=3, meridian.queue;dur=812;desc="session", meridian.account;dur=40, meridian.upstream.connect;dur=95, meridian.upstream.headers;dur=2100, meridian-info.upstream.ttft;dur=4300, meridian-info.total;dur=6420` says the request waited 812 ms for an earlier turn of its session and the model took 4.3 s to its first token after the request was sent. A Claude stream sends its headers before the SDK starts, so its header ends at that point (`meridian-info.flush;desc="before-upstream"`); the stages after it arrive in the body as an SSE comment line, `: meridian-server-timing ...`, just before `message_start`, and the model's time to first token in another just before the first text. SSE clients skip comment lines.
+
+The full record, every attempt included, is in telemetry: the request table's waterfall colors Meridian's waits, its own work, the wait for the provider and the model's response, the TTFB cell shows the model's own time to first token, and `/telemetry/summary` reports percentiles per stage (`stages`) and for the model's first token (`upstreamTtft`). The stage names are listed in [`src/proxy/SPEC.md`](src/proxy/SPEC.md#stage-timings).
+
 ## Anomaly Detection
 
 Thresholds come from [`src/proxy/tokenHealth.ts`](src/proxy/tokenHealth.ts):

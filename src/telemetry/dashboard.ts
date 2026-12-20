@@ -40,6 +40,8 @@ export const dashboardHtml = `<!DOCTYPE html>
   .waterfall-seg.queue { background: var(--queue); }
   .waterfall-seg.overhead { background: var(--yellow); }
   .waterfall-seg.response { background: var(--upstream); }
+  .waterfall-seg.upstream-wait { background: var(--ttfb); }
+  .waterfall.staged .waterfall-seg { position: absolute; top: 0; }
   .legend { display: flex; gap: 16px; margin-bottom: 12px; font-size: 12px; color: var(--muted); }
   .legend-dot { width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 4px; vertical-align: middle; }
   .status-ok { color: var(--green); }
@@ -144,6 +146,36 @@ function usd(v) {
   if (v > 0 && v < 0.01) return '$' + v.toFixed(4);
   if (v < 100) return '$' + v.toFixed(2);
   return '$' + Math.round(v).toLocaleString();
+}
+
+// A request's stored stages (RequestMetric.stages): Meridian's waits, its own
+// work, the wait for the provider, then the model's response to the end.
+function stageClass(name) {
+  if (/^meridian[.](admit|queue|park|lock[.].+)$/.test(name)) return 'queue';
+  if (/^meridian[.]upstream[.]/.test(name)) return 'upstream-wait';
+  return 'overhead';
+}
+
+function stageWaterfall(r, scale) {
+  const summable = r.stages.filter(function (span) { return span.name.indexOf('meridian.') === 0; });
+  let end = 0;
+  let html = '';
+  for (const span of summable) {
+    end = Math.max(end, span.start + span.dur);
+    html += '<div class="waterfall-seg ' + stageClass(span.name) + '" title="' + esc(span.name + (span.detail ? ' (' + span.detail + ')' : '') + (span.attempt > 1 ? ' attempt ' + span.attempt : '') + ': ' + ms(Math.round(span.dur))) + '"'
+      + ' style="left:' + (span.start * scale) + 'px;width:' + Math.max(span.dur * scale, 1) + 'px"></div>';
+  }
+  const rest = Math.max(r.totalDurationMs - end, 0);
+  html += '<div class="waterfall-seg response" title="' + esc('model and response: ' + ms(Math.round(rest))) + '" style="left:' + (end * scale) + 'px;width:' + Math.max(rest * scale, 2) + 'px"></div>';
+  return html;
+}
+
+function stagePctRows(stages) {
+  return Object.keys(stages || {}).map(function (name) {
+    const phase = stages[name];
+    const color = { queue: 'var(--queue)', 'upstream-wait': 'var(--ttfb)', overhead: 'var(--yellow)' }[stageClass(name)];
+    return pctRow('<span class="mono">' + esc(name) + '</span> <span style="font-size:10px;color:var(--muted)">' + phase.count + ' reqs</span>', name.indexOf('meridian-info.') === 0 ? 'var(--muted)' : color, phase);
+  }).join('');
 }
 
 function pctRow(label, color, phase) {
@@ -523,9 +555,16 @@ function render(s, reqs, logs, routes, health) {
     + pctRow('SDK Queue', 'var(--queue)', s.sdkQueueWait)
     + pctRow('Proxy Overhead', 'var(--yellow)', s.proxyOverhead)
     + pctRow('TTFB', 'var(--ttfb)', s.ttfb)
+    + pctRow('Model TTFT', 'var(--ttfb)', s.upstreamTtft || { p50: 0, p95: 0, p99: 0, min: 0, max: 0, avg: 0 })
     + pctRow('Upstream', 'var(--upstream)', s.upstreamDuration)
     + pctRow('Total', 'var(--purple)', s.totalDuration)
     + '</tbody></table></div>';
+  if (s.stages && Object.keys(s.stages).length > 0) {
+    html += '<div class="section"><div class="section-title">Stages</div>'
+      + '<table class="pct-table"><thead><tr><th>Stage</th><th>p50</th><th>p95</th><th>p99</th><th>Min</th><th>Max</th><th>Avg</th></tr></thead><tbody>'
+      + stagePctRows(s.stages)
+      + '</tbody></table></div>';
+  }
 
   html += '</div>'; // end overview panel
 
@@ -535,6 +574,7 @@ function render(s, reqs, logs, routes, health) {
   html += '<div class="legend">'
     + '<span><span class="legend-dot" style="background:var(--queue)"></span>Queue</span>'
     + '<span><span class="legend-dot" style="background:var(--yellow)"></span>Proxy</span>'
+    + '<span><span class="legend-dot" style="background:var(--ttfb)"></span>Waiting for provider</span>'
     + '<span><span class="legend-dot" style="background:var(--upstream)"></span>Response</span>'
     + '</div>'
     + '<table><thead><tr><th>Time</th><th>Adapter</th><th>Route</th><th>Model</th><th>Mode</th><th>Session</th><th>Status</th>'
@@ -570,15 +610,17 @@ function render(s, reqs, logs, routes, health) {
       + '<td class="' + statusClass + '">' + statusText + '</td>'
       + '<td class="mono">' + ms(r.queueWaitMs) + '<br><span style="font-size:9px;color:var(--muted)">session ' + ms(sessionQW) + ' / sdk ' + ms(sdkQW) + '</span></td>'
       + '<td class="mono">' + ms(r.proxyOverheadMs) + '</td>'
-      + '<td class="mono">' + ms(r.ttfbMs) + '</td>'
+      + '<td class="mono">' + ms(r.ttfbMs) + (r.upstreamTtftMs != null ? '<br><span style="font-size:9px;color:var(--muted)" title="The model&apos;s own time to first token, from the request being sent upstream">model ' + ms(Math.round(r.upstreamTtftMs)) + '</span>' : '') + '</td>'
       + '<td class="mono">' + ms(r.totalDurationMs) + '</td>'
       + '<td class="mono">' + (r.inputTokens != null ? (r.inputTokens > 1000 ? Math.round(r.inputTokens/1000) + 'k' : r.inputTokens) + ' in<br>' + (r.outputTokens > 1000 ? Math.round(r.outputTokens/1000) + 'k' : r.outputTokens || 0) + ' out' : '—') + '</td>'
       + '<td class="mono">' + (r.cacheHitRate != null ? '<span style="color:' + (r.cacheHitRate > 0.5 ? 'var(--green)' : r.cacheHitRate > 0 ? 'var(--yellow)' : 'var(--red)') + '">' + Math.round(r.cacheHitRate * 100) + '%</span>' : '—') + '</td>'
-      + '<td><div class="waterfall" title="Queue, then proxy overhead, then upstream response. A request that replayed upstream sums every attempt into the response segment, while TTFB counts only the attempt that produced the first chunk.">'
-      + '<div class="waterfall-seg queue" style="width:' + qW + 'px"></div>'
-      + '<div class="waterfall-seg overhead" style="width:' + ohW + 'px"></div>'
-      + '<div class="waterfall-seg response" style="width:' + respW + 'px"></div>'
-      + '</div></td>'
+      + (r.stages && r.stages.length > 0
+        ? '<td><div class="waterfall staged" style="width:280px">' + stageWaterfall(r, scale) + '</div></td>'
+        : '<td><div class="waterfall" title="Queue, then proxy overhead, then upstream response. A request that replayed upstream sums every attempt into the response segment, while TTFB counts only the attempt that produced the first chunk.">'
+          + '<div class="waterfall-seg queue" style="width:' + qW + 'px"></div>'
+          + '<div class="waterfall-seg overhead" style="width:' + ohW + 'px"></div>'
+          + '<div class="waterfall-seg response" style="width:' + respW + 'px"></div>'
+          + '</div></td>')
       + '</tr>';
   }
   html += '</tbody></table>';

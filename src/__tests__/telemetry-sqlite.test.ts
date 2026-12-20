@@ -206,6 +206,33 @@ describe("SqliteTelemetryStore", () => {
     expect(retrieved!.cacheHitRate).toBe(0.88)
   })
 
+  it("keeps a request's stages, model TTFT and client address, and summarizes stages per name", () => {
+    store.record(makeMetric({
+      requestId: "staged",
+      stages: [
+        { name: "meridian.queue", detail: "session", start: 1, dur: 800, attempt: 0 },
+        { name: "meridian.upstream.headers", start: 801, dur: 300, attempt: 1 },
+        { name: "meridian.upstream.headers", start: 1200, dur: 100, attempt: 2 },
+        { name: "meridian-info.upstream.ttft", start: 1300, dur: 2000, attempt: 2 },
+      ],
+      upstreamTtftMs: 2000,
+      clientAddress: "100.64.0.7",
+    }))
+    store.record(makeMetric({ requestId: "legacy" }))
+
+    const [legacy, staged] = store.getRecent({ limit: 2 }).sort((a, b) => a.requestId.localeCompare(b.requestId))
+    expect(legacy!.stages).toBeUndefined()
+    expect(staged!.stages).toHaveLength(4)
+    expect(staged!.stages![0]).toEqual({ name: "meridian.queue", detail: "session", start: 1, dur: 800, attempt: 0 })
+    expect(staged!.upstreamTtftMs).toBe(2000)
+    expect(staged!.clientAddress).toBe("100.64.0.7")
+
+    const summary = store.summarize(60 * 60 * 1000)
+    expect(summary.stages["meridian.upstream.headers"]).toMatchObject({ count: 1, p50: 400 })
+    expect(summary.stages["meridian.queue"]!.count).toBe(1)
+    expect(summary.upstreamTtft.p50).toBe(2000)
+  })
+
   it("returns the latest successful metric for an SDK session", () => {
     store.record(makeMetric({ requestId: "older-ok", sdkSessionId: "sdk-1", inputTokens: 100 }))
     store.record(makeMetric({ requestId: "latest-error", sdkSessionId: "sdk-1", error: "api_error", inputTokens: 200 }))

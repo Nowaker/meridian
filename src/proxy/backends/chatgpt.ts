@@ -38,7 +38,8 @@ import type { CodexCredits, CodexUsageWindow } from "../codex/types"
 import type { ChatGptCreditsPolicy, ChatGptFreeSeatOrder } from "../chatgpt/features"
 import { seatWindows } from "../chatgpt/profiles"
 import type { ChatGptCredentialSource, SeatUnavailableReason } from "../chatgpt/source"
-import type { RequestAttribution } from "../../telemetry/types"
+import type { RequestAttribution, StageSpan } from "../../telemetry/types"
+import { currentStageClock, noteUpstreamFirstToken, noteUpstreamTotal, timeUpstreamFetch } from "../stageClock"
 import { retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
 import { chatGptNoRoutableResponse, chatGptRefusalBinding, chatGptRefusalPoolKey, type ChatGptRefusalInput, type ChatGptRouteRefusalReason } from "../chatgpt/routeRefusal"
 import type { NoRoutableProfile, NoRoutableReason } from "../profileHealth"
@@ -90,6 +91,9 @@ export interface ChatGptTurnEvent extends RequestAttribution, Partial<ChatGptDis
   readonly clientSessionId?: string
   /** Set when the seat served with its plan quota spent, paying with Codex credits. */
   servedOnCredits?: boolean
+  /** The turn's stages so far (proxy/stageClock.ts); absent off a client request. */
+  stages?: StageSpan[]
+  clientAddress?: string
 }
 
 /** A seat said no to a turn: benched until `until`. Carries no credential. */
@@ -463,7 +467,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
     async handle(request: UpstreamRequest<Ctx>) {
       const startedAt = now()
-      const requestId = randomUUID()
+      const clock = currentStageClock()
+      const requestId = clock?.requestId ?? randomUUID()
       const imageOperation = isImageEndpoint(request.endpoint) ? request.endpoint : undefined
       if (request.endpoint !== "responses" && !imageOperation) {
         return errorResponse(404, "not_found_error",
@@ -497,7 +502,9 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           clientSessionId: request.clientSessionId,
           stream: adapted.clientWantsStream, adaptations: adapted.applied, attempts,
           usage: null, ttfbMs: null, durationMs: now() - startedAt, error: null,
-          reasoningSummaryEvents: 0, ...(requestSource ? { requestSource } : {}), ...attribution, ...fields,
+          reasoningSummaryEvents: 0, ...(requestSource ? { requestSource } : {}), ...attribution,
+          ...(clock ? { stages: clock.snapshot(), ...(clock.clientAddress ? { clientAddress: clock.clientAddress } : {}) } : {}),
+          ...fields,
         })
       }
       const fail = (response: Response, error: string) => {
@@ -505,11 +512,14 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         return response
       }
 
+      clock?.start("meridian.account")
       const route = options.route?.(turn) ?? { kind: "pool", excluded: new Set<string>() }
       if (route.kind === "refuse") return fail(route.response, route.error)
 
+      if (hooks?.admit) clock?.start("meridian.admit")
       const refused = await hooks?.admit?.(turn)
       if (refused) return fail(refused, "refused_by_admission")
+      clock?.start("meridian.account")
 
       const refusalBinding = request.route === "/v1/responses" && route.kind === "pool" && !route.warm && options.routeRefusalProof
         ? chatGptRefusalBinding(inbound.headers, parsed) : undefined
@@ -668,11 +678,13 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         if (next === queue.length && askSittingOut && dispatched.size === 0 && sittingOut.length > 0) queue.push(sittingOut.shift()!)
         if (next === queue.length) break
         const { seat, onCredits } = queue[next]!
+        clock?.start("meridian.account", "credentials")
         let credential = await source.credentials(seat, { model, spendCredits: onCredits })
         // An expired token may have been rotated by its owner since the last
         // read: look once more before giving up on the seat.
         if (!credential.ok && credential.reason === "expired") credential = await source.credentials(seat, { model, reread: true, spendCredits: onCredits })
         if (!credential.ok) { reasons.add(credential.reason); credentialRefused.add(seat); continue }
+        clock?.end("meridian.account")
         let authAttemptStartedAt = now()
         dispatched.add(seat)
 
@@ -682,8 +694,9 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
             ? buildCodexImagesRequest(imageOperation, credential.account)
             : buildCodexRequest(adapted.body, credential.account)
           let upstream: Response
+          clock?.beginAttempt()
           try {
-            upstream = await dispatch(url, { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal })
+            upstream = await timeUpstreamFetch(clock, () => dispatch(url, { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal }))
           } catch (error) {
             return dispatchFailed("fetch", error)
           }
@@ -696,6 +709,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           }
 
           const sniffed = await sniffChatGptFailure(upstream)
+          if (sniffed.sawOutput && clock) noteUpstreamFirstToken(clock)
           const rateLimit = chatGptRateLimitFromHeaders(upstream.headers)
           if (rateLimit) observed.set(seat, { rateLimit, at: now() })
           const stated = chatGptCreditsFromHeaders(upstream.headers)
@@ -737,13 +751,16 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
               })
               return new Response(sniffed.body, { status: upstream.status, headers: headersOut })
             }
-            const onDone = (summary: TapSummary) => report({
+            const onDone = (summary: TapSummary) => {
+              noteUpstreamTotal(clock)
+              report({
               status: upstream.status, seat, model: summary.model ?? model ?? null, usage: summary.usage,
               ...(onCredits ? { servedOnCredits: true } : {}),
               ttfbMs: summary.firstOutputAt === null ? null : summary.firstOutputAt - startedAt,
               reasoningSummaryEvents: summary.reasoningSummaryEvents,
               error: summary.interrupted ?? (summary.outcome && summary.outcome !== "completed" ? `response_${summary.outcome}` : null),
-            })
+              })
+            }
             const tapped = tapResponsesStream(sniffed.body, onDone, now)
             if (adapted.clientWantsStream) return new Response(tapped, { status: upstream.status, headers: headersOut })
             const final = await aggregateResponsesStream(tapped)

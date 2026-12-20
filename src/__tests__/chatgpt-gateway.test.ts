@@ -268,6 +268,35 @@ describe("ChatGPT gateway routing", () => {
     }])
   })
 
+  it("times the turn's stages, keys the row by the caller's id and sends them as Server-Timing", async () => {
+    writePool([account(0)])
+    const { app } = await server("follow-external")
+    const id = "0b4f9b2e-5d0c-4a8e-9f61-7a2c3d4e5f60"
+    const res = await app.fetch(responses(LUNA, { "x-request-id": id }))
+    expect(res.status).toBe(200)
+    await res.text()
+    expect(res.headers.get("x-request-id")).toBe(id)
+    const timing = res.headers.get("server-timing") ?? ""
+    expect(timing).toContain("meridian.account;dur=")
+    expect(timing).toContain("meridian.upstream.headers;dur=")
+    expect(timing).toContain("meridian-info.upstream.ttft;dur=")
+    expect(timing).toContain('meridian-info.flush;desc="upstream-headers"')
+
+    const row = telemetryStore.getRecent({ limit: 5 }).find(metric => metric.requestId === id)
+    expect(row?.adapter).toBe("chatgpt")
+    expect(row?.stages?.find(span => span.name === "meridian.upstream.headers")?.attempt).toBe(1)
+    expect(typeof row?.upstreamTtftMs).toBe("number")
+    expect(row!.totalDurationMs).toBeGreaterThanOrEqual(row!.queueWaitMs + row!.proxyOverheadMs)
+  })
+
+  it("sends the request id and stages on a refusal answered before any seat", async () => {
+    const { app } = await server("follow-external")
+    const res = await app.fetch(responses(LUNA, { "x-request-id": "refused-1" }))
+    expect(res.ok).toBe(false)
+    expect(res.headers.get("x-request-id")).toBe("refused-1")
+    expect(res.headers.get("server-timing")).toContain("meridian-info.total;dur=")
+  })
+
   it("aggregates the stream for a client that did not ask to stream", async () => {
     writePool([account(0)])
     const { app } = await server("follow-external")
