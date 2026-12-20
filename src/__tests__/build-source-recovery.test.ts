@@ -57,22 +57,28 @@ ${body}\n`)
   chmodSync(join(bin, "git"), 0o755)
   return { script: join(bin, "git"), env: { PATH: bin + delimiter + process.env.PATH }, log }
 }
+const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
+// A POSIX shell Git for tests bound by a real process deadline: Node's own
+// startup on a loaded host can exceed a 250ms optional read by itself.
+// `git -C <root> <args>` puts the Git arguments at $3 onward.
+function shellGit(body: string) {
+  const bin = join(scratch, `bin-${serial++}`)
+  mkdirSync(bin)
+  const log = join(bin, "calls.jsonl")
+  writeFileSync(join(bin, "git"), `#!/bin/sh
+printf '{"pid":%s,"args":[]}\\n' "$$" >> ${shellQuote(log)}
+${body}
+`)
+  chmodSync(join(bin, "git"), 0o755)
+  return { env: { PATH: bin + delimiter + process.env.PATH }, log }
+}
 // The 400ms boundary is a process timeout, not a Node startup benchmark.
 // Install the ignored signal disposition in the shell, then exec finite sleep
 // in the SAME pid. No descendant survives the direct child's timeout/join.
 function finiteTermResistantGit() {
-  const bin = join(scratch, `bin-${serial++}`)
-  mkdirSync(bin)
-  const log = join(bin, "calls.jsonl")
-  const quotedLog = "'" + log.replaceAll("'", "'\\''") + "'"
-  writeFileSync(join(bin, "git"), `#!/bin/sh
-trap '' TERM
-printf '{"pid":%s,"args":[]}\\n' "$$" >> ${quotedLog}
+  return shellGit(`trap '' TERM
 printf 'READY\\n'
-exec sleep 1.5
-`)
-  chmodSync(join(bin, "git"), 0o755)
-  return { env: { PATH: bin + delimiter + process.env.PATH }, log }
+exec sleep 1.5`)
 }
 function joined(log: string) {
   const calls: { pid: number, args: string[] }[] = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line))
@@ -106,10 +112,12 @@ describe.skipIf(process.platform === "win32")("bounded source identity recovery"
   })
   test("failed status never inherits a stale clean flag with a recovered SHA", () => {
     const { root, sha } = fixture()
-    const fake = fakeGit(`if(args[0]==='status') process.exit(1);
-if(args[1]==='--show-toplevel') console.log(${JSON.stringify(root)});
-else if(args[1]==='HEAD') console.log(${JSON.stringify(sha)});
-else if(args[1]==='--abbrev-ref') console.log('main'); else process.exit(1);`)
+    const fake = shellGit(`case "$3 $4" in
+  "rev-parse --show-toplevel") printf '%s\\n' ${shellQuote(root)} ;;
+  "rev-parse HEAD") printf '%s\\n' ${shellQuote(sha)} ;;
+  "rev-parse --abbrev-ref") printf 'main\\n' ;;
+  *) exit 1 ;;
+esac`)
     const result = probe(`import {captureBuildRuntime} from ${JSON.stringify(runtimeModule)};
 console.log(JSON.stringify(captureBuildRuntime({root:${JSON.stringify(root)},modulePath:'file:///source/src/server.ts',env:${JSON.stringify(stale)}}).info()));`, fake.env)
     expect(result.sha).toBe(sha)
