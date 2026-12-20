@@ -304,7 +304,7 @@ describe("x-meridian-require: cvp on /v1/messages", () => {
     expect(response.status).toBe(403)
     const body = await response.json() as { error: { type: string; message: string } }
     expect(body.error.type).toBe("profile_no_cvp")
-    expect(body.error.message).toBe('Profile "team" holds no CVP access on claude-fable-5-2')
+    expect(body.error.message).toMatch(/^Profile "team" holds no CVP access on claude-fable-5-2 \(decided by Meridian /)
     expect(served).toEqual([])
   })
 

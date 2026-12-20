@@ -6,6 +6,8 @@ import {
   replacementForExcludedActive,
 } from "../proxy/routingExclusionRuntime"
 
+const ORIGIN = { machine: "mini", instance: null, port: 3456 }
+
 const profiles = [
   { id: "primary", env: {} },
   { id: "reserved", env: {} },
@@ -94,14 +96,15 @@ describe("routing exclusion runtime", () => {
   })
 
   it("returns stable error envelopes", async () => {
-    const excluded = profileExcludedResponse("reserved")
-    const empty = noEligibleProfilesResponse()
+    const excluded = profileExcludedResponse("reserved", ORIGIN)
+    const empty = noEligibleProfilesResponse(ORIGIN)
     expect(excluded.status).toBe(409)
     expect(await excluded.json()).toEqual({
       type: "error",
       error: {
         type: "profile_excluded",
-        message: "Profile \"reserved\" is excluded from work routing",
+        message: "Profile \"reserved\" is excluded from work routing (decided by Meridian on mini, port 3456)",
+        decided_by: ORIGIN,
       },
     })
     expect(empty.status).toBe(503)

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto"
 import { NO_ROUTABLE_ACCOUNT_CODE, earliestOpening, noRoutableSummary, type NoRoutableProfile } from "../profileHealth"
 import { capacityObservationIsFresh, type ManagedExclusionEvidence } from "../managedExclusionEvidence"
 import { retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
+import { decidedByNote, type RefusalOrigin } from "../refusalOrigin"
 import type { UsageReserveState } from "../usageReserve"
 import type { CodexAccountUsage } from "../codex/usage"
 import type { ChatGptCreditsPolicy } from "./features"
@@ -121,6 +122,7 @@ export function chatGptNoRoutableResponse(input: {
   readonly now: number
   /** Said after the per-seat summary, such as which usage reserve holds a seat back. */
   readonly detail?: string
+  readonly decidedBy: RefusalOrigin
   /** The provider's own wait, kept over Meridian's estimate when a seat stated one. */
   readonly retryAfter?: string | null
   readonly attested?: {
@@ -132,7 +134,8 @@ export function chatGptNoRoutableResponse(input: {
   const resetAtMs = attested ? attested.proof.resetAt : earliestOpening(profiles)
   return Response.json({ error: {
     type: "rate_limit_error", code: NO_ROUTABLE_ACCOUNT_CODE, request_id: attested?.binding.requestId ?? input.requestId,
-    message: `${NO_ROUTABLE_CHATGPT_PREFIX}${noRoutableSummary("no seat can take this request", profiles)}${input.detail ? ` ${input.detail}` : ""}`,
+    message: `${NO_ROUTABLE_CHATGPT_PREFIX}${noRoutableSummary("no seat can take this request", profiles)}${input.detail ? ` ${input.detail}` : ""} ${decidedByNote(input.decidedBy)}`,
+    decided_by: input.decidedBy,
     reset_at: resetAtMs === null ? null : new Date(resetAtMs).toISOString(),
     profiles: profiles.map(p => ({ id: p.id, reason: p.reason, resets_at: p.resetsAt === null ? null : new Date(p.resetsAt).toISOString() })),
     ...(attested ? { route_refusal: { version: 1, phase: "before_inference", sent: false, provider: "chatgpt",

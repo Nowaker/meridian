@@ -64,7 +64,7 @@ const PROFILES = [
 ]
 const DAY = 24 * 3_600_000
 const PREFIX = "No routable Claude account: "
-const CONTRACT_FIELDS = ["type", "code", "message", "reset_at", "incident_id", "request_id", "profiles"]
+const CONTRACT_FIELDS = ["type", "code", "message", "reset_at", "incident_id", "request_id", "profiles", "decided_by"]
 const REASONS = ["spent", "reserve_held", "weekly_held", "model_benched", "excluded", "held", "extra_usage_off", "logged_out"]
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/
 
@@ -79,6 +79,7 @@ type NoRoutableError = {
   request_id?: string
   route_refusal?: unknown
   profiles?: ProfileEntry[]
+  decided_by?: unknown
 }
 type PoolEvent = {
   seq: number
@@ -158,7 +159,7 @@ function expectContractShape(error: NoRoutableError): void {
 }
 
 const savedEnv: Record<string, string | undefined> = {}
-const ENV_KEYS = ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_WEEKLY_RESERVE", "MERIDIAN_CLAUDE_EXTRA_USAGE"]
+const ENV_KEYS = ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_WEEKLY_RESERVE", "MERIDIAN_CLAUDE_EXTRA_USAGE", "MERIDIAN_MACHINE", "MERIDIAN_INSTANCE"]
 
 beforeEach(async () => {
   failingDirs = new Set()
@@ -234,6 +235,26 @@ describe("no_routable_account inside the stream", () => {
     // Same object shape as the JSON body a non-streaming request gets.
     const jsonError = await errorOf(await post(app, { content: "json unique message" }))
     expect(Object.keys(error).sort()).toEqual(Object.keys(jsonError).sort())
+  }, 40_000)
+})
+
+describe("no_routable_account names the Meridian that decided it", () => {
+  it("in the JSON body and the stream frame, before the incident token", async () => {
+    for (const dir of ALL_DIRS) failingDirs.add(dir)
+    process.env.MERIDIAN_MACHINE = "m4max"
+    process.env.MERIDIAN_INSTANCE = "dev"
+    const app = createProxyServer({ port: 3457, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" }).app
+    const origin = { machine: "m4max", instance: "dev", port: 3457 }
+    const said = /\(decided by Meridian dev on m4max, port 3457\) \(incident inc_\d+_\d+\)$/
+
+    const json = await errorOf(await post(app, { content: "decided json" }))
+    const frames = streamErrors(await (await post(app, { stream: true, content: "decided stream" })).text())
+
+    expect(json.decided_by).toEqual(origin)
+    expect(json.message).toMatch(said)
+    expect(frames).toHaveLength(1)
+    expect(frames[0]!.decided_by).toEqual(origin)
+    expect(frames[0]!.message).toMatch(said)
   }, 40_000)
 })
 

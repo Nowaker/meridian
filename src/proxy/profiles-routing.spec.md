@@ -134,17 +134,32 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   work keeps its route, as with the weekly reserve. Cache-keepalive beats
   skip such accounts under every mode. The three words match the ChatGPT
   Codex credits policy.
+- **Every refusal names the Meridian that decided it.** A fleet runs several
+  Meridians (one per machine, a dev beside the main one, legs that forward to
+  another machine's), and a client that parks on a refusal shows only its
+  message; on 2026-12-19 a pause on m4max named no instance, and the refusal
+  came from m4max's dev whose logins had run out. So `no_routable_account`
+  (Claude and ChatGPT), `profile_excluded`, `profile_held`,
+  `no_eligible_profiles`, `profile_no_cvp`, `profile_has_cvp` and the
+  ChatGPT backend's own no-seat refusals carry `error.decided_by {machine, instance, port}` and say
+  `(decided by Meridian <instance> on <machine>, port <port>)` at the end of
+  the message (before the incident token where there is one). `machine` is
+  `MERIDIAN_MACHINE`, else the OS hostname; `instance` is `MERIDIAN_INSTANCE`,
+  else null and left out of the words; `port` is the configured port, null
+  when unbound. The OpenAI translations keep only `type` and `message`, so
+  there the words carry it.
 - **A pool no Claude account can serve answers `no_routable_account`.** Under
   pool routing, when every candidate refused before exposure with at least one
   quota refusal among them, or when nothing is sent because every candidate is
   held (usage reserve, weekly reserve, Extra Usage `never`), the client gets
   `rate_limit_error` with `code: "no_routable_account"`, a message starting
-  `No routable Claude account: ` and ending `(incident <id>)`, `reset_at` (the
-  soonest profile reset, ISO, or null), `incident_id`, `request_id` and
-  `profiles[{id, reason, resets_at}]`: 429 with `Retry-After` before the
-  stream, the same `error` object in the SSE error frame after it. The
-  incident is the message's last token because client SDKs keep only `type`
-  and `message` of a stream error. `reason` is `excluded`, `held`,
+  `No routable Claude account: ` and ending
+  `(decided by Meridian <instance> on <machine>, port <port>) (incident <id>)`,
+  `reset_at` (the soonest profile reset, ISO, or null), `incident_id`,
+  `request_id`, `profiles[{id, reason, resets_at}]` and `decided_by`: 429 with
+  `Retry-After` before the stream, the same `error` object in the SSE error
+  frame after it. The incident is the message's last token because client SDKs
+  keep only `type` and `message` of a stream error. `reason` is `excluded`, `held`,
   `no_cvp`, `no_restricted`, `reserve_held`, `weekly_held`, `spent`,
   `model_benched` or `extra_usage_off`, first match in that order; `logged_out` is reserved and
   no skip path produces it, since an auth failure is not a failover error.

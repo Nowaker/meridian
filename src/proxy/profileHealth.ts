@@ -25,6 +25,7 @@
 
 import type { LimitDiagnosis } from "./limitDetection"
 import type { WeeklyModelFamily } from "./routing"
+import { decidedByNote, type RefusalOrigin } from "./refusalOrigin"
 
 export interface SpentRecord {
   profileId: string
@@ -338,22 +339,25 @@ export function poolEventResetAt(profiles: readonly NoRoutableProfile[]): string
  * The `error` object of a request no Claude account could take, identical on
  * the 429 body and the SSE error frame. The incident is also the message's
  * last token, because a client SDK that keeps only `type` and `message` of a
- * stream error still has to find it.
+ * stream error still has to find it; the Meridian that decided goes just
+ * before it.
  */
 export function noRoutableAccountError(input: {
   summary: string
   incidentId: string
   requestId: string
   profiles: readonly NoRoutableProfile[]
+  decidedBy: RefusalOrigin
 }): Record<string, unknown> {
   return {
     type: "rate_limit_error",
     code: NO_ROUTABLE_ACCOUNT_CODE,
-    message: `${NO_ROUTABLE_ACCOUNT_PREFIX}${input.summary} (incident ${input.incidentId})`,
+    message: `${NO_ROUTABLE_ACCOUNT_PREFIX}${input.summary} ${decidedByNote(input.decidedBy)} (incident ${input.incidentId})`,
     reset_at: poolEventResetAt(input.profiles),
     incident_id: input.incidentId,
     request_id: input.requestId,
     profiles: input.profiles.map(p => ({ id: p.id, reason: p.reason, resets_at: isoOrNull(p.resetsAt) })),
+    decided_by: input.decidedBy,
   }
 }
 

@@ -291,6 +291,7 @@ import {
   poolEventResetAt,
   type NoRoutableProfile,
 } from "./profileHealth"
+import { decidedByNote, refusalOrigin } from "./refusalOrigin"
 import {
   retryAfterSeconds,
   retryAfterHeaders,
@@ -981,6 +982,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
   setProxyLogSilent(finalConfig.silent)
   const serverVersion = finalConfig.version ?? "unknown"
+  /** The Meridian every refusal names as deciding it (refusalOrigin.ts). */
+  const decidedBy = () => refusalOrigin(finalConfig.port)
 
   // Event hooks (hooks.ts) and the public doors to loopback OAuth listeners
   // (oauthCallbacks.ts). Targets are re-read per event, so a /settings edit
@@ -2513,6 +2516,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           incidentId: event.incidentId,
           requestId: input.requestId,
           profiles: input.profiles,
+          decidedBy: decidedBy(),
         }),
         ...retryAfterBodyFields(retryAfter),
       },
@@ -3718,11 +3722,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         })
         switch (routingAccess.access.kind) {
           case "explicit_excluded":
-            return profileExcludedResponse(routingAccess.access.profileId)
+            return profileExcludedResponse(routingAccess.access.profileId, decidedBy())
           case "explicit_held":
-            return profileHeldResponse(routingAccess.access.profileId)
+            return profileHeldResponse(routingAccess.access.profileId, decidedBy())
           case "no_eligible_profiles": {
-            if (!someOutOnlyByManagedExclusion(requireCvp ? cvpManagedExcludedProfileIds() : generalManaged, routingPool)) return noEligibleProfilesResponse()
+            if (!someOutOnlyByManagedExclusion(requireCvp ? cvpManagedExcludedProfileIds() : generalManaged, routingPool)) return noEligibleProfilesResponse(decidedBy())
             claudeLog("routing.managed_exclusion_refused", { routing: routingMode })
             const reserves = usageReserves()
             const refusal = noRoutableAccount({
@@ -3769,7 +3773,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const pinnedForCvp = requirements.cvp && !warmProfileId && !options.forcedProfileId ? c.req.header("x-meridian-profile") : undefined
         if (pinnedForCvp && cvpModel && cvpAccessOn(pinnedForCvp, cvpModel)?.type === "inactive") {
           claudeLog("routing.pin_no_cvp", { profile: pinnedForCvp, model: normalizeCvpModel(cvpModel) })
-          return profileNoCvpResponse(pinnedForCvp, normalizeCvpModel(cvpModel))
+          return profileNoCvpResponse(pinnedForCvp, normalizeCvpModel(cvpModel), decidedBy())
         }
         // A pin carrying `restricted` to an account the map shows holding CVP
         // access on any model is refused unsent; one with no reading is sent.
@@ -3777,7 +3781,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const restrictedPin = pinnedForRestricted !== undefined ? findProfileByIdOrAlias(claudePool, pinnedForRestricted)?.id : undefined
         if (restrictedPin !== undefined && holdsCvpAccess(restrictedPin)) {
           claudeLog("routing.pin_has_cvp", { profile: restrictedPin })
-          return profileHasCvpResponse(restrictedPin)
+          return profileHasCvpResponse(restrictedPin, decidedBy())
         }
         // A pointer this request keeps off as cybersec-preserved is passed for
         // the first eligible in the general order, as restricted work passes
@@ -11348,6 +11352,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     creditsPolicy: (seat) => effectiveCreditsPolicy(getChatGptFeatures(), seat).policy,
     planLacksModel: (seat, model) => chatGptCatalog?.seatLacksModel(seat, model) ?? false,
     profileId: (seat) => chatGptProfiles?.profileIdFor(seat) ?? seat,
+    refusalOrigin: decidedBy,
     routeRefusalProof: (input, c) => {
       if (forcedProfileId() || liveForcedSeat() || chatGptBodyOverrides.has(c) || !chatGptSource.isServing() || !chatGptProfiles || !chatGptCatalog || !chatGptUsage) return
       const features = getChatGptFeatures()
@@ -11406,7 +11411,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return {
           kind: "refuse",
           error: "profile_held",
-          response: new Response(JSON.stringify({ error: { type: "profile_held", message: `Profile "${route.profile.id}" is held out of rotation; only requests pinned to it reach it`, code: null } }), {
+          response: new Response(JSON.stringify({ error: { type: "profile_held", message: `Profile "${route.profile.id}" is held out of rotation; only requests pinned to it reach it ${decidedByNote(decidedBy())}`, code: null, decided_by: decidedBy() } }), {
             status: 409, headers: { "content-type": "application/json" },
           }),
         }
@@ -11414,7 +11419,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       return {
         kind: "refuse",
         error: "profile_excluded",
-        response: new Response(JSON.stringify({ error: { type: "profile_excluded", message: `Profile "${route.profile.id}" is excluded from work routing`, code: null } }), {
+        response: new Response(JSON.stringify({ error: { type: "profile_excluded", message: `Profile "${route.profile.id}" is excluded from work routing ${decidedByNote(decidedBy())}`, code: null, decided_by: decidedBy() } }), {
           status: 409, headers: { "content-type": "application/json" },
         }),
       }
@@ -13388,9 +13393,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const blocker: { readonly refusal: ActivationRefusal; readonly respond: (refusal: ActivationRefusal) => Response } | null =
           !checkSupervisor ? null
             : names(managedRoutingExcludedProfileIds())
-              ? { refusal: activationRefusal("managed_excluded", seat.id, { forced }), respond: refusal => profileExcludedResponse(seat.id, { refusal }) }
+              ? { refusal: activationRefusal("managed_excluded", seat.id, { forced }), respond: refusal => profileExcludedResponse(seat.id, decidedBy(), { refusal }) }
               : names(withoutForcedProfile(configuredRoutingHeldProfileIds(), forcedIds()))
-                ? { refusal: activationRefusal("held", seat.id, { forced }), respond: refusal => profileHeldResponse(seat.id, { refusal }) }
+                ? { refusal: activationRefusal("held", seat.id, { forced }), respond: refusal => profileHeldResponse(seat.id, decidedBy(), { refusal }) }
                 : reserveHold
                   ? (() => {
                       const error = heldMessage(seat.id, reserveHold)
@@ -13401,7 +13406,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           const refusal = activationRefusal("forced_elsewhere", seat.id, { forced: releaseRequired, targetBlocker: blocker?.refusal })
           return c.json({ error: refusal.reason, code: "profile_forced", forced: releaseRequired, refusal }, 409)
         }
-        if (excluded) return profileExcludedResponse(seat.id, { refusal: activationRefusal("excluded", seat.id, { forced }) })
+        if (excluded) return profileExcludedResponse(seat.id, decidedBy(), { refusal: activationRefusal("excluded", seat.id, { forced }) })
         const forcing = blocker !== null && seatBody.force === true
         if (forcing && !isSameOriginRequest(c.req.raw)) {
           return c.json({ code: "forbidden_origin", error: "Forcing a profile requires a same-origin request" }, 403)
@@ -13500,9 +13505,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const blocker: { readonly refusal: ActivationRefusal; readonly respond: (refusal: ActivationRefusal) => Response } | null =
         !checkSupervisor ? null
           : canonicalRoutingExcludedProfileIds(effectiveProfiles, managedRoutingExcludedProfileIdsFor(cybersecPreservationDefault())).includes(requested)
-            ? { refusal: activationRefusal("managed_excluded", requested, { forced }), respond: refusal => profileExcludedResponse(requested, { refusal }) }
+            ? { refusal: activationRefusal("managed_excluded", requested, { forced }), respond: refusal => profileExcludedResponse(requested, decidedBy(), { refusal }) }
             : routingHeldProfileIdsFor(effectiveProfiles).includes(requested)
-              ? { refusal: activationRefusal("held", requested, { forced }), respond: refusal => profileHeldResponse(requested, { refusal }) }
+              ? { refusal: activationRefusal("held", requested, { forced }), respond: refusal => profileHeldResponse(requested, decidedBy(), { refusal }) }
               : (() => {
                   const reserveHold = claudeReserveHold(requested, usageReserves())
                   if (!reserveHold) return null
@@ -13514,7 +13519,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return { response: c.json({ error: refusal.reason, code: "profile_forced", forced: releaseRequired, refusal }, 409) }
       }
       if (excluded) {
-        return { response: profileExcludedResponse(requested, { refusal: activationRefusal("excluded", requested, { forced }) }) }
+        return { response: profileExcludedResponse(requested, decidedBy(), { refusal: activationRefusal("excluded", requested, { forced }) }) }
       }
       const forcing = blocker !== null && body.force === true
       // A page on another site must not force an account past its supervisor.
@@ -15828,11 +15833,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     })
     switch (routingAccess.access.kind) {
       case "explicit_excluded":
-        return profileExcludedResponse(routingAccess.access.profileId)
+        return profileExcludedResponse(routingAccess.access.profileId, decidedBy())
       case "explicit_held":
-        return profileHeldResponse(routingAccess.access.profileId)
+        return profileHeldResponse(routingAccess.access.profileId, decidedBy())
       case "no_eligible_profiles":
-        return noEligibleProfilesResponse()
+        return noEligibleProfilesResponse(decidedBy())
       case "allowed":
         break
       default: {

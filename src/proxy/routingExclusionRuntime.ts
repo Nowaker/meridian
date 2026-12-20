@@ -1,6 +1,7 @@
 import type { ProfileConfig } from "./profiles"
 import { findProfileByIdOrAlias } from "./profiles"
 import { filterEligibleProfileIds, resolveRoutingAccess, type RoutingAccess, type RoutingPurpose } from "./routingExclusions"
+import { decidedByNote, type RefusalOrigin } from "./refusalOrigin"
 
 export interface RoutingProfileAccess {
   readonly access: RoutingAccess
@@ -86,55 +87,34 @@ export function replacementForExcludedActive(input: {
   return { change: true, profileId: eligibleProfileIds[0] }
 }
 
+/** A refusal body: its message ends by naming the Meridian that decided it, and `decided_by` carries the same. */
+function refusalResponse(status: number, type: string, message: string, origin: RefusalOrigin, extra?: Record<string, unknown>): Response {
+  return new Response(JSON.stringify({
+    type: "error",
+    error: { type, message: `${message} ${decidedByNote(origin)}`, decided_by: origin },
+    ...extra,
+  }), { status, headers: { "Content-Type": "application/json" } })
+}
+
 /** `extra` adds fields beside the error, such as the activation route's `refusal`. */
-export function profileExcludedResponse(profileId: string, extra?: Record<string, unknown>): Response {
-  return new Response(JSON.stringify({
-    type: "error",
-    error: {
-      type: "profile_excluded",
-      message: `Profile "${profileId}" is excluded from work routing`,
-    },
-    ...extra,
-  }), { status: 409, headers: { "Content-Type": "application/json" } })
+export function profileExcludedResponse(profileId: string, origin: RefusalOrigin, extra?: Record<string, unknown>): Response {
+  return refusalResponse(409, "profile_excluded", `Profile "${profileId}" is excluded from work routing`, origin, extra)
 }
 
-export function profileHeldResponse(profileId: string, extra?: Record<string, unknown>): Response {
-  return new Response(JSON.stringify({
-    type: "error",
-    error: {
-      type: "profile_held",
-      message: `Profile "${profileId}" is held out of rotation; only requests pinned to it reach it`,
-    },
-    ...extra,
-  }), { status: 409, headers: { "Content-Type": "application/json" } })
+export function profileHeldResponse(profileId: string, origin: RefusalOrigin, extra?: Record<string, unknown>): Response {
+  return refusalResponse(409, "profile_held",
+    `Profile "${profileId}" is held out of rotation; only requests pinned to it reach it`, origin, extra)
 }
 
-export function profileNoCvpResponse(profileId: string, model: string): Response {
-  return new Response(JSON.stringify({
-    type: "error",
-    error: {
-      type: "profile_no_cvp",
-      message: `Profile "${profileId}" holds no CVP access on ${model}`,
-    },
-  }), { status: 403, headers: { "Content-Type": "application/json" } })
+export function profileNoCvpResponse(profileId: string, model: string, origin: RefusalOrigin): Response {
+  return refusalResponse(403, "profile_no_cvp", `Profile "${profileId}" holds no CVP access on ${model}`, origin)
 }
 
-export function profileHasCvpResponse(profileId: string): Response {
-  return new Response(JSON.stringify({
-    type: "error",
-    error: {
-      type: "profile_has_cvp",
-      message: `Profile "${profileId}" holds CVP access, which restricted work never reaches`,
-    },
-  }), { status: 403, headers: { "Content-Type": "application/json" } })
+export function profileHasCvpResponse(profileId: string, origin: RefusalOrigin): Response {
+  return refusalResponse(403, "profile_has_cvp",
+    `Profile "${profileId}" holds CVP access, which restricted work never reaches`, origin)
 }
 
-export function noEligibleProfilesResponse(): Response {
-  return new Response(JSON.stringify({
-    type: "error",
-    error: {
-      type: "no_eligible_profiles",
-      message: "No profiles are eligible for work routing",
-    },
-  }), { status: 503, headers: { "Content-Type": "application/json" } })
+export function noEligibleProfilesResponse(origin: RefusalOrigin): Response {
+  return refusalResponse(503, "no_eligible_profiles", "No profiles are eligible for work routing", origin)
 }

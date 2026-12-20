@@ -301,6 +301,7 @@ src/
 │   ├── errors.ts              ← Error classification (SDK errors → HTTP responses)
 │   ├── toolInputJson.ts       ← Tool input JSON repair for raw control characters in strings (PURE)
 │   ├── retryAfter.ts          ← Retry-After computation for 429/503/529 (PURE)
+│   ├── refusalOrigin.ts       ← Which Meridian decided a refusal: `decided_by` and its words (leaf)
 │   ├── sseFailureSniff.ts     ← SSE framing/classification and bounded priority stream transport (leaf)
 │   ├── models.ts              ← Model mapping, Claude executable resolution
 │   ├── authStatusProcess.ts   ← Bounded auth/resolver children and explicit process/pipe joins
@@ -408,6 +409,7 @@ server.ts (HTTP layer)
     ├── errors.ts ──► toolInputJson.ts
     ├── toolInputJson.ts
     ├── retryAfter.ts
+    ├── refusalOrigin.ts
     ├── requestAbort.ts
     ├── sessionTree.ts
     ├── models.ts
