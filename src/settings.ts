@@ -65,6 +65,12 @@ export interface MeridianSettings {
    */
   cvpManagedExcludedProfiles?: string[]
   /**
+   * The supervisor's last `routingManagedExclusionEvidence` for the Claude
+   * managed list, as it was accepted, so a restart routes as before it until
+   * the supervisor pushes again. Written only through `PUT /settings/api/routing`.
+   */
+  routingManagedExclusionEvidence?: { version: 1; observedAt: number; reasons: Record<string, string> }
+  /**
    * Whether unpinned plain Claude work without `x-meridian-cybersec-preservation`
    * keeps off the profiles managed-excluded as `cybersec-preserved`. Unset is on.
    */

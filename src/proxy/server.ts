@@ -1448,7 +1448,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // a pin, the supervisor's only keeps unpinned work away.
   const userRoutingExcludedProfileIds = () => parseRoutingExcludedProfiles(getSetting("routingExcludedProfiles"))
   const managedRoutingExcludedProfileIds = () => withoutForcedProfile(parseRoutingExcludedProfiles(getSetting("routingManagedExcludedProfiles")), forcedIds())
-  let managedExclusionEvidence: ManagedExclusionEvidence | undefined
+  // Kept in settings with the list it describes: a restart that kept the
+  // list and lost its evidence would count a profile kept only for cybersec
+  // work as excluded until the supervisor's next push.
+  let managedExclusionEvidence: ManagedExclusionEvidence | undefined = parseManagedExclusionEvidence(
+    getSetting("routingManagedExclusionEvidence"),
+    new Set(parseRoutingExcludedProfiles(getSetting("routingManagedExcludedProfiles"))),
+  )
   let managedChatGptExclusionEvidence: ManagedExclusionEvidence | undefined
   let managedChatGptEvidenceHighWater = 0
   let managedChatGptEvidencePolicy: string | undefined
@@ -12187,11 +12193,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
       }
     }
-    if (Object.keys(updates).length > 0) saveSettings(updates)
     const changedEvidenceInputs = body.routingManagedExcludedProfiles !== undefined ||
       body.routingManagedReasons !== undefined || body.routingExcludedProfiles !== undefined || body.routingHeldProfiles !== undefined ||
       body.usageReserves !== undefined
-    if (body.routingManagedExclusionEvidence !== undefined || changedEvidenceInputs) managedExclusionEvidence = evidence
+    const replacesEvidence = body.routingManagedExclusionEvidence !== undefined || changedEvidenceInputs
+    if (replacesEvidence) {
+      updates.routingManagedExclusionEvidence = evidence
+        ? { version: 1, observedAt: evidence.observedAt, reasons: Object.fromEntries(evidence.reasons) }
+        : undefined
+    }
+    if (Object.keys(updates).length > 0) saveSettings(updates)
+    if (replacesEvidence) managedExclusionEvidence = evidence
     if (body.routingManagedChatGptExclusionEvidence !== undefined || changedEvidenceInputs) {
       managedChatGptExclusionEvidence = chatGptEvidence
       managedChatGptEvidencePolicy = chatGptEvidence ? chatGptEvidencePolicy() : undefined

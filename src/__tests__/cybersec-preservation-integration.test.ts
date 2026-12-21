@@ -390,3 +390,33 @@ describe("the active pointer follows the machine default", () => {
     expect(await activeProfile(server)).toBe("max")
   })
 })
+
+describe("across a restart", () => {
+  // mini, 2026-12-19 03:00Z: the managed list survived a restart and its
+  // evidence did not, so the account kept only for cybersec work counted as
+  // excluded and every plain `off` request got "every profile is excluded"
+  // until the supervisor's next push.
+  const ALL_OUT = { team: "cybersec-preserved", max: "spent", team2: "spent", solo: "spent" }
+
+  it("routes plain off work as it did before the restart, before the supervisor pushes again", async () => {
+    await preserve(app(), ALL_OUT)
+
+    const restarted = app()
+    const response = await message(restarted, OFF)
+
+    expect(response.status).toBe(200)
+    expect(served).toEqual(["token-team"])
+    expect((await routingSettings(restarted)).cybersecPreservedProfiles).toEqual(["team"])
+  })
+
+  it("keeps evidence a later list write cleared cleared after a restart", async () => {
+    const before = app()
+    await preserve(before, ALL_OUT)
+    expect((await putRouting(before, { routingManagedExcludedProfiles: Object.keys(ALL_OUT) })).status).toBe(200)
+
+    const response = await message(app(), OFF)
+
+    expect(response.status).toBe(429)
+    expect(served).toEqual([])
+  })
+})
