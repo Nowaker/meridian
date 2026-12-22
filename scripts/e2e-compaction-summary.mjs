@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Real SDK/CLI with a local model API: a shortened client head must replay its summary.
+// Real SDK/CLI with a local model API: a summarized client head must replay its summary.
 import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
 
 const repo = resolve(process.env.E2E_MERIDIAN_ROOT ?? '.')
 const legacy = process.argv.includes('--legacy')
+const shortHead = process.argv.includes('--short-head')
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'meridian-compaction-summary-')))
 for (const key of Object.keys(process.env)) {
   if (key.startsWith('MERIDIAN_') || key.startsWith('CLAUDE_PROXY_')) delete process.env[key]
@@ -63,21 +64,31 @@ async function turn(messages) {
 try {
   const stored = [
     { role: 'user', content: OLD_HEAD },
-    { role: 'assistant', content: 'old answer A' },
-    { role: 'user', content: 'old question B' },
-    { role: 'assistant', content: 'old answer B' },
-    { role: 'user', content: 'old question C' },
+    ...(shortHead ? [] : [
+      { role: 'assistant', content: 'old answer A' },
+      { role: 'user', content: 'old question B' },
+      { role: 'assistant', content: 'old answer B' },
+      { role: 'user', content: 'old question C' },
+    ]),
     { role: 'assistant', content: 'old answer C' },
     { role: 'user', content: 'tail question D' },
     { role: 'assistant', content: 'tail answer D' },
     { role: 'user', content: 'tail question E' },
+    ...(shortHead ? [
+      { role: 'assistant', content: 'tail answer E' },
+      { role: 'user', content: 'tail question F' },
+    ] : []),
   ]
+  // OpenCode's own head: as many messages as the two it stands in for.
+  const head = shortHead
+    ? [{ role: 'user', content: 'What did we do so far?' }, { role: 'assistant', content: SUMMARY }]
+    : [{ role: 'user', content: SUMMARY }]
   await turn(stored)
   const before = upstreamCalls.length
   await turn([
-    { role: 'user', content: SUMMARY },
-    ...stored.slice(-4),
-    { role: 'assistant', content: 'tail answer E' },
+    ...head,
+    ...stored.slice(shortHead ? 2 : -4),
+    { role: 'assistant', content: 'last answer' },
     { role: 'user', content: 'new turn after summary' },
   ])
   const delivered = upstreamCalls.slice(before).map(call => JSON.stringify(call.messages ?? []))
@@ -89,7 +100,7 @@ try {
     assert(delivered.every(text => !text.includes(SUMMARY)), 'Legacy resume unexpectedly included the summary')
   }
   assert.deepEqual(upstreamErrors, [])
-  console.log(JSON.stringify({ result: 'PASS', legacy, seedCalls: before,
+  console.log(JSON.stringify({ result: 'PASS', legacy, shortHead, seedCalls: before,
     compactionCalls: delivered.length, summaryDelivered: delivered.some(text => text.includes(SUMMARY)),
     removedHeadRetained: delivered.some(text => text.includes(OLD_HEAD)) }))
 } finally {

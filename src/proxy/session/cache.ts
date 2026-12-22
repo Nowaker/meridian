@@ -369,7 +369,7 @@ function classifyLineage(
     console.error(`[PROXY] ${msg}`)
     diagnosticLog.lineage(msg)
   } else if (result.type === "diverged" && result.reason === "compaction") {
-    const msg = `Client compaction detected (key=${cacheKey.slice(0, 8)}…): shorter summarized head; replaying supplied history.`
+    const msg = `Client compaction detected (key=${cacheKey.slice(0, 8)}…): summarized head; replaying supplied history.`
     console.error(`[PROXY] ${msg}`)
     diagnosticLog.lineage(msg)
   } else if (result.type === "undo") {

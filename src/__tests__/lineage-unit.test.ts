@@ -456,6 +456,50 @@ describe("verifyLineage", () => {
     expect(verifyLineage(session, incoming)).toMatchObject({ type: "compaction", resumeFrom: 6 })
   })
 
+  describe("OpenCode's summarized head, whatever its length", () => {
+    const question = msg("user", "What did we do so far?")
+    const note = msg("user", "2 messages were held back from the summary and follow")
+    const tail = [msg("assistant", "kept answer"), msg("user", "kept question"), msg("assistant", "kept answer 2")]
+    const next = msg("user", "next")
+    const seen = (msgs: Array<{ role: string; content: string }>) => makeSession({
+      lineageHash: computeLineageHash(msgs),
+      messageCount: msgs.length,
+      messageHashes: computeMessageHashes(msgs),
+    })
+    const original = (head: number) => [
+      ...Array.from({ length: head }, (_, i) => msg(i % 2 === 0 ? "user" : "assistant", `old ${i}`)),
+      ...tail,
+    ]
+    const summarized = (summary: string, extra: Array<{ role: string; content: string }> = [note]) =>
+      [question, msg("assistant", summary), ...extra, ...tail, next]
+
+    // Three messages replace the head of a compaction at a chosen message, two that of an ordinary one.
+    for (const [head, extra] of [[3, [note]], [9, [note]], [3, []], [5, []]] as const)
+      it(`replays ${2 + extra.length} messages standing in for ${head}`, () => {
+        expect(verifyLineage(seen(original(head)), summarized("summary", [...extra])))
+          .toEqual({ type: "diverged", reason: "compaction" })
+      })
+
+    it("replays a second summary in place of the first", () => {
+      const stored = summarized("first summary").slice(0, -1)
+      expect(verifyLineage(seen(stored), summarized("second summary")))
+        .toEqual({ type: "diverged", reason: "compaction" })
+    })
+
+    it("resumes the turns after it, and a prune inside the compacted history", () => {
+      const stored = summarized("summary")
+      const grown = [...stored, msg("assistant", "reply"), msg("user", "and then")]
+      expect(verifyLineage(seen(stored), grown)).toMatchObject({ type: "continuation", resumeFrom: stored.length })
+      const pruned = grown.map(message => (message === note ? msg("user", "pruned") : message))
+      expect(verifyLineage(seen(stored), pruned)).toMatchObject({ type: "compaction", resumeFrom: stored.length })
+    })
+
+    it("keeps the legacy opt-in", () => {
+      expect(verifyLineage(seen(original(3)), summarized("summary"), { compactionSurvival: true }))
+        .toMatchObject({ type: "compaction" })
+    })
+  })
+
   it("does not false-detect compaction when suffix hashes appear at wrong positions (regression #283)", () => {
     // Bug: Set-based suffix overlap matched stored tail hashes found at the
     // START of incoming messages, producing false compaction. The fix uses

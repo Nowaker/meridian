@@ -681,6 +681,47 @@ describe("Session lineage: post-compaction behavior", () => {
     expect(getCaptured()?.options?.resume).toBeDefined()
   })
 
+  it("sends OpenCode's summary to the model even when it stands in for as few messages", async () => {
+    const app = createTestApp()
+    const text = (value: string) => [{ type: "text", text: value }]
+    const call = { type: "tool_use", id: "toolu_short", name: "bash", input: { command: "echo kept" } }
+    const kept = [
+      { role: "assistant", content: [call] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "kept" }] },
+      { role: "assistant", content: text("kept") },
+      { role: "user", content: text("second code word") },
+    ]
+    await post(app, "sess-short", [
+      { role: "user", content: text("first code word") },
+      { role: "assistant", content: text("noted") },
+      { role: "user", content: text("run it") },
+      ...kept,
+    ], "sdk-short")
+
+    const compacted = [
+      { role: "user", content: text("What did we do so far?") },
+      { role: "assistant", content: text("SUMMARY OF THE FIRST TURN") },
+      { role: "user", content: text("held_back_messages: 5") },
+      ...kept,
+      { role: "assistant", content: text("ok") },
+      { role: "user", content: text("next") },
+    ]
+    capturedQueryParams = null
+    await post(app, "sess-short", compacted, "sdk-short-compacted")
+    expect(getCaptured()?.options?.resume).toBeUndefined()
+    const sent = JSON.stringify(getCaptured()?.prompt)
+    expect(sent).toContain("SUMMARY OF THE FIRST TURN")
+    expect(sent).toContain("held_back_messages: 5")
+
+    capturedQueryParams = null
+    await post(app, "sess-short", [
+      ...compacted,
+      { role: "assistant", content: text("ok") },
+      { role: "user", content: text("and then") },
+    ], "sdk-short-next")
+    expect(getCaptured()?.options?.resume).toBe(getCallerSelectedSessionId("sdk-short-compacted"))
+  })
+
   it("second compaction is also detected correctly", async () => {
     const app = createTestApp()
 

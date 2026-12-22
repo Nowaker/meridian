@@ -807,6 +807,19 @@ export function verifyLineage(
   return classifyHistory(cached, messages, options, true)
 }
 
+/** NOTE: agent-specific (opencode). A compacted history opens with this fixed
+ *  question, and the summary answers it. The client sends nothing else that
+ *  says it compacted: its requests carry no purpose header. */
+const OPENCODE_SUMMARY_QUESTION = "What did we do so far?"
+
+function opensWithSummary(messages: ReadonlyArray<{ role: string; content: unknown }>): boolean {
+  const [question, summary] = messages
+  if (question?.role !== "user" || summary?.role !== "assistant") return false
+  if (typeof question.content === "string") return question.content === OPENCODE_SUMMARY_QUESTION
+  return Array.isArray(question.content)
+    && question.content.some(block => block?.type === "text" && block.text === OPENCODE_SUMMARY_QUESTION)
+}
+
 function classifyHistory(
   cached: SessionState,
   messages: Array<{ role: string; content: any }>,
@@ -894,8 +907,14 @@ function classifyHistory(
     // very context the client meant to release. An equal-length head is a
     // replacement in place (for example, pruned tool output), which can keep
     // the cached SDK prefix. The explicit legacy option restores old behavior.
+    //
+    // Length cannot tell for a short head: OpenCode sends two or three messages
+    // for a summary, so one that stands in for as few is no shorter. A summary
+    // the stored history lacks is a compaction there too.
     const storedHeadLength = cached.messageHashes.length - suffixOverlap
-    if (suffixStartInIncoming < storedHeadLength && !options.compactionSurvival) {
+    const summarized = suffixStartInIncoming < storedHeadLength
+      || (opensWithSummary(messages) && cached.messageHashes[1] !== incomingHashes[1])
+    if (summarized && !options.compactionSurvival) {
       return { type: "diverged", reason: "compaction" }
     }
     return {
