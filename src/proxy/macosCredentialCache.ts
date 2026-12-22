@@ -13,7 +13,7 @@ export type MacosCredentialRead<T> =
 type CacheState<T> =
   | { readonly kind: "empty" }
   | { readonly kind: "available"; readonly value: T; readonly expiresAt: number }
-  | { readonly kind: "unavailable"; readonly delayMs: number; readonly retryAt: number }
+  | { readonly kind: "unavailable"; readonly delayMs: number; readonly retryAt: number; readonly lastGood?: T }
 
 /** One instance per macOS service. Values must be structured-cloneable parsed data. */
 export function createMacosCredentialCache<T>(options: {
@@ -44,13 +44,27 @@ export function createMacosCredentialCache<T>(options: {
     return snapshot
   }
 
+  /** A value whose access token is known and still unexpired, which a failed read does not make wrong. */
+  function stillUsable(value: T | undefined): value is T {
+    if (value === undefined) return false
+    const tokenExpiresAt = options.expiresAt?.(value)
+    return tokenExpiresAt !== undefined && tokenExpiresAt > wallNow()
+  }
+
   function rememberUnavailable(): void {
     const time = now()
     if (state.kind === "unavailable" && time < state.retryAt) return
     const delayMs = state.kind === "unavailable"
       ? Math.min(state.delayMs * 2, MAX_BACKOFF_MS)
       : INITIAL_BACKOFF_MS
-    state = { kind: "unavailable", delayMs, retryAt: time + delayMs }
+    const previous = state.kind === "available" ? state.value : state.kind === "unavailable" ? state.lastGood : undefined
+    state = { kind: "unavailable", delayMs, retryAt: time + delayMs, ...(stillUsable(previous) ? { lastGood: previous } : {}) }
+  }
+
+  /** What an ordinary read answers when the Keychain could not be read: the last good value while its token lasts. */
+  function fallback(authoritative: boolean): MacosCredentialRead<T> {
+    const lastGood = state.kind === "unavailable" ? state.lastGood : undefined
+    return !authoritative && stillUsable(lastGood) ? { kind: "available", value: structuredClone(lastGood) } : UNAVAILABLE
   }
 
   function load(started: number): Promise<MacosCredentialRead<T>> {
@@ -73,16 +87,15 @@ export function createMacosCredentialCache<T>(options: {
     const started = generation
     if (!inFlight) {
       const time = now()
-      if (state.kind === "unavailable" && time < state.retryAt) return UNAVAILABLE
+      if (state.kind === "unavailable" && time < state.retryAt) return fallback(authoritative)
       if (state.kind === "available" && !authoritative && time < state.expiresAt) {
         return { kind: "available", value: structuredClone(state.value) }
       }
       inFlight = load(started)
     }
     const result = await inFlight
-    return started === generation && result.kind === "available"
-      ? { kind: "available", value: structuredClone(result.value) }
-      : UNAVAILABLE
+    if (started !== generation) return UNAVAILABLE
+    return result.kind === "available" ? { kind: "available", value: structuredClone(result.value) } : fallback(authoritative)
   }
 
   function detachReads(): void {

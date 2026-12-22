@@ -212,6 +212,30 @@ describe("macOS credential read cache", () => {
     expect(readCount()).toBe(2)
   })
 
+  test("a failed read keeps serving ordinary readers the last value while its access token is unexpired", async () => {
+    let now = 0
+    let wall = 0
+    let result: MacosCredentialRead<{ expiresAt: number }> = { kind: "available", value: { expiresAt: 20 * MINUTE } }
+    const cache = createMacosCredentialCache<{ expiresAt: number }>({
+      now: () => now,
+      wallNow: () => wall,
+      expiresAt: value => value.expiresAt,
+      read: async () => result,
+    })
+    await cache.read()
+    result = unavailable
+
+    expect(await cache.readAuthoritative()).toEqual(unavailable)
+    expect(await cache.read()).toEqual({ kind: "available", value: { expiresAt: 20 * MINUTE } })
+    expect(await cache.readAuthoritative()).toEqual(unavailable)
+    now += 5 * MINUTE
+    wall += 5 * MINUTE
+    expect(await cache.read()).toEqual({ kind: "available", value: { expiresAt: 20 * MINUTE } })
+    now += 15 * MINUTE
+    wall += 15 * MINUTE
+    expect(await cache.read()).toEqual(unavailable)
+  })
+
   test("turns a rejected transport read into unavailable without a repeat attempt", async () => {
     const cache = createMacosCredentialCache({ now: () => 0, read })
     let reads = 0
