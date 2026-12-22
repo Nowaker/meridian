@@ -81,10 +81,12 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   comes only from the SDK text before `Subprocess stderr:`, never quoted stderr.
   Earlier global auth, entitlement, quota and request-error classification
   keeps precedence. This
-  does not enable account failover (only quota/billing classes do that).
+  does not enable account failover.
   Shutdown still drains admitted work before its deadline; deadline expiry
   force-closes sockets rather than promising delivery of an SSE error. See
   [signal/drain evidence](../../docs/maintenance/SIGNAL_EXIT_TRANSIENT.md).
+
+- **Terminal OAuth refusal.** The SDK boundary recognizes the exact thrown `Claude Code returned an error result: Failed to authenticate: OAuth session expired and could not be refreshed` before stderr is appended. It does not infer this decision from emitted SDK messages, generic authentication failures, or a transient credential precheck. For pushed access, it first offers the rejected generation to the existing one-shot replacement path. If no safe replacement is used, the exact refusal remains available to priority routing, subject to the existing no-replay exposure barrier. See [profile routing](./profiles-routing.spec.md).
 
 - **OpenAI Responses (`/v1/responses`) for Codex** is pure translation
   forwarded in-process to `/v1/messages`, reusing auth, model mapping, sessions

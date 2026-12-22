@@ -18,7 +18,10 @@ import { assistantMessage, resolveMockSdkSessionId } from "./helpers"
 let capturedEnvs: string[] = []
 let failingDirs = new Set<string>()
 const DEFAULT_FAILURE = "Claude Code returned an error result: You've hit your session limit · resets 12:30am (America/Chicago)"
+const EXPIRED_OAUTH = "Claude Code returned an error result: Failed to authenticate: OAuth session expired and could not be refreshed"
 let failureMessage = DEFAULT_FAILURE
+let exposeBeforeFailure = false
+let failureStderr: string | undefined
 
 installSdkMock(() => ({
   query: (params: any) => {
@@ -26,7 +29,11 @@ installSdkMock(() => ({
     capturedEnvs.push(dir)
     const sessionId = resolveMockSdkSessionId(params.options, "test-session")
     return (async function* () {
-      if ([...failingDirs].some((f) => dir.includes(f))) throw new Error(failureMessage)
+      if ([...failingDirs].some((f) => dir.includes(f))) {
+        if (exposeBeforeFailure) yield { ...assistantMessage([{ type: "text", text: "already exposed" }]), session_id: sessionId }
+        if (failureStderr) params.options?.stderr?.(failureStderr)
+        throw new Error(failureMessage)
+      }
       yield { ...assistantMessage([{ type: "text", text: "ok from " + dir }]), session_id: sessionId }
     })()
   },
@@ -58,19 +65,19 @@ const PROFILES = [
 
 type TestApp = { fetch: (r: Request) => Response | Promise<Response> }
 
-function createTestApp(): TestApp {
-  const { app } = createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "work" })
+function createTestApp(profiles = PROFILES): TestApp {
+  const { app } = createProxyServer({ port: 0, host: "127.0.0.1", profiles, defaultProfile: "work" })
   return app
 }
 
-async function post(app: TestApp, headers: Record<string, string> = {}, content = "hello") {
+async function post(app: TestApp, headers: Record<string, string> = {}, content = "hello", stream = false) {
   return app.fetch(new Request("http://localhost/v1/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({
       model: "claude-sonnet-4-5",
       max_tokens: 128,
-      stream: false,
+      stream,
       messages: [{ role: "user", content }],
     }),
   }))
@@ -124,6 +131,8 @@ beforeEach(async () => {
   capturedEnvs = []
   failingDirs = new Set()
   failureMessage = DEFAULT_FAILURE
+  exposeBeforeFailure = false
+  failureStderr = undefined
   await clearSessionCache()
   resetActiveProfile()
   rateLimitStore.clear()
@@ -148,6 +157,63 @@ afterEach(() => {
 })
 
 describe("active+priority routing", () => {
+  it("parks a configured single-seat priority pool on quota, like a multi-seat pool", async () => {
+    const app = createTestApp(PROFILES.slice(0, 1))
+    failingDirs.add("ap-work")
+    const response = await post(app, {}, "singleton quota refusal")
+    expect(response.status).toBe(429)
+    expect(await response.json()).toMatchObject({ error: { code: "no_routable_account" } })
+  })
+  it.each([false, true])("fails over exact terminal OAuth refusal and skips it on the next request (stream=%s)", async stream => {
+    const app = createTestApp()
+    failingDirs.add("ap-work")
+    failureMessage = EXPIRED_OAUTH
+    failureStderr = "Warning: Custom betas are only available for API key users. Ignoring provided betas."
+    const response = await post(app, {}, "oauth failover", stream)
+    expect(response.status).toBe(200)
+    expect(await response.text()).toContain("ap-personal")
+    expect(capturedEnvs).toEqual(PROFILES.slice(0, 2).map(p => p.claudeConfigDir))
+    capturedEnvs = []
+    const next = await post(app, {}, "another request", stream)
+    expect(await next.text()).toContain("ap-personal")
+    expect(capturedEnvs).toEqual(PROFILES.slice(1, 2).map(p => p.claudeConfigDir))
+    expect((await health(app)).spent).toEqual([])
+  })
+
+  it.each([false, true])("parks on terminal OAuth pool exhaustion without pre-inference proof (stream=%s)", async stream => {
+    const app = createTestApp()
+    failingDirs = new Set(["ap-work", "ap-personal", "ap-spare"])
+    failureMessage = EXPIRED_OAUTH
+    const response = await post(app, {}, "oauth exhaustion", stream)
+    expect(response.status).toBe(stream ? 200 : 429)
+    const text = await response.text()
+    expect(text).toContain('"code":"no_routable_account"')
+    expect(text).not.toContain('"route_refusal"')
+    expect(capturedEnvs).toEqual(PROFILES.map(p => p.claudeConfigDir))
+  })
+
+  it.each([false, true])("does not replay or park a terminal OAuth refusal after exposure (stream=%s)", async stream => {
+    const app = createTestApp()
+    failingDirs.add("ap-work")
+    failureMessage = EXPIRED_OAUTH
+    exposeBeforeFailure = true
+    const response = await post(app, {}, "oauth after exposure", stream)
+    const text = await response.text()
+    expect(text).toContain("OAuth session expired")
+    expect(text).not.toContain("no_routable_account")
+    expect(capturedEnvs).toEqual(PROFILES.slice(0, 1).map(p => p.claudeConfigDir))
+  })
+
+  it.each(["generic 401", "stderr only", "terminal text in prose"])("does not treat %s as a terminal OAuth refusal", async source => {
+    const app = createTestApp()
+    failingDirs.add("ap-work")
+    failureMessage = source === "generic 401" ? "HTTP 401 Unauthorized" : source === "stderr only" ? "Claude Code exited with code 1" : `${EXPIRED_OAUTH} (quoted by a tool)`
+    if (source === "stderr only") failureStderr = EXPIRED_OAUTH
+    const response = await post(app, {}, "not the OAuth sentinel")
+    expect(await response.text()).not.toContain('"code":"no_routable_account"')
+    expect(capturedEnvs.every(dir => dir === PROFILES[0]?.claudeConfigDir)).toBe(true)
+    expect(capturedEnvs).not.toHaveLength(0)
+  })
   it("sends unpinned requests to the ACTIVE profile, not the head of the pool order", async () => {
     const app = createTestApp()
     await setActive(app, "spare")

@@ -116,7 +116,7 @@ let proxy: ReturnType<typeof createProxyServer>
 let requests: number
 let configured: ProfileConfig[]
 let defaultUsable: boolean
-const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_SESSION_STORE_DIR", "MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_CLAUDE_SDK_ACCESS_ONLY", "MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER", "MERIDIAN_CACHE_KEEPALIVE", "CLAUDE_CODE_OAUTH_TOKEN", "MERIDIAN_PASSTHROUGH", "CLAUDE_SECURESTORAGE_CONFIG_DIR"] as const
+const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_SESSION_STORE_DIR", "MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_CLAUDE_SDK_ACCESS_ONLY", "MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER", "MERIDIAN_CACHE_KEEPALIVE", "CLAUDE_CODE_OAUTH_TOKEN", "MERIDIAN_PASSTHROUGH", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER"] as const
 let saved: ReadonlyArray<string | undefined>
 
 beforeEach(() => {
@@ -135,6 +135,8 @@ beforeEach(() => {
   delete process.env.CLAUDE_CODE_OAUTH_TOKEN
   delete process.env.MERIDIAN_PASSTHROUGH
   delete process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR
+  delete process.env.MERIDIAN_ROUTING
+  delete process.env.MERIDIAN_PROFILE_ORDER
   tokens.setCredentialStorePlatformForTests("linux")
   spyOn(tokens, "createPlatformCredentialStore").mockImplementation(opts =>
     opts?.claudeConfigDir === profile || (defaultUsable && opts?.claudeConfigDir === undefined)
@@ -192,9 +194,9 @@ function writeCredential(accessToken: string): void {
   } }))
 }
 
-async function request(stream = false): Promise<{ readonly status: number; readonly text: string }> {
+async function request(stream = false, pinned = true): Promise<{ readonly status: number; readonly text: string }> {
   const response = await proxy.app.fetch(new Request("http://localhost/v1/messages", {
-    method: "POST", headers: { "content-type": "application/json", "x-meridian-profile": "fixture-profile", ...(expectInjectedRoot ? { "x-meridian-agent": "opencode" } : {}) },
+    method: "POST", headers: { "content-type": "application/json", ...(pinned ? { "x-meridian-profile": "fixture-profile" } : {}), ...(expectInjectedRoot ? { "x-meridian-agent": "opencode" } : {}) },
     body: JSON.stringify(makeRequest({ stream })),
   }))
   return { status: response.status, text: await response.text() }
@@ -224,6 +226,35 @@ test("a second 401 does not renew or launch a third time", async () => {
   expect(response.status).toBe(401)
   expect(launches).toEqual(["first", "renewed"])
   expect(requests).toBe(1)
+})
+
+test("the sole managed seat parks on exact terminal OAuth refusal and only the rejected bearer is skipped", async () => {
+  setUpProfile(true)
+  process.env.MERIDIAN_ROUTING = "priority"
+  refusal = { error: "Claude Code returned an error result: Failed to authenticate: OAuth session expired and could not be refreshed" }
+
+  const rejected = await request(false, false)
+  expect(rejected.status).toBe(429)
+  expect(JSON.parse(rejected.text).error).toMatchObject({ code: "no_routable_account", profiles: [{ id: "fixture-profile", reason: "logged_out" }] })
+  expect(JSON.parse(rejected.text).error.route_refusal).toBeUndefined()
+  expect((await request(false, false)).status).toBe(429)
+  expect(launches).toEqual(["first"])
+
+  writeCredential(renewed)
+  expect((await request(false, false)).status).toBe(200)
+  expect(launches).toEqual(["first", "renewed"])
+  expect(requests).toBe(0)
+})
+
+test("a late terminal OAuth refusal does not exclude the bearer already replacing it", async () => {
+  setUpProfile(true)
+  process.env.MERIDIAN_ROUTING = "priority"
+  refusal = { error: "Claude Code returned an error result: Failed to authenticate: OAuth session expired and could not be refreshed" }
+  beforeRefusal = async () => { writeCredential(renewed) }
+
+  expect((await request(false, false)).status).toBe(429)
+  expect((await request(false, false)).status).toBe(200)
+  expect(launches).toEqual(["first", "renewed"])
 })
 
 function injectedPush(accessToken: string, expiresAt: number, source = "synthetic-master") {
@@ -358,6 +389,36 @@ test("a snapshot replaced before dispatch uses the existing retryable admission 
   expect(diagnosticLog.getRecent({ category: "auth" }).some(log => log.requestId === metric?.requestId)).toBe(false)
   expect((await request()).status).toBe(200)
   expect(launches).toEqual(["renewed"])
+})
+
+const terminalOAuth = { error: "Claude Code returned an error result: Failed to authenticate: OAuth session expired and could not be refreshed" }
+
+test.each([false, true])("exact injected terminal OAuth retries a newer push on the same seat (stream=%s)", async stream => {
+  expectInjectedRoot = true
+  process.env.MERIDIAN_ROUTING = "priority"
+  refusal = terminalOAuth
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("/bin/mv next-injection.json injected-tokens.json", renewed)
+
+  const response = await request(stream, false)
+  expect(response.status).toBe(200)
+  expect(response.text).toContain("fixture-ok")
+  expect(launches).toEqual(["first", "renewed"])
+})
+
+test.each([false, true])("exact injected terminal OAuth parks only before exposure when no replacement arrives (exposed=%s)", async exposed => {
+  expectInjectedRoot = true
+  process.env.MERIDIAN_ROUTING = "priority"
+  refusal = terminalOAuth
+  exposureBefore401 = exposed ? "text" : undefined
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("exit 9")
+
+  const response = await request(true, false)
+  expect(launches).toEqual(["first"])
+  expect(response.text.includes('"code":"no_routable_account"')).toBe(!exposed)
+  expect(existsSync(join(root, "demands"))).toBe(!exposed)
+  if (exposed) expect(response.text).toContain("before-refusal")
 })
 
 test("a proactive newer injection survives the refusal fence and needs no demand", async () => {

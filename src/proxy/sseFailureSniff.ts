@@ -267,6 +267,7 @@ export function createSseRelayStream(
 export async function relayStreamAttempt(
   inner: Response,
   opts: SseRelaySink,
+  terminalOAuthRefused?: () => boolean,
 ): Promise<StreamAttemptVerdict> {
   const reader = inner.body?.getReader()
   if (!reader) return { kind: "relayed" }
@@ -331,9 +332,9 @@ export async function relayStreamAttempt(
         payload = { type: "error", error: { type: "api_error", message: `Expected an SSE response; upstream returned status ${inner.status}` } }
       }
       const frame = new TextEncoder().encode(`event: error\ndata: ${JSON.stringify(payload)}\n\n`)
-      if (!inner.ok && isAccountFailoverError(errorType)) {
+      if (!inner.ok && (isAccountFailoverError(errorType) || terminalOAuthRefused?.())) {
         transferred = true
-        return { kind: "suppressed", errorPayload: payload, errorType, held: [frame], discard }
+        return { kind: "suppressed", errorPayload: payload, errorType: errorType ?? "api_error", held: [frame], discard }
       }
       opts.onMeaningfulForwarded()
       await opts.enqueue(frame)
@@ -367,9 +368,9 @@ export async function relayStreamAttempt(
         const frame = scanner.next()
         if (!frame) break
         if (frame.kind === "keepalive") continue
-        if (frame.kind === "error" && isAccountFailoverError(frame.errorType)) {
+        if (frame.kind === "error" && (isAccountFailoverError(frame.errorType) || terminalOAuthRefused?.())) {
           transferred = true
-          return { kind: "suppressed", errorPayload: frame.payload, errorType: frame.errorType, held, discard }
+          return { kind: "suppressed", errorPayload: frame.payload, errorType: frame.errorType ?? "api_error", held, discard }
         }
         opts.onMeaningfulForwarded()
         await forwardHeld()

@@ -150,7 +150,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   there the words carry it.
 - **A pool no Claude account can serve answers `no_routable_account`.** Under
   pool routing, when every candidate refused before exposure with at least one
-  quota refusal among them, or when nothing is sent because every candidate is
+  quota or exact terminal SDK OAuth refusal among them (including a configured pool of one), or when nothing is sent because every candidate is
   held (usage reserve, weekly reserve, Extra Usage `never`), the client gets
   `rate_limit_error` with `code: "no_routable_account"`, a message starting
   `No routable Claude account: ` and ending
@@ -161,8 +161,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   frame after it. The incident is the message's last token because client SDKs
   keep only `type` and `message` of a stream error. `reason` is `excluded`, `held`,
   `no_cvp`, `no_restricted`, `reserve_held`, `weekly_held`, `spent`,
-  `model_benched` or `extra_usage_off`, first match in that order; `logged_out` is reserved and
-  no skip path produces it, since an auth failure is not a failover error.
+  `model_benched` or `extra_usage_off`, first match in that order. For a priority candidate rejected by the exact terminal SDK OAuth failure, `logged_out` describes local access and `awaiting_push` describes pushed access. A local rejection lasts at most one minute and does not apply to a different observed bearer. It neither benches quota nor speaks for account twins. No retry or park occurs after exposure, or on pinned or retain-only work for this auth failure. This SDK-originated refusal never carries a `before_inference` attestation.
   `awaiting_push` names a profile a companion serves only on a pushed
   access token that has expired or was refused, with `resets_at` one minute
   out (the master's push cadence): a wait for the next push, which the client

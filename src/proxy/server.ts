@@ -12,6 +12,7 @@ import { sanitizeClaudeEgressEnv } from "./claudeEgress"
 import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess } from "./managedClaudeSdkAuth"
 import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
 import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAccessRefusal } from "./injectedClaudeRefresh"
+import { ClaudeSdkOAuthRefusal, ClaudeSdkOAuthRejections } from "./claudeSdkOAuthRefusal"
 import { injectedTokenRoutes } from "./injectedTokenRoutes"
 import { heapDiagnostics } from "./heapDiagnostics"
 import { ensureTokenRouteSecret } from "./tokenRouteSecret"
@@ -595,7 +596,7 @@ interface RequestMeta {
   cacheKeepalive?: CacheKeepaliveRegistration
   claudeSdkCredentialStore?: CredentialStore
   injectedClaude?: Injected<ClaudeAccess>
-  injectedClaudeRetryRefusal?: InjectedClaudeAccessRefused
+  injectedClaudeRetryRefusal?: InjectedClaudeAccessRefused | ClaudeSdkOAuthRefusal
 }
 
 interface CacheKeepaliveRegistration {
@@ -604,6 +605,7 @@ interface CacheKeepaliveRegistration {
 }
 
 interface PriorityAttemptExposure {
+  oauthRefusal?: NoRoutableProfile
   committed: boolean
   reason?: string
   /** Explicit local validation refusal before this hop reaches the SDK. */
@@ -1009,6 +1011,7 @@ type PriorityDispatchOptions = {
   readonly modelFamily: ClaudeModelFamily
   /** Why each profile cannot take this request, read once every candidate has refused. */
   readonly unroutableProfiles: () => NoRoutableProfile[]
+  readonly retainOnly?: boolean
   readonly turnWatchdogSignal?: AbortSignal
   readonly requestAbortLink?: RequestAbortLink
   readonly publicationTurn?: {
@@ -1075,6 +1078,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // Claude, exactly as before ChatGPT support existed.
   const injectedTokens = new InjectedAccessTokens()
   const injectedClaudeRefresh = new InjectedClaudeRefresh(injectedTokens)
+  const claudeSdkOAuthRejections = new ClaudeSdkOAuthRejections()
   const ownChatGptSource = resolveChatGptSource()
   const chatGptSource = process.env.MERIDIAN_CHATGPT_CREDENTIALS?.trim() === "off"
     ? undefined : withInjectedChatGptSeats(ownChatGptSource, injectedTokens)
@@ -2088,6 +2092,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         yield message
       }
     } catch (error) {
+      if (sdkQuery && !signal.aborted) {
+        const oauthRefusal = ClaudeSdkOAuthRefusal.fromTerminalError(error, () => injection
+          ? { kind: "injected", id: injection.generation }
+          : managedAccess
+            ? { kind: "own", id: createHash("sha256").update(managedAccess.accessToken).digest("hex") }
+            : undefined)
+        if (oauthRefusal) {
+          if (injection) await injectedTokens.refuse("claude", injection.id, injection.generation)
+          throw oauthRefusal
+        }
+      }
       if (custody.injectedAccess && injection && error instanceof Error) {
         const classified = classifyError(error.message)
         if (classified.status === 401 || isExpiredTokenError(error.message)) {
@@ -2700,7 +2715,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lastTried: string | null
     profiles: NoRoutableProfile[]
   }): { error: Record<string, unknown>; retryAfter: number | null } {
-    const spent = input.lastTried ? spentProfiles.get(input.lastTried) : undefined
+    const spent = input.lastTried && input.reason !== "authentication_error" ? spentProfiles.get(input.lastTried) : undefined
     const event = failoverEvents.poolExhausted({
       profile: input.lastTried ?? input.profiles[0]?.id ?? "",
       servedBy: null,
@@ -2846,7 +2861,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
    *  The status gate is `!res.ok` rather than a literal 429
    *  because the qualifying types do not share one status — a spent quota
    *  window is 429, a refused subscription 402. */
-  async function sniffAccountFailure(res: Response): Promise<
+  async function sniffAccountFailure(res: Response, exposure: PriorityAttemptExposure): Promise<
     | { failed: true; errorPayload: unknown; errorType: string; response: Response }
     | { failed: false; errorPayload: null; errorType: null; response: Response }
   > {
@@ -2855,8 +2870,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const body = await res.clone().json().catch(() => null) as { error?: { type?: string } } | null
     const errorType = body?.error?.type
-    if (isAccountFailoverError(errorType)) {
-      return { failed: true, errorPayload: body, errorType, response: res }
+    if (isAccountFailoverError(errorType) || exposure.oauthRefusal) {
+      return { failed: true, errorPayload: body, errorType: errorType ?? "api_error", response: res }
     }
     return { failed: false, errorPayload: null, errorType: null, response: res }
   }
@@ -2869,6 +2884,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     requestAbortLink = options.requestAbortLink,
     exposure: PriorityAttemptExposure = { committed: false },
   ) {
+    if (claudeSdkOAuthRejections.hasRecent(candidate, Date.now())) {
+      const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, candidate)
+      const access = await claudeInjection(profile)
+      const store = access.known ? undefined : credentialStoreForProfile(profile)
+      const digest = store ? (await readStoredCredentialSnapshot(store, "authoritative")).accessTokenDigest : undefined
+      const credential = access.injection
+        ? { kind: "injected", id: access.injection.generation } as const
+        : digest ? { kind: "own", id: digest } as const : undefined
+      const retryAt = claudeSdkOAuthRejections.retryAt(candidate, credential, Date.now())
+      const signal = requestAbortLink?.controller.signal ?? options.context.req.raw.signal
+      if (retryAt !== undefined && !signal.aborted) {
+        exposure.oauthRefusal = { id: candidate, reason: access.known ? "awaiting_push" : "logged_out", resetsAt: retryAt }
+        const inner = options.context.json({ type: "error", error: {
+          type: "authentication_error", message: "Claude SDK OAuth session expired and could not be refreshed",
+        } }, 401)
+        return { inner, exposure }
+      }
+    }
     const priorityPublication = options.durableRoute && options.publicationTurn
       ? {
           routeKey: options.durableRoute.routeKey,
@@ -3011,6 +3044,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       earliestPoolReset: number | null
       quotaRefused: boolean
       sharedQuota: Set<string>
+      oauthRefusals: Map<string, NoRoutableProfile>
     },
   ): Promise<Response> {
     const encoder = new TextEncoder()
@@ -3056,17 +3090,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               await enqueue(unavailableFrame())
               return
             }
-            const verdict = await relayStreamAttempt(inner, { ...sink, isCancelled })
+            const verdict = await relayStreamAttempt(inner, { ...sink, isCancelled }, () => exposure.oauthRefusal !== undefined)
             if (verdict.kind === "suppressed") {
               // Cancel BEFORE joining cleanup, then read the final exposure
               // state. Cleanup may itself latch a side effect; testing the
               // barrier before completion could replay an exposed attempt.
               await verdict.discard()
               await responseCompletions.get(inner)?.catch(() => {})
-              const reason = verdict.errorType
-              const cooldownUntil = await markPriorityFailure(candidate, reason, start.sharedQuota, options.modelFamily)
+              const auth = exposure.oauthRefusal
+              const reason = auth ? "authentication_error" : verdict.errorType
+              const cooldownUntil = auth ? auth.resetsAt : await markPriorityFailure(candidate, reason, start.sharedQuota, options.modelFamily)
               if (isCancelled()) break
-              earliestPoolReset = Math.min(earliestPoolReset ?? cooldownUntil, cooldownUntil)
+              if (auth) start.oauthRefusals.set(candidate, auth)
+              if (cooldownUntil !== null) earliestPoolReset = Math.min(earliestPoolReset ?? cooldownUntil, cooldownUntil)
               lastError = verdict.errorPayload
               previous = candidate
               previousReason = reason
@@ -3116,35 +3152,30 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 routing: options.routing ?? "priority",
                 sessionKey: options.sessionKey,
                 internalHop: false,
-                until: spentProfiles.get(previous)?.until ?? null,
-                limit: spentProfiles.get(previous)?.diagnosis ?? null,
+                until: previousReason === "authentication_error" ? null : spentProfiles.get(previous)?.until ?? null,
+                limit: previousReason === "authentication_error" ? null : spentProfiles.get(previous)?.diagnosis ?? null,
               })
             }
             return
           }
-          const refusal = previous && !isCancelled()
+          const shouldPark = quotaRefused || (!options.retainOnly && start.oauthRefusals.size > 0)
+          const refusal = previous && shouldPark && !isCancelled()
             ? noRoutableAccount({
                 requestId: options.requestMeta.requestId,
                 sessionKey: options.sessionKey,
                 routing: options.routing ?? "priority",
                 lead: "every candidate refused",
-                reason: "rate_limit_error",
+                reason: quotaRefused ? "rate_limit_error" : "authentication_error",
                 lastTried: previous,
-                profiles: options.unroutableProfiles(),
+                profiles: mergeOAuthRefusals(options.unroutableProfiles(), start.oauthRefusals),
               })
             : null
-          // Every candidate ended before exposure: release the exact durable
-          // claim, then surface the verdict once — headers are already out,
-          // so it travels in the stream. A pool a quota refusal spoke for is
-          // the no-routable-account error, with exactly the fields of the
-          // JSON body; one only billing refusals ran out keeps the last tried
-          // profile's own error, since waiting will not reopen it.
           if (!isCancelled() && !(await settle("release"))) {
             await enqueue(unavailableFrame())
             return
           }
           if (!isCancelled() && lastError !== null) {
-            await enqueue(errorFrame(refusal && quotaRefused ? { type: "error", error: refusal.error } : lastError))
+            await enqueue(errorFrame(refusal ? { type: "error", error: refusal.error } : lastError))
           }
         } catch (error) {
           failedUnexpectedly = true
@@ -3190,6 +3221,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     })
     responseCompletions.set(response, outerCompletion)
     return response
+  }
+
+  function mergeOAuthRefusals(profiles: NoRoutableProfile[], oauthRefusals: ReadonlyMap<string, NoRoutableProfile>): NoRoutableProfile[] {
+    return [...profiles.filter(profile => !oauthRefusals.has(profile.id)), ...oauthRefusals.values()]
   }
 
   async function dispatchPriority(options: PriorityDispatchOptions): Promise<Response> {
@@ -3254,6 +3289,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // Profiles a refusal in THIS request already spoke for: one account under
     // another name, so asking it again only repeats the answer.
     const sharedQuota = new Set<string>()
+    const oauthRefusals = new Map<string, NoRoutableProfile>()
     for (const [attempt, candidate] of options.candidateIds.entries()) {
       if (sharedQuota.has(candidate)) continue
       const { inner, exposure } = await runPriorityAttempt(options, attempt, candidate, attemptOwnerToken)
@@ -3267,10 +3303,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // tried inside the stream.
       if (options.wantsStream && isEventStream(inner)) {
         return streamPriorityDispatch(options, attemptOwnerToken, settleAttempt, {
-          attempt, inner, exposure, lastError, previous, previousReason, earliestPoolReset, quotaRefused, sharedQuota,
+          attempt, inner, exposure, lastError, previous, previousReason, earliestPoolReset, quotaRefused, sharedQuota, oauthRefusals,
         })
       }
-      const sniffed = await sniffAccountFailure(inner)
+      const sniffed = await sniffAccountFailure(inner, exposure)
       if (!sniffed.failed) {
         if (options.sessionKey && !options.durableRoute) {
           // Process memory preserves only legacy/keyless new-conversation
@@ -3296,18 +3332,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             routing: options.routing ?? "priority",
             sessionKey: options.sessionKey,
             internalHop: false,
-            until: spentProfiles.get(previous)?.until ?? null,
-            limit: spentProfiles.get(previous)?.diagnosis ?? null,
+            until: previousReason === "authentication_error" ? null : spentProfiles.get(previous)?.until ?? null,
+            limit: previousReason === "authentication_error" ? null : spentProfiles.get(previous)?.diagnosis ?? null,
           })
         }
         return sniffed.response
       }
       await responseCompletions.get(inner)?.catch(() => {})
-      const reason = sniffed.errorType
+      if (requestSignal.aborted) {
+        if (!(await settleAttempt(exposure.committed ? "block" : "release"))) return unavailableAttemptResponse()
+        return sniffed.response
+      }
+      const auth = exposure.oauthRefusal
+      const reason = auth ? "authentication_error" : sniffed.errorType
       // Only a quota refusal has a reset to look up. Both cooldown tiers read
       // the account's five-hour window, which says nothing about entitlement.
-      const cooldownUntil = await markPriorityFailure(candidate, reason, sharedQuota, options.modelFamily)
-      if (earliestPoolReset === null || cooldownUntil < earliestPoolReset) {
+      const cooldownUntil = auth ? auth.resetsAt : await markPriorityFailure(candidate, reason, sharedQuota, options.modelFamily)
+      if (auth) oauthRefusals.set(candidate, auth)
+      if (cooldownUntil !== null && (earliestPoolReset === null || cooldownUntil < earliestPoolReset)) {
         earliestPoolReset = cooldownUntil
       }
       lastError = sniffed.errorPayload
@@ -3324,22 +3366,23 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return sniffed.response
       }
     }
-    const refusal = previous
+    const shouldPark = quotaRefused || (!options.retainOnly && oauthRefusals.size > 0)
+    const refusal = previous && shouldPark
       ? noRoutableAccount({
           requestId: options.requestMeta.requestId,
           sessionKey: options.sessionKey,
           routing: options.routing ?? "priority",
           lead: "every candidate refused",
-          reason: "rate_limit_error",
+          reason: quotaRefused ? "rate_limit_error" : "authentication_error",
           lastTried: previous,
-          profiles: options.unroutableProfiles(),
+          profiles: mergeOAuthRefusals(options.unroutableProfiles(), oauthRefusals),
         })
       : null
     // Every candidate ended before exposure. Release the exact durable claim
     // before the client can retry; failure stays fail-closed and never advances
     // to another account or returns a retryable account-shaped response.
     if (!(await settleAttempt("release"))) return unavailableAttemptResponse()
-    if (refusal && quotaRefused) return noRoutableAccountResponse(refusal)
+    if (refusal) return noRoutableAccountResponse(refusal)
     // Only billing refusals ran the pool out: surface the LAST tried profile's
     // error (owner decision), whose status is not one a client retries.
     // The wait belongs to the POOL, not to the last account tried: the caller
@@ -3424,6 +3467,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   ) => {
     const requestStartAt = requestMeta.queueEnteredAt
     let refusalEvidence: ClaudeRefusalEvidence | undefined
+    const recordSdkOAuthRefusal = (profileId: string | undefined, error: unknown): void => {
+      if (!profileId || !(error instanceof ClaudeSdkOAuthRefusal)) return
+      const credential = error.credential ?? refusalEvidence?.credential
+      const now = Date.now()
+      const resetsAt = claudeSdkOAuthRejections.record(profileId, credential, now)
+      if (options.priorityAttemptExposure) options.priorityAttemptExposure.oauthRefusal = {
+        id: profileId, reason: credential?.kind === "injected" ? "awaiting_push" : "logged_out",
+        resetsAt,
+      }
+    }
     const routingRequire = routingRequireOf(c.req.header(ROUTING_REQUIRE_HEADER))
     const cybersecPreservation = cybersecPreservationTelemetry(c.req.raw.headers)
     const attribution = isMeridianWarm(c.req.raw.headers) ? meridianWarmAttribution : readClientAttribution(c.req.raw.headers)
@@ -4054,7 +4107,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Priority mode (opt-in): unpinned requests are dispatched across the
         if (isPoolRouting(routingMode) && !options.forcedProfileId && !c.req.header("x-meridian-profile")) {
           const effectivePool = routingPool
-          if (effectivePool.length > 1) {
+          if (effectivePool.length > 0) {
             const { order: configuredOrder, unknown: notClaude } = resolvePriorityOrder(
               effectivePool.map(p => p.id),
               requireCvp ? cvpProfileOrderSetting() : priorityProfileOrderSetting(),
@@ -4405,6 +4458,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 routing: routingMode,
                 modelFamily,
                 unroutableProfiles: describeUnroutable,
+                retainOnly: retainOnlyProfile !== undefined,
               })
             }
           }
@@ -6794,13 +6848,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             ...(fileChangeHook ? { PostToolUse: [fileChangeHook] } : {}),
           }
 
-        const retryInjectedRefusal = async (refusal: InjectedClaudeAccessRefused, mode: "stream" | "non_stream", yielded: boolean): Promise<boolean> => {
+        const retryInjectedRefusal = async (refusal: NonNullable<RequestMeta["injectedClaudeRetryRefusal"]>, mode: "stream" | "non_stream", yielded: boolean): Promise<boolean> => {
           const skip = (reason: string) => {
             claudeLog("injected_access.retry_skipped", { mode, reason })
             return false
           }
           const rejected = requestMeta.injectedClaude
           if (!rejected) return skip("no_injected_attempt")
+          if (refusal instanceof ClaudeSdkOAuthRefusal &&
+              (refusal.credential?.kind !== "injected" || refusal.credential.id !== rejected.generation)) return skip("snapshot_changed")
           if (!yielded && !options.priorityAttemptExposure?.committed) noteClaudeAuthRejected(rejected.id)
           if (requestMeta.injectedClaudeRetryRefusal) return skip("retry_already_used")
           if (sdkToolWorkStarted) return skip("tool_work_started")
@@ -7008,7 +7064,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // still held for it so retries don't inherit dead holds.
                   releaseHeldDenies("non_stream_attempt_error")
 
-                  if (error instanceof InjectedClaudeAccessRefused) {
+                  if (error instanceof InjectedClaudeAccessRefused || error instanceof ClaudeSdkOAuthRefusal) {
                     if (await retryInjectedRefusal(error, "non_stream", didYieldContent)) continue
                     throw error
                   }
@@ -8655,7 +8711,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   } catch (error) {
                     const errMsg = error instanceof Error ? error.message : String(error)
 
-                    if (error instanceof InjectedClaudeAccessRefused) {
+                if (error instanceof InjectedClaudeAccessRefused || error instanceof ClaudeSdkOAuthRefusal) {
                       if (await retryInjectedRefusal(error, "stream", didYieldClientEvent)) continue
                       throw error
                     }
@@ -10374,6 +10430,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 return
               }
 
+              recordSdkOAuthRefusal(profile.id, error)
               const stderrOutput = stderrLines.join("\n").trim()
               if (stderrOutput && error instanceof Error && !error.message.includes(stderrOutput)) {
                 error.message = `${error.message}\nSubprocess stderr: ${stderrOutput}`
@@ -11242,6 +11299,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return streamResponse
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error)
+        if (!requestAbort.controller.signal.aborted) recordSdkOAuthRefusal(resolvedProfileId, error)
         claudeLog("error.unhandled", {
           durationMs: Date.now() - requestStartAt,
           error: errMsg
