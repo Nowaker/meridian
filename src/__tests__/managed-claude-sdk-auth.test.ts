@@ -568,9 +568,14 @@ test.each([false, true])("injected Claude access stays isolated; 401 disables it
   expect(requests).toBe(0)
 })
 
-test("an injected token is refused before SDK dispatch after its expiry, as a refusal the client parks on until the next push", async () => {
+test.each(["unknown", "expired", "absent"] as const)("expired pushed access waits for another push with %s native access when fallback is unavailable", async own => {
   const expiry = Date.now() + 60_000
   expect((await pushInjected(initial, expiry)).status).toBe(200)
+  if (own !== "absent") process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+  if (own === "expired") writeFileSync(join(profile, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
+    accessToken: renewed, expiresAt: expiry, refreshToken: "synthetic-native-grant",
+  } }))
+  if (own === "absent") writeFileSync(join(profile, ".credentials.json"), "{}")
   installDemandFixture("exit 9")
   setSystemTime(new Date(expiry + 1))
   const response = await proxy.app.fetch(new Request("http://localhost/v1/messages", {
@@ -586,6 +591,27 @@ test("an injected token is refused before SDK dispatch after its expiry, as a re
   expect(body.error.profiles).toEqual([expect.objectContaining({ id: "fixture-profile", reason: "awaiting_push" })])
   expect(launches).toEqual([])
   expect(existsSync(join(root, "demands"))).toBe(false)
+  expect(requests).toBe(0)
+})
+
+test.each(["pin", "priority pool", "read-only with a live native login"] as const)("expired pushed access dispatches natively via %s", async route => {
+  const expiry = Date.now() + 60_000
+  expect((await pushInjected(initial, expiry)).status).toBe(200)
+  if (route === "priority pool") {
+    configured.push({ id: "backup", type: "api", apiKey: suppliedKey })
+    process.env.MERIDIAN_ROUTING = "priority"
+    process.env.MERIDIAN_PROFILE_ORDER = "fixture-profile,backup"
+  }
+  if (route === "read-only with a live native login") {
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+    setUpProfile()
+  }
+  setSystemTime(new Date(expiry + 1))
+
+  const response = await request(false, route !== "priority pool")
+
+  expect(response.status, response.text).toBe(200)
+  expect(launches).toEqual(["native"])
   expect(requests).toBe(0)
 })
 
@@ -683,6 +709,18 @@ test("a saved keepalive launches with the profile's current access token, not th
   expect(beat.status).toBe(200)
   expect(await beat.json()).toMatchObject({ outcome: "reached" })
   expect(launches).toEqual(["first", "renewed"])
+  expect(requests).toBe(0)
+})
+
+test("a saved native keepalive does not dispatch through an expired push on a read-only instance", async () => {
+  await registerKeepalive()
+  expect(await (await pushInjected(initial, Date.now() + 60_000)).json()).toMatchObject({ accepted: { claude: ["fixture-profile"] } })
+  process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+
+  const beat = await requestBeat()
+
+  expect(await beat.json()).toMatchObject({ outcome: "retry" })
+  expect(launches).toEqual(["native"])
   expect(requests).toBe(0)
 })
 

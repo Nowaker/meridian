@@ -182,7 +182,7 @@ import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { invalidateAuthStatusOnCredentialChange } from "./authStatusInvalidation"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
-import { authCheckUncertain, ClaudeProfileDisplayAuth, deadClaudeLogin, legacyLoggedIn, liveOwnClaudeCredential, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
+import { authCheckUncertain, ClaudeProfileDisplayAuth, deadClaudeLogin, legacyLoggedIn, liveOwnClaudeCredential, ownClaudeCredentialEvidence, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
 import { planAllowance } from "./planAllowance"
 import { isCredentialsReadOnly, logCredentialsModeBanner } from "./credentialsMode"
 import { runtimeCancelWarning } from "./runtimeCancelWarning"
@@ -711,7 +711,7 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig, injected: Inject
     const store = credentialStoreForProfile(resolved)
     if (store) {
       if (store.refreshKey !== undefined) macosMaintainedKeys?.add(store.refreshKey)
-      if (injected.claude(profile.id).known && !await liveOwnClaudeCredential(store)) continue
+      if (injected.claude(profile.id).state !== "missing" && !await liveOwnClaudeCredential(store)) continue
       await ensureFreshToken(store, PROFILE_RENEWAL_LEAD_MS, !adopted.has(profile.id)).catch(() => false)
     } else if (macosMaintainedKeys && usesDefaultCredentialFallback(resolved)) {
       needsDefaultFallback = true
@@ -1084,11 +1084,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     ? undefined : withInjectedChatGptSeats(ownChatGptSource, injectedTokens)
   const chatGptEnabled = () => Boolean(ownChatGptSource || (chatGptSource && injectedTokens.hasChatGptInventory()))
   const claudeInjection = async (profile: ResolvedProfile) => {
-    if (profile.type !== "claude-max") return { known: false, injection: undefined }
-    const candidate = injectedTokens.claude(profile.id)
-    if (!candidate.known) return candidate
+    const native = { known: false, injection: undefined }
+    if (profile.type !== "claude-max" || injectedTokens.claude(profile.id).state === "missing") return native
     const store = credentialStoreForProfile(profile)
-    return store && await liveOwnClaudeCredential(store) ? { known: false, injection: undefined } : injectedTokens.claude(profile.id)
+    const own = store ? await ownClaudeCredentialEvidence(store) : undefined
+    const candidate = injectedTokens.claude(profile.id)
+    const useNative = candidate.state === "expired"
+      ? (isCredentialsReadOnly() ? own?.unexpired : own?.presence !== "absent")
+      : own?.live
+    return useNative || candidate.state === "missing" ? native : { known: true, injection: candidate.injection }
   }
   setProxyLogSilent(finalConfig.silent)
   const serverVersion = finalConfig.version ?? "unknown"
@@ -2159,7 +2163,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // wait behind it.
       tryAcquirePermit: () => sdkSemaphore.tryAcquire(1),
       runQuery: (params, signal, lease, recipe) => {
-        if (injectedTokens.claude(recipe.profileId).known) {
+        if (injectedTokens.claude(recipe.profileId).state !== "missing") {
           lease.release()
           throw new ManagedClaudeSdkUnavailable("credential")
         }
@@ -4129,7 +4133,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               }))
             }
             const eligibleOrder = (await Promise.all(eligibleForModel.map(async id => {
-              if (!injectedTokens.claude(id).known) return id
+              if (injectedTokens.claude(id).state === "missing") return id
               const access = await claudeInjection(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id))
               return !access.known || access.injection ? id : undefined
             }))).filter(id => id !== undefined)

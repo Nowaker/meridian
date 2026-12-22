@@ -40,6 +40,9 @@ export function ownChatGptAccess(value: ChatGptAccess, now: number): ChatGptAcce
 }
 
 type DiskSnapshot = z.infer<typeof diskSchema>
+type ClaudeInjection =
+  | { readonly state: "missing" | "expired" | "refused"; readonly injection?: undefined }
+  | { readonly state: "usable"; readonly injection: Injected<ClaudeAccess> }
 
 export class InjectedAccessTokens {
   private readonly file = configPath("injected-tokens.json")
@@ -72,12 +75,13 @@ export class InjectedAccessTokens {
     return snapshot
   }
 
-  claude(id: string): { readonly injection: Injected<ClaudeAccess> | undefined; readonly known: boolean } {
+  claude(id: string): ClaudeInjection {
     const snapshot = this.current()
     const entry = snapshot?.claude.find(token => token.id === id)
-    if (!snapshot || !entry) return { known: false, injection: undefined }
-    const usable = entry.expiresAt > Date.now() && !this.refused.has(`claude:${id}`)
-    return { known: true, injection: usable ? { ...entry, generation: snapshot.generation, source: snapshot.source } : undefined }
+    if (!snapshot || !entry) return { state: "missing" }
+    if (entry.expiresAt <= Date.now()) return { state: "expired" }
+    if (this.refused.has(`claude:${id}`)) return { state: "refused" }
+    return { state: "usable", injection: { ...entry, generation: snapshot.generation, source: snapshot.source } }
   }
 
   chatgpt(): Injected<ChatGptAccess>[] {

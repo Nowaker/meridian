@@ -76,9 +76,11 @@ beforeEach(() => {
   const originalRouting = process.env.MERIDIAN_ROUTING
   const originalExtraUsage = process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
   const originalChatGpt = process.env.MERIDIAN_CHATGPT_CREDENTIALS
+  const originalReadOnly = process.env.MERIDIAN_CREDENTIALS_READONLY
   process.env.MERIDIAN_CHATGPT_CREDENTIALS = "off"
   process.env.MERIDIAN_ROUTING = "active"
   delete process.env.MERIDIAN_CLAUDE_EXTRA_USAGE
+  delete process.env.MERIDIAN_CREDENTIALS_READONLY
   setSetting(EXCLUSIONS, [])
   const clock = spyOn(Date, "now").mockImplementation(() => now)
   const store = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(options => makeStore(options?.claudeConfigDir))
@@ -90,7 +92,7 @@ beforeEach(() => {
     clock.mockRestore()
     setSetting(EXCLUSIONS, originalExclusions)
     for (const [key, value] of [["MERIDIAN_ROUTING", originalRouting], ["MERIDIAN_CLAUDE_EXTRA_USAGE", originalExtraUsage],
-      ["MERIDIAN_CHATGPT_CREDENTIALS", originalChatGpt]] as const) {
+      ["MERIDIAN_CHATGPT_CREDENTIALS", originalChatGpt], ["MERIDIAN_CREDENTIALS_READONLY", originalReadOnly]] as const) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
@@ -145,21 +147,23 @@ test("active reports a future weekly refusal even beside a healthy nonselected p
   expect(sdkCalls).toBe(priorCalls)
 })
 
-test.each(["own", "unknown", "injected", "missing", "excluded", "spent"] as const)(
+test.each(["own", "unknown", "injected", "expired writable", "expired read-only", "missing", "excluded", "spent"] as const)(
   "active+priority judges the alternate's %s evidence without changing health status",
   async alternate => {
     process.env.MERIDIAN_ROUTING = "active+priority"
-    if (alternate === "unknown") credentials.set(other.claudeConfigDir, null)
+    const expired = alternate === "expired writable" || alternate === "expired read-only"
+    if (alternate === "unknown" || expired) credentials.set(other.claudeConfigDir, null)
     if (alternate === "missing" || alternate === "injected") credentials.set(other.claudeConfigDir, {
       claudeAiOauth: { accessToken: "", refreshToken: "", expiresAt: 0 },
     })
     if (alternate === "excluded") setSetting(EXCLUSIONS, [other.id])
     const app = createApp()
-    if (alternate === "injected") {
+    const injectionLifetime = expired ? 60_000 : HOUR
+    if (alternate === "injected" || expired) {
       const push = await app.fetch(new Request("http://127.0.0.1/profiles/injected-tokens", {
         method: "POST", headers: { host: "127.0.0.1", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
         body: JSON.stringify({ version: 1, generatedAt: new Date(now).toISOString(), claude: [
-          { id: other.id, accessToken: "synthetic-injected", expiresAt: now + HOUR },
+          { id: other.id, accessToken: "synthetic-injected", expiresAt: now + injectionLifetime },
         ], chatgpt: [] }),
       }), { incoming: { socket: { remoteAddress: "127.0.0.1" } } })
       expect(push.status).toBe(200)
@@ -167,12 +171,14 @@ test.each(["own", "unknown", "injected", "missing", "excluded", "spent"] as cons
     }
     await refuse(app, work, weekly)
     if (alternate === "spent") await refuse(app, other, weekly)
+    if (expired) now += injectionLifetime + 1
+    if (alternate === "expired read-only") process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
 
     const result = await health(app)
 
     expect(result.status).toBe(200)
     expect(result.body.status).toBe("healthy")
-    expect(result.body.claudeRoutability).toEqual(["missing", "excluded", "spent"].some(v => v === alternate) ? witness : undefined)
+    expect(result.body.claudeRoutability).toEqual(["missing", "excluded", "spent", "expired read-only"].some(v => v === alternate) ? witness : undefined)
   },
 )
 

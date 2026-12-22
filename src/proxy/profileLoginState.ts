@@ -132,6 +132,19 @@ export function storedLoginLoggedOut(
   return authLifecycleLoggedOut(record, stored.accessTokenExpiresAt, now)
 }
 
+export async function ownClaudeCredentialEvidence(store: CredentialStore, now = Date.now()): Promise<{
+  readonly live: boolean
+  readonly unexpired: boolean
+  readonly presence: StoredCredentialPresence
+}> {
+  const cached = await readStoredCredentialSnapshot(store)
+  const cachedLive = ownCredentialLive(store, cached, now)
+  if (cachedLive && (cached.accessTokenExpiresAt ?? 0) > now) return { live: true, unexpired: true, presence: "present" }
+  const stored = await readStoredCredentialSnapshot(store, "authoritative")
+  const live = ownCredentialLive(store, stored, now)
+  return { live: cachedLive || live, unexpired: live && (stored.accessTokenExpiresAt ?? 0) > now, presence: stored.presence }
+}
+
 export async function liveOwnClaudeCredential(store: CredentialStore, now = Date.now()): Promise<boolean> {
   return ownCredentialLive(store, await readStoredCredentialSnapshot(store), now)
     || ownCredentialLive(store, await readStoredCredentialSnapshot(store, "authoritative"), now)
