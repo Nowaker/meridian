@@ -374,3 +374,11 @@ response response.created → response.in_progress → output_item.added →
 
 Further user-visible limitations: `docs/configuration.md` → *Known
 limitations*.
+
+## Fork-only heap diagnostics
+
+`GET /diagnostics/heap` is an internal operator route, not a plugin interface. It requires a direct loopback socket and loopback Host; browser and forwarding headers are refused. The configured API key applies in addition to the mandatory `X-Meridian-Token-Secret` from the existing private `token-routes.secret` file. This endpoint never creates or repairs the secret. Responses are `Cache-Control: no-store`.
+
+The default response reports `pid`, UTC `asOf`, `memory` from `process.memoryUsage()` (bytes), `bunHeapSize` (bytes, `null` on Node), and `inFlight` using the shutdown work counter, including admitted generation and outstanding provider work. It does not walk the heap. `?types=1` on Bun requires `MERIDIAN_HEAP_DIAGNOSTICS_TYPES=1` at proxy creation, zero in-flight work, a reported Bun heap of at most 64 MiB, and at least 60 seconds since the last process-wide walk attempt. Refusals retain the scalar data with a machine-readable code: `types_disabled` (409), `types_busy`, `types_heap_limit` or `types_failed` (503), `types_cooldown` (429 with `Retry-After`), or `types_unsupported` on Node (501).
+
+An admitted walk returns at most 128 `{type, count}` rows (names at most 128 bytes) and a `truncated` flag. It does not collect object contents, produce a full snapshot, or request garbage collection. The walk blocks the event loop; the heap-size check uses the last collection's survivors plus their extra memory, not all currently allocated cells, so it does not bound the duration. Leave type collection disabled except for an intentional diagnostic window; counts do not establish ownership or retention paths.

@@ -6,7 +6,7 @@ import { MAX_TOKEN_PUSH_BYTES, readAccessTokenPush, type AccessTokenPush, type I
 
 type Refusal = { readonly id: string; readonly reason: string } | { readonly name: string; readonly reason: string }
 
-function trustedLoopback(c: Context): boolean {
+export function trustedLoopback(c: Context): boolean {
   const { headers } = c.req.raw
   if (headers.has("origin") || headers.has("sec-fetch-site") || !isLoopbackHost(c.req.header("host"))) return false
   try {

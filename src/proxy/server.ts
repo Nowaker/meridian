@@ -12,6 +12,7 @@ import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManaged
 import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
 import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAccessRefusal } from "./injectedClaudeRefresh"
 import { injectedTokenRoutes } from "./injectedTokenRoutes"
+import { heapDiagnostics } from "./heapDiagnostics"
 import { ensureTokenRouteSecret } from "./tokenRouteSecret"
 import { chatGptSeatBlocksInjection, withInjectedChatGptSeats } from "./chatgpt/injectedSource"
 import { resolveChatGptSource } from './chatgpt/config'
@@ -2193,13 +2194,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   app.use("/telemetry", requireAuth)
   app.use("/metrics", requireAuth)
   app.use("/build-status", requireAuth)
-  for (const path of ["/profiles/access-tokens", "/profiles/injected-tokens"]) {
+  for (const path of ["/profiles/access-tokens", "/profiles/injected-tokens", "/diagnostics/heap"]) {
     app.use(path, async (c, next) => {
       c.header("Cache-Control", "no-store")
       await next()
     })
   }
   app.use("/profiles/*", requireAuth)
+  app.use("/diagnostics/heap", requireAuth)
   app.use("/profiles", requireAuth)
   app.use("/plugins/*", requireAuth)
   app.use("/plugins", requireAuth)
@@ -12599,6 +12601,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (isLoopbackPeer(remoteAddress, c.req.raw.headers)) return undefined
     return c.json({ error: { type: "forbidden", message: `${route} is answered only to loopback clients` } }, 403)
   }
+  app.get("/diagnostics/heap", heapDiagnostics(() => getInFlightCount()))
   app.get("/inflight", (c) => {
     const refused = refuseUnlessLoopback(c, "/inflight")
     if (refused) return refused

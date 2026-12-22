@@ -72,7 +72,7 @@ export function ensureTokenRouteSecret(): string {
 const digest = (value: string) => createHash("sha256").update(value).digest()
 
 /** Whether `presented` is this instance's secret. Throws when the secret file is unusable. */
-export function tokenRouteSecretMatches(presented: string | undefined): boolean {
-  const secret = ensureTokenRouteSecret()
+export function tokenRouteSecretMatches(presented: string | undefined, mode: "ensure" | "existing" = "ensure"): boolean {
+  const secret = mode === "existing" ? readSecret(configPath(TOKEN_ROUTE_SECRET_FILE)) : ensureTokenRouteSecret()
   return presented !== undefined && timingSafeEqual(digest(presented), digest(secret))
 }
