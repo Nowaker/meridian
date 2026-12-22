@@ -23,10 +23,19 @@ export function managedClaudeSdkAccessOnly(): boolean {
     : envBool("CLAUDE_SDK_ACCESS_ONLY")
 }
 
+const RENEWAL_BUFFER_MS = 5 * 60_000
+
+async function currentAccess(store: CredentialStore) {
+  const cached = await store.read().catch(() => null)
+  const oauth = cached?.claudeAiOauth
+  if (oauth && typeof oauth.expiresAt === "number" && oauth.expiresAt - Date.now() > RENEWAL_BUFFER_MS) return oauth
+  if (!store.readAuthoritative) return oauth
+  return (await store.readAuthoritative().catch(() => null))?.claudeAiOauth
+}
+
 export async function prepareManagedClaudeSdkAccess(store: CredentialStore | undefined) {
   if (!store) throw new ManagedClaudeSdkUnavailable("credential")
-  const credentials = await (store.readAuthoritative?.() ?? store.read()).catch(() => null)
-  const oauth = credentials?.claudeAiOauth
+  const oauth = await currentAccess(store)
   if (!oauth) throw new ManagedClaudeSdkUnavailable("credential")
   return prepareClaudeAccess(oauth)
 }
