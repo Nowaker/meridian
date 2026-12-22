@@ -160,15 +160,31 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   restoration so removing every tool on a continued session clears the set
   without resurrecting cached tools, and omitting `tools` with a
   `tool_addition` preserves cached tools and folds the addition on top.
-- **Passthrough tool sets are shared by content, never by lifetime.** Sessions
-  sending identical tools share one built definition set (#1410) and one raw
-  tool list (#1444), found through process-wide indexes keyed by a digest of
-  the exact bytes (tool, key and schema property order included) and held by
-  `WeakRef`: an index never keeps anything alive, so the session caches alone
-  bound memory. Measured with a 230-tool OpenCode list in isolated harnesses
-  (not whole-server memory): built sets from about 20 MiB per session to one
-  shared set; the remaining per-session heap from about 1 MiB to about 80 KiB. Shared values are read-only; each query still
-  builds its own MCP server from them.
+- **Passthrough tool sets are shared by content, and built sets are bounded
+  by count, not by session.** Sessions sending identical tools share one built
+  definition set (#1410) and one raw tool list (#1444), found through
+  process-wide indexes keyed by a digest of the exact bytes (tool, key and
+  schema property order included). Shared values are read-only; each query
+  still builds its own MCP server from them.
+  - *Raw lists* are indexed by `WeakRef`, so the session tool cache alone
+    bounds them (about 80 KiB of extra heap per session after sharing).
+  - *Built sets* are kept in a process-wide LRU of the 16 most recently used
+    distinct sets (`RECENT_DEFINITION_SETS`); the per-session MCP cache holds
+    the tool-set key (names and schemas) and the build inputs, with the
+    content-shared raw list, never the built set. Until 2026-12-22 each session
+    entry held its built set, so the 1,000-entry session cache kept one set per
+    distinct tool list it had seen. A fleet's OpenCode sessions send many
+    distinct lists (each project brings its own MCP servers and skills: 214
+    sessions and 43 distinct tool counts in a day on mini), one 400-tool set is
+    about 20-25 MiB, and mini's Meridian grew from 0.7 GB to 5.6 GB in a day.
+    Measured through the whole server with a mocked SDK and the 230-tool
+    fixture made distinct per session: 40 sessions held +523 MiB before (13 MiB
+    each, still rising), +224 MiB after (flat once 16 sets are held).
+  - A turn whose tools differ from the session's only in descriptions or
+    order keeps the session's definitions, as before. A set dropped from the
+    LRU is rebuilt on its next use from the session's stored inputs, so it
+    advertises exactly what the evicted set did (about 30 ms for 230 tools).
+    A running query keeps its set alive until it ends.
 - **A client that defers tools is never auto-deferred; one that also brings
   its own `ToolSearch` gets the only search path.** The session pin holds the
   auto-defer answer (#861), so a threshold crossing cannot flip the tool

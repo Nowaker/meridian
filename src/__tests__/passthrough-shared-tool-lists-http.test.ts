@@ -2,8 +2,9 @@
  * The server commits a session's tool list through `sharedToolList`, so two
  * sessions that sent the same tools hold one list between them, and a
  * session that sent different tools keeps its own. Unit tests cover the
- * helper; this pins the server's commit path, where the per-session tool
- * cache lives.
+ * helper; this pins the server's commit paths, where the per-session tool and
+ * MCP caches live. A request may commit its parsed list more than once (one
+ * per cache), so commits are grouped by the request's own parsed list.
  */
 
 import { describe, it, expect, beforeEach, afterAll, spyOn } from "bun:test"
@@ -39,6 +40,13 @@ const spy = spyOn(passthroughTools, "sharedToolList").mockImplementation(<T exte
 })
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
+
+/** One entry per parsed request list, with every list its commits returned. */
+function commitsByRequest() {
+  const byInput = new Map<object[], Set<object[]>>()
+  for (const { input, output } of committed) byInput.set(input, (byInput.get(input) ?? new Set()).add(output))
+  return [...byInput].map(([input, outputs]) => ({ input, outputs: [...outputs] }))
+}
 
 function tools(description = "Read a file") {
   return ["read", "write", "bash"].map(name => ({
@@ -77,11 +85,13 @@ describe("sessions share committed tool lists", () => {
     await post(app, "ses_list_a", tools())
     await post(app, "ses_list_b", tools())
 
-    expect(committed).toHaveLength(2)
-    const [first, second] = committed
-    // Each request parsed its own copy; the second commit got the first's.
+    const requests = commitsByRequest()
+    expect(requests).toHaveLength(2)
+    const [first, second] = requests
+    // Each request parsed its own copy; every commit of the second got the first's.
     expect(second!.input).not.toBe(first!.input)
-    expect(second!.output).toBe(first!.output)
+    expect(first!.outputs).toEqual([first!.input])
+    expect(second!.outputs).toEqual([first!.input])
   })
 
   it("keeps a session that sent different tools on its own list", async () => {
@@ -89,8 +99,9 @@ describe("sessions share committed tool lists", () => {
     await post(app, "ses_list_c", tools())
     await post(app, "ses_list_d", tools("Open a file"))
 
-    expect(committed).toHaveLength(2)
-    expect(committed[1]!.output).not.toBe(committed[0]!.output)
-    expect(committed[1]!.output).toBe(committed[1]!.input)
+    const requests = commitsByRequest()
+    expect(requests).toHaveLength(2)
+    expect(requests[0]!.outputs).toEqual([requests[0]!.input])
+    expect(requests[1]!.outputs).toEqual([requests[1]!.input])
   })
 })

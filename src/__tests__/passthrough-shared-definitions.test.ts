@@ -36,7 +36,7 @@ installMcpToolsMock(() => ({
 }))
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
-const { sharedPassthroughMcpServer } = await import("../proxy/passthroughTools")
+const { sharedPassthroughMcpServer, recentPassthroughDefinitionCount, RECENT_DEFINITION_SETS } = await import("../proxy/passthroughTools")
 
 function tools(description = "Read a file") {
   return ["read", "write", "bash"].map(name => ({
@@ -46,7 +46,7 @@ function tools(description = "Read a file") {
   }))
 }
 
-async function post(app: any, session: string) {
+async function post(app: any, session: string, description?: string) {
   const res = await app.fetch(new Request("http://localhost/v1/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-opencode-session": session },
@@ -55,7 +55,7 @@ async function post(app: any, session: string) {
       max_tokens: 1024,
       stream: false,
       messages: [{ role: "user", content: `hello from ${session}` }],
-      tools: tools(),
+      tools: tools(description),
     }),
   }))
   expect(res.status).toBe(200)
@@ -74,6 +74,19 @@ describe("passthrough definitions shared across sessions", () => {
     await post(app, "shared-b")
     expect(builtToolLists.length).toBe(2)
     expect(builtToolLists[1]).toBe(builtToolLists[0])
+  })
+
+  it("holds only the most recent distinct sets and rebuilds a returning session's as it first registered it", async () => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    for (let i = 0; i < RECENT_DEFINITION_SETS + 1; i++) await post(app, `project-${i}`, `Project ${i} tool`)
+    expect(recentPassthroughDefinitionCount()).toBe(RECENT_DEFINITION_SETS)
+    const first = builtToolLists[0]
+    await post(app, "project-0", "Project 0 tool, reworded")
+    const returning = builtToolLists.at(-1)
+    expect(returning).not.toBe(first)
+    const advertised = (definitions: unknown) => (definitions as { name: string; description: string }[]).map(({ name, description }) => [name, description])
+    expect(advertised(returning)).toEqual(advertised(first))
+    expect(recentPassthroughDefinitionCount()).toBe(RECENT_DEFINITION_SETS)
   })
 
   it("builds a separate set for any input the build reads", () => {

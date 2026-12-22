@@ -5,8 +5,8 @@
  * continuation request keeps its cached set instead of re-rendering the prompt
  * without it. That cache holds every session's full tool array — names,
  * descriptions and JSON schemas — so an unbounded map grows for the life of the
- * process. The neighbouring `sessionMcpCache` is already an LRU for exactly
- * this reason; this one was a plain Map.
+ * process. The neighbouring session caches are LRUs for exactly this reason;
+ * this one was a plain Map.
  *
  * That matters for cost, not just memory: the eventual OOM restart drops the
  * in-memory session caches, and every live conversation then replays against a
