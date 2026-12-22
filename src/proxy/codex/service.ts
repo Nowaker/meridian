@@ -56,6 +56,11 @@ const failureRuns = new Map<string, CodexUsageFailure>()
 const workspaceNames = new Map<string, { name: string | null; until: number }>()
 const workspaceLookups = new Map<string, Promise<void>>()
 
+/** Seats with a cached usage reading. */
+export function codexUsageCacheCount(): number {
+  return lastGood.size
+}
+
 export function resetCodexUsageCache(): void {
   lastGood.clear()
   inFlight.clear()

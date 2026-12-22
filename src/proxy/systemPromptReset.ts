@@ -20,6 +20,10 @@ export function requestsSystemPromptReset(value: string | undefined): boolean {
 export class PendingSystemPromptResets {
   private readonly keys = new LRUMap<string, true>(1000)
 
+  get size(): number {
+    return this.keys.size
+  }
+
   arm(key: string): void {
     this.keys.set(key, true)
   }

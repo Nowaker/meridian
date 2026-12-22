@@ -40,7 +40,7 @@ import { chatGptResetLedgerPath, chatGptStorePath } from './chatgpt/paths'
 import { createResetRedeemer, resetCreditKey, type ResetRedeemResult } from './chatgpt/resetRedeem'
 import { createResetScheduler, type ResetEvent } from './chatgpt/resetScheduler'
 import { codexBindingWindow } from './codex/windows'
-import { currentCodexUsageEvidence, forgetCodexUsage, getCodexUsage } from './codex/service'
+import { codexUsageCacheCount, currentCodexUsageEvidence, forgetCodexUsage, getCodexUsage } from './codex/service'
 import type { CodexUsageResponse } from './codex/types'
 import { createUpstreamRegistry, isImageEndpoint, UnknownProviderError, type UpstreamEndpoint } from './upstream/backend'
 import { createClaudeBackend } from './upstream/claude'
@@ -95,11 +95,11 @@ import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { describeClaudeRenewalNotice, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
+import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, oauthResetOutcomeCount, oauthUsageCacheCount } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { buildProfileCatalog, cachedProfileCatalog, displayClaudeFacts, listChatGptPlaceholders, profileCatalogSchema, type ChatGptCatalogEntry } from "./profileCatalog"
 import { importProfileCatalog } from "./profileCatalogImport"
-import { peekClaudeAuthStatus } from "./models"
+import { authStatusCacheCount, peekClaudeAuthStatus } from "./models"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
 import { DEFAULT_PROXY_CONFIG, resolveBackendConfig } from "./types"
@@ -161,7 +161,7 @@ import { promisify } from "util"
 import { randomUUID } from "crypto"
 import { withClaudeLogContext } from "../logger"
 import { parseToolInputObject } from "./toolInputJson"
-import { createPassthroughMcpServer, sharedPassthroughMcpServer, sharedToolList, createPassthroughReplayToolNameRenderer, resolveClientToolName, normalizeToolInput, hasRepairableToolInput, computeToolSetKey, toolUseSignature, PASSTHROUGH_MCP_NAME, PASSTHROUGH_MCP_PREFIX, passthroughMcpPrefix, resolveAutoDeferDecision, clientOwnsToolSearch, sdkOwnsPrefixedToolSearch, referencedToolNames, clientSearchRegistrationTools } from "./passthroughTools"
+import { createPassthroughMcpServer, sharedPassthroughMcpServer, recentPassthroughDefinitionCount, sharedToolList, sharedToolListCount, createPassthroughReplayToolNameRenderer, resolveClientToolName, normalizeToolInput, hasRepairableToolInput, computeToolSetKey, toolUseSignature, PASSTHROUGH_MCP_NAME, PASSTHROUGH_MCP_PREFIX, passthroughMcpPrefix, resolveAutoDeferDecision, clientOwnsToolSearch, sdkOwnsPrefixedToolSearch, referencedToolNames, clientSearchRegistrationTools } from "./passthroughTools"
 import { describeLocalBootIdentity } from "./session/processIncarnation"
 import { openCodePrimaryAgentContextHash, requiresOpenCodeAgentReplay } from "./adapters/opencodeAgentContext"
 import { openCodeInstructionSections } from "./adapters/opencodeInstructionSections"
@@ -175,7 +175,7 @@ import { classifyTurnOutcome, createRecoveryLifter, hasTruncatableText, shouldAt
 import { resolveAgentAlias } from "./agentMatch"
 import { LRUMap } from "../utils/lruMap"
 
-import { telemetryStore, diagnosticLog, createTelemetryRoutes, landingHtml, renderPrometheusMetrics, resolveTelemetryConfig, telemetryEnvSources, diagnosticLogCapacity, injectedClaudeRefusalMarker } from "../telemetry"
+import { telemetryStore, diagnosticLog, createTelemetryRoutes, landingHtml, renderPrometheusMetrics, resolveTelemetryConfig, telemetryEnvSources, diagnosticLogCapacity, injectedClaudeRefusalMarker, telemetryRingCounts } from "../telemetry"
 import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResults, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
@@ -197,7 +197,7 @@ import {
   isDesignAuthFailure,
   DESIGN_UPSTREAM_ORIGIN,
 } from "./design"
-import { checkPluginConfigured, isPluginlessOpenCodeRequest, notePluginlessOpenCodeRequest } from "./setup"
+import { checkPluginConfigured, isPluginlessOpenCodeRequest, notePluginlessOpenCodeRequest, pluginlessWarningCount } from "./setup"
 import { checkPiExtensionConfigured, noteMissingPiScrubRequest, notePluginlessPiRequest } from "./piSetup"
 import { describeBuildDrift } from "./buildInfo"
 import { buildRuntime } from "./buildRuntime"
@@ -355,6 +355,7 @@ import { profileStartBody, profileLoginCompleteBody, profileAddCompleteBody } fr
 import { filterBetasForProfile, getBetaPolicyFromEnv } from "./betas"
 import { createFileChangeHook, extractFileChangesFromMessages, formatFileChangeSummary, type FileChange } from "./fileChanges"
 import { SessionDeletionCleanupOwner } from "./session/deletionCleanup"
+import { heldLockTokenCount } from "./session/liveLockTokens"
 import { detectTokenAnomalies, formatAnomalyAlerts, type TokenSnapshot } from "./tokenHealth"
 import { computeCacheHitRate, formatUsageSummary } from "./tokenUsage"
 import { sanitizeTextContent } from "./sanitize"
@@ -391,6 +392,7 @@ import {
   warnHeaderlessToolLoopOnce,
   markSessionInterrupted,
   takeInterruptedTurn,
+  sessionCacheCounts,
   type PrioritySessionPublication,
 } from "./session/cache"
 import {
@@ -431,7 +433,9 @@ import {
   attachPinnedTranscript,
   commitFork,
   canonicalizeTranscriptLocator,
+  deferredLeaseReleaseCount,
   ensureTranscriptJournaled,
+  lifecycleRecordCount,
   prepareForkForPublication,
   publishPinnedTranscript as publishTranscript,
   registerLiveTranscript,
@@ -13237,7 +13241,44 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (isLoopbackPeer(remoteAddress, c.req.raw.headers)) return undefined
     return c.json({ error: { type: "forbidden", message: `${route} is answered only to loopback clients` } }, 403)
   }
-  app.get("/diagnostics/heap", heapDiagnostics(() => getInFlightCount()))
+  // What each count holds, and what is left out: SPEC.md, *Fork-only heap diagnostics*.
+  const cacheCounts = () => ({
+    ...sessionCacheCounts(),
+    sessionDiscoveredTools: sessionDiscoveredTools.size,
+    sessionToolLists: sessionToolCache.size,
+    sessionMcpDefinitions: sessionMcpCache.size,
+    sessionDeferPins: sessionDeferPin.size,
+    sharedToolLists: sharedToolListCount(),
+    builtToolDefinitions: recentPassthroughDefinitionCount(),
+    idleStalls: idleStalls.size,
+    systemPromptResets: pendingSystemPromptResets.size,
+    priorityAssignments: priorityAssignments.size,
+    pluginlessWarnings: pluginlessWarningCount(),
+    cacheKeepaliveSessions: cacheKeepalive.size,
+    cacheKeepaliveTurns: cacheKeepalive.activeTurnKeys,
+    sessionTurns: processSessionTurns.size,
+    sessionTree: processSessionTree.size,
+    transcriptPins: activeSessionGcPins.size,
+    transcriptPinRoots: pinsProtectedAt.size,
+    transcriptRecords: lifecycleRecordCount(sessionStoreDir),
+    transcriptDeletions: sessionDeletionOwner.size,
+    deferredLeaseReleases: deferredLeaseReleaseCount(sessionStoreDir),
+    lockTokens: heldLockTokenCount(),
+    httpRequests: inflight.size,
+    requestAborts: activeRequestAborts.size,
+    shutdownLabels: activeShutdownLabels.size,
+    internalAdmissions: internalAdmissions.size,
+    busySdkRoots: busySdkRoots.size,
+    chatGptTurns: chatGptLedger.size,
+    adminSessions: adminSessions.size(),
+    oauthResetOutcomes: oauthResetOutcomeCount(),
+    oauthUsageProfiles: oauthUsageCacheCount(),
+    codexUsageSeats: codexUsageCacheCount(),
+    authStatusProfiles: authStatusCacheCount(),
+    ...telemetryRingCounts(),
+    ...antigravity?.cacheCounts(),
+  })
+  app.get("/diagnostics/heap", heapDiagnostics({ inFlightCount: () => getInFlightCount(), cacheCounts }))
   app.get("/inflight", (c) => {
     const refused = refuseUnlessLoopback(c, "/inflight")
     if (refused) return refused

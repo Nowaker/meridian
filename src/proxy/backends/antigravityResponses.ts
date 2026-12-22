@@ -18,6 +18,8 @@ export class AgResponseStore {
     this.trim()
   }
 
+  get size(): number { return this.entries.size }
+
   private trim() {
     while (this.entries.size > this.limits.entries || this.bytes > this.limits.bytes) this.remove(this.entries.keys().next().value!)
   }

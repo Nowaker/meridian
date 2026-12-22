@@ -38,6 +38,10 @@ export function lockTokenIsHeld(token: string): boolean {
   return liveLockTokens.has(token)
 }
 
+export function heldLockTokenCount(): number {
+  return liveLockTokens.size
+}
+
 export function sameProcessIncarnation(left: ProcessIncarnation, right: ProcessIncarnation): boolean {
   return left.pid === right.pid
     && left.hostId === right.hostId

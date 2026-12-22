@@ -780,6 +780,20 @@ export class AntigravityRuntime {
     }
     this.interruptedContinuations.delete(key)
   }
+  /** Entries per long-lived collection, for the heap diagnostics route. */
+  cacheCounts() {
+    return {
+      antigravityRuns: this.runs.size,
+      antigravitySettlingRuns: this.settling.size,
+      antigravityToolOwners: this.toolOwners.size,
+      antigravityConsumedTools: this.consumedTools.size,
+      antigravityRecoveringTools: this.recoveringTools.size,
+      antigravityInterruptedContinuations: this.interruptedContinuations.size,
+      antigravityInterruptedJoins: this.interruptedJoins.size,
+      antigravityRequests: this.requests.length,
+      antigravityNativeActivity: this.nativeActivity.length,
+    }
+  }
   mcpUrl = ""
   draining = false
   cliVersion = ""

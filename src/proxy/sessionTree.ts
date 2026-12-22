@@ -140,6 +140,11 @@ export class SessionTreeRegistry {
     }
   }
 
+  /** Live requests currently registered. */
+  get size(): number {
+    return this.entries.size
+  }
+
   /** Live requests whose ancestry chain reaches `sessionKey`, nearest first. */
   descendantsOf(sessionKey: string): SessionTreeEntry[] {
     const visitedKeys = new Set<string>([sessionKey])

@@ -130,6 +130,15 @@ let cacheEpoch = 0
  */
 let interruptedTurns = new LRUMap<string, InterruptedTurnRecord>(activeMaxSessions)
 
+/** Entries held by each in-memory session cache, for the heap diagnostics route. */
+export function sessionCacheCounts() {
+  return {
+    sessions: sessionCache.size,
+    sessionFingerprints: fingerprintCache.size,
+    interruptedTurns: interruptedTurns.size,
+  }
+}
+
 function isSessionStoreTransactionActive(): boolean {
   return !!activeStoreBackend() && connectionFor(getSessionStoreDir()).scope !== undefined
 }

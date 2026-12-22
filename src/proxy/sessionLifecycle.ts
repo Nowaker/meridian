@@ -48,6 +48,7 @@ import {
   fileDigest,
   getStoreLockWaitMs,
   openStoreDatabase,
+  peekStoreDatabase,
   retireImportedFile,
   STORE_DATABASE_NAME,
   type StoreDatabase,
@@ -361,6 +362,11 @@ export async function releaseActiveTranscriptLease(
 
 /** Joined writers' leases whose release met a busy lock, by store directory. */
 const deferredLeaseReleases = new Map<string, Map<string, ActiveTranscriptLease>>()
+
+/** Leases of joined writers in one store still waiting for their release to be retried. */
+export function deferredLeaseReleaseCount(storeDir: string): number {
+  return deferredLeaseReleases.get(storeDir)?.size ?? 0
+}
 
 /**
  * Release the lease of a writer that has already been joined.
@@ -1896,6 +1902,12 @@ interface LifecycleCache {
 // read of it touches one row; after another process commits, only the rows it
 // wrote are read and checked again.
 const lifecycleCaches = new WeakMap<StoreDatabase, LifecycleCache>()
+
+/** Transcript records cached from one store's journal; 0 while its database is not open. */
+export function lifecycleRecordCount(storeDir: string): number {
+  const database = peekStoreDatabase(storeDir)
+  return (database && lifecycleCaches.get(database)?.records.size) ?? 0
+}
 
 const UPSERT_RESOURCE = "INSERT INTO lifecycle_resources (key, seq, record) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET seq = excluded.seq, record = excluded.record"
 const DELETE_RESOURCE = "DELETE FROM lifecycle_resources WHERE key = ?"

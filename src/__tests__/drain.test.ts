@@ -698,7 +698,7 @@ describe("POST /drain", () => {
     const forwarded: string[] = []
     const backend = spyOn(antigravityBackend, "createAntigravityServer").mockImplementation(config => ({
       config, app: { fetch: async request => { forwarded.push(new URL(request.url).pathname); return Response.json({ fixture: true }) } },
-      closeBackend: async () => {}, providerStatus: async () => disabledProvider("antigravity"),
+      closeBackend: async () => {}, providerStatus: async () => disabledProvider("antigravity"), cacheCounts: () => ({}),
       beginDrain: () => {}, getInFlightCount: () => 0,
     }))
     const proxy = createProxyServer({ ...TEST_CONFIG, backend: "combined" })
@@ -730,7 +730,7 @@ describe("POST /drain", () => {
     let forwards = 0
     const backend = spyOn(antigravityBackend, "createAntigravityServer").mockImplementation(config => ({
       config, app: { fetch: async () => { forwards++; return Response.json({ fixture: true }) } },
-      closeBackend: async () => {}, providerStatus: async () => disabledProvider("antigravity"),
+      closeBackend: async () => {}, providerStatus: async () => disabledProvider("antigravity"), cacheCounts: () => ({}),
       beginDrain: () => {}, getInFlightCount: () => 0,
     }))
     try {
@@ -760,7 +760,7 @@ describe("POST /drain", () => {
     let cancelStarted = false
     const backend = spyOn(antigravityBackend, "createAntigravityServer").mockImplementation(config => ({
       config, app: { fetch: async () => new Response(new ReadableStream<Uint8Array>({ cancel() { cancelStarted = true; return joined } })) },
-      closeBackend: async () => {}, providerStatus: async () => disabledProvider("antigravity"),
+      closeBackend: async () => {}, providerStatus: async () => disabledProvider("antigravity"), cacheCounts: () => ({}),
       beginDrain: () => {}, getInFlightCount: () => 0,
     }))
     const proxy = createProxyServer({ ...TEST_CONFIG, backend: "combined" })

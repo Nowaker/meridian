@@ -457,6 +457,11 @@ export function sharedToolList<T extends object>(tools: T[]): T[] {
   return tools
 }
 
+/** Distinct tool lists indexed, including any collected since but not yet dropped from the index. */
+export function sharedToolListCount(): number {
+  return sharedToolLists.size
+}
+
 type PassthroughMcpServer = ReturnType<typeof createPassthroughMcpServer>
 
 /** How many distinct built definition sets the process keeps (src/proxy/SPEC.md → Decisions). */

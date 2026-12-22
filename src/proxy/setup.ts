@@ -290,6 +290,10 @@ export function checkPluginConfigured(configPath?: string, expectedPluginPath?: 
  */
 const pluginlessWarned = new LRUMap<string, true>(256)
 
+export function pluginlessWarningCount(): number {
+  return pluginlessWarned.size
+}
+
 /** Reset the warned-session memory. Used by tests. */
 export function clearPluginlessWarnings(): void {
   pluginlessWarned.clear()

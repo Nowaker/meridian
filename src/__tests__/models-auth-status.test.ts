@@ -164,6 +164,7 @@ mock.module("../proxy/setup", () => ({
   checkPluginConfigured: () => false,
   isPluginlessOpenCodeRequest: () => false,
   notePluginlessOpenCodeRequest: () => undefined,
+  pluginlessWarningCount: () => 0,
 }))
 /** Stands in for the real store's write announcement (asserted in credential-written.test.ts). */
 const credentialWriteListeners = new Set<(key: string) => void>()

@@ -31,6 +31,7 @@ export class AgCompletedAnswers {
   constructor(private readonly state?: AgState) {
     this.store = new AgResponseStore({ entries: 128, bytes: 16 * 1024 * 1024, entryBytes: 1024 * 1024, ttlMs: 30 * 60_000 }, undefined, state, 'completed-answers')
   }
+  get size(): number { return this.store.size }
   private fingerprint(request: AgRequest, history = historyKey) {
     return createHash('sha256').update(stable([contractKey(request), history(request.messages), request.tool_choice])).digest('hex')
   }

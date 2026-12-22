@@ -94,6 +94,11 @@ export class ChatGptTurnLedger<Ctx extends object> {
   private readonly contextByRequest = new Map<string, Ctx>()
   private readonly notesByContext = new WeakMap<Ctx, ChatGptTurnNotes>()
 
+  /** Admitted requests whose turn has not settled. */
+  get size(): number {
+    return this.contextByRequest.size
+  }
+
   open(context: Ctx, features: ChatGptFeatures): ChatGptTurnNotes {
     let notes = this.notesByContext.get(context)
     if (!notes) {

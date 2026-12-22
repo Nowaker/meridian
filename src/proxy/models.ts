@@ -609,6 +609,11 @@ interface AuthCache {
 }
 const profileAuthCaches = new Map<string, AuthCache>()
 
+/** Profiles with a cached auth status. */
+export function authStatusCacheCount(): number {
+  return profileAuthCaches.size
+}
+
 interface CachedAuthRefresh extends AuthRefresh {
   promise: Promise<ClaudeAuthStatus | null>
   resultPending: boolean

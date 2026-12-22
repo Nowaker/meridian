@@ -79,6 +79,11 @@ export class IdleStallTracker {
     private readonly capacity: number,
   ) {}
 
+  /** Sessions with a recorded streak. */
+  get size(): number {
+    return this.counts.size
+  }
+
   /** Clear a session's streak. Call on any completed turn — a turn that
    *  finished is proof the session can still make progress. */
   clear(sessionKey: string): void {

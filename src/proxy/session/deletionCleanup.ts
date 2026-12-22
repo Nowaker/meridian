@@ -17,6 +17,11 @@ function directoryKey(directory: string): string {
 export class SessionDeletionCleanupOwner {
   private readonly pending = new Set<Promise<void>>()
 
+  /** Deletions not yet joined, including those whose cleanup failed. */
+  get size(): number {
+    return this.pending.size
+  }
+
   run<T>(operation: () => Promise<T>): Promise<T> {
     return owners.run(this, operation)
   }

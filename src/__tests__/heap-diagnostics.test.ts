@@ -2,6 +2,7 @@ import { test } from "bun:test"
 
 for (const name of [
   "heap diagnostics require direct authenticated HTTP, never create a secret, and default to scalars",
+  "cache counts rise with the sessions a passthrough request adds and expose no keys",
   "an explicitly enabled idle type walk returns counts and cools down the next request",
 ]) {
   test(name, () => {

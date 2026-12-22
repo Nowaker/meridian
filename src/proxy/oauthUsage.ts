@@ -266,6 +266,11 @@ const rateLimitRunByProfile = new Map<string, { tokenHash: string; count: number
 const lastRateLimitRefreshAtByProfile = new Map<string, number>()
 const DEFAULT_KEY = "__default__"
 
+/** Profiles with a cached usage reading. */
+export function oauthUsageCacheCount(): number {
+  return cacheByProfile.size
+}
+
 function recordFailure(cacheKey: string, reason: OAuthUsageError): void {
   const prev = failureByProfile.get(cacheKey)
   failureByProfile.set(cacheKey, {
@@ -697,6 +702,11 @@ const RESET_LEDGER_TTL_MS = 15 * 60_000
 const resetInflightByScope = new Map<string, { requestId: string; grantId: string }>()
 /** Settled, dispatched outcomes keyed by scope + request ID, oldest first. */
 const resetLedger = new Map<string, { grantId: string; result: OAuthResetResult; settledAt: number }>()
+
+/** Settled reset outcomes remembered by request ID. */
+export function oauthResetOutcomeCount(): number {
+  return resetLedger.size
+}
 
 function resetLedgerKey(scope: string, requestId: string): string {
   return `${scope}\u0000${requestId}`

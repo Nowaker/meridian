@@ -29,6 +29,7 @@ export function agEventStream(events: AgResponseEvent[], startingAfter = -1): Re
 export class AgResponseJobs {
   private readonly jobs = new Map<string, { scope: string; abort: AbortController; done: Promise<void>; events: AgResponseEvent[] }>()
   constructor(private readonly store: AgResponseStore) {}
+  get size(): number { return this.jobs.size }
   start(scope: string, input: unknown[], model: string, execute: (signal: AbortSignal, id: string) => Promise<Response>): Record<string, unknown> {
     if (this.jobs.size >= 32) throw new AntigravityError('Too many background responses', 429, 'rate_limit_error')
     const id = 'resp_agy_' + randomUUID().replaceAll('-', '')

@@ -54,6 +54,10 @@ export class MemoryDiagnosticLogStore implements IDiagnosticLogStore {
     this.buffer = new Array(this.capacity).fill(null)
   }
 
+  get size(): number {
+    return this.count
+  }
+
   log(entry: Omit<DiagnosticLog, "timestamp">): void {
     this.buffer[this.head] = { ...entry, timestamp: Date.now() }
     this.head = (this.head + 1) % this.capacity

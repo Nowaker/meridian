@@ -55,7 +55,7 @@ export function agStreamHoldMs(): number {
   const value = Number(raw)
   return Number.isSafeInteger(value) ? Math.min(value, 90_000) : 45_000
 }
-export function createAntigravityServer(config: ProxyConfig, runtime = new AntigravityRuntime({ ...config.antigravity, maxConcurrent: config.antigravity?.maxConcurrent ?? config.maxConcurrent })): ProxyServer & { closeBackend(): Promise<void>; providerStatus(): Promise<ProviderUsage> } {
+export function createAntigravityServer(config: ProxyConfig, runtime = new AntigravityRuntime({ ...config.antigravity, maxConcurrent: config.antigravity?.maxConcurrent ?? config.maxConcurrent })): ProxyServer & { closeBackend(): Promise<void>; providerStatus(): Promise<ProviderUsage>; cacheCounts(): Record<string, number> } {
   if (config.profiles?.length || config.defaultProfile) throw new Error("Antigravity does not support Claude profile configuration")
   const responses = new AgResponseStore(undefined, undefined, runtime.state)
   const completedAnswers = new AgCompletedAnswers(runtime.state)
@@ -503,6 +503,12 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
   }
   return {
     app: { fetch }, config, providerStatus,
+    cacheCounts: () => ({
+      ...runtime.cacheCounts(),
+      antigravityResponses: responses.size,
+      antigravityResponseJobs: responseJobs.size,
+      antigravityCompletedAnswers: completedAnswers.size,
+    }),
     initPlugins: () => runtime.initialize(),
     beginDrain: () => { runtime.draining = true },
     forceAbortInFlight: () => { for (const run of runtime.runs.values()) run.abort(new Error("Backend shutting down")) },

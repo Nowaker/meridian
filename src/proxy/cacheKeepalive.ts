@@ -471,6 +471,11 @@ export class CacheKeepaliveScheduler<R> {
     return this.entries.size
   }
 
+  /** Session keys with a real turn running. */
+  get activeTurnKeys(): number {
+    return this.turns.size
+  }
+
   /** Beats that have not settled yet, including aborted ones. */
   get inFlight(): number {
     return this.running.size

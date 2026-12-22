@@ -145,6 +145,14 @@ export const diagnosticLog: IDiagnosticLogStore = stores.diagnostics
  */
 export const diagnosticLogCapacity: number | null = stores.diagnosticLogCapacity
 
+/** Rows the in-memory rings hold; 0 while persisting, when the rows live in SQLite. */
+export function telemetryRingCounts() {
+  return {
+    telemetryRequests: telemetryStore instanceof MemoryTelemetryStore ? telemetryStore.size : 0,
+    diagnosticLogs: diagnosticLog instanceof MemoryDiagnosticLogStore ? diagnosticLog.size : 0,
+  }
+}
+
 export { MemoryTelemetryStore } from "./store"
 export { MemoryDiagnosticLogStore } from "./logStore"
 export { createTelemetryRoutes } from "./routes"

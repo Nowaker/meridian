@@ -9,7 +9,13 @@ const MAX_TYPE_NAME_BYTES = 128
 const BUN_JSC_MODULE: string = "bun:jsc"
 let nextWalkAt = 0
 
-export function heapDiagnostics(inFlightCount: () => number) {
+export interface HeapDiagnosticsSources {
+  inFlightCount(): number
+  /** Entry count per long-lived in-memory collection. Each must be O(1): this runs on every request to the route. */
+  cacheCounts(): Record<string, number>
+}
+
+export function heapDiagnostics({ inFlightCount, cacheCounts }: HeapDiagnosticsSources) {
   const typesEnabled = process.env.MERIDIAN_HEAP_DIAGNOSTICS_TYPES === "1"
   return async (c: Context): Promise<Response> => {
     if (!trustedLoopback(c)) return c.json({ code: "loopback_required" }, 403)
@@ -29,6 +35,7 @@ export function heapDiagnostics(inFlightCount: () => number) {
       memory: process.memoryUsage(),
       bunHeapSize: jsc?.heapSize() ?? null,
       inFlight: inFlightCount(),
+      caches: cacheCounts(),
     }
     if (c.req.raw.method !== "GET" || c.req.query("types") !== "1") return c.json(scalar)
     if (!jsc || scalar.bunHeapSize === null) return c.json({ ...scalar, code: "types_unsupported" }, 501)
