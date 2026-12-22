@@ -13,6 +13,7 @@ import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManaged
 import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
 import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAccessRefusal } from "./injectedClaudeRefresh"
 import { injectedTokenRoutes } from "./injectedTokenRoutes"
+import { heapDiagnostics } from "./heapDiagnostics"
 import { ensureTokenRouteSecret } from "./tokenRouteSecret"
 import { chatGptSeatBlocksInjection, withInjectedChatGptSeats } from "./chatgpt/injectedSource"
 import { resolveChatGptSource } from './chatgpt/config'
@@ -62,7 +63,7 @@ import { IdleStallCeilingError, IdleStallTracker, idleStallRequestKey } from "./
 import { resolveSessionGcLimits } from "./sessionGcLimits"
 import { isClientStop, linkRequestAbort, type RequestAbortLink } from "./requestAbort"
 import { processSessionTree, truncateSessionKey, type SessionTreeRegistration } from "./sessionTree"
-import { StageClock, acceptRequestId, currentStageClock, formatFirstTokenTiming, formatPostFlushTiming, runWithStageClock, sdkStageObserver, serverTimingComment, stageStart, stageTelemetry, timeStage, withStageHeaders } from "./stageClock"
+import { StageClock, acceptRequestId, currentStageClock, formatFirstTokenTiming, formatPostFlushTiming, formatUpstreamStartTiming, runWithStageClock, sdkStageObserver, serverTimingComment, stageStart, stageTelemetry, timeStage, withStageHeaders } from "./stageClock"
 import { stageWaitMs, upstreamStartMs, upstreamTtftMs } from "../telemetry/stages"
 import {
   CacheKeepaliveScheduler,
@@ -2297,7 +2298,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   app.use("/telemetry", requireAdminPageAuth)
   app.use("/metrics", requireAuth)
   app.use("/build-status", requireAdminApiAuth)
-  for (const path of ["/profiles/access-tokens", "/profiles/injected-tokens"]) {
+  for (const path of ["/profiles/access-tokens", "/profiles/injected-tokens", "/diagnostics/heap"]) {
     app.use(path, async (c, next) => {
       c.header("Cache-Control", "no-store")
       await next()
@@ -2310,6 +2311,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   app.use("/profiles/*", (c, next) => machineProfilePaths.has(c.req.path.replace(/\/$/, ""))
     ? requireAuth(c, next)
     : requireAdminPageAuth(c, next))
+  app.use("/diagnostics/heap", requireAuth)
   app.use("/profiles", requireAdminPageAuth)
   app.use("/plugins/*", requireAdminPageAuth)
   app.use("/plugins", requireAdminPageAuth)
@@ -8172,8 +8174,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   bytesSent += stageComment.byteLength
                 }
                 controller.enqueue(payload)
-                // The proxy's heartbeat is an SSE comment, not a turn frame.
-                if (requestMeta.injectedClaude && source !== "heartbeat") injectedReplayBarrier ??= "stream_output"
+                // Heartbeats and stage timings are SSE comments, not turn frames.
+                if (requestMeta.injectedClaude && source !== "heartbeat" && source !== "stage_timing") injectedReplayBarrier ??= "stream_output"
                 if (source.includes("content_block") || source.includes("tool_block") || source.includes("tool_input")) {
                   clientAssistantContentExposed = true
                 }
@@ -8193,6 +8195,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 })
                 throw error
               }
+            }
+
+            // The CLI has started: what follows is the provider's time, and a
+            // replay before output reports its own start.
+            let stageUpstreamCommentAttempt = 0
+            const announceUpstreamStart = (): void => {
+              if (!streamStageClock || stageStartCommentSent || stageUpstreamCommentAttempt === streamStageClock.attempt) return
+              const timing = formatUpstreamStartTiming(streamStageClock)
+              if (!timing) return
+              stageUpstreamCommentAttempt = streamStageClock.attempt
+              safeEnqueue(encoder.encode(serverTimingComment(timing)), "stage_timing")
             }
 
             // Build SDK UUID map for the streaming path (declared before try for storeSession access).
@@ -8918,6 +8931,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     exitedBeforeCanonicalTerminal = true
                     break
                   }
+
+                  if (message.type === "system" && message.subtype === "init") announceUpstreamStart()
 
                   // Capture session ID and only client-visible assistant
                   // UUIDs. Hidden digest assistants share the same client slot
@@ -13119,6 +13134,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (isLoopbackPeer(remoteAddress, c.req.raw.headers)) return undefined
     return c.json({ error: { type: "forbidden", message: `${route} is answered only to loopback clients` } }, 403)
   }
+  app.get("/diagnostics/heap", heapDiagnostics(() => getInFlightCount()))
   app.get("/inflight", (c) => {
     const refused = refuseUnlessLoopback(c, "/inflight")
     if (refused) return refused

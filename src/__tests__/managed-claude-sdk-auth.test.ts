@@ -56,6 +56,7 @@ installSdkMock(() => ({
     for await (const phase of child.stdout) outcome += String(phase)
     launches.push(outcome)
     const sessionId = resolveMockSdkSessionId(options, "managed-sdk-fixture")
+    yield { type: "system", subtype: "init", session_id: sessionId }
     if ((outcome === "first" && rejectInitial) || (outcome === "renewed" && rejectRenewed)) {
       await beforeRefusal?.()
       if (exposureBefore401 === "text") {
@@ -276,6 +277,10 @@ test.each(sqliteWitness ? [false] : [false, true])("a pinned injected Claude ref
   expect(launches).toEqual(["first", "renewed"])
   expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
   expect(requests).toBe(0)
+  if (stream) {
+    const starts = response.text.split("\n").filter(line => line.includes('meridian-info.flush;desc="upstream-start"'))
+    expect(starts.map(line => line.includes("meridian.retry;dur="))).toEqual([false, true])
+  }
   const metric = telemetryStore.getRecent({ limit: 1 })[0]
   expect(metric).toMatchObject({ status: 200, profileId: "fixture-profile" })
   expect(diagnosticLog.getRecent({ category: "auth" }).filter(log => log.requestId === metric?.requestId)).toEqual([

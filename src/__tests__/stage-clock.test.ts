@@ -5,6 +5,7 @@ import {
   currentStageClock,
   formatPostFlushTiming,
   formatServerTiming,
+  formatUpstreamStartTiming,
   parseServerTimingNames,
   runWithStageClock,
   stageStart,
@@ -171,6 +172,73 @@ describe("StageClock", () => {
     ])
     expect(sum(header) + sum(comment)).toBe(100 + 20 + 5 + 30 + 200 + 1500 + 900)
     expect(comment.find(e => e.name === "meridian-info.flush")!.desc).toBe("message-start")
+  })
+
+  it("splits the stream's stages at the upstream start, each one sent once", () => {
+    const { clock, advance } = manualClock()
+    clock.start("meridian.account")
+    advance(20)
+    clock.end("meridian.account")
+    const header = entries(formatServerTiming(clock))
+    advance(30)
+    clock.beginAttempt()
+    clock.start("meridian.queue", "sdk")
+    advance(200)
+    clock.start("meridian.account", "credentials") // 0 ms, on the boundary of its neighbours
+    clock.start("meridian.sdk.spawn")
+    advance(500)
+    clock.start("meridian.lock.process-gate") // 0 ms, on the boundary of the two comments
+    clock.start("meridian.upstream.headers")
+    const early = entries(formatUpstreamStartTiming(clock)!)
+    advance(7900)
+    clock.end("meridian.upstream.headers")
+    const late = entries(formatPostFlushTiming(clock))
+
+    const summable = (list: typeof header) => list.filter(e => e.name.startsWith("meridian.")).map(e => [e.name, e.dur] as const)
+    expect(summable(header)).toEqual([["meridian.account", 20]])
+    expect(summable(early)).toEqual([
+      ["meridian.proxy", 30], ["meridian.queue", 200], ["meridian.account", 0], ["meridian.sdk.spawn", 500], ["meridian.lock.process-gate", 0],
+    ])
+    expect(early.find(e => e.name === "meridian-info.flush")!.desc).toBe("upstream-start")
+    expect(summable(late)).toEqual([["meridian.upstream.headers", 7900]])
+    expect(late.find(e => e.name === "meridian-info.flush")!.desc).toBe("message-start")
+    const sum = [header, early, late].flatMap(summable).reduce((acc, [, dur]) => acc + (dur ?? 0), 0)
+    expect(sum).toBe(late.find(e => e.name === "meridian-info.total")!.dur!)
+  })
+
+  it("counts a replay after an early comment only from where that comment stopped", () => {
+    const { clock, advance } = manualClock()
+    advance(10)
+    const header = entries(formatServerTiming(clock))
+    const attempt = (spawnMs: number) => {
+      clock.beginAttempt()
+      clock.start("meridian.sdk.spawn")
+      advance(spawnMs)
+      clock.start("meridian.upstream.headers")
+      return entries(formatUpstreamStartTiming(clock)!)
+    }
+    const first = attempt(100)
+    advance(300) // refused before output, then a backoff nobody timed
+    clock.end("meridian.upstream.headers")
+    advance(50)
+    const second = attempt(80)
+    advance(900)
+    clock.end("meridian.upstream.headers")
+    const late = entries(formatPostFlushTiming(clock))
+
+    expect(second.find(e => e.name === "meridian.retry")!.dur).toBe(350)
+    const sum = [header, first, second, late].flat().filter(e => e.name.startsWith("meridian.")).reduce((acc, e) => acc + (e.dur ?? 0), 0)
+    expect(sum).toBe(late.find(e => e.name === "meridian-info.total")!.dur!)
+  })
+
+  it("has no upstream-start timing before the headers went out: the header will carry those stages", () => {
+    const { clock, advance } = manualClock()
+    clock.beginAttempt()
+    clock.start("meridian.sdk.spawn")
+    advance(5)
+    clock.start("meridian.upstream.headers")
+    expect(formatUpstreamStartTiming(clock)).toBeUndefined()
+    expect(entries(formatServerTiming(clock)).find(e => e.name === "meridian.sdk.spawn")!.dur).toBe(5)
   })
 
   it("reports info spans without summing them", () => {

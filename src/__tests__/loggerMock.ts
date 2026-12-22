@@ -1,4 +1,8 @@
 import { mock, beforeAll } from "bun:test"
+// Loaded before it is mocked: a mock registered while the importing file's own
+// static imports still wait to evaluate the real module loses to it (seen when
+// a file that also imports ./sdkMock runs on its own).
+import "../logger"
 
 /**
  * One process-global mock of `../logger`, shared by every test file.

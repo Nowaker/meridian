@@ -252,6 +252,7 @@ describe("admin cookie login", () => {
       ["GET", "/profiles/route-availability", undefined],
       ["GET", "/profiles/catalog", undefined],
       ["POST", "/profiles/catalog/import", "{}"],
+      ["GET", "/diagnostics/heap", undefined],
       ["GET", "/antigravity/v1/models", undefined],
       ["POST", "/auth/refresh", "{}"],
     ] as const) {
