@@ -383,6 +383,21 @@ It has its own per-adapter switch — see [WebFetch preflight](#webfetch-preflig
 — though it only reaches the wire on the `cherry` adapter, since no other
 adapter lets the subprocess run the built-in WebFetch at all.
 
+### Debug capture
+
+To see exactly what Meridian would send the provider, send a request with the header `x-meridian-debug: capture`. It takes Meridian's normal path (session handling, injections, tool and context shaping, account choice, model mapping) and stops where the request would leave for Anthropic or OpenAI. Nothing is sent and no account usage is spent. The reply is an ordinary assistant message, streamed or not as the client asked, naming:
+
+- the host and absolute path of the capture file,
+- the account and model the request would have used,
+- the method, URL and every header, credential values masked,
+- the body size and an estimated input-token count, with the method used.
+
+On Claude the bundled CLI builds the final request, so Meridian runs it for real against a private recorder in place of `api.anthropic.com`; the file holds the CLI's exact first-party request. If the CLI refuses the prompt locally (for example `Prompt is too long`), nothing is sent and the reply says so, with the CLI's message. On ChatGPT the file holds the request Meridian built for the chosen seat. Chat Completions and Responses requests served by Claude carry the header through to the capture. Antigravity and the Images API have no capture and refuse the header with 400 `invalid_request_error`, as does an unknown header value.
+
+Capture files live in `<config dir>/debug-captures/` (mode 0700), one per request (mode 0600). Each is deleted after 24 hours, and only the newest 20 are kept. Every header name is shown; credential values become `****`, keeping the auth scheme and a known non-secret prefix (`Bearer sk-ant-oat01-****`, `sk-ant-api03-****`, `glpat-****`). Tokens, keys and cookies inside the body are masked the same way; a body with nothing to mask is stored byte for byte. The CLI runs on a placeholder login of the account's kind, never the real one.
+
+The token count is Meridian's replay-budget estimate, not a tokenizer count: Anthropic's `count_tokens` would send the conversation upstream. In OpenCode, the Vibeterm providers `anthropic-debug/<model>` and `openai-debug/<model>` send this header.
+
 ## Endpoints
 
 | Endpoint | Description |

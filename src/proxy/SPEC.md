@@ -447,6 +447,36 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   suppress unemitted, compaction-only, trailing, and subsequent notes (a note
   already flushed before streamed `text_delta` cannot be retracted retroactively).
 
+- **Debug capture stops at the provider boundary, not before it.** A request
+  carrying `x-meridian-debug: capture` takes the normal path: session and
+  lineage handling, transforms, injections, tool and context shaping, account
+  routing and model mapping. Only the send is replaced. On Claude the bundled
+  CLI still builds the final body, so it runs for real against a per-attempt
+  recorder (`debugCapture.ts`): an HTTPS server on a private unix socket,
+  reached through `ANTHROPIC_UNIX_SOCKET` and trusted through
+  `NODE_EXTRA_CA_CERTS` for a throwaway CA whose key is never stored. That
+  route, not `ANTHROPIC_BASE_URL`, is the one on which the CLI sends its real
+  first-party request: with a base URL it drops betas and request-class
+  headers and writes a different billing line (measured on CLI 2.1.354). A
+  profile with its own non-Anthropic base URL is recorded on a loopback copy
+  of that URL; a cloud-provider profile is refused. The child runs on a random
+  placeholder of the account's credential kind and an empty secure store, so
+  no real credential reaches it and nothing reaches Anthropic. Every Messages
+  request is written to a file and answered with the reply text, which the
+  normal stream/non-stream code delivers as an ordinary turn. A local CLI
+  refusal (its synthetic `Prompt is too long` message and error result) is
+  rewritten into an ordinary reply that says nothing was sent. On ChatGPT the
+  capture replaces the one `dispatch` call after the seat and its credential
+  were chosen, and returns a Responses stream through the normal tap. Files
+  live in `<config>/debug-captures/` (0700), one 0600 file per request,
+  removed after 24 hours or past the newest 20. Headers keep every name;
+  credential values become `****` with the scheme and a known non-secret
+  prefix kept (`Bearer sk-ant-oat01-****`, `glpat-****`); secrets in the body
+  are masked the same way, and a body with none is stored byte for byte. The
+  token figure is Meridian's replay estimate, not a tokenizer count:
+  Anthropic's `count_tokens` would send the conversation upstream. Prompt-cache
+  keepalive never tracks a capture.
+
 ## Stage timings
 
 Requested by the owner (2026-12-20): say whether a slow first byte was Meridian (admission, queues, locks, account choice) or the model. `stageClock.ts` owns it.
@@ -506,6 +536,9 @@ response response.created → response.in_progress → output_item.added →
   over the context window fails with the canonical prompt-too-long error
   (400 `invalid_request_error`), which the client answers by compacting.
   Inherited env or profile `envOverrides` may set another value.
+- **A debug capture is a turn of its session.** Meridian stores the capture
+  reply like any answer, so a client that keeps the conversation and switches
+  back to a real model continues after it.
 - **Passthrough turns default to `maxTurns=1`** to stop at the tool boundary;
   the client must send another request after executing tools.
 

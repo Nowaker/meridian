@@ -10,6 +10,7 @@ import { ICON_PATH, iconResponse } from '../../telemetry/icon'
 import { providerOverview, type ProviderUsage } from '../../telemetry/providerView'
 import { providerSnapshot, disabledProvider } from './providerStatus'
 import { randomUUID } from "node:crypto"
+import { DEBUG_CAPTURE_HEADER } from "../debugCapture"
 import type { ProxyConfig, ProxyServer } from "../types"
 import { buildRuntime } from "../buildRuntime"
 import { hasValidApiKey } from "../auth"
@@ -435,6 +436,10 @@ export function createAntigravityServer(config: ProxyConfig, runtime = new Antig
       if (request.method === "GET" && path === "/v1/models") {
         const models = await runtime.availableModels()
         return Response.json({ object: "list", data: models.map(id => ({ id, type: "model", object: "model", display_name: id, owned_by: "antigravity" })), has_more: false, first_id: models[0], last_id: models.at(-1) })
+      }
+      // A debug capture must never run for real: Antigravity has no capture.
+      if (request.method === "POST" && request.headers.has(DEBUG_CAPTURE_HEADER)) {
+        return Response.json({ type: "error", error: { type: "invalid_request_error", message: "Meridian debug capture covers Claude and ChatGPT only, not Antigravity" } }, { status: 400 })
       }
       if (request.method === "POST" && path === "/v1/messages/count_tokens") {
         const { request: parsed, droppedTools } = parseAgRequestWithMeta(await readBody(request), runtime.options.adaptThinkingBudgets)

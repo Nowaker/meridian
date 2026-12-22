@@ -44,6 +44,7 @@ import { retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
 import { chatGptNoRoutableResponse, chatGptRefusalBinding, chatGptRefusalPoolKey, type ChatGptRefusalInput, type ChatGptRouteRefusalReason } from "../chatgpt/routeRefusal"
 import type { NoRoutableProfile, NoRoutableReason } from "../profileHealth"
 import { decidedByNote, refusalOrigin, type RefusalOrigin } from "../refusalOrigin"
+import { chatGptCaptureResponse, DEBUG_CAPTURE_HEADER, parseDebugCapture } from "../debugCapture"
 import {
   describeUsageReserveHold,
   soonestOpening,
@@ -484,6 +485,11 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         parsed = undefined
       }
       if (!parsed) return errorResponse(400, "invalid_request_error", "Request body must be a JSON object")
+      // A debug capture takes every step below and is answered by the capture
+      // at the one point the request would leave for OpenAI (src/proxy/SPEC.md).
+      const debugCapture = parseDebugCapture(inbound.headers.get(DEBUG_CAPTURE_HEADER) ?? undefined)
+      if (debugCapture.error !== null) return errorResponse(400, "invalid_request_error", debugCapture.error)
+      if (debugCapture.capture && imageOperation) return errorResponse(400, "invalid_request_error", "Meridian debug capture covers the Responses API only")
 
       const model = typeof parsed.model === "string" ? parsed.model : undefined
       const requestSource = inbound.headers.get("x-meridian-source")?.slice(0, 64) || undefined
@@ -694,7 +700,9 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           let upstream: Response
           clock?.beginAttempt()
           try {
-            upstream = await timeUpstreamFetch(clock, () => dispatch(url, { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal }))
+            upstream = debugCapture.capture
+              ? await chatGptCaptureResponse({ requestId, provider: "chatgpt", profileId: seat, profileType: "chatgpt", requestedModel: model }, url, headers, outbound)
+              : await timeUpstreamFetch(clock, () => dispatch(url, { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal }))
           } catch (error) {
             const reason = inbound.signal.aborted ? "cancelled" : "upstream_unreachable"
             return failDispatch(reason, chatGptFetchDiagnostic(error))

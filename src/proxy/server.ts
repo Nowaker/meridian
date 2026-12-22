@@ -211,6 +211,7 @@ import type { AnthropicSseEvent } from "./openai"
 import { translateOpenAiToAnthropic, translateAnthropicToOpenAi, buildModelList, createSseTranslator, translateAnthropicSseError } from "./openai"
 import { accountModelReadDue, accountModelsState, accountOffersModelEffort, clearAccountModels, fetchAccountModels, toAccountModelList, type AccountModel } from "./accountModels"
 import { cvpAccessFor, cvpReadingBody, cvpAccessOn, lastClaudeAiReadingAt, cvpActive, cyberVerificationField, cyberVerificationOf, forgetCvpAccess, holdsCvpAccess, isCvpModelId, normalizeCvpModel, parseRoutingRequirements, recordCvpReading, routingRequireOf, recordCvpRefusal, ROUTING_REQUIRE_HEADER, setCvpOrganizationLookup, type CyberVerificationField } from "./cvpAccess"
+import { DEBUG_CAPTURE_HEADER, estimateMessagesTokens, parseDebugCapture, rewriteLocalRefusal, startClaudeCapture, type CaptureContext } from "./debugCapture"
 import { normalizeJcodeSessionId } from "./adapters/jcode"
 import { extractLettaConversationId, LETTA_CONVERSATION_HEADER } from "./adapters/letta"
 import { extractZedSessionId, isZedUserAgent, ZED_SESSION_HEADER } from "./adapters/zed"
@@ -597,6 +598,8 @@ interface RequestMeta {
   claudeSdkCredentialStore?: CredentialStore
   injectedClaude?: Injected<ClaudeAccess>
   injectedClaudeRetryRefusal?: InjectedClaudeAccessRefused | ClaudeSdkOAuthRefusal
+  /** Set for an `x-meridian-debug: capture` request: the SDK runs against a recorder. */
+  debugCapture?: CaptureContext
 }
 
 interface CacheKeepaliveRegistration {
@@ -1941,7 +1944,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const store = requestMeta.claudeSdkCredentialStore
     const injection = requestMeta.injectedClaude
     const stageClock = currentStageClock()
-    const custody = injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined }, stageClock }
+    // A debug capture never hands the child a real credential.
+    const custody = requestMeta.debugCapture ? { debugCapture: requestMeta.debugCapture, stageClock }
+      : injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined }, stageClock }
       : store ? { managedAccess: { store }, stageClock } : { stageClock }
     if (!keepalive) {
       try {
@@ -2004,7 +2009,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly stageClock?: StageClock } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock } = {},
   ) {
     // Explicit, not read from AsyncLocalStorage: a keepalive beat's timer
     // inherits the context of the turn that scheduled it.
@@ -2016,6 +2021,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     let activeTranscriptLease: Awaited<ReturnType<typeof acquireActiveTranscriptLease>> | undefined
     let processGate: Awaited<ReturnType<typeof createSdkProcessGate>> | undefined
     let managedAccess: Awaited<ReturnType<typeof prepareManagedClaudeSdkAccess>> | undefined
+    let capture: Awaited<ReturnType<typeof startClaudeCapture>> | undefined
     let writerJoined = true
     const admissionLifecycleOptions = { ...sessionGcOptions, admissionSignal: signal }
     const injection = custody.injectedAccess?.value
@@ -2072,6 +2078,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       const upstreamEnv = sanitizeClaudeEgressEnv(params.options?.env)
       if (upstreamEnv !== params.options?.env) (params.options ??= {}).env = upstreamEnv
+      if (custody.debugCapture) {
+        capture = await startClaudeCapture(custody.debugCapture, params.options?.env ?? { ...process.env })
+        ;(params.options ??= {}).env = capture.env
+        claudeLog("debug_capture.started", { mode, profileId: custody.debugCapture.profileId })
+      }
       stages.begin()
       sdkQuery = query(params)
       if (custody.observeUpstream === false) {
@@ -2088,6 +2099,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         { includePartialMessages: params.options?.includePartialMessages === true },
       )) {
         stages.observe(message)
+        if (capture && custody.debugCapture && capture.answered() === 0) {
+          const rewritten = rewriteLocalRefusal(message, custody.debugCapture, params.options?.includePartialMessages === true)
+          if (rewritten) {
+            claudeLog("debug_capture.local_refusal", { mode, type: message.type })
+            for (const replacement of rewritten) yield replacement as typeof message
+            continue
+          }
+        }
         if (injection && message.type === "system" && message.subtype === "api_retry") {
           lastRetryReported401 = message.error === "authentication_failed" && message.error_status === 401 && answeredOverHttp(message)
         }
@@ -2143,6 +2162,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
       } finally {
         if (writerJoined) await managedAccess?.close()
+        await capture?.close().catch(error => claudeLog("debug_capture.close_failed", { mode, error: error instanceof Error ? error.message : String(error) }))
         releaseSdkRoot?.()
         lease.release()
       }
@@ -3948,6 +3968,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (requirements.error !== null) {
           return c.json({ type: "error", error: { type: "invalid_request_error", message: requirements.error } }, 400)
         }
+        const debugCapture = parseDebugCapture(c.req.header(DEBUG_CAPTURE_HEADER))
+        if (debugCapture.error !== null) {
+          return c.json({ type: "error", error: { type: "invalid_request_error", message: debugCapture.error } }, 400)
+        }
         const preservation = resolveCybersecPreservation(c.req.header(CYBERSEC_PRESERVATION_HEADER), cybersecPreservationDefault())
         if (preservation.error !== null) {
           return c.json({ type: "error", error: { type: "invalid_request_error", message: preservation.error } }, 400)
@@ -4642,6 +4666,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // attempt. Later context fallbacks do not rewrite that identity.
         attemptedModel = model
         attemptedRequestModel = typeof body.model === "string" ? body.model : undefined
+        // A debug capture keeps everything above (account, model mapping) and
+        // stops at the provider boundary; see runGatedSdkQuery.
+        requestMeta.debugCapture = debugCapture.capture ? {
+          requestId: requestMeta.requestId, provider: "claude", profileId: profile.id, profileType: profile.type,
+          requestedModel, sdkModel: model, subscriptionType: authStatus?.subscriptionType ?? undefined,
+          clientTokenEstimate: estimateMessagesTokens(body),
+        } : undefined
         // Explicitly versioned ids override their tier's canonical pin for
         // this request (spread last in query.ts env, so they also beat
         // operator env) — a proxy must never substitute models. Bare aliases
@@ -6587,7 +6618,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // neither tracked nor forgotten: an older V2 plugin sends compaction as a
       // subagent source under the primary key, which must keep its schedule.
       if (cacheKeepaliveKey && !isIndependentSession && !isSubagentRequest) {
-        if (!requestMeta.injectedClaude && passthrough && profileSessionId && profile.type === "claude-max" && cacheKeepaliveEnabled()) {
+        if (!requestMeta.injectedClaude && !requestMeta.debugCapture && passthrough && profileSessionId && profile.type === "claude-max" && cacheKeepaliveEnabled()) {
           const keepaliveMcp = passthroughMcp
           requestMeta.cacheKeepalive = {
             key: cacheKeepaliveKey,
@@ -15781,6 +15812,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const requestedProfile = c.req.header("x-meridian-profile")
     if (requestedProfile) internalHeaders["x-meridian-profile"] = requestedProfile
+    const debugCaptureHeader = c.req.header(DEBUG_CAPTURE_HEADER)
+    if (debugCaptureHeader) internalHeaders[DEBUG_CAPTURE_HEADER] = debugCaptureHeader
     const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
     if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
     const xApiKey = c.req.header("x-api-key")
@@ -16003,6 +16036,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (authz) internalHeaders["authorization"] = authz
     const xProfile = c.req.header("x-meridian-profile")
     if (xProfile) internalHeaders["x-meridian-profile"] = xProfile
+    const debugCaptureHeader = c.req.header(DEBUG_CAPTURE_HEADER)
+    if (debugCaptureHeader) internalHeaders[DEBUG_CAPTURE_HEADER] = debugCaptureHeader
     const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
     if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
 
