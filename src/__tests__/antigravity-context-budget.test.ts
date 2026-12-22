@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { createAntigravityServer } from "../proxy/backends/antigravity"
 import { blocks, parseAgRequest, type AgMessage } from "../proxy/backends/antigravityProtocol"
-import { estimateAgTextTokens, estimateAgTokens } from "../proxy/backends/antigravityTokens"
-import { AG_PART_END, AG_REQUEST_PREFIX } from "../proxy/backends/antigravityHistory"
+import { agTextTokenWeight, estimateAgTextTokens, estimateAgTokens } from "../proxy/backends/antigravityTokens"
+import { AG_PART_END, AG_REQUEST_PREFIX, planAgSplit } from "../proxy/backends/antigravityHistory"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { agNativeTools } from "../proxy/backends/antigravityNative"
 
@@ -432,11 +432,16 @@ describe("Antigravity context budgeting", () => {
     expect(frames.at(-1)!.prompt).toContain("The JSON below contains new messages for this ongoing client conversation.")
   })
 
-  for (const extraCache of [0, 1]) it(`bases warm admission on the latest reported call (${extraCache ? "one token over" : "exact fit"})`, async () => {
+  for (const [name, usages, extraCache] of [
+    ["exact fit", ["USAGE_100_30000_500", "USAGE_100_40000_500"], 0],
+    ["one token over", ["USAGE_100_30000_500", "USAGE_100_40001_500"], 1],
+    // An indexed report from the previous turn does not keep this turn's unindexed report from applying.
+    ["unindexed after an indexed turn", ["USAGE_100_1000_500", "NO_STEP_INDEX USAGE_100_40001_500"], 1],
+  ] as const) it(`bases warm admission on the latest reported call (${name})`, async () => {
     const { send, steps, runtime } = await fixture()
     const messages: AgMessage[] = []
     // Noncumulative, cache-heavy calls: the latest call already contains every earlier output.
-    for (const usage of ["USAGE_100_30000_500", `USAGE_100_${40000 + extraCache}_500`]) {
+    for (const usage of usages) {
       messages.push(text(`SKIP_TOOLS ${usage}`))
       const response = await send(messages)
       expect(response.status).toBe(200)
@@ -482,6 +487,86 @@ describe("Antigravity context budgeting", () => {
     expect(delivered).toHaveLength(1) // Only the first result; neither member of the refused batch.
   })
 
+  /** Answers each client tool call of a fixture tool loop with a ~10,000-token result; returns every status. */
+  async function toolLoop(send: (messages: unknown[]) => Response | Promise<Response>, prompt: string, rounds: number) {
+    const messages: unknown[] = [text(prompt)]
+    const statuses: number[] = []
+    for (let round = 0; round <= rounds; round++) {
+      const response = await send(messages)
+      statuses.push(response.status)
+      if (response.status !== 200) return { statuses, error: await response.text() }
+      const reply = await response.json() as { content: { type: string; id: string }[] }
+      const call = reply.content.find(block => block.type === "tool_use")
+      if (!call) break
+      messages.push({ role: "assistant", content: reply.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "x".repeat(40000) }] })
+    }
+    return { statuses, error: "" }
+  }
+
+  for (const [name, prompt] of [
+    ["timely reports", "INTURN_LOOP_6"],
+    ["late reports", "INTURN_LOOP_6 LATE_REPORTS"],
+    ["no step indexes", "INTURN_LOOP_6 NO_STEP_INDEX"],
+    // Each result is also read natively by the next call.
+    ["native reads, timely reports", "INTURN_LOOP_6 NATIVE_READS"],
+    ["native reads, late requester reports", "INTURN_LOOP_6 NATIVE_READS LATE_REPORTS"],
+  ] as const) it(`admits a long spilled tool loop whose reported context plus the next batch fits (${name})`, async () => {
+    const { send, steps, runtime } = await fixture()
+    // Calls report 20,150 tokens plus 10,000 per round. Charging every batch on top of those reports
+    // refuses by the fifth result; holding only the newest round leaves room for all six.
+    runtime.historyLimits.contextBudget = () => 100_000
+    const { statuses, error } = await toolLoop(send, prompt, 6)
+    expect(error).toBe("")
+    expect(statuses).toEqual(Array(7).fill(200))
+    expect(new Set((await steps()).map(frame => frame.pid)).size).toBe(1)
+  })
+
+  // In each fixture mode the latest applied parent report before the next batch is 30,105 tokens. Crediting the
+  // first ~10,000-token result to it would fit the budget; keeping that result charged does not.
+  for (const [name, prompt, splitRounds] of [
+    // The call after the MCP step reads only the spill pointer, reads the file, and reports after that read.
+    ["only the call that read its pointer has reported", "LATE_SPILL", 0],
+    // agy reads the spilled file over two calls; the second reports no new writes.
+    ["the spill is read over two calls", "CHUNKED_SPILL", 0],
+    // A smaller report without step_index follows the applied indexed report.
+    ["an unindexed report follows an indexed one", "MIXED_UNINDEXED", 0],
+    // One call's two tool calls reach the client in separate round trips, the large result first.
+    ["a later batch of the same round follows it", "SPLIT_ROUND", 1],
+  ] as const) it(`keeps an in-turn result charged when ${name}`, async () => {
+    const { send, runtime } = await fixture()
+    const messages: unknown[] = [text(prompt)]
+    let response = await send(messages)
+    for (const content of ["x".repeat(40000), ...Array<string>(splitRounds).fill("small")]) {
+      expect(response.status).toBe(200)
+      const reply = await response.json() as { content: { type: string; id: string }[] }
+      const call = reply.content.find(block => block.type === "tool_use")!
+      messages.push({ role: "assistant", content: reply.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content }] })
+      response = await send(messages)
+    }
+    expect(response.status).toBe(200)
+    const next = (await response.json() as { content: { type: string; id: string }[] }).content
+    runtime.historyLimits.contextBudget = () => 30105 + 5000
+    messages.push({ role: "assistant", content: next }, { role: "user", content: [{ type: "tool_result", tool_use_id: next.find(block => block.type === "tool_use")!.id, content: "small" }] })
+    const refused = await send(messages)
+    expect(refused.status).toBe(400)
+    expect(await refused.text()).toContain("new input exceeds the estimated Antigravity context budget")
+  })
+
+  for (const extraTokens of [0, 1]) it(`ignores a late usage report from an older call (${extraTokens ? "one token over" : "exact fit"})`, async () => {
+    const { send, steps, runtime } = await fixture()
+    const messages: AgMessage[] = [text("SKIP_TOOLS USAGE_100_40000_500 STALE_AFTER_FINAL")]
+    const first = await send(messages)
+    expect(first.status).toBe(200)
+    messages.push(assistant((await first.json() as { content: { text: string }[] }).content[0]!.text))
+    const next = text("SKIP_TOOLS NEXT")
+    const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
+    // The newest call reported 40,600 tokens; the older call's 1,105-token report arrives after it.
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 - extraTokens
+    expect((await send([...messages, next])).status).toBe(200)
+    expect(runtime.reused).toBe(extraTokens ? 0 : 1)
+    expect(new Set((await steps()).map(frame => frame.pid)).size).toBe(extraTokens ? 2 : 1)
+  })
+
   it("refuses the next history part when a priming call reports a full context", async () => {
     process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "1"
     const { send, steps, runtime } = await fixture()
@@ -492,11 +577,16 @@ describe("Antigravity context budgeting", () => {
     expect(await steps()).toHaveLength(1)
   })
 
-  for (const [name, prompt, credited] of [
+  for (const [name, prompt, credited, emptyTurn] of [
     ["reported", "Call lookup USAGE_100_40000_500", true],
     ["unreported", "Call lookup USAGE_100_40000_500 NO_FINAL_USAGE", false],
-    ["only the requesting call reports, late", "LATE_DONE_NO_FINAL", false],
-    ["only the requesting call reports, late; the final call streams no text", "LATE_DONE_THINKING", false],
+    // Without step indexes only the arrival order of the final call's activity keeps the result charged.
+    ["only the requesting call reports, late; the final call streams no text", "LATE_DONE_THINKING NO_STEP_INDEX", false],
+    // The late report arrives last, so only the step indexes keep the result charged.
+    ["only the requesting call reports, after the final call's text", "LATE_DONE_AFTER_FINAL", false],
+    ["reported, then an older call reports late", "Call lookup USAGE_100_40000_500 STALE_AFTER_FINAL", true],
+    // A warm input that reports nothing must not release the round the previous input left held.
+    ["only the requesting call reports, after the final call's text; an unreported empty turn follows", "LATE_DONE_AFTER_FINAL", false, "EMPTY_SUCCESS"],
   ] as const) it(`keeps tool results charged by a finished turn until a later call reports them (${name})`, async () => {
     const { send, steps, runtime } = await fixture()
     const messages: unknown[] = [text(prompt)]
@@ -508,12 +598,21 @@ describe("Antigravity context budgeting", () => {
     const second = await send(messages)
     expect(second.status).toBe(200)
     messages.push({ role: "assistant", content: (await second.json() as { content: unknown }).content })
+    let slack = 0
+    if (emptyTurn) {
+      const empty = text(emptyTurn)
+      const response = await send([...messages, empty])
+      expect(response.status).toBe(200)
+      messages.push(empty, { role: "assistant", content: (await response.json() as { content: unknown }).content })
+      // Room for the empty turn's own input, far below the ~10,000-token result.
+      slack = 2000
+    }
     const next = text("SKIP_TOOLS NEXT")
     const delta = estimateAgTokens(parseAgRequest({ model: "fixture-model", max_tokens: 128, tools, messages: [next] }), true).input_tokens
     // Calls report 40,600 tokens. Only a call after the ~10,000-token result has read it; otherwise it stays charged.
-    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128
+    runtime.historyLimits.contextBudget = () => 40600 + delta + 32 + 128 + slack
     expect((await send([...messages, next])).status).toBe(200)
-    expect(runtime.reused).toBe(credited ? 1 : 0)
+    expect(runtime.reused).toBe(credited ? 1 : emptyTurn ? 1 : 0)
     expect(new Set((await steps()).map(frame => frame.pid)).size).toBe(credited ? 1 : 2)
   })
 
@@ -599,6 +698,140 @@ describe("Antigravity context budgeting", () => {
     expect(runtime.reused).toBe(0)
     expect(frames).toHaveLength(2)
     expect(frames[1]!.pid).not.toBe(frames[0]!.pid)
+  })
+
+  it("weights 2-byte UTF-8 scripts at 0.75 tokens/char while preserving ASCII and 3+/4-byte bounds", () => {
+    // Boundary code points: U+007F (1B -> 0.25), U+0080/U+07FF (2B -> 0.75), U+0800 (3B -> 3.0).
+    expect(agTextTokenWeight("\u007f")).toBe(0.25)
+    expect(agTextTokenWeight("\u0080")).toBe(0.75)
+    expect(agTextTokenWeight("\u07ff")).toBe(0.75)
+    expect(agTextTokenWeight("\u0800")).toBe(3)
+    expect(agTextTokenWeight("abcd")).toBe(1)
+
+    // 2-byte alphabetic scripts drop from 2.0 tokens/char to 0.75 tokens/char.
+    for (const sample of ["Кириллица", "Ελληνικά", "العربية", "עברית", "éŁßğ"]) {
+      expect(agTextTokenWeight(sample)).toBe(sample.length * 0.75)
+    }
+
+    // 3-byte (CJK, Vietnamese Latin Extended Additional) and 4-byte (emoji) keep 1 token per UTF-8 byte.
+    expect(agTextTokenWeight("\u6f22\u4e2d")).toBe(6)
+    expect(agTextTokenWeight("\u1ec7")).toBe(3)
+    expect(agTextTokenWeight("\u{1F600}")).toBe(4)
+
+    // Mixed ASCII + Cyrillic + CJK + emoji sums each class accurately.
+    expect(agTextTokenWeight("abЯ\u6f22\u{1F600}")).toBe(0.5 + 0.75 + 3 + 4)
+
+    const count = estimateAgTokens(parseAgRequest({ model: "fixture-model", messages: [{ role: "user", content: "Привет мир" }] }))
+    expect(count.estimation.method).toBe("ascii/4-plus-2byte*0.75-plus-3plus-utf8-bytes")
+  })
+
+  it("plans long Russian chats within the default step cap and model context budget", () => {
+    const ruSentence = "Разработка распределённых систем требует внимательного отношения к согласованности данных, обработке сетевых задержек и отказоустойчивости сервисов. "
+    const ru15k = ruSentence.repeat(Math.ceil(15_000 / ruSentence.length))
+    const ru30k = ruSentence.repeat(Math.ceil(30_000 / ruSentence.length))
+
+    // ~510k chars / ~960 KB UTF-8 (~200k real Claude tokens): previously ~19 steps and ~922k estimated tokens.
+    const claude200k = parseAgRequest({
+      model: "claude-sonnet-5-5-low",
+      max_tokens: 8192,
+      messages: [
+        ...Array.from({ length: 16 }, (_, i): AgMessage[] => [
+          text(`Вопрос ${i}: ${ru15k}`),
+          assistant(`Ответ ${i}: ${ru15k}`),
+        ]).flat(),
+        text(ru30k),
+      ],
+    })
+    const claudeSteps = planAgSplit(claude200k, [], "", 180_000, 12, 52_000)
+    expect(claudeSteps.length).toBeLessThanOrEqual(12)
+    const claudeEst = claudeSteps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0)
+    expect(claudeEst).toBeLessThan(480_000)
+
+    // ~750k chars / ~1.42 MB UTF-8 (previously 51 steps and 1,366,265 estimated tokens on origin/main).
+    const geminiLong = parseAgRequest({
+      model: "gemini-4-neon-low",
+      max_tokens: 8192,
+      messages: [
+        ...Array.from({ length: 24 }, (_, i): AgMessage[] => [
+          text(`Вопрос ${i}: ${ru15k}`),
+          assistant(`Ответ ${i}: ${ru15k}`),
+        ]).flat(),
+        text(ru30k),
+      ],
+    })
+    const geminiSteps = planAgSplit(geminiLong, [], "", 180_000, 64, 52_000)
+    expect(geminiSteps.length).toBeLessThanOrEqual(16)
+    const geminiEst = geminiSteps.reduce((sum, step) => sum + estimateAgTextTokens(step) + 32, 0)
+    expect(geminiEst).toBeLessThan(1_000_000)
+
+    // ~690k chars / ~1.31 MB UTF-8 fits within the default 12-step limit.
+    const fitsDefaultCap = parseAgRequest({
+      model: "gemini-4-neon-low",
+      max_tokens: 8192,
+      messages: [
+        ...Array.from({ length: 22 }, (_, i): AgMessage[] => [
+          text(`Вопрос ${i}: ${ru15k}`),
+          assistant(`Ответ ${i}: ${ru15k}`),
+        ]).flat(),
+        text(ru30k),
+      ],
+    })
+    expect(planAgSplit(fitsDefaultCap, [], "", 180_000, 12, 52_000).length).toBeLessThanOrEqual(12)
+  })
+
+  it("disables multi-step splitting when MERIDIAN_AGY_CHUNKED_HISTORY=0 across fresh, warm-overflow, and restored paths", async () => {
+    process.env.MERIDIAN_AGY_CHUNKED_HISTORY = "0"
+
+    // 1. Fresh oversized newest message returns 400 without spawning agy.
+    const fresh = await fixture()
+    const oversized = await fresh.send([text("SKIP_TOOLS FRESH_HEAD\n" + "x".repeat(400_000) + "\nFRESH_TAIL")])
+    expect(oversized.status).toBe(400)
+    expect(await oversized.text()).toContain("prompt is too long:")
+    await expect(fresh.steps()).rejects.toThrow("ENOENT")
+
+    // 2. Oversized Russian newest message with trailing steering returns 400 instead of splitting.
+    const steering = await fixture()
+    const ruLong = "Разработка распределённых систем требует внимательного отношения к согласованности данных. ".repeat(1_000)
+    const steered = await steering.send([text(ruLong), { role: "system", content: "Отвечай кратко" }])
+    expect(steered.status).toBe(400)
+    expect(await steered.text()).toContain("prompt is too long:")
+    await expect(steering.steps()).rejects.toThrow("ENOENT")
+
+    // 3. Long Russian history with a short newest turn uses one trimmed cold step (no History loading steps).
+    const ruSentence = "Разработка распределённых систем требует внимательного отношения к согласованности данных. "
+    const ruTurn = ruSentence.repeat(300)
+    const cold = await fixture()
+    const trimmed = await cold.send([
+      ...Array.from({ length: 12 }, (_, i): AgMessage[] => [text(`Вопрос ${i}: ${ruTurn}`), assistant(`Ответ ${i}: ${ruTurn}`)]).flat(),
+      text("SKIP_TOOLS КОРОТКИЙ_ВОПРОС"),
+    ])
+    expect(trimmed.status).toBe(200)
+    const coldFrames = await cold.steps()
+    expect(coldFrames).toHaveLength(1)
+    expect(coldFrames[0]!.prompt).not.toStartWith("History loading step.")
+    expect(coldFrames[0]!.prompt).toContain("КОРОТКИЙ_ВОПРОС")
+
+    // 4. Warm continuation overflow retires the warm process and returns 400 instead of splitting.
+    const warm = await fixture()
+    expect((await warm.send([text("SKIP_TOOLS first")])).status).toBe(200)
+    const warmOverflow = await warm.send([text("SKIP_TOOLS first"), assistant("READY"), text("SKIP_TOOLS " + "x".repeat(220_000))])
+    expect(warmOverflow.status).toBe(400)
+    expect(await warmOverflow.text()).toContain("prompt is too long:")
+    expect(warm.runtime.reclaimed).toBe(1)
+    expect(await warm.steps()).toHaveLength(1)
+
+    // 5. Restored CLI delta overflow returns 400 instead of splitting.
+    const restored = await fixture(undefined, true)
+    const history = [text("SKIP_TOOLS completed"), assistant("READY")]
+    const native = restored.runtime.nativeSessions!
+    const workspace = await mkdtemp(join(native.directory, "conversation-"))
+    native.save(parseAgRequest({ model: "fixture-model", tools, max_tokens: 128, messages: [...history, text("Next")] }), history, {
+      conversationId: "22222222-2222-4222-8222-222222222222", workspace, count: history.length,
+    })
+    const restoredOverflow = await restored.send([...history, text("SKIP_TOOLS RESTORED_HEAD " + "\u6f22".repeat(20_000))])
+    expect(restoredOverflow.status).toBe(400)
+    expect(await restoredOverflow.text()).toContain("prompt is too long:")
+    await expect(restored.steps()).rejects.toThrow("ENOENT")
   })
 })
 

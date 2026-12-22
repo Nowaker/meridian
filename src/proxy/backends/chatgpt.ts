@@ -29,7 +29,7 @@ import { meridianWarmAttribution, readClientAttribution } from "../clientIdentit
 import { AssignmentStore, type ProfileExhaustion } from "../routing"
 import { isImageEndpoint, type UpstreamBackend, type UpstreamRequest } from "../upstream/backend"
 import { adaptResponsesBody, type BodyAdaptation, type ReasoningSummaryLevel } from "../chatgpt/body"
-import { chatGptDispatchDiagnostics, type ChatGptDispatchDiagnostics } from "../chatgpt/dispatchDiagnostics"
+import { chatGptFetchDiagnostic, type ChatGptDispatchDiagnostic } from "../chatgpt/dispatchFailure"
 import { buildCodexImagesRequest, buildCodexRequest } from "../chatgpt/request"
 import { isModelRefusal, sniffChatGptFailure, type ChatGptFailureKind } from "../chatgpt/stream"
 import { aggregateResponsesStream, tapResponsesStream, type ChatGptUsage, type TapSummary } from "../chatgpt/tap"
@@ -71,7 +71,7 @@ export interface ChatGptAttempt {
 }
 
 /** One per client turn, success or failure. Carries no credential. */
-export interface ChatGptTurnEvent extends RequestAttribution, Partial<ChatGptDispatchDiagnostics> {
+export interface ChatGptTurnEvent extends RequestAttribution, Partial<ChatGptDispatchDiagnostic> {
   requestId: string
   startedAt: number
   requestModel: string | null
@@ -635,12 +635,10 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         settled = true
         hooks?.onRefusalsSettled?.({ requestId, refused: refusals, servedBy })
       }
-      const dispatchFailed = (stage: ChatGptDispatchDiagnostics["errorStage"], cause: unknown) => {
+      const failDispatch = (error: "cancelled" | "upstream_unreachable", diagnostic?: ChatGptDispatchDiagnostic) => {
         settle(null)
-        const error = stage === "response_normalization" ? "response_normalization_failed"
-          : inbound.signal.aborted ? "cancelled" : "upstream_unreachable"
         const response = errorResponse(502, "api_error", "The ChatGPT upstream could not be reached.")
-        report({ status: response.status, error, ...chatGptDispatchDiagnostics(stage, cause) })
+        report({ status: response.status, error, ...diagnostic })
         return response
       }
 
@@ -698,13 +696,14 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           try {
             upstream = await timeUpstreamFetch(clock, () => dispatch(url, { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal }))
           } catch (error) {
-            return dispatchFailed("fetch", error)
+            const reason = inbound.signal.aborted ? "cancelled" : "upstream_unreachable"
+            return failDispatch(reason, chatGptFetchDiagnostic(error))
           }
           if (!imageOperation) {
             try {
               upstream = asEventStream(upstream)
-            } catch (error) {
-              return dispatchFailed("response_normalization", error)
+            } catch {
+              return failDispatch("upstream_unreachable")
             }
           }
 

@@ -404,7 +404,7 @@ describe("ChatGPT dispatch diagnostics", () => {
         return response
       },
       seats: ["acct-a"],
-      fields: { attempts: "0", error: "response_normalization_failed", error_stage: "response_normalization", error_name: "TypeError" },
+      fields: { attempts: "0", error: "upstream_unreachable" },
     },
     {
       label: "journals a native-style fetch cause without losing prior seat attempts",

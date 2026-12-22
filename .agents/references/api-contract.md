@@ -24,6 +24,8 @@ External plugins depend on these interfaces. **Changes require project owner app
 | Request header `x-meridian-system-prompt-reset: 1` (`1`, `true` or `yes`) and `POST /v1/sessions/:key/system-prompt-reset` answering `{session, pending: true}` | `server.ts`, `systemPromptReset.ts` | Owner-approved 2026-11-18 (qst_1ed9ade84001LMCKfukbbmorRD). A conversation with a stored SDK session replays its client history into a fresh one (`replay=system-prompt-reset`), so Claude Code renders the client's current system prompt instead of the one its transcript recorded. The endpoint arms the reset for a raw client session key (OpenCode's `x-opencode-session`) until a turn of that key publishes; it is process-local and gated by `/v1/*` auth. Additive: requests without either are unchanged |
 | `x-meridian-profile` header | `server.ts`, `profiles.ts` | Per-request profile selection. A name matching no profile, alias or ChatGPT seat is answered `400 unknown_profile`; `default` keeps its old resolution (owner-approved 2026-11-16, #1529) |
 | `x-meridian-cache-ttl` header | `cacheTtl.ts`, `server.ts` | Owner-approved in [#1618](https://github.com/rynfar/meridian/issues/1618). On Claude Messages, Chat Completions and Responses, `5m` (case-insensitive) sets `FORCE_PROMPT_CACHING_5M=1` on that request's Claude Code subprocess. An absent or blank value preserves the CLI default. Other values receive `400 invalid_request_error` before generation |
+| `x-meridian-tool-results-withheld`, `x-meridian-tool-results-withheld-live`, `x-meridian-tool-results-withheld-tools` response headers; opt-in env vars `MERIDIAN_MAX_TOOL_RESULT_PCT`, `MERIDIAN_MAX_TURN_RESULTS_PCT`, `MERIDIAN_MAX_TOOL_RESULT_BYTES`, `MERIDIAN_TOOL_RESULT_NOTE`, `MERIDIAN_NO_TOOL_RESULT_NOTE` | `toolResultLimits.ts`, `server.ts` | Disabled by default (unset env passes client `tool_result` blocks untouched). When a size limit is configured and triggered on `/v1/messages`, `/v1/chat/completions` or `/v1/responses` (JSON or SSE), responses expose total withheld count, live-turn withheld count and bounded deduplicated tool names out-of-band without changing assistant prose unless opt-in `MERIDIAN_TOOL_RESULT_NOTE=1` is set |
+| `x-meridian-context-compacted`, `x-meridian-context-compacted-trigger` response headers; opt-in env vars `MERIDIAN_COMPACTION_NOTE`, `MERIDIAN_NO_COMPACTION_NOTE` | `compactionNote.ts`, `server.ts` | Inline assistant compaction notes are disabled by default (default logs `context_compacted` on stream/non-stream and emits `x-meridian-context-compacted*` headers on non-stream `/v1/messages`, `/v1/chat/completions`, and `/v1/responses` JSON responses). Opt-in `MERIDIAN_COMPACTION_NOTE=1` adds `[meridian] Claude Code compacted …` notes (`MERIDIAN_NO_COMPACTION_NOTE=1` suppresses); suppressed on structured output, auxiliary/keyless requests, and tool-only turns |
 | `GET /health` response shape | `server.ts` | Plugin health checks |
 | `/health` `backend` field | `server.ts` / `backends/antigravity.ts` | Desktop provider compatibility check (#1073) |
 | Antigravity `/v1/responses` and `/v1/responses/:id` | `backends/antigravityOpenai.ts`, `backends/antigravityResponses.ts` | OpenAI clients; bounded continuation/retrieval/deletion, optional durable state, background cancellation/event replay/input listing and input-token estimates (#1073) |
@@ -160,15 +162,17 @@ numeric budget adaptation occurred, and `x-meridian-effective-model` /
 health exposes `thinkingBudgets`, and effective model IDs appear in responses
 and telemetry. This does not provide native token limits.
 
-Antigravity token counts are planning estimates. `estimation.method` now
-identifies the ASCII byte/4 estimate plus a conservative non-ASCII UTF-8 byte
-allowance. Dense Unicode input can return a higher estimate and hit the per-step
+Antigravity token counts are planning estimates. `estimation.method`
+identifies the ASCII byte/4 estimate, `0.75` tokens per 2-byte UTF-8 code point
+(`U+0080`–`U+07FF`), and a 1-token-per-byte allowance for 3+/4-byte UTF-8 text.
+Dense 3+/4-byte Unicode input can return a higher estimate and hit the per-step
 guard at a lower byte count than under the previous byte-only policy. The
 estimate does not include hidden CLI context or establish an exact tokenizer.
 Owner-approved 2026-11-22 (#1567), together with cold replay dropping whole older
 completed turns by default (with a note to the model) when history exceeds the
-budget, and one default 480,000-token context budget (`MERIDIAN_AGY_MAX_CONTEXT_TOKENS`) for every model until it is
-sized per model.
+budget. The context budget is selected by model as documented in the
+[backend spec](../../src/proxy/backends/SPEC.md#input-and-context-budgets).
+`MERIDIAN_AGY_MAX_CONTEXT_TOKENS` overrides it across models.
 
 When Antigravity Messages (`/v1/messages`, `/v1/messages/count_tokens`) drops
 unsupported hosted server tools without `input_schema` (`web_search_*`,
@@ -248,6 +252,16 @@ pre-output failures return real HTTP status codes and `Retry-After` instead of
 `200` + SSE `event: error`. Usage events, discarded forced-tool text, and
 pre-validation errors never commit the stream; failures after commit or hold
 timeout continue to emit SSE `event: error` (#1073).
+
+The `POST /login` and `POST /logout` browser session flow applies solely to the
+proxy server's admin web UI and backing admin endpoints (`/telemetry*`,
+`/profiles*`, `/plugins*`, `/settings*`, `/providers*`, `/build-status`,
+`GET /v1/usage/quota/all`, and `POST /v1/usage/quota/reset`). It preserves
+`hasValidApiKey`, `requireAuth`, `/v1/messages`, `/v1/models`, `/v1/sessions/*`,
+`/antigravity/*`, and standalone Antigravity strictly as API-key header
+authenticated routes and adds no new exported proxy configuration keys.
+
+The fork's machine-to-machine profile routes (`/profiles/access-tokens`, `/profiles/injected-tokens`, `/profiles/route-availability`, `/profiles/catalog`, and `/profiles/catalog/import`) remain API-key-header-only; admin cookies do not satisfy their API-key gate or change their other requirements.
 
 The owner approved #1281's corrected full reachability contract on 2026-10-05.
 Claude/combined health adds aggregate `upstream.claude` observations without raw

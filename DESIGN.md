@@ -284,6 +284,8 @@ Imported ChatGPT seats use the existing Profiles card and table details. Identit
 | Connecting or refused | Existing sign-in panel or error for that seat; no new account card |
 | Local seat connected | The ordinary seat card replaces the placeholder on the next list read |
 
+**Unauthenticated exception pages.** `/callback` (`src/telemetry/loginCallbackPage.ts`) and `/login` (`src/telemetry/loginPage.ts`) omit `profileBarCss/Html/Js` because they render before or outside admin session authentication, while the header polls gated admin endpoints. Both pages still prepend `themeCss`, avoid page-level body backgrounds, use tokens only, and follow §6 component rules (outlined accent buttons on `--surface2` and `--accent2` inline code chips).
+
 ## 5. Typography & numbers
 
 - **UI stack:** `-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif`

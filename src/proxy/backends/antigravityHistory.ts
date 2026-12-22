@@ -3,14 +3,20 @@ import { estimateAgTextTokens, agTextTokenWeight } from './antigravityTokens'
 
 export interface AgHistoryLimits {
   chunked: boolean
+  allowSplit: boolean
   stepBytes: number
   stepTokens: number
   maxSteps: number
   contextBudget: (model: string) => number
 }
 
+const maxContextTokens = 1_048_576
+const wideGeminiModel = /^(?:gemini-3\.8-flash|gemini-4-(?:argon|carbon|hydrogen|neon))-(?:xhigh|high|medium|low)$/
+
 export function agContextBudget(model: string): number {
-  return model === 'gpt-oss-120b-medium' ? 120_000 : 480_000
+  if (model === 'gpt-oss-120b-medium') return 120_000
+  if (model === 'claude-sonnet-4-6' || model === 'claude-opus-4-6-thinking') return 230_000
+  return wideGeminiModel.test(model) ? 1_000_000 : 480_000
 }
 
 export function agHistoryLimits(env: Record<string, string | undefined> = process.env): AgHistoryLimits {
@@ -24,10 +30,11 @@ export function agHistoryLimits(env: Record<string, string | undefined> = proces
   const enabled = env.MERIDIAN_AGY_CHUNKED_HISTORY
   if (enabled !== undefined && enabled !== '' && enabled !== '0' && enabled !== '1') throw new Error('MERIDIAN_AGY_CHUNKED_HISTORY must be 0 or 1')
   const contextTokenOverride = env.MERIDIAN_AGY_MAX_CONTEXT_TOKENS
-    ? integer('MERIDIAN_AGY_MAX_CONTEXT_TOKENS', 480_000, 512_000)
+    ? integer('MERIDIAN_AGY_MAX_CONTEXT_TOKENS', 480_000, maxContextTokens)
     : undefined
   return {
     chunked: enabled === '1',
+    allowSplit: enabled !== '0',
     stepBytes: integer('MERIDIAN_AGY_HISTORY_STEP_BYTES', 180_000, 190_000),
     stepTokens: integer('MERIDIAN_AGY_MAX_STEP_TOKENS', 52_000, 63_000),
     maxSteps: integer('MERIDIAN_AGY_HISTORY_MAX_STEPS', 12, 64),

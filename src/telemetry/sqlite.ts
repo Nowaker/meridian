@@ -129,17 +129,12 @@ const CLEANUP_INTERVAL = 1000
  */
 const BUSY_TIMEOUT_MS = 1000
 
-function openDatabase(dbPath: string): Database.Database {
-  const db = new Database(dbPath)
+function initializeDatabase(db: Database.Database): void {
   db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`)
-  // Rollback journal, not WAL: libsql bundles SQLite 3.45.1, whose WAL code has
-  // the WAL-reset corruption bug fixed in 3.51.3 (https://sqlite.org/wal.html#walresetbug).
-  // Leaving WAL needs the only connection to the file; while another process
-  // (an older build) holds it, this one stays in WAL and a later open converts it.
   try {
     db.pragma("journal_mode = DELETE")
-  } catch (err) {
-    if ((err as { code?: unknown }).code !== "SQLITE_BUSY") throw err
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "SQLITE_BUSY")) throw error
   }
   db.pragma("synchronous = NORMAL")
   db.exec(METRICS_SCHEMA)
@@ -149,7 +144,6 @@ function openDatabase(dbPath: string): Database.Database {
   for (const sql of METRICS_MIGRATIONS) {
     try { db.exec(sql) } catch { /* column already exists */ }
   }
-  return db
 }
 
 interface TelemetryCoverage {
@@ -562,11 +556,17 @@ function parseStages(raw: unknown): { stages?: StageSpan[] } {
 }
 
 export function createSqliteStores(dbPath: string, retentionDays: number) {
-  const db = openDatabase(dbPath)
-  const coverage = { lastLossAt: -Infinity }
-  return {
-    telemetry: new SqliteTelemetryStore(db, { retentionDays, dbPath }, coverage) as ITelemetryStore,
-    diagnostics: new SqliteDiagnosticLogStore(db, coverage) as IDiagnosticLogStore,
-    close: () => { try { db.close() } catch { /* ignore */ } },
+  const db = new Database(dbPath)
+  try {
+    initializeDatabase(db)
+    const coverage = { lastLossAt: -Infinity }
+    return {
+      telemetry: new SqliteTelemetryStore(db, { retentionDays, dbPath }, coverage) as ITelemetryStore,
+      diagnostics: new SqliteDiagnosticLogStore(db, coverage) as IDiagnosticLogStore,
+      close: () => { try { db.close() } catch { /* ignore */ } },
+    }
+  } catch (error) {
+    db.close()
+    throw error
   }
 }

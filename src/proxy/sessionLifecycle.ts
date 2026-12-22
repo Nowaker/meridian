@@ -202,9 +202,28 @@ export interface SessionLifecycleOptions {
   shouldStop?: () => boolean
   /** Called after every sweep with the transcript backlog it left behind. */
   onBacklog?: (backlog: GcBacklog) => void
+  /** Upstream's SQLite bookkeeping batch size; this build never runs that backend. */
+  deletionBatchSize?: number
   /** Test seam. Overrides the resolved @anthropic-ai/claude-agent-sdk module the
    * deletion child imports, so the fenced-delete path can run against a stub. */
   sdkModuleUrl?: string
+}
+
+export interface BatchDeletionItem {
+  key: string
+  locator: TranscriptLocator
+  deletionToken: string
+}
+
+export interface BatchDeletionVerdict {
+  key: string
+  status: "deleted" | "not_found" | "failed"
+  error?: string
+}
+
+export interface BatchDeletionResult {
+  verdicts: Map<string, BatchDeletionVerdict>
+  failure?: unknown
 }
 
 export interface ActiveTranscriptLease {
@@ -2652,6 +2671,13 @@ export const sessionDeletionRuntime = Object.freeze({
   awaitCustomDeleter: async (_deletion: Promise<void>, _timeoutMs: number, _directory?: string): Promise<void> => {
     throw new Error(SQLITE_BOOKKEEPING_UNSUPPORTED)
   },
+  deleteBatchWithSdkChild: async (
+    _configDir: string,
+    _items: readonly BatchDeletionItem[],
+    _timeoutMs: number,
+    _attachExecutor: (executor: ProcessIncarnation, processGroupId: number, signal: AbortSignal) => Promise<void>,
+    _options: SessionLifecycleOptions,
+  ): Promise<BatchDeletionResult> => { throw new Error(SQLITE_BOOKKEEPING_UNSUPPORTED) },
   isNotFoundError, DeletionStillRunningError,
   maxDeletes: DEFAULT_MAX_DELETES, timeoutMs: DEFAULT_DELETE_TIMEOUT_MS,
   retryBaseMs: DEFAULT_RETRY_BASE_MS, retryMaxMs: DEFAULT_RETRY_MAX_MS,

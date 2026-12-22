@@ -73,6 +73,10 @@ provider service*; public routes and headers are in
 [`api-contract`](../../../.agents/references/api-contract.md); feature status in
 `docs/antigravity-support.md`.
 
+## Durable state journal
+
+Private libsql state prefers a rollback journal (`journal_mode = DELETE`) to avoid the bundled SQLite engine's [WAL-reset bug](https://sqlite.org/wal.html#walresetbug). Opening the state converts an inactive WAL database in place. Only `SQLITE_BUSY` from the mode switch defers conversion to a later open; other failures reject initialization. The separate single-owner guard is unchanged, so a second Meridian service still cannot open the same `statePath`.
+
 ## Completed-history recovery
 
 This deliberately relaxes #1074's rule that a changed delivered history/batch
@@ -120,9 +124,19 @@ clears both key forms for the request. The original scopes and expiry apply.
 
 Keep the existing byte guard and apply a separate estimated token guard to
 submitted inputs. The count endpoint and the guard use a conservative estimate
-that accounts for dense Unicode text. Neither supplies the provider tokenizer.
-This estimate can reject dense Unicode inputs that fit the former byte-only
-guard; the 52,000 step budget is a safety margin, not a measured cutoff.
+that charges ASCII at `bytes / 4` (`0.25` tokens/char), 2-byte UTF-8 code
+points (`U+0080`–`U+07FF`: Latin Extended, Greek, Cyrillic, Armenian, Hebrew,
+Arabic, and related alphabetic scripts) at `0.75` tokens/char (`0.375` per
+byte), and 3+/4-byte UTF-8 code points (CJK, emoji, and other dense scripts) at
+`1` token per UTF-8 byte. Neither supplies the provider tokenizer. Empirical
+`agy 1.6.1` measurements on realistic prose put Cyrillic at ~0.23 tokens/char on
+Gemini 4 Neon and ~0.38 on Claude Sonnet 5.5, while Hebrew/Arabic reached
+~0.68–0.71 tokens/char on Claude Sonnet 5.5; `0.75` removes the former
+2-token/char overestimation on Cyrillic without allowing a 180 KB Arabic/Hebrew
+step past the ~64,000-token single-step cutoff on Claude.
+This estimate can still reject dense 3+/4-byte Unicode inputs that fit the
+former byte-only guard; the 52,000 step budget is a safety margin, not a
+measured cutoff.
 A separate estimated context budget reserves output space for the next input.
 It charges the larger of two baselines:
 
@@ -139,27 +153,66 @@ It charges the larger of two baselines:
   file reads, which the local baseline cannot see. On single-step runs,
   non-parent child reports (`tool`, `subagent`, or a `conversation_id` that does
   not match an `init`/restored parent ID; frames omitting `conversation_id`
-  follow `step_type`) do not overwrite `reportedOffset` or inflate local
+  follow `step_type`) do not replace the applied report or inflate local
   `outputTokens`; frames carrying a non-matching `conversation_id` also do not
   set `activitySinceReport` or block terminal write credit. Multi-step history
   loading and split replay (`acceptReplayFrame`) reject any `conversation_id`
   differing from an established parent ID (native subagents use the
   single-input policy).
 
-A write counts as seen by a reported call only when the write precedes the
-latest stdin prompt before that report. Tool results travel over MCP and can be
-accepted before the DONE frame of the call that requested them arrives, so
-within a turn a result batch stays charged until agy reports a call after the
-next stdin prompt. This is conservative: in long tool loops a warm process can
-retire earlier, or a result batch can be refused nearer the real limit, than an
-exact per-call ledger would allow.
+Within a turn, Meridian holds the newest round of tool results on top of the
+latest applied report. A round is the tool-result batches accepted between two
+applied reports. When a report arrives after new writes, its round becomes the
+held round. A report with no new writes keeps the round that was already held. The observed baseline is the reported
+call's total, plus every write after that report, plus the held round. A stdin
+prompt drops results that are not yet held from the count, because every call
+after the prompt reads them.
+
+A reported call cannot be credited with everything written before it, for
+three reasons seen in live agy 1.5.13 traces:
+
+- A large result is spilled to a file. The call after the tool step sees only
+  the file pointer and reads the file in later steps, sometimes after it has
+  reported.
+- A report can arrive before the read it covers. In one live loop the order
+  was: requesting call's report, client tool DONE, reading call's report,
+  `read_file` DONE, then the report of the call after the read. That last
+  report brings no new writes, so it keeps the round held.
+- agy can split one model call's tool calls into several client round trips,
+  so one call's results arrive as several batches. Holding only the newest
+  batch undercharged a replayed live loop by a whole spilled result.
+
+The rule does not track reads, so these gaps are accepted:
+
+- A spilled result that agy reads only after a later round arrives, or a paged
+  read of an older spill interleaved with client tool calls, is charged only
+  through the local baseline once its round is replaced.
+- A spill read that runs in parallel with the next client call is charged only
+  through the local baseline when that call reports after its own result
+  arrives. Late reports of this kind were not observed live (0 of 29 spills).
+- After the last client round, that round stays held through native-only steps
+  until another round arrives or the terminal-result credit below applies.
+
+A report is applied only when its index is above the latest applied report's
+index. A late report from an older call must not lower the charge, so a report
+that is not applied changes neither the observed baseline, the held round nor
+the record of activity since the report. Once an indexed report has been
+applied, a report without `step_index` is not applied either. When no report
+carries an index, every report is applied. Every report of an input arrives
+before that input's terminal result, so this comparison, and the activity
+indexes used by the terminal-result credit, restart with each stdin input.
 
 At a successful terminal result no client tool is pending. When agy reported a
-call after its last activity (an accepted result batch, or any response, tool
-or subagent step, with or without text), that reported call is the final one and has read every
-write, so all writes are credited. When agy produced activity after its latest
-report, for example when the call that requested a batch reports late and the
-final call reports nothing, the writes stay charged.
+call after its last activity (a stdin input, an accepted result batch, or any
+response, tool or subagent step, with or without text), that reported call is
+the final one and has read every write, so the held round is released. When
+agy produced activity after its latest report, the round stays held. An input
+that ends without an applied report, such as an empty result, therefore leaves
+the previous input's round held. Indexed frames
+decide this by index: the latest applied report's index must be at least the
+highest index of any parent activity frame. A requesting call's late report
+that arrives after the final call's text therefore does not release the round,
+even though it is the last frame before the result.
 
 A priming report that leaves no room for the next history or request part
 stops the load with the 400 `prompt is too long` error before Meridian writes
@@ -179,18 +232,30 @@ files into its context within the same turn. A batch that would exceed the
 context budget returns 400 `prompt is too long` before any of its results
 resolves a pending call; Meridian never resolves part of a batch.
 
-`gpt-oss-120b-medium` uses a context budget of 120,000 estimated tokens
-because agy reports a 131,072-token window. Other model IDs retain the
-480,000-token default. An explicit startup override applies across model
-IDs.
+Gemini 3.8 Flash and the Gemini 4 Argon, Carbon, Hydrogen, and Neon variants
+use 1,000,000 estimated tokens against their reported 1,048,576-token
+window. The measured Claude 4.6 slugs (`claude-sonnet-4-6` and
+`claude-opus-4-6-thinking`) use 230,000 against 250,000. The measured
+`gpt-oss-120b-medium` uses 120,000 against 131,072. Claude 5.5, Gemini
+orchestrators, and other model IDs retain the 480,000-token fallback.
+An explicit startup override can be at most 1,048,576 and applies to all IDs.
+By default, Meridian asks agy to delay auto-compaction until the full model
+window so that its warm passthrough history can extend beyond agy's default
+checkpoint. An explicit `AGY_CLI_AUTO_COMPACT_OVERRIDE` takes precedence.
 
 Cold replay defaults to one bounded input. It retains the latest user request
 and intact retained tool pairs, using middle omission and, when necessary,
 dropping older completed units. The operator can opt into multi-step history
-loading. This experimental path submits complete historical units, denies
+loading with `MERIDIAN_AGY_CHUNKED_HISTORY=1`. This experimental path submits complete historical units, denies
 actions during priming, requires a new indexed input marker for each step and
 does not expose priming text or usage as the final answer. Structured output
-and native capability grants use the single-input policy. Priming failures do
+and native capability grants use the single-input policy. Explicit
+`MERIDIAN_AGY_CHUNKED_HISTORY=0` also keeps the single-input policy (disabling
+both opt-in chunked history and the `#1649` lossless multi-step split on fresh,
+warm-overflow, and restored paths); leaving `MERIDIAN_AGY_CHUNKED_HISTORY` unset
+or empty keeps opt-in chunked history off while allowing `#1649` lossless
+splitting when a single input cannot fit. Live MCP tool-result batches (`#1656`)
+are unaffected by `MERIDIAN_AGY_CHUNKED_HISTORY=0`. Priming failures do
 not retry automatically; a normally completed priming step need not emit a
 visible acknowledgement. The final input carries, in conversation order, the
 newest unit, every complete unit that contains synthetic steering, and, when
@@ -249,7 +314,9 @@ to fit one history loading step while keeping all tool pairs intact; the step
 count limit and newest-unit limits still apply. Cold trim never starts past a
 complete unit that carries steering
 after the current typed request: when keeping it does not fit, cold trim fails
-with `prompt is too long` and the request goes to the split. Structured output and native capability grants are not
+with `prompt is too long` and the request goes to the split (or returns 400 when
+`MERIDIAN_AGY_CHUNKED_HISTORY=0` disables splitting). Structured output, native
+capability grants, and explicit `MERIDIAN_AGY_CHUNKED_HISTORY=0` are not
 eligible. The plan checks every serialized step, the existing
 `MERIDIAN_AGY_HISTORY_MAX_STEPS` cap and the estimated context budget, with the
 per-image surcharge of the planned messages (also applied to an opt-in chunked
@@ -266,7 +333,14 @@ in the running context estimate, including for later turns on the same process.
 Before strict schema validation (`antigravityProtocol.ts`), Anthropic requests
 undergo bounded compatibility normalization:
 - Mid-conversation and late `role: "system"` messages are rendered in-place as
-  `[system]`-tagged `role: "user"` messages, preserving message order,
+  `[system]`-tagged `role: "user"` messages (a system entry whose content carries
+  unknown non-media announcement blocks, such as Claude Code's replayed
+  `tool_addition`/`tool_removal` entries, narrates only those unknown blocks into
+  the same steering text instead of returning 400; known non-text blocks such as
+  `image`, `document`, `audio`, `video`, `tool_use`, `tool_result`, `thinking`,
+  and `redacted_thinking`, as well as malformed `text` or non-block entries, are
+  never narrated, truncated, or silently dropped and are rejected with 400),
+  preserving message order,
   top-level `system`, and `contractKey` (so late system steering can warm-reuse
   without replaying old turns). Prompt compaction keeps the latest actual user
   instruction and subsequent tagged steering text intact without protecting whole
@@ -281,7 +355,7 @@ undergo bounded compatibility normalization:
   `web_search_tool_result`) are rendered as descriptive text while malformed
   known blocks remain strictly rejected. Each complete description is capped at 20,000 UTF-16 code units plus a truncation marker without splitting a surrogate pair. Unrepresentably deep unknown data returns 400.
 - Hosted server tools without `input_schema` (`web_search_*`, `web_fetch_*`,
-  `code_execution_*`) with valid ASCII names (1-64 characters) and string descriptions are dropped; descriptions need no additional length bound because they are not forwarded. A valid `tool_choice` targeting only a dropped tool becomes `auto`, retaining `disable_parallel_tool_use`; malformed choices remain rejected. Dropped tools are exposed via the
+  `code_execution_*`, `advisor_*`, `tool_search_tool*`) with valid ASCII names (1-64 characters) and string descriptions are dropped; descriptions need no additional length bound because they are not forwarded. MCP tools (`mcp__*`) without `input_schema` keep their definition with a closed no-argument object schema (`{ type: "object", properties: {}, additionalProperties: false }`) because the MCP specification allows omitting it and invented arguments must be rejected. Retained tool schemas get a bounded (depth 32) JSON-Schema-aware recursive backfill over schema-valued keywords (`properties`, `patternProperties`, `additionalProperties`, `items`, `additionalItems`, `unevaluatedProperties`, `unevaluatedItems`, `contains`, `propertyNames`, `not`, `if`, `then`, `else`, `anyOf`, `oneOf`, `allOf`, `prefixItems`, `$defs`, `definitions`, `dependentSchemas`) without mutating literal data keywords (`const`, `enum`, `default`, `examples`): an `array`-typed schema without `items` gains unconstrained `items: {}` (Gemini rejects array properties lacking `items`). A valid `tool_choice` targeting only a dropped tool becomes `auto`, retaining `disable_parallel_tool_use`; malformed choices remain rejected. Dropped tools are exposed via the
   `x-meridian-dropped-tools` response header (first 16 names, comma-separated),
   with the number of distinct dropped names in `x-meridian-dropped-tools-count`, and logged once
   per request; client-executed Anthropic tools (`bash_*`, `text_editor_*`,
@@ -382,9 +456,10 @@ while already-queued background Responses jobs record failures in the job object
 - **Platform verification.** Authenticated acceptance exists on macOS arm64
   (agy 1.2.7, Pi 0.72.1, OpenCode V1 1.18.31) and, for the core, Pi-client and
   account-settings gates, on Linux x64 (agy 1.5.5, Pi 1.5.2, 2026-11-12; agy
-  1.5.13, Pi 1.3.0, 2026-11-22); the compatibility gate now pins agy 1.5.13, so
-  the frozen macOS gates pinning the 1.2.7 binary hash await a 1.5.13 re-run on
-  that platform. Windows remains
+  1.5.13, Pi 1.3.0, 2026-11-22; agy 1.5.27, 2026-12-09). The compatibility
+  gate pins agy 1.5.27, with Linux x64 evidence (and earlier 1.5.17 Linux
+  arm64 verification). The frozen macOS gates pinning the 1.2.7 binary hash
+  await a 1.5.27 re-run on that platform. Windows remains
   unverified.
 - **Active-task reattachment** after a restart and **automatic reconciliation of
   uncertain tool outcomes** are unfinished; an unclean restart returns 409 with

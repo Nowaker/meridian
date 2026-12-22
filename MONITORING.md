@@ -267,9 +267,9 @@ The CLI writes logs to stderr. The supervisor/service may redirect them to `~/.c
 
 ### ChatGPT dispatch errors
 
-The ChatGPT turn summary and `/telemetry/requests` distinguish `cancelled` (the inbound signal was aborted when fetch rejected), `upstream_unreachable` (fetch rejected without that signal being aborted), and `response_normalization_failed` (Meridian received a response but threw while labeling its stream). These are diagnostic reasons; the backend still returns its generic HTTP 502 and existing fallback rules still apply.
+The ChatGPT turn summary and `/telemetry/requests` distinguish `cancelled` (the inbound signal was aborted when fetch rejected) from `upstream_unreachable` (fetch rejected without that signal being aborted, or Meridian received a response but threw while labeling its stream). These are diagnostic reasons; the backend still returns its generic HTTP 502 and existing fallback rules still apply.
 
-The stderr journal adds `error_stage=fetch` or `error_stage=response_normalization` to the turn summary. Optional `error_name` and `error_code` fields contain only recognized runtime values. For fetch failures, `error_code` can come from the immediate cause when the error itself has no recognized code. These fields are not stored in request telemetry. Error messages, URLs, abort reasons and raw causes are never serialized into the diagnostics.
+For fetch failures, the stderr journal adds `error_stage=fetch` to the turn summary. Optional `error_name` and `error_code` fields contain only recognized runtime values; `error_code` can come from the immediate cause when the error itself has no recognized code. These fields are not stored in request telemetry. Stream relabeling failures do not have fetch diagnostics. Error messages, URLs, abort reasons and raw causes are never serialized into the diagnostics.
 
 ## Prompt-Cache Keepalive
 

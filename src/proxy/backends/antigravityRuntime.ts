@@ -25,6 +25,8 @@ import type { ValidateFunction } from "ajv"
 import { AgAttachments } from "./antigravityAttachments"
 import type { RequestAttribution } from "../../telemetry/types"
 import type { AntigravityOptions } from "../types"
+export const AG_VALIDATED_CLI_VERSION = "1.5.27"
+
 type AgToolReply = AgResult & { clientMessages?: AgMessage[]; mcpText?: string }
 type AgPendingBatch = {
   readonly calls: Array<{ id?: string; name: string; arguments: Record<string, unknown> }>
@@ -45,7 +47,7 @@ function formatAgBatchReply(calls: ReadonlyArray<{ name: string; arguments: Reco
   }
 }
 /**
- * agy 1.5.17 returns at most ~10 KB of an MCP result to the model inline; anything larger goes
+ * agy 1.5.17+ (including 1.5.27) returns at most ~10 KB of an MCP result to the model inline; anything larger goes
  * to a harness spill file under ~/.gemini that Meridian's tool policy (correctly) forbids, so the
  * model never sees the result. Envelopes above this many bytes are delivered through a file.
  */
@@ -119,11 +121,13 @@ export class AntigravityRun {
   private replayFinalText = false
   private writtenTokens = 0
   private outputTokens = 0
-  /** The latest reported call (input, cache reads and output, priming included) minus the writes it is credited with. */
-  private reportedOffset?: number
-  /** writtenTokens just after the latest stdin prompt. */
-  private promptWrites = 0
-  /** agy received a tool-result batch or produced output after the latest reported call. */
+  /** Latest applied parent report: its call's total tokens, writtenTokens when it arrived, and the held round it may not have read; see SPEC.md "Input and context budgets". */
+  private report?: { total: number; writes: number; unread: number }
+  /** Result tokens accepted since the latest applied report or stdin prompt. */
+  private resultsSinceReport = 0
+  private lastUsageIndex?: number
+  private lastActivityIndex?: number
+  /** agy received an input or tool-result batch, or produced output, after the latest reported call. */
   private activitySinceReport = false
   private primingUsage = { input: 0, output: 0, cache: 0 }
   private get loadingHistory(): boolean { return this.stepIndex < this.steps.length - 1 }
@@ -219,13 +223,13 @@ export class AntigravityRun {
     if (!this.contextFits(stepsTokens(steps) + images * AG_IMAGE_TOKENS, request.max_tokens)) throw new AntigravityError("prompt is too long: split input exceeds the estimated Antigravity context budget")
     return steps
   }
-  /** Structured output and native grants keep the single-input policy. */
+  /** Structured output, native grants, and explicit MERIDIAN_AGY_CHUNKED_HISTORY=0 keep the single-input policy. */
   private splitEligible(request: AgRequest): boolean {
-    return !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents
+    return this.runtime.historyLimits.allowSplit && !request.output_config?.format && !this.runtime.options.allowNativeBrowser && !this.runtime.options.allowNativeSubagents
   }
   private contextFits(next: number, output?: number): boolean {
     const local = this.writtenTokens + this.outputTokens
-    const observed = this.reportedOffset === undefined ? 0 : this.writtenTokens + this.reportedOffset
+    const observed = this.report ? this.report.total + this.writtenTokens - this.report.writes + this.report.unread : 0
     return Math.max(local, observed) + next + 32 + (output ?? 8192) <= this.runtime.historyLimits.contextBudget(this.request.model)
   }
   private checkContext(prompt: string, output?: number, imageTokens = 0): void {
@@ -237,7 +241,10 @@ export class AntigravityRun {
   }
   private writeInput(prompt: string, imageTokens = 0): void {
     this.writtenTokens += estimateAgTextTokens(prompt) + 32 + imageTokens
-    this.promptWrites = this.writtenTokens
+    this.resultsSinceReport = 0
+    this.activitySinceReport = true
+    this.lastUsageIndex = undefined
+    this.lastActivityIndex = undefined
     this.child!.stdin.write(JSON.stringify({ event: "user", message: { content: prompt } }) + "\n")
   }
   private writeReplayStep(): void {
@@ -344,11 +351,23 @@ export class AntigravityRun {
           const cid = step?.conversation_id ?? event.conversation_id
           const isParentConversation = cid === undefined || (this.conversationId !== undefined && cid === this.conversationId)
           const isParentUsage = usage !== undefined && step?.step_type === "agent_response" && isParentConversation
-          if (isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")) this.activitySinceReport = true
+          const index = step?.step_index
+          const isParentStep = isParentConversation && (step?.step_type === "tool" || step?.step_type === "subagent" || step?.step_type === "agent_response")
+          if (isParentStep && !isParentUsage) {
+            this.activitySinceReport = true
+            if (index !== undefined) this.lastActivityIndex = Math.max(this.lastActivityIndex ?? index, index)
+          }
           if (isParentUsage) {
             this.outputTokens += usage.output
-            this.reportedOffset = usage.input + usage.cache + usage.output - this.promptWrites
-            this.activitySinceReport = false
+            const applied = index === undefined ? this.lastUsageIndex === undefined : this.lastUsageIndex === undefined || index > this.lastUsageIndex
+            if (applied) {
+              // Any write since the previous report opens a new round; a report without new writes keeps the previous round held.
+              const unread = this.writtenTokens > (this.report?.writes ?? 0) ? this.resultsSinceReport : this.report?.unread ?? 0
+              this.report = { total: usage.input + usage.cache + usage.output, writes: this.writtenTokens, unread }
+              this.resultsSinceReport = 0
+              if (index !== undefined) this.lastUsageIndex = index
+              this.activitySinceReport = false
+            }
           }
           if (this.loadingHistory) {
             if ((step?.step_type === "tool" || step?.step_type === "subagent") && !this.loadingLiveInput) throw new Error("Antigravity attempted an action while loading history")
@@ -390,7 +409,8 @@ export class AntigravityRun {
               this.structuredText = JSON.stringify(event.result.structured_output)
             }
             // The final reported call has read every accepted tool result.
-            if (!this.stopped && !this.activitySinceReport && this.reportedOffset !== undefined) this.reportedOffset += this.promptWrites - this.writtenTokens
+            const reportedLast = this.lastActivityIndex === undefined || (this.lastUsageIndex !== undefined && this.lastUsageIndex >= this.lastActivityIndex)
+            if (!this.stopped && !this.activitySinceReport && reportedLast && this.report) this.report.unread = 0
             if (!this.stopped && this.reusable) {
               this.runtime.completed++
               this.pauseModelTimer()
@@ -611,7 +631,9 @@ export class AntigravityRun {
       }
     }
     if (this.stopped || results.some(result => !this.pending.has(result.tool_use_id))) throw new AntigravityError("Tool result was not requested by this turn", 409)
-    this.writtenTokens += estimateAgTextTokens(batch) + 32 + imageTokens
+    const batchTokens = estimateAgTextTokens(batch) + 32 + imageTokens
+    this.writtenTokens += batchTokens
+    this.resultsSinceReport += batchTokens
     this.activitySinceReport = true
     clearTimeout(this.pendingTimer)
     this.delivered = []
@@ -808,6 +830,7 @@ export class AntigravityRuntime {
     for (const json of this.state?.list('native') ?? []) this.nativeActivity.push(nativeSchema.parse(JSON.parse(json)))
     } catch (error) { this.state?.close(); throw error }
     this.childEnv = { ...process.env }
+    this.childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE ??= "100%"
     for (const key of Object.keys(this.childEnv)) if (/^(GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GENAI_USE_.*|GOOGLE_GEMINI_BASE_URL|ANTHROPIC_.*|OPENAI_.*|OPENROUTER_.*|AZURE_OPENAI_.*|MERIDIAN_API_KEY)$/.test(key)) delete this.childEnv[key]
   }
   record(exchange: AgExchange, persist = true): void {
@@ -875,9 +898,9 @@ export class AntigravityRuntime {
     const options = { env: this.childEnv, signal: this.shutdown.signal }
     this.cliVersion = (await readAgProbe(this.executable, "version", options)).trim()
     // Validate the binary before asking it to inspect subscription configuration.
-    if (this.cliVersion !== "1.5.13") throw new Error(`Unsupported agy version ${this.cliVersion}; this Meridian build validates agy 1.5.13. Validate a CLI upgrade before updating the compatibility gate.`)
+    if (this.cliVersion !== AG_VALIDATED_CLI_VERSION) throw new Error(`Unsupported agy version ${this.cliVersion}; this Meridian build validates agy ${AG_VALIDATED_CLI_VERSION}. Validate a CLI upgrade before updating the compatibility gate.`)
     const config = await readAgProbe(this.executable, "configuration", options)
-    // agy 1.5.5 and 1.5.13 print the effective settings as a TSV block inside `response`,
+    // agy 1.5.5 through 1.5.27 print the effective settings as a TSV block inside `response`,
     // replacing 1.2.7's command.data.config envelope. An explicit `false` credits
     // row is required: a missing or malformed row is indeterminate, not verified disabled.
     const envelope = z.object({ status: z.string(), response: z.string() }).parse(JSON.parse(config))

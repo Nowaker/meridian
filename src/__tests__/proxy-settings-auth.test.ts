@@ -251,7 +251,12 @@ describe("auth audit: every registered prefix is protected when MERIDIAN_API_KEY
   // The Claude confirmation relay carries no API key because copied/native-tab links must work.
   // Its unguessable flow handle was minted by a gated start route and belongs to this instance.
   // GET only serves a confirmation; same-origin POST can activate that flow, never mint another.
-  const PUBLIC_PREFIXES = new Set(["/", "/health", "/livez", "/readyz", "/inflight", "/callback", "/callback/x/*", "/sign-in/claude/x/x"])
+  // `/login` and `/logout` are the admin browser's way to exchange the configured
+  // key for an opaque revocable session cookie and clear it (admin-cookie-login.test.ts):
+  // a sign-in page that required being signed in would be unreachable. Both require
+  // same-origin headers on POST, mint/clear cookies only for admin routes, and
+  // disclose nothing.
+  const PUBLIC_PREFIXES = new Set(["/", "/health", "/livez", "/readyz", "/inflight", "/callback", "/callback/x/*", "/sign-in/claude/x/x", "/login", "/logout"])
 
   it("rejects unauthenticated requests to every non-public route prefix", async () => {
     const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })

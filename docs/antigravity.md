@@ -20,9 +20,9 @@ on a separate port if you already have a Claude service.
 
 ## Feature status
 
-Validated on macOS arm64 with agy **1.2.7**, Pi **0.72.1** and OpenCode V1
-**1.18.31**, and on Linux x64 with agy **1.5.13** and Pi **1.3.0**.
-[E2E.md](../E2E.md) records the actual-client evidence.
+The compatibility gate pins agy **1.5.27**, tested on Linux x64 (with earlier **1.5.17** Linux arm64 evidence).
+Earlier macOS arm64 evidence used agy **1.2.7**, Pi **0.72.1** and OpenCode V1
+**1.18.31**. [E2E.md](../E2E.md) records the actual-client evidence.
 
 | Area | Available in 1.74.0 |
 | --- | --- |
@@ -222,17 +222,20 @@ directories. Meridian does not edit or garbage-collect those private records.
 | `MERIDIAN_AGY_IDLE_CONVERSATION_MS` | tool timeout | How long a completed conversation keeps its live process for the next turn (explicit values: 1–86400000); afterwards that turn replays the full history. Unset preserves the existing tool timeout, including values above this new option's limit. |
 | `MERIDIAN_AGY_MAX_PROMPT_BYTES` | `190000` | UTF-8 byte limit of one prompt sent to agy, which keeps only about 192,000 bytes of an input step and drops the rest (the newest messages). Past it the oldest large tool results, arguments and text are shortened, the newest last. When the current request or the client's system text and tool definitions alone do not fit, Meridian splits them verbatim across several inputs (see [Warm context and cold replay](#warm-context-and-cold-replay)); a request that still does not fit, or that uses structured output or native grants, returns 400 `prompt is too long`. It does not apply to tool results for a live call, which reach agy as MCP replies (see [Warm context and cold replay](#warm-context-and-cold-replay)). `0` disables it. |
 | `MERIDIAN_AGY_MAX_STEP_TOKENS` | `52000` | Estimated tokens per submitted input, independently of the byte guard; 1–63000. |
-| `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | `480000` | Estimated context safety budget derived from a 512K model window; 1–512000. Includes an output reserve. This is not a provider limit or a retention guarantee. |
-| `MERIDIAN_AGY_CHUNKED_HISTORY` | `0` | Set to `1` to opt into experimental multi-step cold replay. The default is one trimmed input; only a request whose newest turn or client contract cannot fit one input is split into several inputs without this flag. |
+| `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` | By model | Overrides the estimated context budget for every model on the instance (integer 1–1048576). The estimate reserves output space. Provider limits and retention may differ. |
+| `AGY_CLI_AUTO_COMPACT_OVERRIDE` | `100%` | Asks agy to use its full reported model window before auto-compacting. An explicit operator value is passed through unchanged. |
+| `MERIDIAN_AGY_CHUNKED_HISTORY` | unset | Unset/empty: cold history uses one trimmed input, while an oversized newest turn, contract, or delta uses the lossless multi-step split (`#1649`). Set to `1` to also opt into experimental multi-step cold replay (with lossless split fallback). Set to `0` to explicitly disable both multi-step cold replay and `#1649` splitting, restoring the 1.97.0 single-input cold-trim/400 policy (live MCP tool-result batches remain unaffected). |
 | `MERIDIAN_AGY_HISTORY_STEP_BYTES` | `180000` | Extra byte bound for each multi-step input; 1–190000. |
 | `MERIDIAN_AGY_HISTORY_MAX_STEPS` | `12` | Total multi-step inputs including the final request; 1–64. |
 
 The context safety budget is selected before cold replay and continuation.
-`gpt-oss-120b-medium` defaults to 120,000 tokens, leaving headroom below the
-131,072-token window observed through agy 1.5.13 ACP. Other model IDs keep
-the 480,000-token safety budget, including the measured Claude 5.5 and
-Gemini routes. An explicit `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` applies to all
-models on that instance.
+Gemini 3.8 Flash and the Gemini 4 Argon, Carbon, Hydrogen, and Neon variants
+use 1,000,000 estimated tokens below the reported 1,048,576-token window.
+The measured Claude 4.6 slugs (`claude-sonnet-4-6` and
+`claude-opus-4-6-thinking`) use 230,000 below their reported 250,000-token
+window. `gpt-oss-120b-medium` uses 120,000 below its reported 131,072-token
+window. Other IDs, including Claude 5.5 and Gemini orchestrator routes, use
+480,000. An explicit `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` applies to every model.
 
 Capacity exhaustion returns 429 with `Retry-After`. No unbounded request queue
 is created. Streaming responses also hold committing HTTP `200` for up to
@@ -271,9 +274,12 @@ allowToolBridge, maxConcurrent, turnTimeoutMs, turnMaxDurationMs, pendingToolTim
   `-low`/`-medium`/`-high`/`-xhigh` suffix on a Gemini model slug remains
   authoritative over `output_config.effort`, while unsuffixed Gemini models
   select the closest discovered effort variant. Adaptive thinking is accepted,
-  but no private reasoning transcript is synthesized. Google-hosted Claude does
-  not support this effort override: select its account model as advertised, with
-  client thinking controls off. Gemini effort variants can always be selected as
+  but no private reasoning transcript is synthesized. On Google-hosted Claude,
+  a suffixed slug is not rewritten (a conflicting `output_config.effort` is
+  rejected with 400), while a bare family slug (for example
+  `claude-opus-5-5`) plus effort selects the matching discovered variant when the
+  account offers it (with `xhigh`/`max` clamped to `high`); keep client thinking
+  controls off. Gemini effort variants can always be selected as
   separate model slugs.
 - `max_tokens` is included as a prompt instruction; the CLI does not expose a
   native hard output-token cap. Health reports this as `advisory`.
@@ -354,13 +360,11 @@ app does not collect Google credentials or repurpose Claude profile login.
 
 ## Compatibility and operational contract
 
-The supported text/client-tools path is gated to official `agy` **1.5.13**
-(validated on Linux x64; the macOS 1.2.7 acceptance below predates the gate
-moves and awaits a 1.5.13 re-run on that platform).
+The text and client-tools path pins official `agy` **1.5.27**. The macOS 1.2.7
+acceptance predates this gate and still needs a re-run with 1.5.27.
 An unverified CLI update is refused before a new model process starts. Validate
 new versions with the live gates below before changing the compatibility gate.
-`/health` still reports Linux as `preview` and macOS as `supported` until each
-platform has full 1.5.13 client evidence. Windows
+`/health` reports Linux as `preview` and macOS as `supported`. Windows
 process-tree termination and hook quoting are implemented and exercised in CI;
 normal execution stays gated until authenticated live verification. The embedder
 option `allowUnverifiedWindows: true` is solely for that acceptance gate. This is a supported, bounded protocol surface, not full Claude parity.
@@ -677,15 +681,18 @@ Matching live conversations already submit only the new input. The per-step
 and context budgets bound how far that reuse can grow. The context budget uses
 the larger of Meridian's own input estimate and the latest model call agy
 reported, including its cache reads, so agy's system prompt and native file
-reads count too. Tool results accepted after Meridian's latest prompt to agy stay charged on
-top of that call until a later reported call covers them (see the backend
+reads count too. Within a tool loop, the newest round of tool results stays
+charged on top of that call, because agy can read a result after the call that
+reports it. A long loop can therefore be refused before agy's real context is
+full (see the backend
 [spec](../src/proxy/backends/SPEC.md#input-and-context-budgets)). On context
 exhaustion,
 the next ordinary continuation starts a fresh trimmed conversation, which can
 then reuse its process again. A cold replay can shorten or omit older completed
 turns. The latest user instruction and complete retained tool pairs are kept.
 
-When even the newest turn cannot fit one input, Meridian splits the request
+When even the newest turn cannot fit one input (and `MERIDIAN_AGY_CHUNKED_HISTORY`
+is not explicitly set to `0`), Meridian splits the request
 across several inputs in the same agy process instead of failing. This applies
 to new, restored and warm conversations. Completed history goes in its own
 inputs, as with optional chunking. Then, only as far as needed, the client's
@@ -722,12 +729,27 @@ The split uses the `MERIDIAN_AGY_HISTORY_STEP_BYTES`, `MERIDIAN_AGY_MAX_STEP_TOK
 fails before the model starts, and its error lists the sizes of the tool
 definitions, system text, messages and any steering. A single-input cold trim
 never drops steering that follows the user's typed request; when keeping it
-does not fit, the request goes to the split instead.
-The step estimate reserves one token per non-ASCII UTF-8 byte, intentionally
-overestimating many dense CJK inputs. With the default settings, a CJK-only input
-around 54 KB may now need splitting even though it fit the older byte guard.
-The 52,000 and 480,000 defaults are safety margins below the observed 64,000
-single-step limit and the reported 512,000 model window, respectively.
+does not fit, the request goes to the split instead (or returns 400 if
+`MERIDIAN_AGY_CHUNKED_HISTORY=0`).
+Setting `MERIDIAN_AGY_CHUNKED_HISTORY=0` explicitly differs from leaving it
+unset: unset keeps `#1649`'s lossless multi-step split enabled for oversized
+newest turns, contracts, and warm/restored deltas, whereas `0` disables both
+opt-in chunked history and `#1649` splitting, restoring the 1.97.0 single-step
+cold-trim behavior (warm-overflow deltas retire the warm process and fall back
+to a single trimmed cold input; unsplittable newest turns or deltas return 400
+`prompt is too long`). Live client tool-result batches continue traveling over
+MCP replies/spill files regardless of this flag.
+The step estimate charges ASCII at `bytes / 4` (`0.25` tokens/char), 2-byte
+UTF-8 code points (`U+0080`–`U+07FF`: Latin Extended, Greek, Cyrillic,
+Armenian, Hebrew, Arabic, etc.) at `0.75` tokens/char (`0.375` per byte), and
+3+/4-byte UTF-8 code points (CJK, emoji, etc.) at `1` token per UTF-8 byte,
+avoiding the former 2-token/char overestimate on Cyrillic while keeping a
+conservative allowance for dense CJK/emoji and an empirical safety margin across the measured Arabic/Hebrew prose samples (the estimate is not a strict upper bound for arbitrary input). With the
+default settings, a CJK-only input
+around 54 KB may still need splitting even though it fit the older byte guard.
+The 52,000-token step estimate leaves a margin below the observed
+64,000-token single-step limit. The separate model context budgets also apply
+to history that spans multiple input steps.
 
 Optional chunking sends old history in separate priming inputs with tools
 disabled. Each completed input must be identified before the next is sent.
@@ -855,8 +877,9 @@ returns the same explicitly labeled estimate.
 
 `/v1/messages/count_tokens` returns `input_tokens`, `estimated: true`, the
 `x-meridian-token-count: estimate` header and an `estimation` object. It uses
-an estimate of ASCII bytes divided by four plus a conservative allowance for
-each non-ASCII UTF-8 byte and images. Hidden CLI context and
+an estimate of ASCII bytes divided by four, `0.75` tokens per 2-byte UTF-8
+code point (`U+0080`–`U+07FF`, e.g. Cyrillic, Greek, Arabic, Hebrew, Latin
+Extended), one token per 3+/4-byte UTF-8 byte (CJK, emoji, etc.), and images. Hidden CLI context and
 unprocessed PDF/audio/video contents are excluded and explicitly counted in
 `excluded_unprocessed_media`. It performs no fetching, rendering, transcription
 or model call. It is neither an exact tokenizer nor an upper-bound quota estimate.
