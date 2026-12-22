@@ -18,10 +18,14 @@ import {
 
 const MODEL_DELAY_MS = 40
 
+/** Holds the mocked provider's answer after the CLI's init until released. */
+let providerAnswers: Promise<void> = Promise.resolve()
+
 installSdkMock(() => ({
   query: (params: { options?: { includePartialMessages?: boolean } }) =>
     (async function* () {
       yield withMockSdkSessionId({ type: "system", subtype: "init" }, params.options)
+      await providerAnswers
       if (params.options?.includePartialMessages) {
         yield withMockSdkSessionId(messageStart(), params.options)
         yield withMockSdkSessionId(textBlockStart(), params.options)
@@ -70,7 +74,16 @@ function timing(header: string | null, name: string): { dur?: number; desc?: str
   return undefined
 }
 
+const COMMENT = ": meridian-server-timing "
+
+/** Total of the summable entries of one Server-Timing value, repeated names included. */
+function summed(value: string): number {
+  return value.split(",").map(part => part.trim()).filter(part => part.startsWith("meridian."))
+    .reduce((sum, part) => sum + Number(/;dur=([0-9.]+)/.exec(part)?.[1] ?? 0), 0)
+}
+
 beforeEach(async () => {
+  providerAnswers = Promise.resolve()
   resetProcessSdkSemaphoreForTests()
   await clearSessionCache()
   telemetryStore.clear()
@@ -116,35 +129,47 @@ describe("stage timings on the Claude path", () => {
   it("records the model's own time to first token on a streamed turn, apart from message_start", async () => {
     const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
     const id = "stream-turn-1"
+    let answer = () => {}
+    providerAnswers = new Promise(resolve => { answer = resolve })
     const res = await app.fetch(messages(true, { "x-request-id": id }))
     expect(res.status).toBe(200)
     expect(res.headers.get("x-request-id")).toBe(id)
     const header = res.headers.get("server-timing") ?? ""
     expect(header).toContain('meridian-info.flush;desc="before-upstream"')
-    const body = await res.text()
 
-    // The stages that finished after the headers went out arrive as an SSE
-    // comment right before message_start, and the model's first-token time
-    // right before the first content delta.
+    // The CLI has started and the provider has not answered: the client is
+    // told now that every Meridian stage is over and the wait is the model's.
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let body = ""
+    while (!body.includes("\n\n")) body += decoder.decode((await reader.read()).value, { stream: true })
+    expect(body.startsWith(COMMENT)).toBe(true)
+    expect(body).toContain('meridian-info.flush;desc="upstream-start"')
+    expect(body).not.toContain("event:")
+    answer()
+    for (let read = await reader.read(); !read.done; read = await reader.read()) body += decoder.decode(read.value, { stream: true })
+
     const lines = body.split("\n")
-    const startComment = lines.findIndex(line => line.startsWith(": meridian-server-timing "))
-    const messageStart = lines.indexOf("event: message_start")
-    expect(startComment).toBeGreaterThanOrEqual(0)
-    expect(startComment).toBeLessThan(messageStart)
-    const comment = lines[startComment]!.slice(": meridian-server-timing ".length)
-    const commentNames = parseServerTimingNames(comment)
-    expect(commentNames).toContain("meridian.sdk.spawn")
-    expect(commentNames).toContain("meridian.upstream.headers")
-    expect(timing(comment, "meridian.queue")?.desc).toBe("sdk")
-    expect(timing(comment, "meridian-info.flush")?.desc).toBe("message-start")
-    // No stage is counted twice across the header and the comment.
-    const headerNames = parseServerTimingNames(header).filter(name => name.startsWith("meridian.") && name !== "meridian.proxy")
-    expect(commentNames.filter(name => headerNames.includes(name) && name !== "meridian.queue")).toEqual([])
-    const tokenComment = lines.findIndex((line, index) => index > messageStart && line.startsWith(": meridian-server-timing "))
-    const firstDelta = lines.indexOf("event: content_block_delta")
-    expect(tokenComment).toBeGreaterThan(messageStart)
-    expect(tokenComment).toBeLessThan(firstDelta)
-    expect(lines[tokenComment]).toMatch(/^: meridian-server-timing meridian-info\.upstream\.ttft;dur=[0-9.]+$/)
+    const order = lines.flatMap(line => line.startsWith(COMMENT) ? ["comment"] : line.startsWith("event: ") ? [line.slice(7)] : [])
+    expect(order.slice(0, 6)).toEqual(["comment", "comment", "message_start", "content_block_start", "comment", "content_block_delta"])
+    const [early, late, token] = lines.filter(line => line.startsWith(COMMENT)).map(line => line.slice(COMMENT.length))
+    const summable = (value: string) => parseServerTimingNames(value).filter(name => name.startsWith("meridian."))
+    expect(summable(early!)).toContain("meridian.sdk.spawn")
+    expect(summable(early!)).not.toContain("meridian.upstream.headers")
+    expect(timing(early!, "meridian.queue")?.desc).toBe("sdk")
+    expect(summable(late!).filter(name => name !== "meridian.proxy")).toEqual(["meridian.upstream.headers"])
+    expect(timing(late!, "meridian-info.flush")?.desc).toBe("message-start")
+    expect(token).toMatch(/^meridian-info\.upstream\.ttft;dur=[0-9.]+$/)
+
+    // Header and comments cover the request up to message_start once: their
+    // sum is the last stage's end in the stored record, whatever the machine's pace.
+    const stored = telemetryStore.getRecent({ limit: 10 }).find(metric => metric.requestId === id)!.stages!
+      .find(span => span.name === "meridian.upstream.headers")!
+    expect(Math.abs(summed(header) + summed(early!) + summed(late!) - (stored.start + stored.dur))).toBeLessThan(1)
+
+    // Parsers get the comments among keepalives of both kinds.
+    const firstFrame = body.indexOf("\n\n") + 2
+    body = `: ping\n\n${body.slice(0, firstFrame)}event: ping\ndata: {"type":"ping"}\n\n${body.slice(firstFrame)}`
 
     // The AI SDK's Anthropic provider parses through eventsource-parser's
     // stream, Anthropic's own SDK through its decoder: neither sees the comments.
@@ -152,7 +177,7 @@ describe("stage timings on the Claude path", () => {
     await new Response(body).body!.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream())
       .pipeTo(new WritableStream({ write(event) { parsed.push({ event: event.event, data: event.data }) } }))
     expect(parsed.some(event => event.data.includes("meridian-server-timing"))).toBe(false)
-    expect(parsed[0]!.event).toBe("message_start")
+    expect(parsed.slice(0, 2).map(event => event.event)).toEqual(["ping", "message_start"])
     expect(parsed.filter(event => event.event === "content_block_delta").map(event => JSON.parse(event.data).delta.text).join("")).toBe("ok")
     const anthropicEvents: Array<{ type: string; delta?: { text?: string } }> = []
     for await (const event of AnthropicStream.fromSSEResponse<{ type: string; delta?: { text?: string } }>(new Response(body), new AbortController())) {
@@ -167,7 +192,6 @@ describe("stage timings on the Claude path", () => {
     expect(names).toContain("meridian-info.upstream.ttft")
     // The delay sits between message_start and the first delta: it is the
     // model's time, not the wait for the provider's headers.
-    expect(row!.upstreamTtftMs!).toBeGreaterThanOrEqual(MODEL_DELAY_MS - 5)
-    expect(row!.stages!.find(span => span.name === "meridian.upstream.headers")!.dur).toBeLessThan(MODEL_DELAY_MS)
+    expect(row!.upstreamTtftMs! - row!.stages!.find(span => span.name === "meridian.upstream.headers")!.dur).toBeGreaterThanOrEqual(MODEL_DELAY_MS - 5)
   })
 })

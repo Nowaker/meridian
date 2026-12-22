@@ -61,7 +61,7 @@ import { IdleStallCeilingError, IdleStallTracker, idleStallRequestKey } from "./
 import { resolveSessionGcLimits } from "./sessionGcLimits"
 import { isClientStop, linkRequestAbort, type RequestAbortLink } from "./requestAbort"
 import { processSessionTree, truncateSessionKey, type SessionTreeRegistration } from "./sessionTree"
-import { StageClock, acceptRequestId, currentStageClock, formatFirstTokenTiming, formatPostFlushTiming, runWithStageClock, sdkStageObserver, serverTimingComment, stageStart, stageTelemetry, timeStage, withStageHeaders } from "./stageClock"
+import { StageClock, acceptRequestId, currentStageClock, formatFirstTokenTiming, formatPostFlushTiming, formatUpstreamStartTiming, runWithStageClock, sdkStageObserver, serverTimingComment, stageStart, stageTelemetry, timeStage, withStageHeaders } from "./stageClock"
 import { stageWaitMs, upstreamStartMs, upstreamTtftMs } from "../telemetry/stages"
 import {
   CacheKeepaliveScheduler,
@@ -7789,8 +7789,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   bytesSent += stageComment.byteLength
                 }
                 controller.enqueue(payload)
-                // The proxy's heartbeat is an SSE comment, not a turn frame.
-                if (requestMeta.injectedClaude && source !== "heartbeat") injectedReplayBarrier ??= "stream_output"
+                // Heartbeats and stage timings are SSE comments, not turn frames.
+                if (requestMeta.injectedClaude && source !== "heartbeat" && source !== "stage_timing") injectedReplayBarrier ??= "stream_output"
                 if (source.includes("content_block") || source.includes("tool_block") || source.includes("tool_input")) {
                   clientAssistantContentExposed = true
                 }
@@ -7810,6 +7810,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 })
                 throw error
               }
+            }
+
+            // The CLI has started: what follows is the provider's time, and a
+            // replay before output reports its own start.
+            let stageUpstreamCommentAttempt = 0
+            const announceUpstreamStart = (): void => {
+              if (!streamStageClock || stageStartCommentSent || stageUpstreamCommentAttempt === streamStageClock.attempt) return
+              const timing = formatUpstreamStartTiming(streamStageClock)
+              if (!timing) return
+              stageUpstreamCommentAttempt = streamStageClock.attempt
+              safeEnqueue(encoder.encode(serverTimingComment(timing)), "stage_timing")
             }
 
             // Build SDK UUID map for the streaming path (declared before try for storeSession access).
@@ -8500,6 +8511,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     exitedBeforeCanonicalTerminal = true
                     break
                   }
+
+                  if (message.type === "system" && message.subtype === "init") announceUpstreamStart()
 
                   // Capture session ID and only client-visible assistant
                   // UUIDs. Hidden digest assistants share the same client slot

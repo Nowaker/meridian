@@ -39,8 +39,8 @@ interface OpenStage {
 export class StageClock {
   /** Set by the HTTP layer from the connection; absent off the wire. */
   clientAddress?: string
-  /** Ms since arrival that the Server-Timing already sent covers; later stages go in the stream comment. */
-  flushedThrough?: number
+  /** What the client was already sent: how far it covers (ms since arrival) and how many spans it drew on. Later stages go in stream comments. */
+  sent?: { readonly through: number; readonly stages: number; readonly infos: number }
   private readonly origin: number
   private readonly done: StageSpan[] = []
   private readonly infos: StageSpan[] = []
@@ -144,28 +144,34 @@ type ServerTimingEntry = { name: string; dur?: number; desc?: string }
  * `meridian.retry` before the final attempt's own stages.
  */
 export function formatServerTiming(clock: StageClock): string {
-  const { text, cutoff } = renderTiming(clock, 0)
-  clock.flushedThrough = cutoff
-  return text
+  clock.sent = undefined
+  return renderUnsent(clock)
 }
 
 /**
- * The stages that finished after the Server-Timing header went out, in the
- * same syntax, for the SSE comment a Claude stream writes before its
- * `message_start` (SPEC: proxy -> Stage timings). Its `meridian.*` entries
- * continue exactly where the header's stopped.
+ * The stages finished since the header, for the SSE comment a Claude stream
+ * writes once the CLI has started and only the provider is left to wait for
+ * (SPEC: proxy -> Stage timings). Undefined while no header went out: that
+ * header will carry them.
  */
-export function formatPostFlushTiming(clock: StageClock): string {
-  const { text, cutoff } = renderTiming(clock, clock.flushedThrough ?? 0, "message-start")
-  clock.flushedThrough = cutoff
-  return text
+export function formatUpstreamStartTiming(clock: StageClock): string | undefined {
+  return clock.sent ? renderUnsent(clock, "upstream-start") : undefined
 }
 
-function renderTiming(clock: StageClock, since: number, flush?: string): { text: string; cutoff: number } {
+/** The stages finished since the last batch, for the SSE comment before a Claude stream's `message_start`. */
+export function formatPostFlushTiming(clock: StageClock): string {
+  return renderUnsent(clock, "message-start")
+}
+
+/** Every stage not sent yet, marked sent: batches continue where the previous one stopped. */
+function renderUnsent(clock: StageClock, flush?: string): string {
+  const { through: since, stages: sentStages, infos: sentInfos } = clock.sent ?? { through: 0, stages: 0, infos: 0 }
   const now = clock.elapsed()
   const attempts = clock.attempts()
   const final = attempts.length
   const spans = clock.spans()
+  const infos = clock.infoSpans()
+  const unsent = new Set(spans.slice(sentStages))
   const before = spans.filter(span => span.attempt === 0)
   const finalSpans = final > 0 ? spans.filter(span => span.attempt === final) : []
   const headers = [...finalSpans].reverse().find(span => span.name === "meridian.upstream.headers")
@@ -175,7 +181,7 @@ function renderTiming(clock: StageClock, since: number, flush?: string): { text:
       ? Math.max(attempts[final - 1]!, ...finalSpans.map(span => span.start + span.dur))
       : Math.max(0, ...before.map(span => span.start + span.dur)))
   const retry = final > 1 ? Math.max(0, attempts[final - 1]! - Math.max(attempts[0]!, since)) : 0
-  const counted = [...before, ...finalSpans].filter(span => span.start >= since - 0.05 && span.start + span.dur <= cutoff + 0.05)
+  const counted = [...before, ...finalSpans].filter(span => unsent.has(span) && span.start + span.dur <= cutoff + 0.05)
   const named = counted.reduce((sum, span) => sum + span.dur, 0) + retry
   const proxy = round(Math.max(0, cutoff - since - named))
 
@@ -185,12 +191,13 @@ function renderTiming(clock: StageClock, since: number, flush?: string): { text:
     ...(proxy > 0 ? [{ name: "meridian.proxy", dur: proxy }] : []),
     ...(retry > 0 ? [{ name: "meridian.retry", dur: round(retry) }] : []),
     ...counted.filter(span => span.attempt !== 0).map(entry),
-    ...clock.infoSpans().filter(span => span.attempt === final && span.start >= since - 0.05).map(entry),
+    ...infos.slice(sentInfos).filter(span => span.attempt === final).map(entry),
     { name: "meridian-info.total", dur: round(now) },
     ...(final > 1 ? [{ name: "meridian-info.attempts", desc: String(final) }] : []),
     { name: "meridian-info.flush", desc: flush ?? (headers ? "upstream-headers" : "before-upstream") },
   ]
-  return { text: serializeTiming(out), cutoff }
+  clock.sent = { through: cutoff, stages: spans.length, infos: infos.length }
+  return serializeTiming(out)
 }
 
 function serializeTiming(entries: readonly ServerTimingEntry[]): string {
