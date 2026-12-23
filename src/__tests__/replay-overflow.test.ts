@@ -8,19 +8,20 @@
  * synthetic "Prompt is too long" to the SDK, Anthropic's counts only in the
  * transcript (bundled-cli-context-window.test.ts pins that against the CLI).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
+import * as models from "../proxy/models"
 import { assistantMessage, blockStop, messageDelta, messageStop, resolveMockSdkSessionId, streamEvent, textBlockStart, textDelta } from "./helpers"
 
-const WINDOW = 200_000
-const CHARS_PER_TOKEN = 2.3
+let window = 200_000
+let charsPerToken = 2.3
 const SYSTEM = "s".repeat(80_000)
-const count = (prompt: string) => Math.round((prompt.length + SYSTEM.length) / CHARS_PER_TOKEN)
+const count = (prompt: string) => Math.round((prompt.length + SYSTEM.length) / charsPerToken)
 
 let prompts: string[] = []
 /** Errors the next queries fail with before the model sees the prompt. */
@@ -33,7 +34,8 @@ installSdkMock(() => ({
     if (typeof params.prompt === "string") parts.push(params.prompt)
     else for await (const part of params.prompt as AsyncIterable<any>) {
       const content = part.message.content
-      for (const block of typeof content === "string" ? [{ text: content }] : content) parts.push(block.text ?? "")
+      // A document counts for what it holds.
+      for (const block of typeof content === "string" ? [{ text: content }] : content) parts.push(block.text ?? (block.type === "document" ? block.source.data : ""))
     }
     const prompt = parts.join("\n")
     prompts.push(prompt)
@@ -41,7 +43,7 @@ installSdkMock(() => ({
     if (failure) throw new Error(failure)
     const session_id = resolveMockSdkSessionId(params.options, "overflow-session")
     const tokens = count(prompt)
-    if (tokens > WINDOW) {
+    if (tokens > window) {
       const refusal = { type: "assistant", uuid: crypto.randomUUID(), parent_tool_use_id: null, error: "invalid_request",
         message: { id: "refusal", type: "message", role: "assistant", model: "<synthetic>", stop_reason: "stop_sequence", usage: { input_tokens: 0, output_tokens: 0 },
           content: [{ type: "text", text: "Prompt is too long" }] } }
@@ -50,7 +52,7 @@ installSdkMock(() => ({
         mkdirSync(project, { recursive: true })
         writeFileSync(join(project, `${params.options.sessionId}.jsonl`), [
           { type: "user", message: { role: "user", content: `${prompt.slice(0, 200_000)} prompt is too long: 9 tokens > 1 maximum` } },
-          { ...refusal, isApiErrorMessage: true, errorDetails: `400 ${JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: `prompt is too long: ${tokens} tokens > ${WINDOW} maximum` } })}` },
+          { ...refusal, isApiErrorMessage: true, errorDetails: `400 ${JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: `prompt is too long: ${tokens} tokens > ${window} maximum` } })}` },
           { type: "last-prompt" },
         ].map(line => JSON.stringify(line)).join("\n").slice(0, writesCounts === "cut-off" ? -60 : undefined))
       }
@@ -86,20 +88,24 @@ const turn = (index: number): Message[] => [
 ]
 const historyOf = (turns: number, live: Message = LIVE): Message[] => [OBJECTIVE, ...Array.from({ length: turns }, (_, index) => turn(index)).flat(), live]
 
+/** The same conversation later: the live question was answered, and turns `from` to `to` followed. */
+const later = (history: Message[], from: number, to: number): Message[] =>
+  [...history, { role: "assistant", content: "the answer" }, ...historyOf(to).slice(1 + from * 4)]
+
 let root = ""
 const app = () => createProxyServer({ port: 0, host: "127.0.0.1", profiles: [{ id: "only", claudeConfigDir: root }], defaultProfile: "only" }).app
-const post = async (target: ReturnType<typeof app>, messages: Message[], stream = false, session = "ses_overflow") => {
+const post = async (target: ReturnType<typeof app>, messages: Message[], stream = false, session = "ses_overflow", model = "claude-sonnet-4-6") => {
   const response = await target.fetch(new Request("http://localhost/v1/messages", {
     method: "POST", headers: { "content-type": "application/json", "x-opencode-session": session },
-    body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 64, stream, system: SYSTEM, messages }),
+    body: JSON.stringify({ model, max_tokens: 64, stream, system: SYSTEM, messages }),
   }))
   const text = await response.text()
   return { status: response.status, text }
 }
 /** What the last try sent: it fits, and holds at least this share of the window. */
 const expectNearlyFull = (prompt: string, share: number) => {
-  expect(count(prompt)).toBeLessThanOrEqual(WINDOW)
-  expect(count(prompt)).toBeGreaterThan(WINDOW * share)
+  expect(count(prompt)).toBeLessThanOrEqual(window)
+  expect(count(prompt)).toBeGreaterThan(window * share)
   expect(prompt).toContain("the objective")
   expect(prompt).toContain("the live question")
   // The kept part is contiguous up to the live question, and no result lost its call.
@@ -114,6 +120,8 @@ describe("a replay the model refuses as too long", () => {
     prompts = []
     failures = []
     writesCounts = true
+    window = 200_000
+    charsPerToken = 2.3
     await clearSessionCache()
   })
   afterEach(() => rmSync(root, { recursive: true, force: true }))
@@ -123,7 +131,7 @@ describe("a replay the model refuses as too long", () => {
     expect((await post(app(), history)).status).toBe(200)
     expect(prompts).toHaveLength(1)
     expect(prompts[0]).not.toContain("were omitted")
-    expect(count(prompts[0]!)).toBeGreaterThan(WINDOW * 0.85)
+    expect(count(prompts[0]!)).toBeGreaterThan(window * 0.85)
   })
 
   describe.each([false, true])("with counts (stream=%p)", (stream) => {
@@ -131,7 +139,7 @@ describe("a replay the model refuses as too long", () => {
       const { status, text } = await post(app(), historyOf(400), stream)
       expect(status).toBe(200)
       expect(prompts).toHaveLength(2)
-      expect(count(prompts[0]!)).toBeGreaterThan(WINDOW)
+      expect(count(prompts[0]!)).toBeGreaterThan(window)
       expectNearlyFull(prompts[1]!, 0.85)
       expect(text).toContain("the answer")
       expect(text).not.toContain("Prompt is too long")
@@ -162,26 +170,75 @@ describe("a replay the model refuses as too long", () => {
 
   describe("once it has seen how the conversation counts", () => {
     /** Replay again: the client went on, and the session it had is gone. */
-    const again = async (target: ReturnType<typeof app>, history: Message[], session?: string) => {
+    const again = async (target: ReturnType<typeof app>, history: Message[], session?: string, model?: string) => {
       await clearSessionCache()
       prompts = []
-      expect((await post(target, history, false, session)).status).toBe(200)
+      expect((await post(target, history, false, session, model)).status).toBe(200)
       return prompts
     }
 
-    it.each([["a refusal", 400], ["a replay that fitted", 110]])("cuts the next replay right the first time, learned from %s", async (_name, turns) => {
+    it.each([["a refusal", 400, false], ["a replay that fitted", 110, false], ["a streamed answer", 110, true]] as const)("cuts the next replay right the first time, learned from %s", async (_name, turns, stream) => {
       const target = app()
-      expect((await post(target, historyOf(turns))).status).toBe(200)
-      const tries = await again(target, historyOf(450))
+      const first = historyOf(turns)
+      expect((await post(target, first, stream)).status).toBe(200)
+      const second = later(first, turns, 450)
+      const tries = await again(target, second)
       expect(tries).toHaveLength(1)
       expectNearlyFull(tries[0]!, 0.85)
       // Learned from a replay that was cut itself, and still right.
-      const third = await again(target, historyOf(500))
+      const third = await again(target, later(second, 450, 500))
       expect(third).toHaveLength(1)
       expectNearlyFull(third[0]!, 0.85)
       const fits = await again(target, historyOf(110))
       expect(fits).toHaveLength(1)
       expect(fits[0]).not.toContain("were omitted")
+    })
+
+    describe("with a long document, which Meridian's estimate counts as 1,600 tokens", () => {
+      const withDocument = (turns: number): Message[] => [OBJECTIVE,
+        { role: "user", content: [{ type: "document", source: { type: "text", media_type: "text/plain", data: "d".repeat(180_000) } }, { type: "text", text: "read this" }] },
+        { role: "assistant", content: "read" },
+        ...historyOf(turns).slice(1)]
+
+      it("does not cut a longer history that fits", async () => {
+        const target = app()
+        const first = withDocument(58)
+        expect((await post(target, first)).status).toBe(200)
+        expect(prompts).toHaveLength(1)
+        const tries = await again(target, later(first, 58, 61))
+        expect(count(tries[0]!)).toBeGreaterThan(window * 0.95)
+        expect(tries).toHaveLength(1)
+        expect(tries[0]).not.toContain("were omitted")
+      })
+
+      it("forgets the document once the client's history no longer holds it", async () => {
+        const target = app()
+        expect((await post(target, withDocument(58))).status).toBe(200)
+        const tries = await again(target, historyOf(110))
+        expect(tries).toHaveLength(1)
+        expect(tries[0]).not.toContain("were omitted")
+      })
+    })
+
+    it.each([
+      ["another model with the same window", "claude-opus-4-6", "opus[1m]", "claude-sonnet-4-6"],
+      ["another version of the same model", "claude-sonnet-5-6", "sonnet[1m]", "claude-sonnet-4-6"],
+    ] as const)("does not apply it to %s", async (_name, first, alias, second) => {
+      let served: models.ClaudeModel = alias
+      const mapped = spyOn(models, "mapModelToClaudeModel").mockImplementation(() => served)
+      try {
+        window = 1_000_000
+        const target = app()
+        expect((await post(target, historyOf(780), false, undefined, first)).status).toBe(200)
+        expect(prompts).toHaveLength(2)
+        served = "sonnet[1m]"
+        charsPerToken = 3.5
+        const tries = await again(target, historyOf(780), undefined, second)
+        expect(tries).toHaveLength(1)
+        expect(tries[0]).not.toContain("were omitted")
+      } finally {
+        mapped.mockRestore()
+      }
     })
 
     it("does not apply it to another conversation, or after a restart", async () => {
