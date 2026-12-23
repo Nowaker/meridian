@@ -93,7 +93,7 @@ import { CLAUDE_SIGN_IN_RELAY, claudeSignInRelayUrl, handleClaudeSignInRelay, is
 import { claudeLoopbackProbeMarker, createClaudeCallbackRelay } from "./claudeCallbackRelay"
 import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
-import { describeClaudeRenewalNotice, heldClaudeRenewal, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
+import { describeClaudeRenewalNotice, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
@@ -683,17 +683,6 @@ function credentialStoreForProfile(profile: ResolvedProfile): CredentialStore | 
   )
 }
 
-/**
- * `claude auth status` reads the store by itself too. With access-only off it
- * is not run while the store still has a login that a renewal has retired;
- * callers get its last answer.
- */
-function authStatusChildWouldReadRetiredLogin(envOverrides: Record<string, string | undefined> | undefined): boolean {
-  if (managedClaudeSdkAccessOnly()) return false
-  const claudeConfigDir = envOverrides?.CLAUDE_CONFIG_DIR
-  return heldClaudeRenewal(createPlatformCredentialStore(claudeConfigDir ? { claudeConfigDir } : undefined)) !== undefined
-}
-
 function usesDefaultCredentialFallback(profile: ResolvedProfile): boolean {
   return Object.keys(profile.env).length === 0
 }
@@ -1090,9 +1079,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const executableProbeOwner = createClaudeProbeOwner()
   if (resolveBackendConfig(config).backend === "antigravity") return createAntigravityServer(resolveBackendConfig(config))
   const getInstanceAuthStatus = (profileId?: string, envOverrides?: Record<string, string>) =>
-    authStatusChildWouldReadRetiredLogin(envOverrides)
-      ? Promise.resolve(peekClaudeAuthStatus(profileId ?? "default"))
-      : authOwner.run(() => getClaudeAuthStatusAsync(profileId, envOverrides))
+    authOwner.run(() => getClaudeAuthStatusAsync(profileId, envOverrides))
   const finalConfig = resolveBackendConfig(config)
   const claudeProviderFacts = new ClaudeProviderFacts()
   setCvpOrganizationLookup(() => Object.fromEntries(Object.entries(organizationNames()).map(([id, record]) => [id, record.organizationUuid ?? null])))
@@ -14505,10 +14492,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   async function recheckClaudeLogin(target: ClaudeRefreshTarget) {
     const { account } = target
     const authKey = target.id !== "default" ? target.id : undefined
-    const authEnv = Object.keys(account.env).length > 0 ? account.env : undefined
-    const auth = authStatusChildWouldReadRetiredLogin(authEnv)
-      ? peekClaudeAuthStatus(authKey ?? "default")
-      : await authOwner.run(() => recheckClaudeAuthStatus(authKey, authEnv))
+    const auth = await authOwner.run(() => recheckClaudeAuthStatus(authKey, Object.keys(account.env).length > 0 ? account.env : undefined))
     const store = credentialStoreForProfile(account)
     const stored = store ? await readStoredCredentialSnapshot(store, "authoritative") : undefined
     const presence = stored?.presence ?? "unknown"
@@ -16959,9 +16943,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   const startupBookkeeping = await initializeProxyBookkeepingRuntime()
   const authOwner = createAuthStatusOwner()
   const getInstanceAuthStatus = (profileId?: string, envOverrides?: Record<string, string>) =>
-    authStatusChildWouldReadRetiredLogin(envOverrides)
-      ? Promise.resolve(peekClaudeAuthStatus(profileId ?? "default"))
-      : authOwner.run(() => getClaudeAuthStatusAsync(profileId, envOverrides))
+    authOwner.run(() => getClaudeAuthStatusAsync(profileId, envOverrides))
   let proxy: ProxyServer | undefined
   try {
     proxy = createProxyServerWithAuthOwner(config, authOwner)

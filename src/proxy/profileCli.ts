@@ -18,6 +18,7 @@ import { configPath } from "../configDir"
 import { envBool } from "../env"
 import { claudeLog } from "../logger"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery"
+import { uncheckedClaudeLogin, type UncheckedClaudeLogin } from "./authStatusGuard"
 import { readClaudeAuthStatus, type ClaudeAuthProbe } from "./claudeAuthProbe"
 import { resolveClaudeExecutableSync } from "./models"
 import { fetchOAuthProfile, type OAuthPlanFields } from "./oauthPlan"
@@ -248,7 +249,13 @@ function saveProfileConfig(profiles: ProfileConfig[]): void {
   publishProfileConfig(profilesConfigFile(), profiles)
 }
 
-function getAuthStatus(configDir: string, resolved = resolveClaudeExecutableSync()): ClaudeAuthProbe {
+/** The check would put a login at risk that is about to be renewed, so it was not run. */
+type ProfileAuthProbe = ClaudeAuthProbe | ({ readonly kind: "not_checked" } & UncheckedClaudeLogin)
+
+async function getAuthStatus(configDir: string, resolved?: ReturnType<typeof resolveClaudeExecutableSync>): Promise<ProfileAuthProbe> {
+  const unchecked = await uncheckedClaudeLogin({ ...process.env, CLAUDE_CONFIG_DIR: configDir })
+  if (unchecked) return { kind: "not_checked", ...unchecked }
+  if (resolved === undefined) resolved = resolveClaudeExecutableSync()
   // Route through the synchronous resolver instead of relying on `claude`
   // being on PATH (#478). The CLI command runs in whatever environment
   // the user invokes it — under systemd or bunx-without-global-claude,
@@ -287,8 +294,15 @@ function checkProfileAuthStatus(executable: string, configDir: string): ClaudeAu
   return readClaudeAuthStatus({ status: result.status, stdout: result.stdout, stderr: result.stderr })
 }
 
-function authCheckProblem(probe: Extract<ClaudeAuthProbe, { kind: "provider_unreachable" | "unverifiable" }>): string {
+function authCheckProblem(probe: Extract<ProfileAuthProbe, { kind: "provider_unreachable" | "unverifiable" | "not_checked" }>): string {
+  if (probe.kind === "not_checked") return "not checked"
   return probe.kind === "provider_unreachable" ? "cannot reach provider" : "could not verify auth status"
+}
+
+/** The login a probe found, for a prompt; one that was not checked is there all the same unless it is dead. */
+function storedLoginLabel(probe: ProfileAuthProbe): string | undefined {
+  if (probe.kind === "not_checked") return probe.dead ? undefined : `a stored login, not checked: ${probe.reason}`
+  return probe.kind === "verified" && probe.status.loggedIn ? `${probe.status.email}, ${probe.status.subscriptionType || "unknown"}` : undefined
 }
 
 type CompleteOAuthTokenResponse = OAuthTokenResponse & { refresh_token: string }
@@ -640,14 +654,14 @@ export async function profileAdd(id: string, options: AuthLoginOptions = {}): Pr
   const defaultClaudeDir = join(homedir(), ".claude")
   const alreadyImported = profiles.some(p => p.claudeConfigDir === defaultClaudeDir)
   if (!alreadyImported) {
-    const defaultProbe = getAuthStatus(defaultClaudeDir)
-    const defaultAuth = defaultProbe.kind === "verified" ? defaultProbe.status : null
-    if (defaultAuth?.loggedIn) {
-      console.log(`\x1b[32m✓ Found existing Claude credentials (${defaultAuth.email}, ${defaultAuth.subscriptionType || "unknown"})\x1b[0m`)
+    const defaultProbe = await getAuthStatus(defaultClaudeDir)
+    const found = storedLoginLabel(defaultProbe)
+    if (found) {
+      console.log(`\x1b[32m✓ Found existing Claude credentials (${found})\x1b[0m`)
       const answer = promptYesNo(`  Import as profile "${id}"?`)
       if (answer) {
         const imported = createProfileSlotOrExit(id, { claudeConfigDir: defaultClaudeDir })
-        console.log(`\x1b[32m✓ Profile "${id}" imported — using ${defaultAuth.email}\x1b[0m`)
+        console.log(`\x1b[32m✓ Profile "${id}" imported — using ${found}\x1b[0m`)
         printEnvHint(imported)
         return
       }
@@ -668,9 +682,9 @@ export async function profileAdd(id: string, options: AuthLoginOptions = {}): Pr
   console.log()
 
   // Check if already logged in from a previous attempt
-  const existingProbe = getAuthStatus(configDir)
-  if (existingProbe.kind === "verified" && existingProbe.status.loggedIn) {
-    console.log(`\x1b[32m✓ Already authenticated as ${existingProbe.status.email}\x1b[0m`)
+  const existing = storedLoginLabel(await getAuthStatus(configDir))
+  if (existing) {
+    console.log(`\x1b[32m✓ Already authenticated as ${existing}\x1b[0m`)
     printEnvHint(createProfileSlotOrExit(id))
     return
   }
@@ -710,7 +724,7 @@ export async function profileAdd(id: string, options: AuthLoginOptions = {}): Pr
   }
 
   // Verify auth succeeded
-  const probe = getAuthStatus(configDir)
+  const probe = await getAuthStatus(configDir)
   if (probe.kind !== "verified") {
     console.error(red(`✗ ${authCheckProblem(probe)} after login (${probe.reason}).`))
     process.exit(1)
@@ -770,7 +784,7 @@ export async function profileAddOauthToken(id: string, tokenArg: string | undefi
 type ProfileListDeps = {
   loadProfiles: typeof loadProfileConfig
   resolveExecutable: typeof resolveClaudeExecutableSync
-  authStatus: typeof getAuthStatus
+  authStatus: (...args: Parameters<typeof getAuthStatus>) => ProfileAuthProbe | Promise<ProfileAuthProbe>
 }
 
 export async function profileList(deps: ProfileListDeps = {
@@ -798,8 +812,10 @@ export async function profileList(deps: ProfileListDeps = {
     if (p.oauthToken || p.type === "oauth-token") {
       status = "\x1b[32m✓ OAuth token\x1b[0m"
     } else {
-      const probe = deps.authStatus(p.claudeConfigDir ?? "", resolvedForAuth)
-      if (probe.kind !== "verified") {
+      const probe = await deps.authStatus(p.claudeConfigDir ?? "", resolvedForAuth)
+      if (probe.kind === "not_checked" && probe.dead) {
+        status = "\x1b[31m✗ not logged in\x1b[0m"
+      } else if (probe.kind !== "verified") {
         status = `\x1b[33m⚠ ${authCheckProblem(probe)} (${probe.reason})\x1b[0m`
       } else {
         const { loggedIn, email, subscriptionType } = probe.status
@@ -995,7 +1011,7 @@ export async function profileLogin(id: string, options: AuthLoginOptions = {}): 
     }
   }
 
-  const probe = getAuthStatus(profile.claudeConfigDir ?? "")
+  const probe = await getAuthStatus(profile.claudeConfigDir ?? "")
   if (probe.kind !== "verified") {
     console.warn(`[meridian] ${authCheckProblem(probe)} after login (${probe.reason}).`)
   } else if (probe.status.loggedIn) {

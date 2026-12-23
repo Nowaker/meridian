@@ -109,6 +109,11 @@ export interface CredentialStore {
    * to be saved laid over it. Only the renewal's own save needs the difference.
    */
   readStored?(): Promise<CredentialsFile | null>
+  /**
+   * After a null read: whether something may be stored all the same. False
+   * when nothing is, or when the item belongs to another tool.
+   */
+  unreadable?(): Promise<boolean>
   fitsWrite?(credentials: CredentialsFile): boolean
   write(credentials: CredentialsFile): Promise<boolean>
 }
@@ -305,6 +310,10 @@ function macosStoreFor(service: string): CredentialStore {
     read: () => readCached(false),
     readAuthoritative: (purpose) => readCached(true, purpose),
     readStored: () => readCached(true, "custody"),
+    async unreadable() {
+      const found = await inspectMacosCredential(item)
+      return found === "apple-tool" || found === "unavailable"
+    },
     fitsWrite,
     async write(credentials) {
       const encoding = encodingFor(credentials)
@@ -344,6 +353,7 @@ function buildFileStore(filePath: string): CredentialStore {
         return null
       }
     },
+    async unreadable() { return existsSync(absPath) },
 
     async write(credentials) {
       try {

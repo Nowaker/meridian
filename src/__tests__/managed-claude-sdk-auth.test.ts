@@ -25,7 +25,6 @@ const { diagnosticLog, injectedClaudeRefusalMarker, telemetryStore } = await imp
 const tokens = await import("../proxy/tokenRefresh")
 const { noteAuthLogin, noteRefreshRejected, settleAuthLifecycleWrites } = await import("../proxy/authLifecycle")
 const { createProxyServer } = await import("../proxy/server")
-const models = await import("../proxy/models")
 const { setSessionStoreDir } = await import("../proxy/sessionStore")
 const launches: string[] = []
 const initial = "synthetic-first-access"
@@ -695,7 +694,6 @@ async function holdRenewal(): Promise<{ allowWrites(): void }> {
 
 test("a child that would read the retired login itself waits until the renewed one is saved", async () => {
   setUpProfile(false)
-  const statusChecks = spyOn(models, "getClaudeAuthStatusAsync")
   const { allowWrites } = await holdRenewal()
 
   for (const stream of [false, true]) {
@@ -704,13 +702,11 @@ test("a child that would read the retired login itself waits until the renewed o
     if (!stream) expect(refused.status).toBe(503)
   }
   expect(launches).toEqual([])
-  expect(statusChecks).not.toHaveBeenCalled()
 
   allowWrites()
   expect((await request()).status).toBe(200)
   expect(launches).toEqual(["native"])
   expect(requests).toBe(0)
-  statusChecks.mockRestore()
 })
 
 test("a native cache keepalive does not launch while the renewed login is unsaved", async () => {
