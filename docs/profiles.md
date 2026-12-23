@@ -210,6 +210,8 @@ When the CLI check gives no answer, a successful local usage read less than five
 
 On macOS, Meridian reads each profile's Keychain item at most once every five minutes, and every 30 seconds once the item's access token is within fifteen minutes of expiry. Meridian renews its own tokens twenty minutes before they expire. A login or token renewal Meridian performs shows at once. One made outside Meridian, such as `claude login` in a terminal, shows within five minutes, or at once after the profile's **Refresh** or a request that the account refuses.
 
+When Meridian renews a Claude login but the Keychain or credential file cannot take it, it keeps serving the renewed login from memory and retries the save every 1 to 30 seconds. The log and the `auth` diagnostics say so (`Profile "work" renewed its login, but ...`) and again once it is saved. Until then, don't kill Meridian: a normal stop or restart tries to save the login first, a kill loses it. Signing the profile in again always wins over the unsaved login.
+
 ### Login history
 
 Claude Code wipes `.credentials.json` once a refresh is refused, and with it

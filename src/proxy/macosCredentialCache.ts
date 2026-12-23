@@ -83,11 +83,11 @@ export function createMacosCredentialCache<T>(options: {
       })
   }
 
-  async function read(authoritative: boolean): Promise<MacosCredentialRead<T>> {
+  async function read(authoritative: boolean, pastBackoff = false): Promise<MacosCredentialRead<T>> {
     const started = generation
     if (!inFlight) {
       const time = now()
-      if (state.kind === "unavailable" && time < state.retryAt) return fallback(authoritative)
+      if (!pastBackoff && state.kind === "unavailable" && time < state.retryAt) return fallback(authoritative)
       if (state.kind === "available" && !authoritative && time < state.expiresAt) {
         return { kind: "available", value: structuredClone(state.value) }
       }
@@ -111,6 +111,8 @@ export function createMacosCredentialCache<T>(options: {
   return {
     read: () => read(false),
     readAuthoritative: () => read(true),
+    /** For a caller with its own bounded retry that cannot wait out the failure backoff. */
+    readPastBackoff: () => read(true, true),
     markUnavailable(): void {
       detachReads()
       rememberUnavailable()

@@ -93,6 +93,7 @@ import { CLAUDE_SIGN_IN_RELAY, claudeSignInRelayUrl, handleClaudeSignInRelay, is
 import { claudeLoopbackProbeMarker, createClaudeCallbackRelay } from "./claudeCallbackRelay"
 import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
+import { describeClaudeRenewalNotice, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
@@ -539,6 +540,9 @@ const SHUTDOWN_GRACE_MS = envInt("SHUTDOWN_GRACE_MS", 30_000)
 // that time visible without failing the shutdown.
 const SHUTDOWN_CLEANUP_DEADLINE_MS = Math.max(1, envInt("SHUTDOWN_CLEANUP_DEADLINE_MS", 10_000))
 const SHUTDOWN_CLEANUP_SLOW_MS = 2_000
+// Ends before the cleanup deadline, so a store that stays unusable is reported
+// as a lost login instead of failing the shutdown.
+const SHUTDOWN_RENEWAL_SAVE_MS = Math.floor(SHUTDOWN_CLEANUP_DEADLINE_MS * 0.8)
 
 interface RequestMeta {
   requestId: string
@@ -697,7 +701,7 @@ function profileIdsForCredentialKey(config: ProxyConfig, key: string, purpose: "
 const PROFILE_RENEWAL_LEAD_MS = 20 * 60_000
 const INJECTION_PUSH_WAIT_MS = 60_000
 
-async function ensureFreshTokenForProfiles(config: ProxyConfig, injected: InjectedAccessTokens): Promise<void> {
+async function ensureFreshTokenForProfiles(config: ProxyConfig, injected: InjectedAccessTokens, closing: () => boolean): Promise<void> {
   const profiles = getEffectiveProfiles(config.profiles)
   if (profiles.length === 0) {
     await ensureFreshToken(undefined, PROFILE_RENEWAL_LEAD_MS, true).catch(() => {})
@@ -710,6 +714,8 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig, injected: Inject
   const macosMaintainedKeys = usesMacosCredentialStore() ? new Set<string>() : undefined
   let needsDefaultFallback = false
   for (const profile of profiles) {
+    // A renewal started now could reach the endpoint and not live to save its login.
+    if (closing()) return
     const resolved = resolveProfile(config.profiles, config.defaultProfile, profile.id)
     const store = credentialStoreForProfile(resolved)
     if (store) {
@@ -720,7 +726,7 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig, injected: Inject
       needsDefaultFallback = true
     }
   }
-  if (macosMaintainedKeys && needsDefaultFallback) {
+  if (macosMaintainedKeys && needsDefaultFallback && !closing()) {
     const store = createPlatformCredentialStore()
     if (store.refreshKey === undefined || !macosMaintainedKeys.has(store.refreshKey)) {
       await ensureFreshToken(store, PROFILE_RENEWAL_LEAD_MS, true).catch(() => false)
@@ -17258,6 +17264,13 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     diagnosticLog.log({ level: transition.event.kind === "logged_out" ? "warn" : "info", category: "auth", message })
     claudeLog("auth.lifecycle", { profiles: ids, ...transition.event })
   })
+  const stopClaudeRenewalLog = onClaudeRenewalNotice(notice => {
+    const ids = notice.key ? profileIdsForCredentialKey(finalConfig, notice.key, "macos-access") : []
+    const who = ids.length > 0 ? ids.map(id => JSON.stringify(id)).join(", ") : notice.key
+    const message = `Profile ${who} ${describeClaudeRenewalNotice(notice)}`
+    plog(`[PROXY] ${message}`)
+    diagnosticLog.log({ level: notice.state === "saved" ? "info" : "warn", category: "auth", message })
+  })
   const stopCredentialWriteInvalidation = invalidateAuthStatusOnCredentialChange(key => profileIdsForCredentialKey(finalConfig, key))
 
   // Profile-scoped OAuth token refresh: poll the current profiles, including
@@ -17273,12 +17286,18 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
 
   const PROFILE_TOKEN_REFRESH_MS = 45_000
   let profileTokenRefreshInterval: ReturnType<typeof setInterval> | undefined
+  // Shutdown joins a sweep under way, so no renewal starts after it stopped looking.
+  let profileTokenSweeps: Promise<unknown> = Promise.resolve()
+  let closePromise: Promise<void> | undefined
   if (!credentialsReadOnly) {
     const injections = new InjectedAccessTokens()
-    void ensureFreshTokenForProfiles(finalConfig, injections)
-    profileTokenRefreshInterval = setInterval(() => {
-      void ensureFreshTokenForProfiles(finalConfig, injections)
-    }, PROFILE_TOKEN_REFRESH_MS)
+    const sweep = () => {
+      profileTokenSweeps = Promise.all([profileTokenSweeps,
+        ensureFreshTokenForProfiles(finalConfig, injections, () => closePromise !== undefined)
+          .catch((error: unknown) => console.error("[PROXY] Profile token sweep failed:", error))])
+    }
+    sweep()
+    profileTokenRefreshInterval = setInterval(sweep, PROFILE_TOKEN_REFRESH_MS)
     if (profileTokenRefreshInterval.unref) profileTokenRefreshInterval.unref()
   }
 
@@ -17312,7 +17331,6 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     if (authKeepaliveInterval.unref) authKeepaliveInterval.unref()
   }
 
-  let closePromise: Promise<void> | undefined
   let idleExitCheck: ReturnType<typeof setInterval> | undefined
   const instance: ProxyInstance = {
     server,
@@ -17328,6 +17346,8 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
         const transcriptSweepStopped = transcriptSweep?.stop()
         // Refuse new work before potentially waiting for a deletion child.
         beginDrain?.()
+        // Use the HTTP drain too; whatever is still unsaved after it is joined below.
+        retryClaudeRenewals()
         const chatGptRenewalStopped = chatGptRenewal?.stop()
         const chatGptResetsStopped = chatGptResets?.stop()
         stopFollowPolling()
@@ -17364,8 +17384,13 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
         // ChatGPT ownership is released once admitted work has joined, beside it.
         const progress = new ShutdownProgress()
         const joined = (async () => {
+          const idle = waitForShutdownIdle(() => (getInFlightCount?.() ?? 0) > 0)
+          // Beside the other cleanup: a renewed login exists only in this process
+          // until its store has it, and no other step depends on it.
+          const renewalsSettled = progress.run("Claude renewal save",
+            () => settleClaudeRenewals({ budgetMs: SHUTDOWN_RENEWAL_SAVE_MS, idle: Promise.all([idle, profileTokenSweeps]) })).finally(stopClaudeRenewalLog)
           await joinShutdownCleanup({
-            idle: waitForShutdownIdle(() => (getInFlightCount?.() ?? 0) > 0),
+            idle,
             durable: async () => {
               // Joined before the backend closes: close() never succeeds with
               // the sweep's child still running.
@@ -17381,7 +17406,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
               await chatGpt?.settle()
               chatGpt?.release()
             },
-          }, progress)
+          }, progress).finally(() => renewalsSettled)
           if (httpCloseError) throw httpCloseError
         })()
         await withShutdownDeadline(joined, SHUTDOWN_CLEANUP_DEADLINE_MS, {

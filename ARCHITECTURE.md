@@ -349,6 +349,7 @@ src/
 │   ├── profiles.ts            ← Multi-profile support: resolve, list, switch auth contexts (leaf)
 │   ├── profileCli.ts          ← CLI commands for profile management (leaf, I/O)
 │   ├── authLifecycle.ts       ← Credential-keyed login, renewal, refusal and recovery records (leaf, I/O)
+│   ├── claudeRenewalCustody.ts ← Holds a renewed Claude login until its credential store has it: retry, reader overlay, shutdown save
 │   ├── profileLoginState.ts   ← Shared effective login decision and Claude metadata reconciliation (leaf)
 │   ├── profileConfigStore.ts  ← cross-process profile writer lock and atomic snapshots (leaf, I/O)
 │   ├── lockedFile.ts          ← Cross-process writer lock and atomic snapshot publication for Meridian's own files (leaf, I/O)
@@ -573,7 +574,7 @@ before releasing its owner.
 rejects instead of reporting success, while the original cleanup retains SQL
 ownership until those operations join. ChatGPT ownership is released once
 admitted work has joined, beside GC and backend close (`joinShutdownCleanup`),
-so a slow GC sweep cannot keep the writer lease past the deadline. The deadline is `MERIDIAN_SHUTDOWN_CLEANUP_DEADLINE_MS` (10 s): GC, backend close and ChatGPT release do fsyncs and join child processes, which on a loaded host routinely took longer than the former 2 s and made every restart exit 1. Cleanup still running after 2 s is logged with each step's time (`ShutdownProgress`), and a missed deadline names the step that held it. Repeated calls return the
+so a slow GC sweep cannot keep the writer lease past the deadline. Renewed Claude logins that are not saved yet are saved beside both (`settleClaudeRenewals`), within 80% of the deadline. The deadline is `MERIDIAN_SHUTDOWN_CLEANUP_DEADLINE_MS` (10 s): GC, backend close and ChatGPT release do fsyncs and join child processes, which on a loaded host routinely took longer than the former 2 s and made every restart exit 1. Cleanup still running after 2 s is logged with each step's time (`ShutdownProgress`), and a missed deadline names the step that held it. Repeated calls return the
 same promise. `session/deletionCleanup.ts` separately owns GC from admission,
 including gaps between transactions and native child creation. Its per-proxy
 async context keeps sibling shutdown independent; its directory ledger retains
