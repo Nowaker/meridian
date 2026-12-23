@@ -25,7 +25,7 @@ const count = (prompt: string) => Math.round((prompt.length + SYSTEM.length) / C
 let prompts: string[] = []
 /** Errors the next queries fail with before the model sees the prompt. */
 let failures: string[] = []
-let writesCounts = true
+let writesCounts: boolean | "cut-off" = true
 
 installSdkMock(() => ({
   query: (params: { prompt: unknown; options: Record<string, any> }) => (async function* () {
@@ -52,7 +52,7 @@ installSdkMock(() => ({
           { type: "user", message: { role: "user", content: `${prompt.slice(0, 200_000)} prompt is too long: 9 tokens > 1 maximum` } },
           { ...refusal, isApiErrorMessage: true, errorDetails: `400 ${JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: `prompt is too long: ${tokens} tokens > ${WINDOW} maximum` } })}` },
           { type: "last-prompt" },
-        ].map(line => JSON.stringify(line)).join("\n"))
+        ].map(line => JSON.stringify(line)).join("\n").slice(0, writesCounts === "cut-off" ? -60 : undefined))
       }
       yield { ...refusal, session_id }
       yield { type: "result", subtype: "success", is_error: true, result: "Prompt is too long", terminal_reason: "prompt_too_long", usage: { input_tokens: 0, output_tokens: 0 }, session_id }
@@ -192,8 +192,8 @@ describe("a replay the model refuses as too long", () => {
     })
   })
 
-  it("halves the budget when no counts are known", async () => {
-    writesCounts = false
+  it.each([["there are no counts", false], ["the transcript was cut off", "cut-off"]] as const)("halves the budget when %s", async (_name, written) => {
+    writesCounts = written
     expect((await post(app(), historyOf(400))).status).toBe(200)
     expect(prompts).toHaveLength(2)
     expect(prompts[1]!.length / prompts[0]!.length).toBeCloseTo(0.5, 1)
