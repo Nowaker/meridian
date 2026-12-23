@@ -709,7 +709,9 @@ The section below records upstream's design (#1682) so the modules it describes 
 - **Edited instructions reach a resumed conversation as a reminder, not as a
   new system prompt.** The SDK restores the system prompt it recorded; Meridian
   delivers changed OpenCode instruction files in the next turn's input
-  (`instructionSections`, see `ARCHITECTURE.md`). Other clients' prompt edits,
+  (`instructionSections`, see `ARCHITECTURE.md`), and the passthrough tools
+  that arrived or left since the model was last told, for any adapter whose
+  query carries the deferred-tools note. Other clients' prompt edits,
   and prompt text outside instruction files, still need a reset
   (`x-meridian-system-prompt-reset`) to take effect.
 - **A conversation returning to a pruned profile copy replays** instead of

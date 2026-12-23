@@ -18,7 +18,7 @@ import { homedir } from "node:os"
 import { chosenDirectory, liveDefault } from "../liveState"
 import { basename, isAbsolute, join } from "node:path"
 import type { TokenUsage } from "./session/lineage"
-import { isInstructionSectionState, type InstructionSectionState } from "./session/instructionSections"
+import { isInstructionSectionState, isToolNoticeState, joinedResumeState, storedResumeState, type InstructionSectionState, type ToolNoticeState } from "./session/instructionSections"
 import {
   fileDigest,
   getStoreLockWaitMs,
@@ -63,6 +63,9 @@ export interface StoredSession {
   resumeContextHash?: string
   /** Digests of the instruction sections the transcript's model has seen; never prompt text. */
   instructionSections?: InstructionSectionState
+  /** The passthrough tools the transcript's model has been told about. Its own
+   *  field, not inside instructionSections, so older builds still read the row. */
+  toolNotice?: ToolNoticeState
   /** Per-message content hashes for precise diff-based compaction detection */
   messageHashes?: string[]
   /** Per-message hashes of individual content blocks for append-only tool results */
@@ -354,6 +357,9 @@ function validateStoredSession(key: string, value: unknown): asserts value is St
   }
   if (entry.lastReplyReasked !== undefined && entry.lastReplyReasked !== true) {
     throw new Error(`session store entry ${JSON.stringify(key)} has invalid lastReplyReasked`)
+  }
+  if (entry.toolNotice !== undefined && !isToolNoticeState(entry.toolNotice)) {
+    throw new Error(`session store entry ${JSON.stringify(key)} has invalid toolNotice`)
   }
   const stringArrays = ["messageHashes", "passthroughToolCallIds"] as const
   for (const field of stringArrays) {
@@ -1468,9 +1474,9 @@ export async function storeSharedSession(
       resumeContextHash: resumeContextHash === undefined
         ? sessionIdChanged ? undefined : existing?.resumeContextHash
         : resumeContextHash ?? undefined,
-      instructionSections: instructionSections === undefined
-        ? sessionIdChanged ? undefined : existing?.instructionSections
-        : instructionSections ?? undefined,
+      ...storedResumeState(instructionSections === undefined
+        ? sessionIdChanged || !existing ? undefined : joinedResumeState(existing)
+        : instructionSections ?? undefined),
       messageHashes: messageHashes ?? existing?.messageHashes,
       messageBlockHashes: messageBlockHashes ?? existing?.messageBlockHashes,
       sdkMessageUuids: sdkMessageUuids ?? existing?.sdkMessageUuids,
@@ -1816,7 +1822,7 @@ export async function storeSharedSessionAndPriorityAssignment(
       lineageHash: options.lineageHash,
       clientLineageHash: options.clientLineageHash,
       resumeContextHash: options.resumeContextHash,
-      instructionSections: options.instructionSections,
+      ...storedResumeState(options.instructionSections),
       messageHashes: options.messageHashes,
       messageBlockHashes: options.messageBlockHashes,
       sdkMessageUuids: options.sdkMessageUuids,

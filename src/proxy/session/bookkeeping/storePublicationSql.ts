@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { checkParameters } from "./connection"
+// This backend stores the section digests only: its mapping rows accept no tool notice.
+import { storedResumeState } from "../instructionSections"
 import { getMaxPriorityAssignmentsLimit, getMaxStoredSessionsLimit } from "../../sessionStore"
 import { UUID_PATTERN } from "./legacyCodec"
 import type { DurablePriorityAssignment } from "./legacyCodec"
@@ -84,7 +86,7 @@ export function storeSharedSessionAndPriorityAssignment(directory: string,
       generationId: randomUUID(), createdAt: existing?.createdAt || Date.now(), lastUsedAt: Date.now(),
       messageCount: options.messageCount, lineageHash: options.lineageHash, messageHashes: options.messageHashes,
       clientLineageHash: options.clientLineageHash, resumeContextHash: options.resumeContextHash,
-      instructionSections: options.instructionSections,
+      instructionSections: storedResumeState(options.instructionSections).instructionSections,
       messageBlockHashes: options.messageBlockHashes, sdkMessageUuids: options.sdkMessageUuids,
       passthroughToolCallAssistantUuid: options.passthroughToolCallAssistantUuid ?? undefined,
       passthroughToolCallIds: options.passthroughToolCallIds ?? undefined, contextUsage: options.contextUsage,
