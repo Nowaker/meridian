@@ -174,6 +174,20 @@ test("a setup token is checked as before, and an API key without letting the CLI
   expect(runs()[2]).toBe("auth status storage=own")
 })
 
+test("an API key in Meridian's own environment counts like a profile's", async () => {
+  storeLogin(-MINUTE)
+  process.env.ANTHROPIC_API_KEY = "synthetic-key"
+  expect((await status())?.loggedIn).toBe(true)
+  expect(runs()).toEqual([`auth status storage=${join(root, "config", "no-claude-login")}`])
+})
+
+test("an API-key check is skipped, not failed, when the login cannot be hidden from it", async () => {
+  storeLogin(-MINUTE)
+  writeFileSync(process.env.MERIDIAN_CONFIG_DIR!, "a file where the config directory goes")
+  expect(await status({ ...env(), ANTHROPIC_API_KEY: "synthetic-key" })).toBeNull()
+  expect(runs()).toEqual([])
+})
+
 test("a Keychain login Meridian knows but cannot read is not checked; a missing one is", async () => {
   setCredentialStorePlatformForTests("darwin")
   const read = spyOn(keychain, "readMacosCredential").mockResolvedValue({ ok: false, kind: "precheck-failed" })

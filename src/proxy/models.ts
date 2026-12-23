@@ -10,7 +10,7 @@ import { env } from "../env"
 import { isCredentialsReadOnly } from "./credentialsMode"
 import { credentialsFilePathForProfile } from "./tokenRefresh"
 import { claudeLog } from "../logger"
-import { uncheckedClaudeLogin, withoutStoredClaudeLogin } from "./authStatusGuard"
+import { planAuthStatus } from "./authStatusGuard"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery"
 import { readClaudeAuthStatus, type ClaudeAuthProbe } from "./claudeAuthProbe"
 import { startAuthStatusProcess, startOwnedClaudeProcess, AuthStatusProcessFailure, type AuthStatusProcess } from "./authStatusProcess"
@@ -725,17 +725,18 @@ async function dueAuthStatusRefresh(
   let refresh = authRefreshes.get(key)
   if (!refresh) {
     if ((uncheckedUntil.get(key) ?? 0) > Date.now()) return null
-    const unchecked = await uncheckedClaudeLogin({ ...process.env, ...envOverrides })
+    const plan = await planAuthStatus({ ...process.env, ...envOverrides })
     if (owner?.closed) return null
     refresh = authRefreshes.get(key)
-    // An API-key answer does not depend on the stored login, so that one is only hidden.
-    if (!refresh && unchecked && !envOverrides?.ANTHROPIC_API_KEY) {
-      claudeLog("auth.status_not_checked", { profile: profileId ?? "default", reason: unchecked.reason })
-      uncheckedUntil.set(key, Date.now() + UNCHECKED_RECHECK_MS)
-      return null
+    if (!refresh) {
+      if (!plan.run) {
+        claudeLog("auth.status_not_checked", { profile: profileId ?? "default", reason: plan.unchecked.reason })
+        uncheckedUntil.set(key, Date.now() + UNCHECKED_RECHECK_MS)
+        return null
+      }
+      refresh = startAuthStatusRefresh(cache, profileId, { ...envOverrides, ...plan.env }, credMtime)
     }
     uncheckedUntil.delete(key)
-    refresh ??= startAuthStatusRefresh(cache, profileId, unchecked ? { ...envOverrides, ...withoutStoredClaudeLogin() } : envOverrides, credMtime)
   }
   attachAuthOwner(refresh, owner)
   return refresh

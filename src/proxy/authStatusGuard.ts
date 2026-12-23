@@ -56,12 +56,25 @@ export async function uncheckedClaudeLogin(env: Readonly<Record<string, string |
     : { reason: "its access token has expired", dead: refused }
 }
 
+export type AuthStatusPlan =
+  | { readonly run: true; /** To add to the environment the check runs with. */ readonly env: Readonly<Record<string, string>> }
+  | { readonly run: false; readonly unchecked: UncheckedClaudeLogin }
+
 /**
- * For a check that does not need the stored login (an API key): the CLI looks
- * for one in this empty place instead, so it has none to renew.
+ * How to ask `claude auth status` in `env`, if at all. With an API key, the
+ * profile's or the process's, the answer does not depend on the stored login,
+ * so a login the CLI could renew is hidden from it: it looks for one in an
+ * empty place instead.
  */
-export function withoutStoredClaudeLogin(): { readonly CLAUDE_SECURESTORAGE_CONFIG_DIR: string } {
+export async function planAuthStatus(env: Readonly<Record<string, string | undefined>>): Promise<AuthStatusPlan> {
+  const unchecked = await uncheckedClaudeLogin(env)
+  if (!unchecked) return { run: true, env: {} }
+  if (!env.ANTHROPIC_API_KEY) return { run: false, unchecked }
   const empty = configPath("no-claude-login")
-  mkdirSync(empty, { recursive: true, mode: 0o700 })
-  return { CLAUDE_SECURESTORAGE_CONFIG_DIR: empty }
+  try {
+    mkdirSync(empty, { recursive: true, mode: 0o700 })
+  } catch {
+    return { run: false, unchecked }
+  }
+  return { run: true, env: { CLAUDE_SECURESTORAGE_CONFIG_DIR: empty } }
 }
