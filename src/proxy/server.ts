@@ -170,7 +170,7 @@ import { PendingSystemPromptResets, requestsSystemPromptReset, SYSTEM_PROMPT_RES
 import { hasInstructionSectionChange, instructionSectionState, planInstructionSections, renderInstructionSectionReminder } from "./session/instructionSections"
 import { getOpenCodeSourceFeatureOverrides } from "./adapters/opencodeSourceFeatures"
 import { detectServerTools, serverToolErrorMessage } from "./tools"
-import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
+import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
 import { checkEmptyToolInputs, checkUndeliveredToolUses, type EnvelopeViolation } from "./envelopeIntegrity"
 import { classifyTurnOutcome, createRecoveryLifter, hasTruncatableText, shouldAttemptRecovery, shouldInjectSilentTurn, SILENT_TURN_NUDGE } from "./turnOutcome"
 import { resolveAgentAlias } from "./agentMatch"
@@ -373,6 +373,7 @@ import {
   branchLineage,
   asksForLastReply,
   holdsLastReply,
+  hasForeignSteps,
   formatDivergence,
   type BranchFork,
   type BranchOrigin,
@@ -5952,14 +5953,21 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // branch or side call sees the same note and forks before that reply.
         const reaskedReply = Boolean(cachedSession?.lastReplyReasked && isResume && !borrowsForkSource
           && !holdsLastReply(cachedSession, lineageMessages[resumeFrom!]))
+        // The new messages hold an assistant step the session never produced:
+        // a resume would send only their user side and drop it. A fork reads
+        // the source's raw lineage, and a durable checkpoint advanced by
+        // interleaved calls and results resumes as before.
+        const foreignSteps = isResume && !borrowsForkSource && !advancesDurableCheckpoint
+          && hasForeignSteps(lineageResult, lineageMessages)
         const executionReplay = executionHistory.changed || Boolean(cachedSession && !cachedSession.lineageHash)
-          || agentContextReplay || systemPromptReset || reaskedReply
+          || agentContextReplay || systemPromptReset || reaskedReply || foreignSteps
         const executionReplayToolSessionId = executionReplay && isResume ? resumeSessionId : undefined
         const executionReplayReason = !executionReplay ? undefined
           : executionHistory.changed ? "transformed_history"
             : agentContextReplay ? "changed_or_unproved_primary_agent"
               : systemPromptReset ? "system_prompt_reset"
-                : reaskedReply ? "reasked_reply" : "unproved_sdk_prefix"
+                : reaskedReply ? "reasked_reply"
+                  : foreignSteps ? "foreign_steps" : "unproved_sdk_prefix"
         if (executionReplay) {
           claudeLog("session.execution_replay", { reason: executionReplayReason })
           isResume = false
@@ -6127,14 +6135,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             passthroughToolCallIds ?? [],
             trailingSystemReminderOptions,
           )
-        // A settled batch followed by an interrupted turn: a full replay would
-        // re-read the entire session and can exceed the context window the
-        // resumed session fits in.
-        const settledThenContinued = !checkpointContinuation && settlesCheckpointThenContinues(
-          messagesToConvert,
-          passthroughToolCallIds ?? [],
-          trailingSystemReminderOptions,
-        )
         if (checkpointContinuation) {
           const checkpointIds = borrowedResume && lineageResult === borrowedResume && forkCheckpointDelta
             ? (forkPending ?? [])
@@ -6142,7 +6142,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           coalesceCappedDelta = (capped) =>
             coalesceCompleteToolResultContinuation(capped, checkpointIds, trailingSystemReminderOptions)
             ?? checkpointContinuation
-        } else if (carriesSynthesizedSessionKey || settledThenContinued) {
+        } else if (carriesSynthesizedSessionKey) {
           // The checkpoint is Meridian's own inference, not a client contract.
           // A synthesized key means the client sent no session header and never
           // agreed to echo the exact tool-call ids Meridian forwarded, so an
@@ -6156,11 +6156,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // (OpenCode, pylon, jcode, any header-keyed client) keeps today's
           // exact behaviour: for it the key is a contract the client chose, so
           // an unsettled checkpoint is a real mismatch worth replaying for.
-          // The one header-keyed exception is a batch the client did settle in
-          // full before continuing (settledThenContinued above).
           claudeLog("passthrough.checkpoint_resume_preferred", {
             expectedToolIds: passthroughToolCallIds?.length ?? 0,
-            reason: carriesSynthesizedSessionKey ? "synthesized_session_key" : "settled_then_continued",
+            reason: "synthesized_session_key",
           })
           passthroughToolCallAssistantUuid = undefined
           coalesceCappedDelta = undefined

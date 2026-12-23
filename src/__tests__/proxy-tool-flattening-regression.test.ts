@@ -136,10 +136,10 @@ describe("Issue #386 — tool_use blocks must not leak into SDK prompt as text",
   it("headered session: continuation with tool_use history sends delta only (no flatten)", async () => {
     const app = createTestApp()
 
-    // Turn 1 — establish session
-    await postWithSession(app, "sess-continue", [
-      { role: "user", content: "write a hello.txt file" },
-    ], "sdk-continue")
+    // Turn 1 — establish session over the client's own tool loop. A session
+    // without passthrough never shows the client its tool calls, so a tool
+    // loop the client adds after this session's reply is not this session's.
+    await postWithSession(app, "sess-continue", history.slice(0, 3), "sdk-continue")
     const initialSessionId = getCaptured()?.options?.sessionId
     expect(initialSessionId).toMatch(/^[0-9a-f-]{36}$/)
 
