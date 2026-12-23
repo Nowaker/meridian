@@ -92,6 +92,16 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   falls through to the order, and it never grants promotion authority. A store
   read error answers 503, like the durable route lookups beside it, rather
   than guessing an account.
+- **A branch starts on its parent's account.** An OpenCode subsession branching
+  off its parent (`session` → *Branching off a parent*) can fork only where the
+  parent's session is, so under the priority modes that account stands in as its
+  assignment, ahead of the active profile too: the branch has no conversation
+  for the pointer to move, and its first request reads the cache only there.
+  Exclusions, holds, reserves and benches apply as to any assignment, and a
+  signed route of the child's own outranks it. `sticky` hashes the root
+  conversation's key on every turn of the branch. `active` and pins are
+  unchanged. Where another account serves, the branch replays with
+  `other-account`.
 - **Keyless forks share the parent's account on purpose.** This deliberately
   diverges from the session-resume guard, which forces keyless `fork-` /
   `subagent-` requests to replay fresh: a *session* collision would

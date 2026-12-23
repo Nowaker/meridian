@@ -201,6 +201,8 @@ Record what Meridian did and show it to the operator:
 
 - **Stage timings are stored, not derived.** A row's `stages` column holds the request's stage spans as JSON (`{name, detail?, start, dur, attempt}`, every attempt kept), with `upstream_ttft_ms` and `client_address` beside it; all three are additive nullable columns, so older rows and readers are unchanged. `/telemetry/summary` adds `upstreamTtft` and `stages` (per-name percentiles with a count, a request's repeated entries of one name added first). A ChatGPT row's `queue_wait_ms`, `proxy_overhead_ms` and `upstream_duration_ms` are read off its stages (waits, Meridian time before upstream, and the rest); a row without stages keeps the old meaning. The arithmetic lives in `stages.ts`; the contract is `proxy` → *Stage timings*.
 
+- **`branch` says how an OpenCode subsession's first request was served**: `forked`, or `replayed;reason=<word>`, null on every other request. It is the final word: a stream's `x-meridian-branch` header leaves before the SDK or the account can refuse the fork, the row is written after.
+
 User-facing behavior is documented in `MONITORING.md`.
 
 ## Known limitations

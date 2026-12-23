@@ -86,6 +86,11 @@ Code: `src/proxy/session/`, plus `sessionStore.ts`, `sessionLifecycle.ts` and
   delta (media) with a system note before its last message, which a
   structured resume would drop (`structured-system-note`), or any other
   shape, is answered from a fresh replay.
+- A branch (`x-meridian-branch-from`, `AgentIdentity.getBranchRequest`; OpenCode
+  only) borrows its **parent's** mapping the way an auxiliary fork borrows its
+  own conversation's: read only, no lease, no attach, no registration, source
+  pinned against this process's GC, nothing evicted when the SDK refuses it.
+  See *Branching off a parent*.
 - Transcript GC here is the only Meridian-owned transcript deletion. Opt-in
   transcript retention (`proxy/transcriptRetention.ts`, off by default) hands
   Claude Code's own cleanup a period; that cleanup is outside this module's
@@ -216,6 +221,41 @@ outcomes are main's, with the eviction in place of the marking.
 
 A prompt-cache keepalive stops tracking the session at the client abort, as
 before; a later turn that writes the one-hour tier tracks it again.
+
+## Branching off a parent
+
+An OpenCode subsession can start with a copy of its parent's history. Its
+session id is new, so without help it has no mapping and the history is
+replayed as text, which no prompt cache holds. It names the parent instead, and
+`branchLineage` decides from the parent's mapping and the child's own messages
+where the parent's SDK session can be forked:
+
+- The naming proves nothing. The child's messages must verify against the
+  parent's stored hashes up to the fork point, so a request that names a foreign
+  session learns only that its history does not match.
+- The fork point is the last reply both histories hold. That is the end of the
+  session or its pending tool call, or an older reply through its SDK UUID, the
+  way an undo forks. An older tool call becomes the fork's checkpoint, so the
+  child's results settle it natively. A UUID is known only for replies produced
+  since the parent last replayed.
+- One reply the session never received may follow, the one the parent is still
+  streaming. An auxiliary fork drops it; a branch passes it on as text
+  (`renderUnheldReply`), because the child's client shows it and a published
+  mapping claims it.
+- `once` is an auxiliary request of the child: no lease, no mapping. `continue`
+  takes the child's own turn lease and publishes under the child's key, with no
+  `previousTranscript`, since the parent still owns that one.
+- The headers count only while the child has no conversation of its own. A
+  mapping of exactly the request's messages is not one: the first answer was
+  lost and the client is asking again, so it forks again.
+- `branchOrigin` stays on the child's mapping for life and passes to its own
+  branches: the root key, which sticky routing hashes, and the parent's agent
+  mode, which decides the model tier. A tier change would lose the cache and
+  could shrink the window below the history. An in-memory copy covers an evicted
+  mapping; once that is gone too (a restart), the child has its own mode's tier.
+
+`diverged` reasons never reach the client. The refusals that do are the fixed
+words of `BranchRefusal` and those listed in `docs/agents.md`.
 
 ## Lost publications
 

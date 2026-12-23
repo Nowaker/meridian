@@ -200,6 +200,64 @@ If the plugin is missing, Meridian warns at request time. OpenCode 2.2 watches
 configuration and reloads plugins after setup; `/reload` forces a reload. Older
 clients may require a restart.
 
+#### Branching a subsession off its parent
+
+A client that starts a subsession with a copy of its parent's history can name
+the parent, so that the subsession reads the parent's prompt cache instead of
+writing the history again. Send these with the subsession's first request and
+its retries; they are ignored once it has a conversation of its own:
+
+| Request header | Value |
+|----------------|-------|
+| `x-meridian-branch-from` | The parent's `x-opencode-session` |
+| `x-meridian-branch-kind` | `once`: one answer, nothing kept. `continue`: the first turn of the subsession's own conversation |
+| `x-meridian-branch-agent` | `<agent name>;<mode>`, the parent's `x-opencode-agent-name` and `x-opencode-agent-mode` |
+
+The messages are the parent's, up to any of its replies, and then the new
+prompt. The parent may be idle, waiting for a tool or still streaming, and its
+own conversation is never changed. When the branch point has tool calls, the
+message after it must hold a result for each of them, which may be OpenCode's
+own `[Tool execution was interrupted]`, beside the prompt. Send the parent's
+tools and the parent's model: other tool definitions or another model cannot
+read its cache. The branch keeps the parent's system prompt and context window,
+whatever its own agent declares, on every later turn.
+
+A branch at any reply, old or last, reads what the parent has cached up to that
+reply and writes only the reply and the new prompt. Measured on a 14k-token
+conversation: 24 tokens written at each of three branch points, against 11,618
+for the same history without the headers, and the parent's next turn still read
+all of its own cache
+([evidence](maintenance/evidence/opencode-branch-20261223/README.md)). A cache
+that has expired is written again, as it would be for the parent.
+
+The answer carries `x-meridian-branch: forked`, or `replayed;reason=<word>` when
+the history was sent as a new conversation, which costs the cache but nothing
+else. The same value is in `/telemetry/requests` (`branch`) and, as `branch=`,
+in the request log. For a streamed answer those two are final: the header leaves
+before Claude or the account can refuse.
+
+| Reason | Meaning |
+|--------|---------|
+| `invalid-headers` | A header is missing or malformed, or the parent is the request's own session |
+| `no-parent-session` | Meridian holds no conversation for the parent |
+| `other-account` | Another account served the request than the one holding the parent's session |
+| `history-mismatch` | The messages are not the parent's |
+| `unproved-history` | The parent's last turn was stopped, or its record is too old to compare |
+| `no-new-prompt` | Nothing follows the shared history |
+| `no-shared-reply` | The branch point is before the parent's first reply |
+| `no-rollback-point` | The branch point is older than the parent's last replay, whose turns cannot be addressed |
+| `pending-tool`, `checkpoint-delta` | The results do not settle the tool calls at the branch point |
+| `beyond-parent` | The messages hold more than one reply the parent's session lacks |
+| `structured-system-note` | A system note stands before a message with media, which a fork would drop |
+| `no-transcript-locator`, `transcript-locator-changed` | The parent's transcript is not recorded, or lies under another working directory |
+| `source-unavailable` | Claude Code could not open the parent's session |
+| `extra-usage` | The parent's context window needs Extra Usage the account does not have |
+| `replay-<cause>` | The request had to be replayed for a cause of its own, such as a system prompt reset |
+
+These headers work on the Claude route only. A GPT model ignores them; there, a
+subsession that sends its parent's `prompt_cache_key` goes to the parent's
+account.
+
 #### oh-my-opencagent (OMO)
 
 > **OpenCode V1:** The integration below is validated on V1. Its plugin schema

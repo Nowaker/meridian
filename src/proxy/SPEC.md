@@ -318,9 +318,11 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 - **Per-request cache lifetime** (`cacheTtl.ts`, #1618).
   On the three Claude generation routes, `x-meridian-cache-ttl: 5m` sets
   `FORCE_PROMPT_CACHING_5M=1` on that request's Claude Code subprocess.
-  Auxiliary requests retain their existing pin, except a side-call fork over
-  a conversation whose durable mapping was last used more than an hour ago
-  (`PROMPT_CACHE_TTL_MS`, logged `auxiliary=fork:cold`).
+  Auxiliary requests, an OpenCode `once` branch among them, retain their
+  existing pin, except a fork over a conversation whose durable mapping was last
+  used more than an hour ago (`PROMPT_CACHE_TTL_MS`, logged
+  `auxiliary=fork:cold`, or `over=cold` for a branch). A `continue` branch is an
+  ordinary turn and keeps the default tier.
   - *Cold fork.* Such a fork finds the conversation's one-hour cache expired
     and writes the whole history. Written at five minutes, that entry did not
     serve the conversation's next turn, which looks it up at the one-hour
