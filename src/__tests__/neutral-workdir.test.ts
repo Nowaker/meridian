@@ -10,7 +10,7 @@
  */
 import { describe, it, expect } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { neutralWorkingDirectory, resolveSdkWorkingDirectory } from "../proxy/cwd"
@@ -57,7 +57,7 @@ describe("neutralWorkingDirectory", () => {
       const dir = neutralWorkingDirectory(root)
       const toplevel = spawnSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8" })
       expect(toplevel.status).toBe(0)
-      expect(toplevel.stdout.trim().replace(/\//g, "\\").toLowerCase()).toBe(dir.replace(/\//g, "\\").toLowerCase())
+      expect(toplevel.stdout.trim().replace(/\//g, "\\").toLowerCase()).toBe(realpathSync(dir).replace(/\//g, "\\").toLowerCase())
       const status = spawnSync("git", ["-C", dir, "status", "--porcelain"], { encoding: "utf8" })
       expect(status.status).toBe(0)
       expect(status.stdout).toBe("")
