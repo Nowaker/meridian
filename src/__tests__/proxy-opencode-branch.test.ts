@@ -557,10 +557,10 @@ describe("an OpenCode subsession branching off its parent", () => {
     })
   })
 
-  it("is not offered to other clients", async () => {
+  it.each(["pi", "cherry"])("is not offered to other clients (%s)", async (agent) => {
     await post(app, [FIRST], parentHeaders)
     expect(await post(app, [FIRST, ANSWER, PROMPT], {
-      "x-meridian-agent": "pi", "x-session-affinity": CHILD, ...branchFrom("continue"),
+      "x-meridian-agent": agent, "x-session-affinity": CHILD, ...branchFrom("continue"),
     })).toBeNull()
     expect(queries[1]!.resume).toBeUndefined()
   })

@@ -48,6 +48,7 @@ export const cherryAdapter: AgentAdapter = {
   // generic Anthropic-API client, so reuse OpenCode's.
   ...openCodeAdapter,
   name: "cherry",
+  getBranchRequest: undefined,
 
   usesPassthrough(): boolean {
     return false
