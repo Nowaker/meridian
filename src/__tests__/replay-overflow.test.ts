@@ -256,3 +256,12 @@ describe("a replay the model refuses as too long", () => {
     expect(prompts[1]!.length / prompts[0]!.length).toBeCloseTo(0.5, 1)
   })
 })
+  it("answers on the third try when what is long is a recent document", async () => {
+    // Cutting by the counts alone removes older text, which is not what is dense.
+    const recent = [{ role: "user", content: [{ type: "document", source: { type: "text", media_type: "text/plain", data: "d".repeat(300_000) } }, { type: "text", text: "read this" }] }, { role: "assistant", content: "read" }]
+    const history = historyOf(80)
+    expect((await post(app(), [...history.slice(0, -1), ...recent, LIVE])).status).toBe(200)
+    expect(prompts).toHaveLength(3)
+    expect(prompts[2]).toContain("d".repeat(300_000))
+  })
+

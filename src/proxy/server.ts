@@ -6352,8 +6352,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           ?? (managedForkTarget ? await recordedOverflowCounts(managedForkTarget) : undefined)
         const fixed = replayFixedTokens()
         const counted = counts && replayBudgetWithin(counts.limit, counts.tokens / (replayKeptTokens + fixed), fixed)
-        currentReplayBudget = Math.min(modelReplayBudget(),
-          counted !== undefined && counted < replayKeptTokens ? counted : Math.floor(currentReplayBudget * 0.5))
+        const half = Math.floor(currentReplayBudget * 0.5)
+        // Counts give the average density. When what is dense is recent, cutting
+        // older text by them barely helps, so the last try goes at least by half.
+        const byCounts = counted !== undefined && counted < replayKeptTokens
+          ? replayTrimRetries > 0 ? Math.min(counted, half) : counted
+          : half
+        currentReplayBudget = Math.min(modelReplayBudget(), byCounts)
         return true
       }
       /**
