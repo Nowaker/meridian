@@ -424,7 +424,13 @@ This fork keeps the lifecycle journal in `sessions.db` and never installs upstre
   `deletionBatchSize = 32` (`positiveOption`, clamped to `[1, 32]` in
   `claimDeletionBatch`). It uses the single-item path when a custom `deleter` is
   supplied, when `batchSize === 1` or `remaining === 1`, or when a batch claims
-  only one row. JSON `runGc` stays single-item.
+  only one row. JSON `runGc` (`sessionLifecycle.ts`) claims up to
+  `DELETION_BATCH_SIZE` (8) transcripts in one transaction and runs one
+  `deleteBatchWithSdkChild` per config directory among them: the stdin payload,
+  verdict lines and per-item idle timeout below, without `admissionSignal`.
+  Items the child never reported are failures. One transaction records that child as every item's
+  executor, and a lost lease fails the whole group before its gate opens. A
+  custom `deleter` stays single-item.
   - `claimDeletionBatch` claims eligible `retired` rows (due `next_attempt_at`,
     no durable or ephemeral pin, no lease) sharing one `configDir` in oldest
     `(updated_at, key)` order inside one write transaction, scanning at most

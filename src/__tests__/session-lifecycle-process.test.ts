@@ -397,6 +397,6 @@ describe("session lifecycle leases across OS processes", () => {
     const resource = readSidecar(fixture.root).resources[getTranscriptResourceKey(fixture.locator)]
     expect(resource?.state).toBe("retired")
     expect(resource?.attempts).toBe(1)
-    expect(resource?.lastError).toContain("session deletion child exited 1")
+    expect(resource?.lastError).toContain("session deletion failed: Invalid sessionId")
   }, 20_000)
 })

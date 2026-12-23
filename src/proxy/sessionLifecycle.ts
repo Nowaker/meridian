@@ -15,6 +15,7 @@ import {
   unlink,
 } from "node:fs/promises"
 import { hostname } from "node:os"
+import { StringDecoder } from "node:string_decoder"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { setTimeout as waitForLockRetry } from "node:timers/promises"
 import { lifecycleLockQueue } from "./session/lifecycleLockQueue"
@@ -112,9 +113,6 @@ const DELETION_BATCH_SIZE = 8
 // windows before waiters are rejected. The parent kills the child on every
 // failure path, so the wait cannot outlive a failed handshake.
 const DELETION_GATE_ADMISSION_MS = 150_000
-// "Nothing to delete" travels as an exit code because child output is clipped,
-// and a Node crash report can bury the verdict. 75 is the gate timeout.
-const SESSION_GC_NOT_FOUND_EXIT_CODE = 69
 
 export interface TranscriptLocator {
   sessionId: string
@@ -765,7 +763,7 @@ async function reconcileUnderLock(
       // deleter forever, permanently blocking recovery of this claim, and a
       // single-pid probe observes no descendants anyway — executor death is
       // the entire win32 signal (the un-detached deletion child spawns none;
-      // see deleteWithSdkChild).
+      // see deleteBatchWithSdkChild).
       const executorDead = resource.deletionExecutor
         && resource.deletionProcessGroupId !== undefined
         ? processIncarnationIsDead(resource.deletionExecutor)
@@ -912,9 +910,9 @@ async function releaseFencedMappings<B extends { isConversationActive: (conversa
  * SDK API, after retrying deferred lease releases that would otherwise fence them.
  *
  * Claims are taken in batches of DELETION_BATCH_SIZE: one transaction claims a
- * batch, its children run side by side, and one transaction records their
- * verdicts. The run deadline only stops the next claim. A deletion already
- * claimed gets its whole budget, because truncating it to the run's remainder
+ * batch, one SDK child per config directory deletes it, and one transaction
+ * records the verdicts. The run deadline only stops the next claim. A
+ * deletion already claimed gets its whole budget, because truncating it to the run's remainder
  * doomed the last claim of nearly every sweep on a loaded host: its child gave
  * up waiting for a gate the parent's queued handshake had not opened yet.
  */
@@ -955,11 +953,13 @@ export async function runGc(
 
     // Shutdown may begin while the batch runs: each settled deletion re-reads
     // the allowance, and the whole batch counts toward the lowered one.
-    const outcomes = await Promise.all(batch.map(async (candidate) => {
-      const outcome = await deleteClaimed(candidate, deletionTimeout, options)
-      lowerLimit(countedBefore)
-      return outcome
-    }))
+    const outcomes = options.deleter
+      ? await Promise.all(batch.map(async (candidate) => {
+        const outcome = await deleteWithCustomDeleter(candidate, options.deleter!, deletionTimeout)
+        lowerLimit(countedBefore)
+        return outcome
+      }))
+      : await deleteClaimedBatch(batch, deletionTimeout, options, () => lowerLimit(countedBefore))
     const verdicts: DeletionVerdict[] = []
     for (const [index, outcome] of outcomes.entries()) {
       if (outcome === "still-running") {
@@ -995,35 +995,61 @@ interface DeletionVerdict {
   outcome: Exclude<DeletionOutcome, "still-running">
 }
 
-async function deleteClaimed(
+async function deleteWithCustomDeleter(
   candidate: TranscriptResource,
+  deleter: NonNullable<SessionLifecycleOptions["deleter"]>,
   timeoutMs: number,
-  options: SessionLifecycleOptions,
 ): Promise<DeletionOutcome> {
   try {
-    if (options.deleter) {
-      await awaitCustomDeleter(options.deleter(candidate.locator), timeoutMs)
-    } else {
-      await deleteWithSdkChild(
-        candidate.locator,
-        candidate.deletionToken!,
-        timeoutMs,
-        (executor, processGroupId) => attachDeletionExecutor(
-          candidate.key,
-          candidate.deletionToken!,
-          executor,
-          processGroupId,
-          options,
-        ),
-        options,
-      )
-    }
+    await awaitCustomDeleter(deleter(candidate.locator), timeoutMs)
     return "deleted"
   } catch (error) {
     if (error instanceof DeletionStillRunningError) return "still-running"
     if (isNotFoundError(error, candidate.locator.sessionId)) return "not-found"
     return { failure: error }
   }
+}
+
+/** One SDK child per config directory deletes its share of a claimed batch.
+ *  The outcomes line up with the batch. */
+async function deleteClaimedBatch(
+  batch: readonly TranscriptResource[],
+  timeoutMs: number,
+  options: SessionLifecycleOptions,
+  onSettled: () => void,
+): Promise<DeletionOutcome[]> {
+  const outcomes: DeletionOutcome[] = new Array(batch.length)
+  const byConfigDir = new Map<string, number[]>()
+  for (const [index, candidate] of batch.entries()) {
+    const indexes = byConfigDir.get(candidate.locator.configDir) ?? []
+    indexes.push(index)
+    byConfigDir.set(candidate.locator.configDir, indexes)
+  }
+  await Promise.all([...byConfigDir].map(async ([configDir, indexes]) => {
+    const items = indexes.map((index) => ({
+      key: batch[index]!.key,
+      locator: batch[index]!.locator,
+      deletionToken: batch[index]!.deletionToken!,
+    }))
+    try {
+      const result = await deleteBatchWithSdkChild(configDir, items, timeoutMs,
+        (executor, processGroupId) => attachDeletionExecutors(items, executor, processGroupId, options), options)
+      for (const index of indexes) outcomes[index] = batchDeletionOutcome(result, batch[index]!.key)
+    } catch (error) {
+      const outcome: DeletionOutcome = error instanceof DeletionStillRunningError ? "still-running" : { failure: error }
+      for (const index of indexes) outcomes[index] = outcome
+    }
+    onSettled()
+  }))
+  return outcomes
+}
+
+function batchDeletionOutcome(result: BatchDeletionResult, key: string): DeletionOutcome {
+  const verdict = result.verdicts.get(key)
+  if (verdict?.status === "deleted") return "deleted"
+  if (verdict?.status === "not_found") return "not-found"
+  if (verdict) return { failure: new Error(`session deletion failed: ${verdict.error ?? "no reason given"}`) }
+  return { failure: result.failure ?? new Error("session deletion batch child reported no verdict") }
 }
 
 async function claimDeletions(
@@ -1074,22 +1100,26 @@ function resourceIsDue(resource: TranscriptResource, pins: PinIndex, now: number
     && (resource.nextAttemptAt ?? 0) <= now
 }
 
-async function attachDeletionExecutor(
-  key: string,
-  deletionToken: string,
+/** Record the batch child as every item's executor in one transaction. A
+ *  lost lease fails the whole batch before its gate opens, so nothing runs. */
+async function attachDeletionExecutors(
+  items: readonly BatchDeletionItem[],
   executor: ProcessIncarnation,
   processGroupId: number,
   options: SessionLifecycleOptions,
 ): Promise<void> {
   await withSidecarLock(options, async (paths) => {
     const sidecar = await readSidecar(paths)
-    const resource = sidecar.resources[key]
-    if (!resource || resource.state !== "deleting" || resource.deletionToken !== deletionToken) {
-      throw new SessionLifecycleError(`deletion lease for ${key} was lost before executor handshake`)
+    const now = nowMs(options)
+    for (const { key, deletionToken } of items) {
+      const resource = sidecar.resources[key]
+      if (!resource || resource.state !== "deleting" || resource.deletionToken !== deletionToken) {
+        throw new SessionLifecycleError(`deletion lease for ${key} was lost before executor handshake`)
+      }
+      resource.deletionExecutor = executor
+      resource.deletionProcessGroupId = processGroupId
+      resource.updatedAt = now
     }
-    resource.deletionExecutor = executor
-    resource.deletionProcessGroupId = processGroupId
-    resource.updatedAt = nowMs(options)
     await writeSidecar(paths, sidecar)
   })
 }
@@ -1171,9 +1201,6 @@ async function readBacklog(
 }
 
 class DeletionStillRunningError extends Error {}
-
-/** The SDK reported the transcript already gone: there is nothing left to delete. */
-class TranscriptAlreadyAbsentError extends Error {}
 
 async function awaitCustomDeleter(deletion: Promise<void>, timeoutMs: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -1264,20 +1291,35 @@ async function waitForDeletionExit(
   }
 }
 
-async function deleteWithSdkChild(
-  locator: TranscriptLocator,
-  deletionToken: string,
+/**
+ * Delete several transcripts of one config directory in one gated SDK child.
+ * The child waits for its gate, then reads the batch from stdin, so nothing is
+ * deleted before every item's executor is recorded; it reports one
+ * random-prefixed verdict line per item as it goes. Each verdict restarts the
+ * idle budget (`timeoutMs`), capped at `timeoutMs` per item: a child that
+ * stalls is killed, and the items it never reported are failures.
+ */
+async function deleteBatchWithSdkChild(
+  configDir: string,
+  items: readonly BatchDeletionItem[],
   timeoutMs: number,
   attachExecutor: (executor: ProcessIncarnation, processGroupId: number) => Promise<void>,
   options: SessionLifecycleOptions,
-): Promise<void> {
+): Promise<BatchDeletionResult> {
   const sdkUrl = options.sdkModuleUrl ?? import.meta.resolve("@anthropic-ai/claude-agent-sdk")
   const gateDirectory = join(getStoreDir(options), "deletion-gates")
   await mkdir(gateDirectory, { recursive: true, mode: 0o700 })
-  const gatePath = join(gateDirectory, `${deletionToken}.go`)
+  const gatePath = join(gateDirectory, `${items[0]!.deletionToken}.go`)
   await unlink(gatePath).catch((error) => {
     if (!hasCode(error, "ENOENT")) throw error
   })
+  const resultPrefix = `__MERIDIAN_GC_BATCH_RESULT_${randomUUID()}__:`
+  const payload = JSON.stringify(items.map((item) => ({
+    key: item.key,
+    sessionId: item.locator.sessionId,
+    projectDir: item.locator.projectDir ?? "",
+    absentPhrase: sessionAbsentPhrase(item.locator.sessionId),
+  })))
   const script = `
 const { existsSync } = await import("node:fs");
 const { setTimeout: wait } = await import("node:timers/promises");
@@ -1286,42 +1328,42 @@ while (!existsSync(process.env.MERIDIAN_GC_GATE_PATH)) {
   if (Date.now() >= gateDeadline) process.exit(75);
   await wait(10);
 }
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const batch = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 const sdk = await import(process.env.MERIDIAN_GC_SDK_URL);
-const sessionId = process.env.MERIDIAN_GC_SESSION_ID;
-const options = process.env.MERIDIAN_GC_PROJECT_DIR
-  ? { dir: process.env.MERIDIAN_GC_PROJECT_DIR }
-  : undefined;
-// Only the SDK's session-specific verdict means "already absent". A generic
-// "not found" can be the SDK or the child itself failing to load, and must stay
-// a retryable failure rather than tombstone a transcript still on disk.
-const absent = (message) => message.includes(process.env.MERIDIAN_GC_ABSENT_PHRASE);
-try {
-  await sdk.deleteSession(sessionId, options);
-} catch (error) {
-  const message = error instanceof Error ? error.message : String(error);
-  if (!message.includes("not found")) throw error;
-  if (options) {
-    try {
-      await sdk.deleteSession(sessionId);
-      process.exit(0); // The dir-less retry deleted it: a deletion, not an absence.
-    } catch (fallbackError) {
-      const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
-      if (!absent(fallbackMessage)) throw fallbackError;
-      process.exit(${SESSION_GC_NOT_FOUND_EXIT_CODE});
+const report = (verdict) => process.stdout.write("\\n" + process.env.MERIDIAN_GC_RESULT_PREFIX + JSON.stringify(verdict) + "\\n");
+const messageOf = (error) => error instanceof Error ? error.message : String(error);
+for (const item of batch) {
+  const options = item.projectDir ? { dir: item.projectDir } : undefined;
+  try {
+    await sdk.deleteSession(item.sessionId, options);
+    report({ key: item.key, status: "deleted" });
+    continue;
+  } catch (error) {
+    let failure = messageOf(error);
+    if (failure.includes("not found") && options) {
+      try {
+        await sdk.deleteSession(item.sessionId);
+        report({ key: item.key, status: "deleted" }); // The dir-less retry deleted it.
+        continue;
+      } catch (fallbackError) {
+        failure = messageOf(fallbackError);
+      }
     }
+    // Only the SDK's session-specific verdict means "already absent". A generic
+    // "not found" can be the SDK failing to load, and must stay a retryable
+    // failure rather than tombstone a transcript still on disk.
+    report({ key: item.key, status: failure.includes(item.absentPhrase) ? "not_found" : "failed", error: failure.slice(0, 1000) });
   }
-  if (!absent(message)) throw error;
-  process.exit(${SESSION_GC_NOT_FOUND_EXIT_CODE});
 }
 `
   const child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", script], {
     env: {
       ...process.env,
-      CLAUDE_CONFIG_DIR: locator.configDir,
+      CLAUDE_CONFIG_DIR: configDir,
       MERIDIAN_GC_SDK_URL: sdkUrl,
-      MERIDIAN_GC_SESSION_ID: locator.sessionId,
-      MERIDIAN_GC_ABSENT_PHRASE: sessionAbsentPhrase(locator.sessionId),
-      MERIDIAN_GC_PROJECT_DIR: locator.projectDir ?? "",
+      MERIDIAN_GC_RESULT_PREFIX: resultPrefix,
       MERIDIAN_GC_GATE_PATH: gatePath,
       // The child counts its gate deadline from its own start, but the parent
       // only opens the gate after capturing the child's incarnation — a
@@ -1331,16 +1373,58 @@ try {
       // loaded Windows host.
       MERIDIAN_GC_GATE_TIMEOUT_MS: String(timeoutMs + processIncarnationProbeBudgetMs() + DELETION_GATE_ADMISSION_MS),
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
     detached: process.platform !== "win32",
   })
   let output = ""
-  const collect = (chunk: Buffer | string): void => {
-    if (output.length < 64 * 1024) output += chunk.toString()
+  const collect = (text: string): void => {
+    if (output.length < 64 * 1024) output += text
   }
-  child.stdout?.on("data", collect)
-  child.stderr?.on("data", collect)
+  // A child that died before reading its batch closes the pipe under us.
+  child.stdin?.on("error", (error) => {
+    if (!hasCode(error, "EPIPE") && !hasCode(error, "ERR_STREAM_DESTROYED")) collect(`[stdin error] ${errorMessage(error)}\n`)
+  })
+  const verdicts = new Map<string, BatchDeletionVerdict>()
+  const expectedKeys = new Set(items.map((item) => item.key))
+  let onVerdict: (() => void) | undefined
+  let partialLine = ""
+  const readVerdicts = (text: string): void => {
+    const lines = (partialLine + text).split("\n")
+    partialLine = lines.pop()!.slice(0, 64 * 1024)
+    for (const line of lines) {
+      if (!line.startsWith(resultPrefix)) continue
+      let verdict: unknown
+      try {
+        verdict = JSON.parse(line.slice(resultPrefix.length))
+      } catch {
+        continue
+      }
+      if (!isRecord(verdict) || typeof verdict.key !== "string" || !expectedKeys.has(verdict.key)
+        || verdicts.has(verdict.key)
+        || (verdict.status !== "deleted" && verdict.status !== "not_found" && verdict.status !== "failed")) continue
+      verdicts.set(verdict.key, {
+        key: verdict.key,
+        status: verdict.status,
+        ...(typeof verdict.error === "string" ? { error: verdict.error.slice(0, 1_000) } : {}),
+      })
+      onVerdict?.()
+    }
+  }
+  const stdoutDecoder = new StringDecoder("utf8")
+  child.stdout?.on("data", (chunk: Buffer) => {
+    const text = stdoutDecoder.write(chunk)
+    collect(text)
+    readVerdicts(text)
+  })
+  const stdoutEnded = new Promise<void>((resolveEnded) => {
+    if (!child.stdout) return resolveEnded()
+    child.stdout.once("end", () => {
+      readVerdicts(`${stdoutDecoder.end()}\n`)
+      resolveEnded()
+    })
+  })
+  child.stderr?.on("data", (chunk: Buffer | string) => collect(chunk.toString()))
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null } | { error: Error }>((resolveExit) => {
     child.once("error", (error) => resolveExit({ error }))
     child.once("exit", (code, signal) => resolveExit({ code, signal }))
@@ -1381,41 +1465,54 @@ try {
     } finally {
       await gateHandle.close()
     }
+    child.stdin?.end(payload, "utf8")
 
-    const timeout = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        killDeletionTree()
-        reject(new Error("session deletion process group timed out and was killed"))
-      }, timeoutMs)
-      timer.unref?.()
+    const stalled = new Promise<"stalled">((resolveStalled) => {
+      const overallDeadline = Date.now() + timeoutMs * items.length
+      const arm = (): void => {
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => {
+          killDeletionTree()
+          resolveStalled("stalled")
+        }, Math.max(0, Math.min(timeoutMs, overallDeadline - Date.now())))
+        timer.unref?.()
+      }
+      onVerdict = arm
+      arm()
     })
-    const status = await Promise.race([exited, timeout])
-    if ("error" in status) throw status.error
-    // The leader was just joined through its own ChildProcess handle, which
-    // is immune to pid reuse. On win32 the un-detached leader is the entire
+    const status = await Promise.race([exited, stalled])
+    if (status !== "stalled" && "error" in status) throw status.error
+    // The leader is joined through its own ChildProcess handle, which is
+    // immune to pid reuse. On win32 the un-detached leader is the entire
     // observable "group" (the SDK's deleteSession spawns no descendants) and
     // its pid is already reusable, so probing it could only misread a reused
     // pid as a still-running deleter and wedge this resource in permanent
     // deferral; the handle join is the fence. POSIX still waits out group
     // survivors.
-    joined = process.platform === "win32"
-      ? true
-      : await waitForProcessGroupEmpty(processGroupId, joinTimeoutMs)
+    const [leaderExited, groupEmpty] = await Promise.all([
+      waitForDeletionExit(exited, joinTimeoutMs),
+      process.platform === "win32" ? Promise.resolve(true) : waitForProcessGroupEmpty(processGroupId, joinTimeoutMs),
+    ])
+    joined = leaderExited && groupEmpty
     if (!joined) {
       throw new DeletionStillRunningError("session deletion process group remains active")
     }
-    if (status.code === SESSION_GC_NOT_FOUND_EXIT_CODE) {
-      throw new TranscriptAlreadyAbsentError(
-        `session deletion child reported transcript ${locator.sessionId} already absent`,
-      )
+    // Exit can precede the last verdict lines still buffered in the pipe.
+    await waitForDeletionExit(stdoutEnded, joinTimeoutMs)
+    if (status === "stalled") {
+      return { verdicts, failure: new Error("session deletion batch timed out and was killed") }
     }
+    if ("error" in status) throw status.error
     if (status.code !== 0) {
-      throw new Error(`session deletion child exited ${status.code ?? status.signal}: ${clipChildOutput(output)}`)
+      return { verdicts, failure: new Error(`session deletion child exited ${status.code ?? status.signal}: ${clipChildOutput(output)}`) }
     }
+    return { verdicts }
   } finally {
+    onVerdict = undefined
     if (timer) clearTimeout(timer)
     if (!joined && processGroupId) {
       killDeletionTree()
+      if (child.stdin && !child.stdin.destroyed) child.stdin.destroy()
       const [leaderExited, groupEmpty] = await Promise.all([
         waitForDeletionExit(exited, joinTimeoutMs),
         // win32: the leader's ChildProcess handle is the only reuse-proof
@@ -2563,7 +2660,6 @@ function sessionAbsentPhrase(sessionId: string): string {
 }
 
 function isNotFoundError(error: unknown, sessionId: string): boolean {
-  if (error instanceof TranscriptAlreadyAbsentError) return true
   return errorMessage(error).includes(sessionAbsentPhrase(sessionId))
 }
 
