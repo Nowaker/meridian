@@ -67,7 +67,10 @@ CREATE TABLE IF NOT EXISTS metrics (
   client_address       TEXT,
   session_key          TEXT,
   requested_speed      TEXT,
-  effective_speed      TEXT
+  effective_speed      TEXT,
+  history_omitted_messages INTEGER,
+  history_omitted_tokens   INTEGER,
+  history_trim_tries       INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_ts    ON metrics(timestamp);
 CREATE INDEX IF NOT EXISTS idx_metrics_model ON metrics(model);
@@ -110,6 +113,9 @@ const METRICS_MIGRATIONS = [
   "ALTER TABLE metrics ADD COLUMN session_key TEXT",
   "ALTER TABLE metrics ADD COLUMN requested_speed TEXT",
   "ALTER TABLE metrics ADD COLUMN effective_speed TEXT",
+  "ALTER TABLE metrics ADD COLUMN history_omitted_messages INTEGER",
+  "ALTER TABLE metrics ADD COLUMN history_omitted_tokens INTEGER",
+  "ALTER TABLE metrics ADD COLUMN history_trim_tries INTEGER",
 ]
 
 const LOGS_SCHEMA = `
@@ -190,7 +196,8 @@ class SqliteTelemetryStore implements ITelemetryStore {
         reasoning_output_tokens, chatgpt_fetch_reset_retries, fallback_from_model, routing_require,
         cybersec_preservation, cybersec_preservation_source, cyber_retry,
         client_name, client_version, client_installation, client_device, purpose,
-        stages, upstream_ttft_ms, client_address, session_key, requested_speed, effective_speed
+        stages, upstream_ttft_ms, client_address, session_key, requested_speed, effective_speed,
+        history_omitted_messages, history_omitted_tokens, history_trim_tries
       ) VALUES (
         @requestId, @timestamp, @adapter, @requestSource, @model, @requestModel, @resolvedModel, @mode,
         @isResume, @isPassthrough, @lineageType,
@@ -204,7 +211,8 @@ class SqliteTelemetryStore implements ITelemetryStore {
         @reasoningOutputTokens, @chatGptFetchResetRetries, @fallbackFromModel, @routingRequire,
         @cybersecPreservation, @cybersecPreservationSource, @cyberRetry,
         @clientName, @clientVersion, @clientInstallation, @clientDevice, @purpose,
-        @stages, @upstreamTtftMs, @clientAddress, @sessionKey, @requestedSpeed, @effectiveSpeed
+        @stages, @upstreamTtftMs, @clientAddress, @sessionKey, @requestedSpeed, @effectiveSpeed,
+        @historyOmittedMessages, @historyOmittedTokens, @historyTrimTries
       )
     `)
 
@@ -279,6 +287,9 @@ class SqliteTelemetryStore implements ITelemetryStore {
         sessionKey: metric.sessionKey ?? null,
         requestedSpeed: metric.requestedSpeed ?? null,
         effectiveSpeed: metric.effectiveSpeed ?? null,
+        historyOmittedMessages: metric.historyOmittedMessages ?? null,
+        historyOmittedTokens: metric.historyOmittedTokens ?? null,
+        historyTrimTries: metric.historyTrimTries ?? null,
       })
     } catch (err) {
       this.coverage.lastLossAt = Date.now()
@@ -582,6 +593,9 @@ function rowToMetric(r: Record<string, unknown>): RequestMetric {
     ...(typeof r.session_key === "string" ? { sessionKey: r.session_key } : {}),
     ...(requestedSpeed === "fast" || requestedSpeed === "standard" ? { requestedSpeed } : {}),
     ...(effectiveSpeed === "fast" || effectiveSpeed === "standard" ? { effectiveSpeed } : {}),
+    ...(typeof r.history_omitted_messages === "number" ? { historyOmittedMessages: r.history_omitted_messages } : {}),
+    ...(typeof r.history_omitted_tokens === "number" ? { historyOmittedTokens: r.history_omitted_tokens } : {}),
+    ...(typeof r.history_trim_tries === "number" ? { historyTrimTries: r.history_trim_tries } : {}),
   }
 }
 

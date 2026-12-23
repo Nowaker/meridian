@@ -256,6 +256,15 @@ describe("SqliteTelemetryStore", () => {
     expect(summary.upstreamTtft.p50).toBe(2000)
   })
 
+  it("keeps what a replay left out", () => {
+    const omission = { historyOmittedMessages: 2460, historyOmittedTokens: 1_890_000, historyTrimTries: 2 }
+    store.record(makeMetric({ requestId: "trimmed", ...omission }))
+    store.record(makeMetric({ requestId: "whole" }))
+    const rows = Object.fromEntries(store.getRecent({ limit: 10 }).map(row => [row.requestId, row]))
+    expect(rows.trimmed).toMatchObject(omission)
+    expect(rows.whole!).not.toHaveProperty("historyOmittedMessages")
+  })
+
   it("returns the latest successful metric for an SDK session", () => {
     store.record(makeMetric({ requestId: "older-ok", sdkSessionId: "sdk-1", inputTokens: 100 }))
     store.record(makeMetric({ requestId: "latest-error", sdkSessionId: "sdk-1", error: "api_error", inputTokens: 200 }))

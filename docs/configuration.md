@@ -1417,6 +1417,26 @@ The request line says what happened with `pull=`:
 | `replay:local-newer`, `replay:local-changed` | This Meridian holds more of the conversation than the bundle, or its own copy changed meanwhile |
 | `replay:path`, `replay:exists`, `replay:unwritable`, `replay:store` | The transcript could not be put where Claude Code reads it (it is always written under a new session id, never over or into a file of this Meridian's own), or the mapping could not be published |
 
+### History left out of a replay
+
+A replay sends the history as one prompt. When that would not fit the model's
+window, Meridian leaves out the oldest messages after the first one and tells
+the model so. It also tells the client and keeps a record:
+
+| Where | Form |
+|---|---|
+| Response header | `x-meridian-history-omitted: messages=2460;of=2770;tokens=1890000` |
+| Streamed `/v1/messages` answer | The SSE comment `: meridian-history-omitted messages=2460;of=2770;tokens=1890000`, directly before `message_start` |
+| `/telemetry/requests` | `historyOmittedMessages`, `historyOmittedTokens`, `historyTrimTries` |
+| `/telemetry/logs` and the request log | `replay_trimmed session=... messages=... of=... bytes=... tokens=~... budget=... try=... cause=...`, one line per try |
+
+`messages` is how many of the client's messages the model did not get, `of` how
+many it sent, `tokens` Meridian's own estimate of the omitted part. Skip keys you
+do not know. Nothing is sent when nothing was left out. A stream's headers leave
+before the first try is answered, so its header can be missing or too low; the
+comment is always final. Use the comment when there is one, else the header.
+Streamed Chat Completions and Responses answers carry the header only.
+
 ### Stopping a turn
 
 Stopping a streaming turn after its output started (Stop or Esc in the client,
