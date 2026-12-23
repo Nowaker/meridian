@@ -210,6 +210,39 @@ describe("native structured output", () => {
     expect(body).not.toContain("must-not-finalize")
   })
 
+  it("delivers the complete envelope of a resumed structured turn whose mapping was cleared meanwhile", async () => {
+    const app = createProxyServer({ port: 0, host: "127.0.0.1" }).app
+    const sessionId = "structured-cleared-mapping"
+    mockMessages = [resultMessage({ answer: "seed" })]
+    await (await app.fetch(request(false, undefined, {}, sessionId))).text()
+    const source = lookupSharedSessionResult(sessionId)
+    if (source.status !== "found") throw new Error("seed mapping was not stored")
+
+    let releaseResult = () => {}
+    waitBeforeMessages = new Promise<void>((resolve) => { releaseResult = resolve })
+    mockMessages = [resultMessage({ answer: "stands" })]
+    const responsePromise = app.fetch(request(true, undefined, {
+      messages: [
+        { role: "user", content: "Return an answer." },
+        { role: "assistant", content: '{"answer":"seed"}' },
+        { role: "user", content: "Return another answer." },
+      ],
+    }, sessionId))
+    for (let index = 0; index < 1_000 && queryCalls < 2; index++) await Bun.sleep(1)
+    expect(queryCalls).toBe(2)
+    expect(capturedOptions.resume).toBe(source.session.claudeSessionId)
+    await clearSessionCache()
+    releaseResult()
+
+    const body = await (await responsePromise).text()
+    expect(body).not.toContain("event: error")
+    expect(body).toContain("event: message_start")
+    expect(body).toContain('"text":"{\\"answer\\":\\"stands\\"}"')
+    expect(body).toContain('"stop_reason":"end_turn"')
+    expect(body).toContain("event: message_stop")
+    expect(lookupSharedSessionResult(sessionId).status).toBe("missing")
+  })
+
   it("never publishes a resumed structured target canceled before its buffered envelope", async () => {
     const app = createProxyServer({ port: 0, host: "127.0.0.1" }).app
     const sessionId = "structured-cancel-order"
