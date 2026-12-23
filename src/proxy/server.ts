@@ -683,6 +683,23 @@ function credentialStoreForProfile(profile: ResolvedProfile): CredentialStore | 
   )
 }
 
+/** How a model-list read signs in as `profile`, and what it does about a 401. */
+function accountModelsAuth(profile: ResolvedProfile) {
+  const store = credentialStoreForProfile(profile)
+  let sent: string | undefined
+  return {
+    async auth() {
+      const headers = await resolveDesignAuthHeaders({ designToken: null, profile, credentialStore: store, ensureFresh: ensureFreshToken })
+      sent = headers.Authorization?.replace(/^Bearer /, "")
+      return headers
+    },
+    ...(store ? { refresh: () => {
+      if (sent) noteClaudeTokenRejected(store, sent)
+      return refreshOAuthToken(store)
+    } } : {}),
+  }
+}
+
 function usesDefaultCredentialFallback(profile: ResolvedProfile): boolean {
   return Object.keys(profile.env).length === 0
 }
@@ -14524,11 +14541,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
 
   async function relistClaudeModels(account: ResolvedProfile): Promise<RefreshPart> {
-    const store = credentialStoreForProfile(account)
     const models = await fetchAccountModels({
       cacheKey: account.id,
-      auth: () => resolveDesignAuthHeaders({ designToken: null, profile: account, credentialStore: store, ensureFresh: ensureFreshToken }),
-      ...(store ? { refresh: () => refreshOAuthToken(store) } : {}),
+      ...accountModelsAuth(account),
       force: true,
     })
     const state = accountModelsState(account.id)
@@ -16205,11 +16220,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const now = Math.floor(Date.now() / 1000)
     const staticModels = buildModelList(extendedContext, now, disable1mContext)
     const accountModelList = async (account: ResolvedProfile) => {
-      const store = credentialStoreForProfile(account)
       const accountModels = await fetchAccountModels({
         cacheKey: account.id,
-        auth: () => resolveDesignAuthHeaders({ designToken: null, profile: account, credentialStore: store, ensureFresh: ensureFreshToken }),
-        ...(store ? { refresh: () => refreshOAuthToken(store) } : {}),
+        ...accountModelsAuth(account),
       })
       const data: AccountModel[] = accountModels ? toAccountModelList(accountModels, staticModels, { disable1mContext, now }) : staticModels
       return { source: accountModels ? "account" : "static", data }

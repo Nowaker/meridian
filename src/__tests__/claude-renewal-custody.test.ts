@@ -37,7 +37,7 @@ const PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
 const HOUR = 3_600_000
 const RETRY_DELAYS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000]
 const PLAN_WAIT = 2_500
-const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_SESSION_DIR", "MERIDIAN_NO_UPDATE_CHECK"] as const
+const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_SESSION_DIR", "MERIDIAN_NO_UPDATE_CHECK", "MERIDIAN_CLAUDE_PATH"] as const
 const originalFetch = globalThis.fetch
 
 let root: string
@@ -457,6 +457,30 @@ test("exiting reports a renewal the endpoint has not answered", async () => {
   expect(await settleClaudeRenewals({ budgetMs: 1 })).toBe(1)
 
   expect(notices).toEqual([{ state: "unanswered-at-exit", key: platformStore().refreshKey! }])
+})
+
+test.each(["GET /v1/models", "POST /profiles/work/refresh"])("a 401 on %s marks the held token as refused", async route => {
+  await holdRenewal()
+  const exchange = globalThis.fetch
+  const used: string[] = []
+  globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
+    if (String(args[0]) === TOKEN_URL) return exchange(...args)
+    if (!String(args[0]).includes("/v1/models")) return new Response(null, { status: 503 })
+    const bearer = new Headers(args[1]?.headers).get("authorization") ?? ""
+    used.push(bearer)
+    return bearer === "Bearer access-2" ? Response.json({ data: [], has_more: false }) : new Response(null, { status: 401 })
+  }, { preconnect: originalFetch.preconnect })
+  process.env.MERIDIAN_CLAUDE_PATH = "/usr/bin/false"
+  const { app, closeBackend } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles: [{ id: "work", claudeConfigDir: profileDir() }] })
+  const [method, path] = route.split(" ") as [string, string]
+  try {
+    await (await app.fetch(new Request(`http://localhost${path}`, { method, headers: { "x-meridian-profile": "work", origin: "http://localhost", host: "localhost", "sec-fetch-site": "same-origin" } }))).text()
+  } finally {
+    await closeBackend?.()
+  }
+
+  expect(used).toEqual(["Bearer access-1", "Bearer access-2"])
+  expect(endpoint.sent).toEqual(["refresh-0", "refresh-1"])
 })
 
 test("closing the proxy saves a held login, and the diagnostic log follows it by profile name", async () => {
