@@ -600,6 +600,8 @@ interface RequestMeta {
   injectedClaudeRetryRefusal?: InjectedClaudeAccessRefused | ClaudeSdkOAuthRefusal
   /** Set for an `x-meridian-debug: capture` request: the SDK runs against a recorder. */
   debugCapture?: CaptureContext
+  /** The client runs the tools, so the child's PATH may hide `security` (managedClaudeSdkAuth.ts). */
+  passthrough?: boolean
 }
 
 interface CacheKeepaliveRegistration {
@@ -1944,10 +1946,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const store = requestMeta.claudeSdkCredentialStore
     const injection = requestMeta.injectedClaude
     const stageClock = currentStageClock()
+    const keychainStub = requestMeta.passthrough === true
     // A debug capture never hands the child a real credential.
     const custody = requestMeta.debugCapture ? { debugCapture: requestMeta.debugCapture, stageClock }
-      : injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined }, stageClock }
-      : store ? { managedAccess: { store }, stageClock } : { stageClock }
+      : injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined, keychainStub }, stageClock }
+      : store ? { managedAccess: { store, keychainStub }, stageClock } : { stageClock }
     if (!keepalive) {
       try {
         yield* runGatedSdkQuery(params, signal, lease, mode, activeLocators, custody)
@@ -2009,7 +2012,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore; readonly keychainStub?: boolean }; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean; readonly keychainStub?: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock } = {},
   ) {
     // Explicit, not read from AsyncLocalStorage: a keepalive beat's timer
     // inherits the context of the turn that scheduled it.
@@ -2060,9 +2063,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             claudeLog("injected_access.unavailable", { mode, reason: "snapshot_changed_before_dispatch" })
             throw new ManagedClaudeSdkUnavailable("credential")
           }
-          managedAccess = await prepareInjectedClaudeSdkAccess(injection)
+          managedAccess = await prepareInjectedClaudeSdkAccess(injection, { keychainStub: custody.injectedAccess?.keychainStub })
         } else if (custody.managedAccess) {
-          managedAccess = await prepareManagedClaudeSdkAccess(custody.managedAccess.store)
+          managedAccess = await prepareManagedClaudeSdkAccess(custody.managedAccess.store, { keychainStub: custody.managedAccess.keychainStub })
         }
         endCredentials?.()
         params.options ??= {}
@@ -5302,6 +5305,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             : pipelineCtx.passthrough !== undefined
               ? pipelineCtx.passthrough
               : envBool("PASSTHROUGH")
+        requestMeta.passthrough = passthrough
         // An auxiliary request is still independent: it never takes the turn
         // lease, publishes or invalidates the mapping. An adapter whose side
         // calls share the conversation's system prompt and tools
