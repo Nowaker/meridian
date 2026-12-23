@@ -477,6 +477,14 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   `profileConfigStore.ts`), so no transition is overwritten by a stale copy.
   A file that cannot be parsed is never replaced, and a held or failed lock
   leaves the file as it was. Reads for display take no lock.
+- **A writer lock does not outlive its process.** Every `lockedFile.ts` lock,
+  the credential publication lock included, records its owner's OS identity. A
+  process that exits removes the locks it still holds. One left by a killed
+  process is taken over after the ordinary five-second wait, and only when the
+  OS proves its owner dead, as for the ChatGPT writer lease. A lock without an
+  owner record (an older version's, or one written on a full disk) is taken
+  over only when it predates this boot. Any other lock stays, and its writers
+  keep reporting it as busy.
 - **The history never holds up a request.** Token refreshes and
   `/profiles/list` queue their history writes in the background, one at a
   time, and never await them; `/profiles/list` shows the record the
