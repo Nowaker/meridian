@@ -8,7 +8,7 @@
  * are on the machine-read fields: the code, the incident that ties the error
  * to its `pool_exhausted` events, and the per-profile reasons.
  */
-import { describe, it, expect, beforeEach, afterEach, spyOn } from "bun:test"
+import { describe, it, expect, beforeEach, afterEach, setSystemTime, spyOn } from "bun:test"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -347,7 +347,11 @@ it.each([
   { name: "cybersec-preserved with preservation off", model: "claude-opus-5-5", effort: "high", window: "seven_day_opus", preserved: true, header: ["x-meridian-cybersec-preservation", "Off"], expected: 0.25 },
   { name: "unknown preservation value", model: "claude-opus-5-5", effort: "high", window: "seven_day_opus", header: ["x-meridian-cybersec-preservation", "maybe"], expected: 0 },
   { name: "cold catalog shared with pinned model list", model: "claude-sonnet-4-6", effort: "medium", cold: true, expected: 1 - 0.7 },
-])("attests only exact available Claude routes over loopback: $name", async ({ model, effort, window, scope, offered, offeredEffort, noEffort, used = 75, expired, replaced, header, sdkBucket, paid, unknownPaid, immediatePaid, excluded, preserved, cold, expected }) => {
+  { name: "account without a five-hour limit", model: "claude-opus-5-5", effort: "high", window: "seven_day_opus", noFiveHour: true, expected: 0.25 },
+  { name: "Haiku on an account without a five-hour limit", model: "claude-haiku-5-5", effort: "low", noFiveHour: true, expected: 1 - 0.7 },
+  { name: "unreadable five-hour window", model: "claude-opus-5-5", effort: "high", window: "seven_day_opus", fiveHourUnreadable: true, expected: 0 },
+  { name: "answered since its reading", model: "claude-opus-5-5", effort: "high", window: "seven_day_opus", answeredSince: true, expected: 0.25 },
+])("attests only exact available Claude routes over loopback: $name", async ({ model, effort, window, scope, offered, offeredEffort, noEffort, used = 75, expired, replaced, header, sdkBucket, paid, unknownPaid, immediatePaid, excluded, preserved, cold, noFiveHour, fiveHourUnreadable, answeredSince, expected }) => {
   const root = await mkdtemp(join(tmpdir(), "meridian-return-"))
   const dir = join(root, "work")
   const profileId = "return-work"
@@ -369,7 +373,8 @@ it.each([
     const sample = await fetchOAuthUsage({ profileId, force: true,
       store: { read: async () => credentials,
         write: async () => { throw new Error("availability fixture must not renew credentials") } },
-      fetchImpl: async () => Response.json({ five_hour: { utilization: 30, resets_at: resetsAt },
+      fetchImpl: async () => Response.json({
+        ...(noFiveHour ? {} : { five_hour: { utilization: fiveHourUnreadable ? null : 30, resets_at: resetsAt } }),
         seven_day: { utilization: 70, resets_at: resetsAt },
         extra_usage: unknownPaid ? {} : { is_enabled: paid === true },
         ...(window ? { [window]: { utilization: used, resets_at: resetsAt } } : {}),
@@ -381,6 +386,10 @@ it.each([
     if (sdkBucket || paid) rateLimitStore.record(profileId, {
       status: sdkBucket ? "rejected" : "allowed", rateLimitType: sdkBucket ?? "five_hour",
       utilization: sdkBucket ? 1 : 0.3, resetsAt: Date.parse(resetsAt), isUsingOverage: paid,
+    }, (sample?.fetchedAt ?? Date.now()) + 1)
+    // An ordinary admitted request, as Claude Code reports it: no utilization.
+    if (answeredSince) rateLimitStore.record(profileId, {
+      status: "allowed", rateLimitType: "seven_day", resetsAt: Date.parse(resetsAt), isUsingOverage: false,
     }, (sample?.fetchedAt ?? Date.now()) + 1)
     const catalog = () => Response.json({ data: [{ id: offered ?? model,
       ...(noEffort ? {} : { capabilities: { effort: { supported: true, [offeredEffort ?? effort]: { supported: true } } } }) }] })
@@ -415,6 +424,59 @@ it.each([
     expect(sdkCalls).toBe(0)
   } finally {
     globalThis.fetch = network
+    await listener.stop(true)
+    storeOverride.mockRestore()
+    tokens.setCredentialStorePlatformForTests(null)
+    clearOAuthUsageForProfile(profileId)
+    clearAccountModels(profileId)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it("attests a Claude account that has just answered while its usage reads are rate-limited", async () => {
+  const root = await mkdtemp(join(tmpdir(), "meridian-return-"))
+  const dir = join(root, "work")
+  const profileId = "return-work"
+  const model = "claude-opus-5-5"
+  const resetsAt = new Date(Date.now() + 60 * 60_000).toISOString()
+  const credentials = { claudeAiOauth: { accessToken: "fixture", refreshToken: "fixture", expiresAt: Date.now() + DAY } }
+  const store = { read: async () => credentials, write: async () => { throw new Error("availability fixture must not renew credentials") } }
+  const { app } = createProxyServer({ profiles: [{ id: profileId, claudeConfigDir: dir }, ...PROFILES], defaultProfile: profileId })
+  const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch })
+  tokens.setCredentialStorePlatformForTests("linux")
+  const storeOverride = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(options =>
+    createOwnedCredentialStore(root, options?.claudeConfigDir))
+  const availability = async () => {
+    const url = new URL("/profiles/route-availability", listener.url)
+    url.search = new URLSearchParams({ provider: "claude", model, variant: "high" }).toString()
+    return await (await fetch(url)).json() as { available: boolean; routable_allotment: number; observed_at: number | null }
+  }
+  try {
+    await mkdir(dir)
+    await writeFile(join(dir, ".credentials.json"), JSON.stringify(credentials))
+    // A 20x account: Anthropic reports no five-hour window for it.
+    const sample = await fetchOAuthUsage({ profileId, force: true, store,
+      fetchImpl: async () => Response.json({ seven_day: { utilization: 70, resets_at: resetsAt },
+        seven_day_opus: { utilization: 75, resets_at: resetsAt }, extra_usage: { is_enabled: false } }) })
+    await fetchAccountModels({ cacheKey: profileId, auth: async () => ({ Authorization: "Bearer fixture" }),
+      fetchImpl: async () => Response.json({ data: [{ id: model, capabilities: { effort: { supported: true, high: { supported: true } } } }] }) })
+    setSystemTime(sample!.fetchedAt + 4 * 60_000)
+    expect(await fetchOAuthUsage({ profileId, force: true, store,
+      fetchImpl: async () => new Response("{}", { status: 429 }) })).toMatchObject({ stale: true })
+    expect(await availability()).toMatchObject({ available: false, observed_at: null })
+
+    const before = Date.now()
+    expect((await post(app, { profile: profileId, model })).status).toBe(200)
+    const after = Date.now()
+    const answered = await availability()
+
+    expect(answered).toMatchObject({ available: true, routable_allotment: 0.25 })
+    expect(answered.observed_at).toBeGreaterThanOrEqual(before)
+    expect(answered.observed_at).toBeLessThanOrEqual(after)
+    setSystemTime(after + 30_001)
+    expect(await availability()).toMatchObject({ available: false, observed_at: null })
+  } finally {
+    setSystemTime()
     await listener.stop(true)
     storeOverride.mockRestore()
     tokens.setCredentialStorePlatformForTests(null)
