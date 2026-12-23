@@ -113,6 +113,9 @@ const CLIENT_REQUEST_ERROR_CODES: ReadonlySet<string> = new Set([
   "context_length_exceeded",
   "string_above_max_length",
   "content_filter",
+  // Reasoning another account encrypted, which the client resent. Every seat
+  // refuses the same body; the client must drop that reasoning and retry.
+  "invalid_encrypted_content",
 ])
 
 function isClientRequestErrorFrame(frame: string): boolean {

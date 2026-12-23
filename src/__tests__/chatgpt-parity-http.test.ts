@@ -275,6 +275,23 @@ describe("a Responses stream with a missing or text/plain media type", () => {
     expect(new Set(calls.map(call => call.headers.get("chatgpt-account-id"))).size).toBe(2)
   })
 
+  it("hands reasoning no seat can decrypt to the client, without benching the seat", async () => {
+    const { app } = makeServer()
+    upstream = () => plainLabelled(
+      sse("response.created", { response: { id: "r", output: [] } })
+      + sse("response.failed", { response: { id: "r", status: "failed", error: { code: "invalid_encrypted_content", message: "The encrypted content could not be verified." } } }),
+    )
+    const res = await post(app, codexBody("gpt-5.6-sol"))
+    expect(res.status).toBe(200)
+    expect(await res.text()).toContain("invalid_encrypted_content")
+    expect(calls.map(call => call.headers.get("chatgpt-account-id"))).toEqual(["acct-a"])
+
+    // The seat stays first in line: the next turn, without that reasoning, goes there.
+    upstream = () => plainLabelled(completedStream("gpt-5.6-sol"))
+    expect(await (await post(app, codexBody("gpt-5.6-sol"))).text()).toContain("response.completed")
+    expect(calls.map(call => call.headers.get("chatgpt-account-id"))).toEqual(["acct-a", "acct-a"])
+  })
+
   it("still has its summaries removed with Thinking Passthrough off", async () => {
     updateChatGptFeatures({ thinkingPassthrough: false })
     const { app } = makeServer()

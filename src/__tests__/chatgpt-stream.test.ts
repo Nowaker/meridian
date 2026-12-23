@@ -316,6 +316,18 @@ describe("sniffChatGptFailure & isModelRefusal - client request errors vs seat/m
     expect((await drain(body)).text).toContain("invalid_request_error")
   })
 
+  // The client sent reasoning another account encrypted (OpenCode switching
+  // seats or providers mid-conversation). Every seat refuses the same body.
+  it.each([
+    ["in response.failed", frame("response.failed", { response: { status: "failed", error: { code: "invalid_encrypted_content", message: "The encrypted content could not be verified." } } })],
+    ["as a nested error event", frame("error", { error: { type: "invalid_request_error", code: "invalid_encrypted_content", message: "The encrypted content could not be verified." } })],
+    ["as a flat error event", frame("error", { code: "invalid_encrypted_content", message: "The encrypted content could not be verified.", param: null })],
+  ])("does not treat reasoning it cannot decrypt %s as a seat failure", async (_name, failed) => {
+    const { failure, body } = await sniffChatGptFailure(sseResponse([CREATED, failed]))
+    expect(failure).toBeNull()
+    expect((await drain(body)).text).toContain("invalid_encrypted_content")
+  })
+
   it("distinguishes model refusals from parameter validation errors that mention the model", () => {
     expect(isModelRefusal(400, "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.")).toBe(true)
     expect(isModelRefusal(404, "The model 'gpt-unknown' does not exist.")).toBe(true)
