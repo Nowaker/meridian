@@ -72,6 +72,7 @@ import { rateLimitStore } from "./rateLimitStore"
 import { guardUpstreamIdle, isSdkStreamPing, UpstreamIdleError, type LateIdleDeadline } from "./streamIdleGuard"
 import { IdleStallCeilingError, IdleStallTracker, idleStallRequestKey } from "./idleStallCeiling"
 import { resolveSessionGcLimits } from "./sessionGcLimits"
+import { createSessionGcFollower } from "./sessionGcFollow"
 import { isClientStop, linkRequestAbort, type RequestAbortLink } from "./requestAbort"
 import { processSessionTree, truncateSessionKey, type SessionTreeRegistration } from "./sessionTree"
 import { StageClock, acceptRequestId, currentStageClock, formatFirstTokenTiming, formatPostFlushTiming, formatUpstreamStartTiming, runWithStageClock, sdkStageObserver, serverTimingComment, stageStart, stageTelemetry, timeStage, withStageHeaders } from "./stageClock"
@@ -1619,6 +1620,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     runTimeoutMs: Math.max(1_000, envInt("SESSION_GC_RUN_TIMEOUT_MS", 30_000)),
   }
   let sessionGcRunning: Promise<void> | undefined
+  const sessionGcFollower = createSessionGcFollower(
+    Math.max(0, envInt("SESSION_GC_FOLLOW_SPACING_MS", 30_000)),
+    () => { void sweepSessionGc() },
+  )
   const sessionDeletionOwner = new SessionDeletionCleanupOwner()
   let sessionGcBacklog: (GcBacklog & { observedAt: string }) | undefined
   let sessionGcSaturationLoggedAt = 0
@@ -1764,6 +1769,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   const sweepSessionGc = (): Promise<void> => {
     if (sessionGcRunning) return sessionGcRunning
+    sessionGcFollower.sweepStarted()
     sessionGcRunning = (async () => {
       if (profileCopyPruningEnabled) await pruneSupersededProfileCopies()
       await releaseExpiredConversationMappings()
@@ -5975,7 +5981,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             claudeLog("session.fork_abandon_failed", { reason, error: message })
           })
           releaseManagedPins()
-          void sweepSessionGc()
+          sessionGcFollower.follow()
         })()
         managedForkAbandonment = pending
         return pending
@@ -10824,13 +10830,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     claudeLog(profileSessionId
                       ? "session.keyed_publication_lost"
                       : "session.fingerprint_publication_lost", {})
-                    void sweepSessionGc()
+                    sessionGcFollower.follow()
                   } else if (mappingStored) {
                     mappingExpectedGeneration = mappingStored
                     if (managedForkTarget?.sessionId === currentSessionId) {
                       managedForkPublished = true
                       releaseManagedPins()
-                      void sweepSessionGc()
+                      sessionGcFollower.follow()
                     }
                     commitSessionTurn(currentSessionId)
                   }
@@ -12528,13 +12534,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     claudeLog(profileSessionId
                       ? "session.keyed_publication_lost"
                       : "session.fingerprint_publication_lost", {})
-                    void sweepSessionGc()
+                    sessionGcFollower.follow()
                   } else if (mappingStored) {
                     mappingExpectedGeneration = mappingStored
                     if (managedForkTarget?.sessionId === currentSessionId) {
                       managedForkPublished = true
                       releaseManagedPins()
-                      void sweepSessionGc()
+                      sessionGcFollower.follow()
                     }
                     commitSessionTurn(currentSessionId)
                   }
@@ -12894,7 +12900,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     claudeLog(profileSessionId
                       ? "session.keyed_publication_lost"
                       : "session.fingerprint_publication_lost", { mode: "silent_recovery" })
-                    void sweepSessionGc()
+                    sessionGcFollower.follow()
                   } else {
                     currentSessionId = recoverySessionId
                     nextPassthroughToolCallAssistantUuid = recoveryToolCallAssistantUuid
@@ -12905,7 +12911,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sdkUuidMap.push(...recoverySdkUuidMap)
                     mappingExpectedGeneration = recoveryMappingStored
                     recoveryForkPublished = true
-                    void sweepSessionGc()
+                    sessionGcFollower.follow()
                     commitSessionTurn(recoverySessionId)
                   }
                 }
@@ -12974,7 +12980,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         error: error instanceof Error ? error.message : String(error),
                       })
                     })
-                    void sweepSessionGc()
+                    sessionGcFollower.follow()
                   }
                   if (priorityRollbackRetirement) await priorityRollbackRetirement
                   releaseRecoveryForkPins?.()
@@ -13710,7 +13716,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (managedForkTarget?.sessionId === currentSessionId) {
                       managedForkPublished = true
                       releaseManagedPins()
-                      void sweepSessionGc()
+                      sessionGcFollower.follow()
                     }
                     commitSessionTurn(currentSessionId)
                   }
@@ -20437,6 +20443,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const beginDrain = () => {
     if (draining) return
     draining = true
+    sessionGcFollower.stop()
     shutdownAdmission.abort(new Error("Proxy shutdown started"))
     // Held requests leave admission with 503; they remain owned through finally.
     admissionHold.end("shutdown")
