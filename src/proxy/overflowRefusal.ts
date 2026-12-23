@@ -52,7 +52,13 @@ export async function recordedOverflowCounts(locator: TranscriptLocator): Promis
     for (const line of tail.split("\n").reverse()) {
       // Only the CLI's own error message counts, not a prompt that quotes one.
       if (!line.startsWith("{") || !line.includes('"isApiErrorMessage":true')) continue
-      const entry: { type?: unknown; isApiErrorMessage?: unknown; errorDetails?: unknown } = JSON.parse(line)
+      let entry: { type?: unknown; isApiErrorMessage?: unknown; errorDetails?: unknown }
+      try {
+        entry = JSON.parse(line)
+      } catch {
+        // Cut off as it was written: the refusal stands, without its counts.
+        continue
+      }
       if (entry.type === "assistant" && entry.isApiErrorMessage === true && typeof entry.errorDetails === "string") {
         return parseOverflowCounts(entry.errorDetails)
       }
