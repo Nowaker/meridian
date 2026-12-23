@@ -25,7 +25,7 @@ import { join } from "node:path"
 import { configPath } from "../configDir"
 import { getSetting, setSetting } from "../settings"
 import { renameAuthLifecycleKey } from "./authLifecycle"
-import { moveClaudeRenewal } from "./claudeRenewalCustody"
+import { moveClaudeRenewal, renewalInProgress } from "./claudeRenewalCustody"
 import { publishProfileConfig, readProfileConfigForUpdate, withProfileConfigLockSync } from "./profileConfigStore"
 import type { ProfileConfig } from "./profiles"
 import { createPlatformCredentialStore } from "./tokenRefresh"
@@ -153,7 +153,8 @@ export interface ApplyProfileRenameOptions {
 
 export type ApplyProfileRenameResult =
   | { ok: true; from: string; to: string; aliases: string[]; profiles: ProfileConfig[] }
-  | { ok: false; error: string; hint?: string }
+  /** `renewal_in_progress`: nothing was changed; the same call works in a moment. */
+  | { ok: false; error: string; hint?: string; code?: "renewal_in_progress" }
 
 /**
  * Apply a rename to disk: credentials first, then the profile list, then the
@@ -179,6 +180,8 @@ function applyProfileRenameLocked(from: string, to: string, options: ApplyProfil
   const planned = planProfileRename(profiles, from, to, profilesDir)
   if (!planned.ok) return planned
   const { plan } = planned
+  const renewing = plan.dirMove && renewalInProgress(from, createPlatformCredentialStore({ claudeConfigDir: plan.dirMove.from }))
+  if (renewing) return renewing
 
   // Credentials move first: a directory rename within one filesystem is
   // atomic, and until profiles.json is written nothing else has changed — so

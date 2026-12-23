@@ -14985,6 +14985,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const { applyProfileRename } = await import("./profileRename")
     const result = applyProfileRename(body.from, body.to)
     if (!result.ok) {
+      if (result.code === "renewal_in_progress") {
+        return c.json({ error: `${result.error} ${result.hint}`, code: result.code }, 409, { "Retry-After": "5" })
+      }
       return c.json({ error: result.hint ? `${result.error} ${result.hint}` : result.error }, 400)
     }
     // The renamed profile is on disk now; drop the TTL cache so this caller's
@@ -15157,6 +15160,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const result = applyProfileRemove(removedId)
     if (!result.ok) {
       if (result.code === "store_write_failed") return c.json({ error: result.error, code: result.code, provider: "claude" }, 503)
+      if (result.code === "renewal_in_progress") {
+        return c.json({ error: `${result.error} ${result.hint}`, code: result.code, provider: "claude" }, 409, { "Retry-After": "5" })
+      }
       if (finalConfig.profiles?.some(p => p.id === removedId)) {
         return c.json({ error: `Profile "${removedId}" is defined in this instance's startup configuration, not in profiles.json. Remove it there.`, code: "owned_elsewhere", provider: "claude" }, 409)
       }

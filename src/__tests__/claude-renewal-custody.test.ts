@@ -16,7 +16,7 @@ import * as keychain from "../proxy/macosCredentialCommand"
 import { deadClaudeLogin, liveOwnClaudeCredential } from "../proxy/profileLoginState"
 import { applyProfileRemove } from "../proxy/profileRemove"
 import { applyProfileRename } from "../proxy/profileRename"
-import { startProxyServer } from "../proxy/server"
+import { createProxyServer, startProxyServer } from "../proxy/server"
 import { diagnosticLog } from "../telemetry"
 import {
   configDirToCredentialsFile,
@@ -511,4 +511,47 @@ test("a held login follows its profile's rename, and goes with its removal", asy
   expect(await renamed.read()).toBeNull()
   expect(timers.armed()).toEqual([])
   expect(existsSync(join(profilesDir, "employer"))).toBe(false)
+})
+
+test.each(["rename", "remove"] as const)("a profile whose renewal is at the endpoint refuses to %s until it is done", async change => {
+  setCredentialStorePlatformForTests("linux")
+  // Where the routes look: the profiles beside this instance's settings.
+  const profilesDir = join(root, "config", "profiles")
+  const configFile = join(root, "config", "profiles.json")
+  const dir = join(profilesDir, "work")
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(configDirToCredentialsFile(dir), JSON.stringify(login(0)))
+  writeFileSync(configFile, JSON.stringify([{ id: "work", claudeConfigDir: dir }]))
+  const exchange = globalThis.fetch
+  const asked = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<void>()
+  globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
+    asked.resolve()
+    await answer.promise
+    return exchange(...args)
+  }, { preconnect: originalFetch.preconnect })
+  const { app, closeBackend } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true })
+  const request = () => app.fetch(new Request(`http://localhost/profiles/${change === "rename" ? "rename" : "claude/remove"}`, {
+    method: "POST", headers: { "content-type": "application/json", origin: "http://localhost", host: "localhost", "sec-fetch-site": "same-origin" },
+    body: JSON.stringify(change === "rename" ? { from: "work", to: "employer" } : { profile: "work" }),
+  }))
+  const before = readFileSync(configFile, "utf8")
+  const renewing = refreshOAuthToken(createPlatformCredentialStore({ claudeConfigDir: dir }))
+  await asked.promise
+
+  try {
+    const refused = await request()
+    expect(refused.status).toBe(409)
+    expect(refused.headers.get("retry-after")).toBe("5")
+    expect(await refused.json()).toMatchObject({ code: "renewal_in_progress" })
+    expect(readFileSync(configFile, "utf8")).toBe(before)
+
+    answer.resolve()
+    expect(await renewing).toBe(true)
+    expect(JSON.parse(readFileSync(configDirToCredentialsFile(dir), "utf8")).claudeAiOauth.refreshToken).toBe("refresh-1")
+    expect((await request()).status).toBe(200)
+    expect(existsSync(dir)).toBe(false)
+  } finally {
+    await closeBackend?.()
+  }
 })

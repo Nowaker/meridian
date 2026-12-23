@@ -24,7 +24,7 @@ import { existsSync, realpathSync, rmSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { getSetting, saveSettings, type MeridianSettings } from "../settings"
 import { removeAuthLifecycleKeys } from "./authLifecycle"
-import { forgetClaudeRenewal } from "./claudeRenewalCustody"
+import { forgetClaudeRenewal, renewalInProgress } from "./claudeRenewalCustody"
 import { readProfileConfigForUpdate, withProfileConfigLockSync } from "./profileConfigStore"
 import type { ProfileConfig } from "./profiles"
 import { defaultProfilesConfigFile, defaultProfilesDir, saveProfileConfigTo } from "./profileRename"
@@ -84,8 +84,11 @@ export interface ProfileRemovePlan {
 
 export type ProfileRemoveFailure = {
   ok: false
-  /** `unknown_profile`: profiles.json has no entry with this id. */
-  code: "unknown_profile" | "store_write_failed"
+  /**
+   * `unknown_profile`: profiles.json has no entry with this id.
+   * `renewal_in_progress`: nothing was changed; the same call works in a moment.
+   */
+  code: "unknown_profile" | "store_write_failed" | "renewal_in_progress"
   error: string
   hint?: string
 }
@@ -192,6 +195,10 @@ function applyProfileRemoveLocked(id: string, options: ApplyProfileRemoveOptions
   const planned = planProfileRemove(profiles, id, profilesDir)
   if (!planned.ok) return planned
   const { plan } = planned
+  for (const dir of plan.dirsToRemove) {
+    const renewing = renewalInProgress(id, createPlatformCredentialStore({ claudeConfigDir: dir }))
+    if (renewing) return renewing
+  }
 
   try {
     saveProfileConfigTo(configFile, plan.profiles)

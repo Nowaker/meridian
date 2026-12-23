@@ -226,6 +226,22 @@ export async function settleClaudeRenewals(options: { readonly budgetMs: number;
 
 // --- Store moves ----------------------------------------------------------------
 
+/**
+ * Why the profile whose credential is in `store` cannot be renamed or removed
+ * right now: a renewal under way would be saved where the
+ * credential was, bringing a removed directory back or leaving a renamed one
+ * with the retired login.
+ */
+export function renewalInProgress(profileId: string, store: CredentialStore) {
+  if (!store.refreshKey || !pendingCredentialMaintenance().has(store.refreshKey)) return undefined
+  return {
+    ok: false as const,
+    code: "renewal_in_progress" as const,
+    error: `Meridian is renewing the login of "${profileId}" right now, so nothing was changed.`,
+    hint: "Try again in a few seconds.",
+  }
+}
+
 /** A profile rename moved the credential, and with it the store the renewal belongs in. */
 export function moveClaudeRenewal(from: CredentialStore, to: CredentialStore): void {
   const renewal = heldClaudeRenewal(from)
