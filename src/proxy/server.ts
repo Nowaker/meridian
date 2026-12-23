@@ -9,7 +9,7 @@ import { chatGptVerdict, combineBackendVerdicts, type BackendStatus } from './ch
 import { createChatGptBackend, type ChatGptSeatCreditState, type ChatGptSeatRefusal, type ChatGptTurnEvent, type ObservedSeatLimits } from './backends/chatgpt'
 import { internalClientAttributionHeaders, meridianWarmAttribution, readClientAttribution, readClientSessionId } from "./clientIdentity"
 import { sanitizeClaudeEgressEnv } from "./claudeEgress"
-import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess } from "./managedClaudeSdkAuth"
+import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess, requireSavedClaudeLogin } from "./managedClaudeSdkAuth"
 import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
 import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAccessRefusal } from "./injectedClaudeRefresh"
 import { ClaudeSdkOAuthRefusal, ClaudeSdkOAuthRejections } from "./claudeSdkOAuthRefusal"
@@ -93,7 +93,7 @@ import { CLAUDE_SIGN_IN_RELAY, claudeSignInRelayUrl, handleClaudeSignInRelay, is
 import { claudeLoopbackProbeMarker, createClaudeCallbackRelay } from "./claudeCallbackRelay"
 import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
-import { describeClaudeRenewalNotice, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
+import { describeClaudeRenewalNotice, heldClaudeRenewal, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
@@ -600,6 +600,8 @@ interface RequestMeta {
   /** Set on a real turn of a session prompt-cache keepalive may track. */
   cacheKeepalive?: CacheKeepaliveRegistration
   claudeSdkCredentialStore?: CredentialStore
+  /** The store the SDK child reads by itself, with access-only custody off. */
+  claudeSdkNativeStore?: CredentialStore
   injectedClaude?: Injected<ClaudeAccess>
   injectedClaudeRetryRefusal?: InjectedClaudeAccessRefused | ClaudeSdkOAuthRefusal
   /** Set for an `x-meridian-debug: capture` request: the SDK runs against a recorder. */
@@ -679,6 +681,17 @@ function credentialStoreForProfile(profile: ResolvedProfile): CredentialStore | 
   return createPlatformCredentialStore(
     profile.env.CLAUDE_CONFIG_DIR ? { claudeConfigDir: profile.env.CLAUDE_CONFIG_DIR } : undefined
   )
+}
+
+/**
+ * `claude auth status` reads the store by itself too. With access-only off it
+ * is not run while the store still has a login that a renewal has retired;
+ * callers get its last answer.
+ */
+function authStatusChildWouldReadRetiredLogin(envOverrides: Record<string, string | undefined> | undefined): boolean {
+  if (managedClaudeSdkAccessOnly()) return false
+  const claudeConfigDir = envOverrides?.CLAUDE_CONFIG_DIR
+  return heldClaudeRenewal(createPlatformCredentialStore(claudeConfigDir ? { claudeConfigDir } : undefined)) !== undefined
 }
 
 function usesDefaultCredentialFallback(profile: ResolvedProfile): boolean {
@@ -1077,7 +1090,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const executableProbeOwner = createClaudeProbeOwner()
   if (resolveBackendConfig(config).backend === "antigravity") return createAntigravityServer(resolveBackendConfig(config))
   const getInstanceAuthStatus = (profileId?: string, envOverrides?: Record<string, string>) =>
-    authOwner.run(() => getClaudeAuthStatusAsync(profileId, envOverrides))
+    authStatusChildWouldReadRetiredLogin(envOverrides)
+      ? Promise.resolve(peekClaudeAuthStatus(profileId ?? "default"))
+      : authOwner.run(() => getClaudeAuthStatusAsync(profileId, envOverrides))
   const finalConfig = resolveBackendConfig(config)
   const claudeProviderFacts = new ClaudeProviderFacts()
   setCvpOrganizationLookup(() => Object.fromEntries(Object.entries(organizationNames()).map(([id, record]) => [id, record.organizationUuid ?? null])))
@@ -1953,7 +1968,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // A debug capture never hands the child a real credential.
     const custody = requestMeta.debugCapture ? { debugCapture: requestMeta.debugCapture, stageClock }
       : injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined }, stageClock }
-      : store ? { managedAccess: { store }, stageClock } : { stageClock }
+      : store ? { managedAccess: { store }, stageClock } : { nativeStore: requestMeta.claudeSdkNativeStore, stageClock }
     if (!keepalive) {
       try {
         yield* runGatedSdkQuery(params, signal, lease, mode, activeLocators, custody)
@@ -2015,7 +2030,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly nativeStore?: CredentialStore; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock } = {},
   ) {
     // Explicit, not read from AsyncLocalStorage: a keepalive beat's timer
     // inherits the context of the turn that scheduled it.
@@ -2088,6 +2103,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         capture = await startClaudeCapture(custody.debugCapture, params.options?.env ?? { ...process.env })
         ;(params.options ??= {}).env = capture.env
         claudeLog("debug_capture.started", { mode, profileId: custody.debugCapture.profileId })
+      }
+      if (custody.nativeStore) {
+        await requireSavedClaudeLogin(custody.nativeStore)
+        signal.throwIfAborted()
       }
       stages.begin()
       sdkQuery = query(params)
@@ -2196,13 +2215,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           lease.release()
           throw new ManagedClaudeSdkUnavailable("credential")
         }
-        let custody: { managedAccess: { store?: CredentialStore } } | undefined
-        if (recipe.profileType === "claude-max" && managedClaudeSdkAccessOnly()) {
+        let custody: Parameters<typeof runGatedSdkQuery>[5]
+        if (recipe.profileType === "claude-max") {
           const profiles = getEffectiveProfiles(finalConfig.profiles)
           const available = recipe.implicitDefaultProfile ? profiles.length === 0 : profiles.some(entry => entry.id === recipe.profileId)
           const profile = available ? resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, recipe.profileId) : undefined
           if (profile?.type !== "claude-max" || !params.options.env?.CLAUDE_CODE_OAUTH_TOKEN) {
-            custody = { managedAccess: { store: profile && credentialStoreForProfile(profile) } }
+            const store = profile && credentialStoreForProfile(profile)
+            custody = managedClaudeSdkAccessOnly() ? { managedAccess: { store } } : { nativeStore: store }
           }
         }
         return runGatedSdkQuery(params, signal, lease, "cache_keepalive", [], custody)
@@ -4801,6 +4821,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const profileCredentialStore = injected.injection || (accessOnlyEnabled && profileEnv.CLAUDE_CODE_OAUTH_TOKEN)
           ? undefined : credentialStoreForProfile(profile)
         requestMeta.claudeSdkCredentialStore = accessOnlyEnabled ? profileCredentialStore : undefined
+        requestMeta.claudeSdkNativeStore = accessOnlyEnabled || profileEnv.CLAUDE_CODE_OAUTH_TOKEN ? undefined : profileCredentialStore
         const refusalForAttempt = async (): Promise<ClaudeRefusalEvidence | undefined> => {
           const borrowed = requestMeta.injectedClaude
           if (borrowed) return { attemptStartedAt: Date.now(), credential: { kind: "injected", id: borrowed.generation } }
@@ -14481,7 +14502,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   async function recheckClaudeLogin(target: ClaudeRefreshTarget) {
     const { account } = target
     const authKey = target.id !== "default" ? target.id : undefined
-    const auth = await authOwner.run(() => recheckClaudeAuthStatus(authKey, Object.keys(account.env).length > 0 ? account.env : undefined))
+    const authEnv = Object.keys(account.env).length > 0 ? account.env : undefined
+    const auth = authStatusChildWouldReadRetiredLogin(authEnv)
+      ? peekClaudeAuthStatus(authKey ?? "default")
+      : await authOwner.run(() => recheckClaudeAuthStatus(authKey, authEnv))
     const store = credentialStoreForProfile(account)
     const stored = store ? await readStoredCredentialSnapshot(store, "authoritative") : undefined
     const presence = stored?.presence ?? "unknown"
@@ -16932,7 +16956,9 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   const startupBookkeeping = await initializeProxyBookkeepingRuntime()
   const authOwner = createAuthStatusOwner()
   const getInstanceAuthStatus = (profileId?: string, envOverrides?: Record<string, string>) =>
-    authOwner.run(() => getClaudeAuthStatusAsync(profileId, envOverrides))
+    authStatusChildWouldReadRetiredLogin(envOverrides)
+      ? Promise.resolve(peekClaudeAuthStatus(profileId ?? "default"))
+      : authOwner.run(() => getClaudeAuthStatusAsync(profileId, envOverrides))
   let proxy: ProxyServer | undefined
   try {
     proxy = createProxyServerWithAuthOwner(config, authOwner)

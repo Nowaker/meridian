@@ -4,14 +4,17 @@ import { join } from "node:path"
 import { env, envBool } from "../env"
 import { claudeLog } from "../logger"
 import { getSetting } from "../settings"
+import { heldClaudeRenewal, saveClaudeRenewal } from "./claudeRenewalCustody"
 import type { CredentialStore } from "./tokenRefresh"
 import type { ClaudeAccess } from "./injectedAccessTokens"
 
-type UnavailableReason = "credential" | "storage" | "platform" | "process-gate"
+type UnavailableReason = "credential" | "storage" | "platform" | "process-gate" | "unsaved-renewal"
 
 export class ManagedClaudeSdkUnavailable extends Error {
   constructor(readonly reason: UnavailableReason) {
-    super("Managed Claude SDK access is temporarily unavailable; retry shortly.")
+    super(reason === "unsaved-renewal"
+      ? "This account's renewed login is not in its credential store yet; retry shortly."
+      : "Managed Claude SDK access is temporarily unavailable; retry shortly.")
     this.name = "ManagedClaudeSdkUnavailable"
     claudeLog("sdk.access_only_unavailable", { reason })
   }
@@ -38,6 +41,16 @@ export async function prepareManagedClaudeSdkAccess(store: CredentialStore | und
   const oauth = await currentAccess(store)
   if (!oauth) throw new ManagedClaudeSdkUnavailable("credential")
   return prepareClaudeAccess(oauth)
+}
+
+/**
+ * For a Claude child that reads the store itself (access-only off). While the
+ * store still has a login a renewal has retired, the child would send its
+ * refresh token, be refused and clear the store, which costs the renewed one.
+ */
+export async function requireSavedClaudeLogin(store: CredentialStore): Promise<void> {
+  const renewal = heldClaudeRenewal(store)
+  if (renewal && (await saveClaudeRenewal(renewal)).outcome === "unsaved") throw new ManagedClaudeSdkUnavailable("unsaved-renewal")
 }
 
 export function prepareInjectedClaudeSdkAccess(access: ClaudeAccess) {
