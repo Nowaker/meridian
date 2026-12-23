@@ -5,6 +5,7 @@ import { startProxyServer } from "../src/proxy/server"
 import { exec as execCallback } from "child_process"
 import { promisify } from "util"
 import { resolveClaudeExecutableAsync } from "../src/proxy/models"
+import { planAuthStatus, type UncheckedClaudeLogin } from "../src/proxy/authStatusGuard"
 import { startAuthStatusProcess } from "../src/proxy/authStatusProcess"
 import { readClaudeAuthStatus } from "../src/proxy/claudeAuthProbe"
 
@@ -386,13 +387,16 @@ try {
  *
  * @param start  Server bootstrap (overridable for tests).
  * @param runAuthCheck Pre-flight runner, overridable for tests. The default uses
- *   Meridian's resolved executable rather than depending on `claude` on PATH (#478).
+ *   Meridian's resolved executable rather than depending on `claude` on PATH (#478),
+ *   and reports why when the check must not run on the stored login (authStatusGuard.ts).
  */
 export async function runCli(
   start = startProxyServer,
-  runAuthCheck: () => Promise<{ stdout: string; stderr?: string; status?: number }> = async () => {
+  runAuthCheck: () => Promise<{ stdout: string; stderr?: string; status?: number } | { unchecked: UncheckedClaudeLogin }> = async () => {
     const claudePath = await resolveClaudeExecutableAsync()
-    return startAuthStatusProcess(claudePath, { timeoutMs: 5000 }).result
+    const plan = await planAuthStatus(process.env)
+    if (!plan.run) return { unchecked: plan.unchecked }
+    return startAuthStatusProcess(claudePath, { timeoutMs: 5000, env: { ...process.env, ...plan.env } }).result
   }
 ) {
   // First, so a failure anywhere in startup is reported too. Off unless an
@@ -437,12 +441,16 @@ export async function runCli(
     if (usesDefaultAuthContext(profiles, defaultProfile)) {
       let result: Awaited<ReturnType<typeof runAuthCheck>> | null
       try { result = await runAuthCheck() } catch { result = null }
-      const probe = result && readClaudeAuthStatus({ status: result.status ?? 0, stdout: result.stdout, stderr: result.stderr ?? "" })
+      const unchecked = result && "unchecked" in result ? result.unchecked : undefined
+      const probe = result && !("unchecked" in result)
+        ? readClaudeAuthStatus({ status: result.status ?? 0, stdout: result.stdout, stderr: result.stderr ?? "" })
+        : undefined
+      const signIn = "\x1b[33m⚠ Not logged in to Claude.\x1b[0m Run: claude login, or sign in from the Profiles page (/profiles)."
       switch (probe?.kind) {
         case "verified": {
           const { loggedIn, subscriptionType } = probe.status
           if (!loggedIn) {
-            console.error("\x1b[33m⚠ Not logged in to Claude.\x1b[0m Run: claude login, or sign in from the Profiles page (/profiles).")
+            console.error(signIn)
           } else if (subscriptionType !== "max") {
             console.error(`\x1b[33m⚠ Claude subscription: ${subscriptionType || "unknown"} (Max recommended)\x1b[0m`)
           }
@@ -453,7 +461,7 @@ export async function runCli(
           break
         case "unverifiable":
         case undefined:
-          console.error("\x1b[33m⚠ Could not verify Claude auth status.\x1b[0m")
+          console.error(unchecked?.dead ? signIn : `\x1b[33m⚠ Could not verify Claude auth status${unchecked ? `: ${unchecked.reason}` : ""}.\x1b[0m`)
           break
         default: {
           const exhaustive: never = probe

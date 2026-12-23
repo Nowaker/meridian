@@ -7,15 +7,19 @@
  */
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { runCli } from "../../bin/cli"
 import { noteAuthLogin, noteRefreshRejected } from "../proxy/authLifecycle"
 import * as keychain from "../proxy/macosCredentialCommand"
 import * as inspection from "../proxy/macosCredentialInspection"
 import { getAuthCacheInfo, getClaudeAuthStatusAsync, invalidateClaudeAuthStatus, pendingAuthStatusRefresh, recheckClaudeAuthStatus, resetCachedClaudeAuthStatus, resetCachedClaudePath } from "../proxy/models"
 import { profileList } from "../proxy/profileCli"
 import { reconcileClaudeProfileAuth } from "../proxy/profileLoginState"
+import { resetDiskProfileDiscovery } from "../proxy/profiles"
 import { configDirToCredentialsFile, createPlatformCredentialStore, refreshOAuthToken, resetInflightRefresh, setCredentialStorePlatformForTests } from "../proxy/tokenRefresh"
+import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 
 const MINUTE = 60_000
 const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_CLAUDE_PATH", "MERIDIAN_CREDENTIALS_READONLY", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] as const
@@ -172,6 +176,52 @@ test("a setup token is checked as before, and an API key without letting the CLI
   invalidateClaudeAuthStatus(profile)
   await status({ ...env(), ANTHROPIC_API_KEY: "synthetic-key" })
   expect(runs()[2]).toBe("auth status storage=own")
+})
+
+/** What `meridian` prints when it starts on this login. */
+async function startupWarnings(): Promise<string> {
+  process.env.CLAUDE_CONFIG_DIR = dir()
+  const printed = spyOn(console, "error").mockImplementation(() => {})
+  let started = 0
+  try {
+    await runCli(async () => {
+      started++
+      return { server: createServer(), config: DEFAULT_PROXY_CONFIG, close: async () => {} }
+    })
+    expect(started).toBe(1)
+    return printed.mock.calls.flat().join("\n")
+  } finally {
+    printed.mockRestore()
+    resetDiskProfileDiscovery()
+  }
+}
+
+test("the check at startup does not run on a login it could renew", async () => {
+  claudeAnswers(false)
+  storeLogin(-MINUTE)
+  const warnings = await startupWarnings()
+  expect(runs()).toEqual([])
+  expect(warnings).toContain("its access token has expired")
+  expect(warnings).not.toContain("claude login")
+
+  storeLogin(60 * MINUTE)
+  expect(await startupWarnings()).toContain("claude login")
+  expect(runs()).toEqual(["auth status storage=own"])
+})
+
+test("startup still asks for a new login when the stored one was refused and has run out", async () => {
+  storeLogin(-MINUTE)
+  await noteAuthLogin(store().refreshKey, { refreshToken: "synthetic-refresh" })
+  await noteRefreshRejected(store().refreshKey, { refreshToken: "synthetic-refresh", detail: "invalid_grant" })
+  expect(await startupWarnings()).toContain("claude login")
+  expect(runs()).toEqual([])
+})
+
+test("startup hides a login the CLI could renew from an API-key check", async () => {
+  storeLogin(-MINUTE)
+  process.env.ANTHROPIC_API_KEY = "synthetic-key"
+  expect(await startupWarnings()).not.toContain("claude login")
+  expect(runs()).toEqual([`auth status storage=${join(root, "config", "no-claude-login")}`])
 })
 
 test("an API key in Meridian's own environment counts like a profile's", async () => {
