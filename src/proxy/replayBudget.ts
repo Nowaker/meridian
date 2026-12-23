@@ -79,6 +79,37 @@ export function replayBudgetWithin(limit: number, scale: number, fixed: number):
   return Math.max(0, Math.floor(room / scale - fixed))
 }
 
+/**
+ * The most history a first try holds while the real size of an estimated token
+ * is unknown, at 3.0 characters each instead of the estimate's 3.5. Only 1M
+ * windows reach it. Of 370 replays of large histories to Opus 5.5 and 5.6, none
+ * held more than 2.91 characters per token (median 2.26, the fixed part taken
+ * off), so this cuts nothing that would have fitted, while a tighter guess of
+ * 2.0 would have in one case of eight. Too large a try costs one refused request
+ * that names the counts. A larger one still can be refused by the CLI's own
+ * estimate, which starts at 2.9M characters of dense text and names none.
+ */
+export const UNMEASURED_REPLAY_BUDGET = 716_000
+
+/** The history budget of a request's first replay, in estimateTokens' units. */
+export function firstReplayBudget(input: {
+  /** The model's own budget (replayBudgetFor): never exceeded. */
+  readonly cap: number
+  readonly window: number
+  /** Tokens the model counted per estimated one in this conversation, if seen. */
+  readonly scale?: number
+  readonly fixed: number
+  /** The estimate of the whole history. */
+  readonly history: number
+}): number {
+  const { cap, window, scale, fixed, history } = input
+  if (scale === undefined) return Math.min(cap, UNMEASURED_REPLAY_BUDGET)
+  if (scale * (history + fixed) <= window) return cap
+  // The fixed part is an estimate as well. In a much smaller window than the one
+  // measured it can seem to fill it, so a quarter is always tried.
+  return Math.min(cap, Math.max(replayBudgetWithin(window, scale, fixed), Math.floor(cap / 4)))
+}
+
 /** Test-only override. Proving the trim against a real model otherwise needs a
  *  six-figure-token conversation, which no gate can afford; with this the live
  *  gate drives the same code path from a handful of turns. */

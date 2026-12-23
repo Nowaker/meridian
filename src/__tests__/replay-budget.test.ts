@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { contextWindowFor, estimateTokens, replayBudgetFor, replayBudgetWithin, replayReserveFor, trimReplayHistory } from "../proxy/replayBudget"
+import { contextWindowFor, estimateTokens, firstReplayBudget, replayBudgetFor, replayBudgetWithin, replayReserveFor, trimReplayHistory } from "../proxy/replayBudget"
 import { parseOverflowCounts } from "../proxy/overflowRefusal"
 
 const user = (content: string) => ({ role: "user", content })
@@ -198,5 +198,22 @@ describe("a refusal's counts", () => {
       expect(kept.at(-1)).toBe(messages.at(-1)!)
       if (budget >= 50) expect(kept[0]).toBe(messages[0]!)
     }
+  })
+})
+
+describe("the first try's budget", () => {
+  const million = { cap: 836_000, window: 1_000_000, fixed: 90_000 }
+  it("is optimistic while nothing was measured", () => {
+    expect(firstReplayBudget({ ...million, history: 5_000_000 })).toBe(716_000)
+    expect(firstReplayBudget({ cap: 160_000, window: 200_000, fixed: 90_000, history: 5_000_000 })).toBe(160_000)
+  })
+  it("follows the measured size, and does not cut what it says fits", () => {
+    const budget = firstReplayBudget({ ...million, scale: 1.5, history: 700_000 })
+    expect((budget + million.fixed) * 1.5).toBeCloseTo(950_000, -1)
+    expect(firstReplayBudget({ ...million, scale: 1.5, history: 570_000 })).toBe(836_000)
+    expect(firstReplayBudget({ ...million, scale: 1, history: 830_000 })).toBe(836_000)
+  })
+  it("never drops the history on a guess about the fixed part", () => {
+    expect(firstReplayBudget({ cap: 160_000, window: 200_000, scale: 2, fixed: 100_000, history: 500_000 })).toBe(40_000)
   })
 })

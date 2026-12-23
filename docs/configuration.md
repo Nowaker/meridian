@@ -1361,6 +1361,8 @@ no answer it could describe, and the final value is in the telemetry row.
 When the model refuses a replay as too long, Meridian cuts it by the token counts
 the refusal names and tries again, at most twice, before any part of an answer
 was sent. Without counts it halves its budget.
+Once it has seen how a conversation counts, its later replays are cut to size on
+the first try, until Meridian restarts.
 
 ### Stopping a turn
 

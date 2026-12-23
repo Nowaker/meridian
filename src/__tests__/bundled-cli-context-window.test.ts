@@ -16,6 +16,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { query } from "@anthropic-ai/claude-agent-sdk"
 import { recordedOverflowCounts } from "../proxy/overflowRefusal"
+import { UNMEASURED_REPLAY_BUDGET } from "../proxy/replayBudget"
 
 const cli = join(import.meta.dir, "../../node_modules/@anthropic-ai/claude-code/bin/claude.exe")
 // About 350k tokens: over the 200k default, well inside 1M.
@@ -87,6 +88,29 @@ describe("bundled CLI context window", () => {
       ])
     }, 60_000)
   }
+
+  it("sends a first replay try of the densest text it estimates, instead of refusing it itself", async () => {
+    let bytes = 0
+    const api = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      bytes = Math.max(bytes, (await req.text()).length)
+      return Response.json({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 1187233 tokens > 1000000 maximum" } }, { status: 400 })
+    } })
+    const configDir = join(home, "first-try")
+    const unit = '{"id":"a8f3","n":[1,2,3]},'
+    const prompt = unit.repeat(Math.floor(UNMEASURED_REPLAY_BUDGET * 3.5 / unit.length))
+    try {
+      for await (const _ of query({ prompt, options: {
+        pathToClaudeCodeExecutable: cli, model: "opus", cwd: home,
+        env: {
+          PATH: process.env.PATH ?? "", HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SECURESTORAGE_CONFIG_DIR: configDir, ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6",
+          ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`, ANTHROPIC_API_KEY: "sk-fixture", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTO_COMPACT: "1",
+        },
+      } })) { /* refused either way; what matters is by whom */ }
+    } catch { /* the refusal */ } finally {
+      api.stop(true)
+    }
+    expect(bytes).toBeGreaterThan(prompt.length)
+  }, 60_000)
 
   it("keeps the counts of a refused prompt in the transcript", async () => {
     const api = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ type: "error", error: {
