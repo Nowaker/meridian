@@ -44,6 +44,7 @@ installModelsMock(() => ({
 }))
 
 const designDir = mkdtempSync(join(tmpdir(), "meridian-force-activation-"))
+const savedDesignTokenPath = process.env.MERIDIAN_DESIGN_TOKEN_PATH
 process.env.MERIDIAN_DESIGN_TOKEN_PATH = join(designDir, "missing-token.json")
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
@@ -127,7 +128,8 @@ afterEach(() => {
 })
 
 afterAll(() => {
-  delete process.env.MERIDIAN_DESIGN_TOKEN_PATH
+  if (savedDesignTokenPath === undefined) delete process.env.MERIDIAN_DESIGN_TOKEN_PATH
+  else process.env.MERIDIAN_DESIGN_TOKEN_PATH = savedDesignTokenPath
   rmSync(designDir, { recursive: true, force: true })
 })
 

@@ -44,6 +44,7 @@ writeFileSync(poolPath, JSON.stringify({
   })),
 }))
 process.env.MERIDIAN_CHATGPT_CREDENTIALS = "follow-external"
+const savedPoolPath = process.env.MERIDIAN_CODEX_POOL_PATH
 process.env.MERIDIAN_CODEX_POOL_PATH = poolPath
 
 const { createProxyServer } = await import("../proxy/server")
@@ -82,7 +83,8 @@ beforeAll(() => {
 afterAll(() => {
   globalThis.fetch = originalFetch
   delete process.env.MERIDIAN_CHATGPT_CREDENTIALS
-  delete process.env.MERIDIAN_CODEX_POOL_PATH
+  if (savedPoolPath === undefined) delete process.env.MERIDIAN_CODEX_POOL_PATH
+  else process.env.MERIDIAN_CODEX_POOL_PATH = savedPoolPath
   rmSync(workDir, { recursive: true, force: true })
   mock.restore()
 })

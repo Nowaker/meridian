@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { applyEdits, modify, parse, type ParseError } from 'jsonc-parser'
+import { liveDefault } from '../liveState'
 import { findOpencodeConfigPath } from './setup'
 import { piAgentDirectory } from './piSetup'
 
@@ -54,9 +55,9 @@ export function setupAntigravityClient(options: Options, entryUrl: string, home:
     ? join(dirname(entry), '..', 'examples', options.client === 'pi' ? 'pi-extension' : 'opencode-plugin', 'antigravity-retry.js')
     : join(dirname(entry), 'antigravity-clients', `${options.client}.js`)
   if (!existsSync(source)) throw new Error(`Bundled ${options.client} integration missing; rebuild or reinstall Meridian`)
-  const directory = options.configDir ? resolve(options.configDir) : options.client === 'pi'
+  const directory = options.configDir ? resolve(options.configDir) : liveDefault(options.client === 'pi'
     ? piAgentDirectory(process.env, home)
-    : dirname(findOpencodeConfigPath())
+    : dirname(findOpencodeConfigPath()), 'pass a scratch --config-dir')
   const configPath = options.client === 'pi' ? join(directory, 'models.json')
     : existsSync(join(directory, 'opencode.jsonc')) && !existsSync(join(directory, 'opencode.json')) ? join(directory, 'opencode.jsonc') : join(directory, 'opencode.json')
   const integrationPath = join(directory, options.client === 'pi' ? 'extensions' : 'plugins', 'meridian-antigravity.js')

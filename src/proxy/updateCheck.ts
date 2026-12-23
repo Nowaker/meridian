@@ -26,6 +26,7 @@
 import { readFile, writeFile, mkdir } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { homedir } from "node:os"
+import { liveDefault } from "../liveState"
 import { env, envBool } from "../env"
 import { getSetting } from "../settings"
 import { compareVersions } from "./buildInfo"
@@ -55,7 +56,8 @@ export interface UpdateCheckOptions {
 }
 
 function defaultCachePath(): string {
-  return env("UPDATE_CHECK_PATH") ?? join(homedir(), ".cache", "meridian", "update-check.json")
+  return env("UPDATE_CHECK_PATH")
+    ?? liveDefault(join(homedir(), ".cache", "meridian", "update-check.json"), "set MERIDIAN_UPDATE_CHECK_PATH to a scratch file")
 }
 
 /** Registry lookup. Resolves undefined on any failure — never throws. */

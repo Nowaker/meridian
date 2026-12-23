@@ -15,6 +15,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
+import { liveDefault } from "../liveState"
 import { basename, isAbsolute, join } from "node:path"
 import type { TokenUsage } from "./session/lineage"
 import { isInstructionSectionState, type InstructionSectionState } from "./session/instructionSections"
@@ -272,7 +273,7 @@ export function getSessionStoreDir(): string {
  * creates a symlink so sessions are preserved without user action.
  */
 function getDefaultCacheDir(): string {
-  const newDir = join(homedir(), ".cache", "meridian")
+  const newDir = liveDefault(join(homedir(), ".cache", "meridian"), "set MERIDIAN_SESSION_DIR to a scratch directory")
   const oldDir = join(homedir(), ".cache", "opencode-claude-max-proxy")
 
   // Already using the new directory

@@ -26,6 +26,7 @@ installLoggerMock(() => ({
   withClaudeLogContext: (_ctx: unknown, fn: () => Promise<Response> | Response) => fn(),
 }))
 
+const savedPoolPath = process.env.MERIDIAN_CODEX_POOL_PATH
 const sessionDir = mkdtempSync(join(tmpdir(), "chatgpt-drain-sess-"))
 process.env.CLAUDE_PROXY_SESSION_DIR = sessionDir
 delete process.env.MERIDIAN_API_KEY
@@ -144,7 +145,8 @@ afterEach(async () => {
   saveSettings({ chatGptActiveSeat: undefined, chatgpt: undefined })
   globalThis.fetch = realFetch
   delete process.env.MERIDIAN_CHATGPT_CREDENTIALS
-  delete process.env.MERIDIAN_CODEX_POOL_PATH
+  if (savedPoolPath === undefined) delete process.env.MERIDIAN_CODEX_POOL_PATH
+  else process.env.MERIDIAN_CODEX_POOL_PATH = savedPoolPath
   rmSync(dir, { recursive: true, force: true })
 })
 afterAll(() => {

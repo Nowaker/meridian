@@ -11,13 +11,13 @@
  * accountId shared by two different emails belonging to two different users.
  * `accountUserId` is the only safe key.
  */
-import { describe, test, expect, beforeEach, afterEach } from "bun:test"
+import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test"
 import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { tmpdir } from "node:os"
+import * as os from "node:os"
 import { loadCodexPool, readCodexPool, codexAccountIdentity, codexPoolPath } from "../proxy/codex/pool"
 
-const tempDir = join(tmpdir(), `meridian-codex-pool-${process.pid}`)
+const tempDir = join(os.tmpdir(), `meridian-codex-pool-${process.pid}`)
 const poolFile = join(tempDir, "oc-codex-multi-auth-accounts.json")
 
 function writePool(contents: unknown): void {
@@ -65,7 +65,12 @@ describe("codex pool reader", () => {
 
   test("defaults to the global oc-codex pool when unset", () => {
     delete process.env.MERIDIAN_CODEX_POOL_PATH
-    expect(codexPoolPath()).toContain(join(".opencode", "oc-codex-multi-auth-accounts.json"))
+    const home = spyOn(os, "homedir").mockReturnValue(tempDir)
+    try {
+      expect(codexPoolPath()).toBe(join(tempDir, ".opencode", "oc-codex-multi-auth-accounts.json"))
+    } finally {
+      home.mockRestore()
+    }
   })
 
   test("returns null when the pool is absent — the integration is simply not installed", () => {

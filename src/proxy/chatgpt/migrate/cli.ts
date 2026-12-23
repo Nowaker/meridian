@@ -10,6 +10,7 @@ import { environmentFromProcess } from "./layout"
 import { findMeridianInstance, type MeridianInstance } from "./instance"
 import { createOwnedStoreAdapter } from "./ownedStore"
 import { defaultConfigDir } from "../../../configDir"
+import { liveDefault } from "../../../liveState"
 import { REVERSE_STEPS, runReverseMigration, type ReverseStep } from "./reverse"
 import {
   MIGRATION_STEPS,
@@ -264,7 +265,7 @@ export async function runMigrateCli(argv: readonly string[]): Promise<number> {
     console.log(MIGRATE_USAGE)
     return 0
   }
-  const env = environmentFromProcess(process.env, homedir())
+  const env = environmentFromProcess(process.env, liveDefault(homedir(), "start it with HOME set to a scratch directory"))
   const paths = resolveInstancePaths(args, findMeridianInstance(args.meridianUrl), {
     configDir: process.env.MERIDIAN_CONFIG_DIR || null,
     storePath: process.env.MERIDIAN_CHATGPT_STORE_PATH || null,

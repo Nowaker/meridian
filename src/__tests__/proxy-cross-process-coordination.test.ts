@@ -253,6 +253,7 @@ function spawnProxyWorker(
       // These workers model the same proxy configuration and share canonical
       // SDK config paths, as well as the explicitly shared session store.
       MERIDIAN_CONFIG_DIR: join(paths.base, "config"),
+      MERIDIAN_DESIGN_TOKEN_PATH: join(paths.base, "design-token.json"),
       MERIDIAN_SESSION_DIR: paths.sessions,
       MERIDIAN_PASSTHROUGH: options.passthrough ? "1" : "0",
       CLAUDE_PROXY_PASSTHROUGH: "0",

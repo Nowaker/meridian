@@ -32,6 +32,7 @@ installMcpToolsMock(() => ({
 
 const tokenDir = mkdtempSync(join(tmpdir(), "design-test-"))
 const tokenPath = join(tokenDir, "design-token.json")
+const savedDesignTokenPath = process.env.MERIDIAN_DESIGN_TOKEN_PATH
 process.env.MERIDIAN_DESIGN_TOKEN_PATH = tokenPath
 
 const { createProxyServer } = await import("../proxy/server")
@@ -60,7 +61,8 @@ globalThis.fetch = (async (input: any, init?: any) => {
 afterAll(() => {
   globalThis.fetch = realFetch
   rmSync(tokenDir, { recursive: true, force: true })
-  delete process.env.MERIDIAN_DESIGN_TOKEN_PATH
+  if (savedDesignTokenPath === undefined) delete process.env.MERIDIAN_DESIGN_TOKEN_PATH
+  else process.env.MERIDIAN_DESIGN_TOKEN_PATH = savedDesignTokenPath
 })
 
 function createTestApp() {

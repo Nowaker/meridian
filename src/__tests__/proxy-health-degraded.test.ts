@@ -75,13 +75,15 @@ describe("proxy health on an instance serving ChatGPT", () => {
     const poolPath = join(dir, "oc-codex-multi-auth-accounts.json")
     writeFileSync(poolPath, JSON.stringify({ version: 3, accounts, activeIndex: 0 }))
     process.env.MERIDIAN_CHATGPT_CREDENTIALS = "follow-external"
+    const savedPoolPath = process.env.MERIDIAN_CODEX_POOL_PATH
     process.env.MERIDIAN_CODEX_POOL_PATH = poolPath
     try {
       const { app } = createProxyServer({ port: 0, host: "127.0.0.1", ...(profiles ? { profiles } : {}) })
       await run(async path => app.fetch(new Request(`http://localhost${path}`)))
     } finally {
       delete process.env.MERIDIAN_CHATGPT_CREDENTIALS
-      delete process.env.MERIDIAN_CODEX_POOL_PATH
+      if (savedPoolPath === undefined) delete process.env.MERIDIAN_CODEX_POOL_PATH
+      else process.env.MERIDIAN_CODEX_POOL_PATH = savedPoolPath
       rmSync(dir, { recursive: true, force: true })
     }
   }

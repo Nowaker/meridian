@@ -20,6 +20,7 @@ import { homedir, platform, userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { z } from "zod"
 import { configDir, defaultConfigDir } from "../configDir"
+import { liveDefault } from "../liveState"
 import { claudeLog } from "../logger"
 import { authLifecycleFor, noteRefreshRejected, noteRefreshSucceeded, recordInBackground, refreshTokenId } from "./authLifecycle"
 import { ClaudeCredentialPublicationError, claudeFilePublicationLockTarget, withClaudeCredentialPublication } from "./claudeCredentialPublication"
@@ -305,7 +306,8 @@ function macosStoreFor(service: string): CredentialStore {
 
   const store = guardCredentialWrites({
     refreshKey: key,
-    publicationLockTarget: () => join(credentialStorePlatformOverrideForTests === null ? defaultConfigDir() : configDir(),
+    publicationLockTarget: () => join(credentialStorePlatformOverrideForTests === null
+      ? liveDefault(defaultConfigDir(), "call setCredentialStorePlatformForTests") : configDir(),
       "claude-keychain-publications", lockId),
     read: () => readCached(false),
     readAuthoritative: (purpose) => readCached(true, purpose),
@@ -340,12 +342,15 @@ function macosStoreFor(service: string): CredentialStore {
 
 function buildFileStore(filePath: string): CredentialStore {
   const absPath = resolve(filePath)
+  // At each use, because the default store exists as soon as this module loads.
+  const refuseLiveLogin = () => liveDefault(absPath, "give the profile a scratch claudeConfigDir")
   return guardCredentialWrites({
     refreshKey: `file:${absPath}`,
-    publicationLockTarget: () => claudeFilePublicationLockTarget(absPath),
+    publicationLockTarget: () => claudeFilePublicationLockTarget(refuseLiveLogin()),
 
     async read() {
       try {
+        refuseLiveLogin()
         if (!existsSync(absPath)) return null
         return JSON.parse(readFileSync(absPath, "utf-8")) as CredentialsFile
       } catch (error) {
@@ -356,6 +361,7 @@ function buildFileStore(filePath: string): CredentialStore {
     async unreadable() { return existsSync(absPath) },
 
     async write(credentials) {
+      refuseLiveLogin()
       try {
         // Ensure parent dir exists for non-default paths.
         mkdirSync(dirname(absPath), { recursive: true })

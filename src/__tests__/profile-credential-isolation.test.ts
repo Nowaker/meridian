@@ -14,7 +14,8 @@ for (const key of Object.keys(process.env)) {
   if (/^(MERIDIAN_|CLAUDE_|CLAUDE_PROXY_|ANTHROPIC_)/.test(key)) delete process.env[key]
 }
 Object.assign(process.env, { MERIDIAN_CONFIG_DIR: root, MERIDIAN_SESSION_DIR: join(root, "sessions"),
-  MERIDIAN_NO_UPDATE_CHECK: "1", MERIDIAN_TELEMETRY_PERSIST: "0" })
+  MERIDIAN_NO_UPDATE_CHECK: "1", MERIDIAN_TELEMETRY_PERSIST: "0",
+  MERIDIAN_DESIGN_TOKEN_PATH: join(root, "design-token.json") })
 installSdkMock(() => ({ query: () => { throw new Error("Metadata must not call a model") },
   createSdkMcpServer: () => ({}), tool: () => ({}) }), "profile-credential-isolation.test.ts")
 installLoggerMock(() => ({ claudeLog: () => {}, withClaudeLogContext: (_ctx: unknown, fn: () => unknown) => fn() }))
