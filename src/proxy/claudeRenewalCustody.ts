@@ -199,7 +199,8 @@ export function retryClaudeRenewals(): void {
 /**
  * Before the process exits: wait for renewals still at the endpoint and save
  * what is held, for at most `budgetMs`. `idle` is when no new renewal can
- * start. Reports each login still unsaved and returns how many there are.
+ * start. Reports each login still unsaved, and each renewal the endpoint has
+ * not answered, and returns how many there are.
  */
 export async function settleClaudeRenewals(options: { readonly budgetMs: number; readonly idle?: Promise<unknown> }): Promise<number> {
   let idle = false
@@ -211,13 +212,16 @@ export async function settleClaudeRenewals(options: { readonly budgetMs: number;
   })
   retryClaudeRenewals()
   while (!expired) {
-    const work = [...pendingCredentialMaintenance(), ...[...held.values()].map(renewal => renewal.released.promise)]
+    const work = [...[...pendingCredentialMaintenance().values()].map(pending => pending.promise), ...[...held.values()].map(renewal => renewal.released.promise)]
     if (work.length === 0 && idle) break
     await Promise.race([deadline, work.length > 0 ? Promise.allSettled(work) : becameIdle])
   }
   clearTimeout(timer)
   for (const renewal of held.values()) notice(renewal, { state: "unsaved-at-exit" })
-  return held.size
+  // The endpoint may have rotated these already; their reply would be the only copy.
+  const unanswered = [...pendingCredentialMaintenance()].filter(([key, { kind }]) => kind === "token" && !held.has(key))
+  for (const [key] of unanswered) announce(key, { state: "unanswered-at-exit" })
+  return held.size + unanswered.length
 }
 
 // --- Store moves ----------------------------------------------------------------
@@ -247,7 +251,7 @@ export function resetClaudeRenewals(): void {
 /** Never carries a token. `key` is the credential store's, naming a file or a Keychain service. */
 export type ClaudeRenewalNotice = { readonly key?: string } & (
   | { readonly state: "held" | "retrying"; readonly reason: UnsavedReason; readonly retryInMs: number }
-  | { readonly state: "saved" | "unsaved-at-exit" }
+  | { readonly state: "saved" | "unsaved-at-exit" | "unanswered-at-exit" }
   | { readonly state: "dropped"; readonly reason: SupersededReason }
 )
 
@@ -264,10 +268,14 @@ function notice(renewal: HeldClaudeRenewal, change: ClaudeRenewalNotice): void {
   const signature = "retryInMs" in change ? `${change.reason} ${change.retryInMs}` : change.state
   if (renewal.noticed === signature) return
   renewal.noticed = signature
-  claudeLog("token_refresh.renewal_custody", { ...change, refreshTokenId: refreshTokenId(renewal.pair.refreshToken) })
+  announce(renewal.store.refreshKey, change, refreshTokenId(renewal.pair.refreshToken))
+}
+
+function announce(key: string | undefined, change: ClaudeRenewalNotice, tokenId?: string): void {
+  claudeLog("token_refresh.renewal_custody", { ...change, refreshTokenId: tokenId })
   for (const listener of listeners) {
     try {
-      listener({ key: renewal.store.refreshKey, ...change })
+      listener({ key, ...change })
     } catch (error) {
       // A listener is a log line; it must never cost the login it reports.
       console.warn(`[meridian] Claude renewal listener failed: ${error instanceof Error ? error.message : error}`)
@@ -297,5 +305,7 @@ export function describeClaudeRenewalNotice(change: ClaudeRenewalNotice): string
         : "dropped its unsaved renewed login: the stored credential was signed out"
     case "unsaved-at-exit":
       return "is losing its renewed login: Meridian is exiting and could not save it; sign this profile in again"
+    case "unanswered-at-exit":
+      return "may be losing its login: Meridian is exiting before Anthropic answered its renewal; sign this profile in again if it stops working"
   }
 }

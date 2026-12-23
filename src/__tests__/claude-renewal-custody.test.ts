@@ -404,6 +404,20 @@ test("exiting with a store that stays unusable ends with its budget and reports 
   expect(notices.at(-1)).toMatchObject({ state: "unsaved-at-exit", key: platformStore().refreshKey! })
 })
 
+test("exiting reports a renewal the endpoint has not answered", async () => {
+  const asked = Promise.withResolvers<void>()
+  globalThis.fetch = Object.assign(async () => {
+    asked.resolve()
+    return new Promise<Response>(() => {})
+  }, { preconnect: originalFetch.preconnect })
+  void refreshOAuthToken(platformStore())
+  await asked.promise
+
+  expect(await settleClaudeRenewals({ budgetMs: 1 })).toBe(1)
+
+  expect(notices).toEqual([{ state: "unanswered-at-exit", key: platformStore().refreshKey! }])
+})
+
 test("closing the proxy saves a held login, and the diagnostic log follows it by profile name", async () => {
   // Started read-only so the instance arms no credential timers of its own.
   process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
