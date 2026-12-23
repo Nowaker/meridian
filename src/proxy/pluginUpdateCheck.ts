@@ -31,6 +31,7 @@
 import { readFileSync } from "node:fs"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
+import { liveDefault } from "../liveState"
 import { dirname, join, resolve, sep } from "node:path"
 import { env } from "../env"
 import { compareVersions, isUpdateAvailable } from "./buildInfo"
@@ -100,7 +101,8 @@ interface CacheFile {
 }
 
 function defaultCachePath(): string {
-  return env("PLUGIN_UPDATE_CHECK_PATH") ?? join(homedir(), ".cache", "meridian", "plugin-update-check.json")
+  return env("PLUGIN_UPDATE_CHECK_PATH")
+    ?? liveDefault(join(homedir(), ".cache", "meridian", "plugin-update-check.json"), "set MERIDIAN_PLUGIN_UPDATE_CHECK_PATH to a scratch file")
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

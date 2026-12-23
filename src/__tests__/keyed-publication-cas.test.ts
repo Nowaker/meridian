@@ -8,6 +8,9 @@
  * a busy conversation in the same slot failed the fresh turn with "Shared
  * session mapping changed before publication" after the model had answered,
  * and the next turn, fresh again, failed the same way.
+ *
+ * A resumed turn whose mapping is gone by then is no different: the client has
+ * the answer, and nothing is left that a later turn could wrongly resume.
  */
 import { installModelsMock } from "./modelsMock"
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test"
@@ -18,8 +21,10 @@ import { join } from "node:path"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
+import { readSessionGcSnapshot } from "../proxy/sessionLifecycle"
 import {
   evictSharedSession,
+  lookupPriorityAssignmentResult,
   lookupSharedSession,
   lookupSharedSessionResult,
   setSessionStoreDir,
@@ -40,6 +45,7 @@ let releaseTurn: () => void = () => {}
 let turnStarted: Promise<void> = Promise.resolve()
 let markTurnStarted: () => void = () => {}
 let queryCalls = 0
+let lastQuery: { prompt?: unknown; options?: { resume?: string; sessionId?: string } } = {}
 const logged: string[] = []
 
 function armTurn(): void {
@@ -47,8 +53,9 @@ function armTurn(): void {
 }
 
 installSdkMock(() => ({
-  query: (params: { options?: { sessionId?: string } }) => {
+  query: (params: { prompt?: unknown; options?: { resume?: string; sessionId?: string } }) => {
     queryCalls++
+    lastQuery = params
     const sessionId = resolveMockSdkSessionId(params?.options, `sdk-keyed-cas-${queryCalls}`)
     const held = new Promise<void>(resolve => { releaseTurn = resolve })
     const generator = (async function* () {
@@ -91,6 +98,8 @@ installModelsMock(() => ({
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const { resetActiveProfile } = await import("../proxy/profiles")
+const { __setFetchOAuthUsageOverride } = await import("../proxy/oauthUsage")
+const { telemetryStore } = await import("../telemetry")
 
 // Profile config dirs live under a private temporary root, never the host's
 // real home: the proxy resolves them on disk.
@@ -126,6 +135,15 @@ function turn(sessionId: string, messages = FIRST_TURN, stream = false): Request
 }
 
 type ProxyApp = ReturnType<typeof createProxyServer>["app"]
+
+/** Everything the last SDK query was given to read, whether as text or as messages. */
+async function promptText(): Promise<string> {
+  const { prompt } = lastQuery
+  if (typeof prompt === "string") return prompt
+  const messages: unknown[] = []
+  for await (const message of prompt as AsyncIterable<unknown>) messages.push(message)
+  return JSON.stringify(messages)
+}
 
 /** Run one turn, doing `whileHeld` after the model started and before it answers. */
 async function turnWith(app: ProxyApp, request: Request, whileHeld: () => Promise<void> = async () => {}) {
@@ -213,4 +231,114 @@ describe("keyed turn publication", () => {
       expect(lookupSharedSession(`personal:${id}`)?.messageCount).toBe(FIRST_TURN.length)
     }, 20_000)
   }
+
+  const key = (id: string) => `personal:${id}`
+  const losses = {
+    cleared: () => clearSessionCache(),
+    evicted: async (id: string) => { expect(await evictSharedSession(key(id))).toBe(true) },
+  }
+
+  for (const stream of [false, true]) for (const loss of ["cleared", "evicted"] as const) {
+    const mode = stream ? "stream" : "non-stream"
+
+    it(`delivers a resumed ${mode} turn whose mapping was ${loss} meanwhile, and the next one replays everything`, async () => {
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles })
+      const id = `${loss}-${mode}`
+      await turnWith(app, turn(id, FIRST_TURN, stream))
+      const source = lookupSharedSession(key(id))?.claudeSessionId
+      expect(source).toBeString()
+
+      const second = await turnWith(app, turn(id, SECOND_TURN, stream), () => losses[loss](id))
+      expect(lastQuery.options?.resume).toBe(source)
+      expect(second.status).toBe(200)
+      expect(second.text).toContain("ok")
+      expect(second.text).not.toContain('"type":"error"')
+      if (stream) expect(second.text).toContain("event: message_stop")
+      expect(logged).toContain("session.keyed_publication_lost")
+      expect(lookupSharedSessionResult(key(id)).status).toBe("missing")
+
+      const fork = lastQuery.options?.sessionId
+      expect(fork).toBeString()
+
+      const third = await turnWith(app, turn(id, [...SECOND_TURN,
+        { role: "assistant", content: "the lost answer" }, { role: "user", content: "and now" }], stream))
+      expect(third.status).toBe(200)
+      expect(lastQuery.options?.resume).toBeUndefined()
+      const replayed = await promptText()
+      for (const text of ["hi", "again", "the lost answer", "and now"]) expect(replayed).toContain(text)
+      expect(lookupSharedSession(key(id))?.messageCount).toBe(5)
+
+      // The lost turn's fork is retired, not left live without a mapping. The
+      // third turn waited for the second to finish, cleanup included.
+      const resource = Object.values(readSessionGcSnapshot(sessionDir).resources as Record<string, { locator: { sessionId: string }; state: string }>)
+        .find(candidate => candidate.locator.sessionId === fork)
+      expect(resource?.state).toBe("retired")
+    }, 20_000)
+  }
+
+  for (const stream of [false, true]) {
+    it(`still fails a resumed ${stream ? "stream" : "non-stream"} turn whose mapping another writer replaced`, async () => {
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles })
+      const id = `replaced-${stream}`
+      await turnWith(app, turn(id, FIRST_TURN, stream))
+      const second = await turnWith(app, turn(id, SECOND_TURN, stream), async () => {
+        expect(await storeSharedSession(key(id), "sdk-winner", 3)).toBeTruthy()
+      })
+      expect(second.text).toContain("Shared session mapping changed before publication")
+      expect(lookupSharedSession(key(id))?.claudeSessionId).toBe("sdk-winner")
+    }, 20_000)
+  }
+
+  it("delivers a resumed stream turn routed active+priority without a signed turn when the store was cleared meanwhile", async () => {
+    // How the turns lost on 2026-12-23 were routed. Without a signed turn
+    // identity a pool hop makes no priority publication, so its answer stands.
+    const savedRouting = process.env.MERIDIAN_ROUTING
+    const savedOrder = process.env.MERIDIAN_PROFILE_ORDER
+    process.env.MERIDIAN_ROUTING = "active+priority"
+    process.env.MERIDIAN_PROFILE_ORDER = "personal,spare"
+    __setFetchOAuthUsageOverride(async () => null)
+    try {
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, defaultProfile: "personal",
+        profiles: [...profiles, { id: "spare", claudeConfigDir: join(profileRoot, "spare") }] })
+      const id = "pool-hop"
+      const hop = async (requestId: string, messages: typeof FIRST_TURN, whileHeld?: () => Promise<void>) => {
+        const request = turn(id, messages, true)
+        request.headers.set("x-request-id", requestId)
+        const result = await turnWith(app, request, whileHeld)
+        const row = telemetryStore.getRecent({ limit: 50 }).find(candidate => candidate.requestId === requestId)
+        return { ...result, row }
+      }
+      const noDurableRoute = () => expect(lookupPriorityAssignmentResult(`opencode:${id}`))
+        .toMatchObject({ status: "missing", attempt: undefined })
+
+      expect((await hop("pool-hop-1", FIRST_TURN)).status).toBe(200)
+      const source = lookupSharedSession(key(id))?.claudeSessionId
+      expect(source).toBeString()
+      noDurableRoute()
+
+      const second = await hop("pool-hop-2", SECOND_TURN, () => clearSessionCache())
+      expect(lastQuery.options?.resume).toBe(source)
+      expect(second.text).not.toContain('"type":"error"')
+      expect(second.text).toContain("ok")
+      expect(second.text).toContain("event: message_stop")
+      expect(second.row).toMatchObject({ routeKind: "active+priority-hop", profileId: "personal", status: 200, isResume: true, error: null })
+      expect(logged).toContain("session.keyed_publication_lost")
+      noDurableRoute()
+
+      const third = await hop("pool-hop-3", [...SECOND_TURN,
+        { role: "assistant", content: "the lost answer" }, { role: "user", content: "and now" }])
+      expect(third.text).not.toContain('"type":"error"')
+      expect(third.row).toMatchObject({ routeKind: "active+priority-hop", status: 200 })
+      expect(lastQuery.options?.resume).toBeUndefined()
+      const replayed = await promptText()
+      for (const text of ["hi", "again", "the lost answer", "and now"]) expect(replayed).toContain(text)
+      expect(lookupSharedSession(key(id))?.messageCount).toBe(5)
+    } finally {
+      __setFetchOAuthUsageOverride(null)
+      if (savedRouting === undefined) delete process.env.MERIDIAN_ROUTING
+      else process.env.MERIDIAN_ROUTING = savedRouting
+      if (savedOrder === undefined) delete process.env.MERIDIAN_PROFILE_ORDER
+      else process.env.MERIDIAN_PROFILE_ORDER = savedOrder
+    }
+  }, 20_000)
 })

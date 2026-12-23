@@ -16,6 +16,7 @@ export const PRIORITY_ATTESTATION_HEADER = "x-meridian-opencode-turn"
 export const PRIORITY_ATTESTATION_KEY_ENV = "MERIDIAN_OPENCODE_ATTESTATION_KEY"
 export const PRIORITY_ATTESTATION_KEY_FILE = "opencode-turn.key"
 
+const TEST_FILE = /[._](?:test|spec)\.[cm]?[jt]sx?$/
 const TOKEN_PREFIX = "v1"
 const MAC_DOMAIN = "meridian.opencode.turn.v1\0"
 const TURN_DOMAIN = "meridian.opencode.human.v1\0"
@@ -42,6 +43,10 @@ export interface PriorityAttestationSignInput {
  * tree must not import from src/, so this is the one place the resolution lives.
  */
 export function meridianConfigDirectory(): string {
+  // As in src/liveState.ts, but judged by the running file: an OpenCode started with NODE_ENV=test is no test.
+  if (process.env.MERIDIAN_CONFIG_DIR === undefined && TEST_FILE.test(process.argv[1] ?? "")) {
+    throw new Error("A test process must not use the real Meridian configuration: set MERIDIAN_CONFIG_DIR to a scratch directory")
+  }
   return process.env.MERIDIAN_CONFIG_DIR ?? join(homedir(), ".config", "meridian")
 }
 

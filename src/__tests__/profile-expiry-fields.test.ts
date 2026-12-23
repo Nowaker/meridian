@@ -127,6 +127,7 @@ if (!isScenario(arg)) {
     Object.assign(process.env, {
       MERIDIAN_CONFIG_DIR: join(root, "config"),
       MERIDIAN_SESSION_DIR: join(root, "sessions"),
+      MERIDIAN_DESIGN_TOKEN_PATH: join(root, "design-token.json"),
       MERIDIAN_TELEMETRY_PERSIST: "0",
       MERIDIAN_NO_UPDATE_CHECK: "1",
       MERIDIAN_CREDENTIALS_READONLY: "1",

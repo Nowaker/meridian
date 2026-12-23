@@ -1,0 +1,3 @@
+# `bun test` reads only the bunfig.toml of the directory it is started from.
+[test]
+preload = ["./preload.ts"]

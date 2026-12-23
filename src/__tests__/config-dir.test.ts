@@ -8,10 +8,10 @@
  * its own adapter instances, its own feature toggles, and no way to reach the
  * default directory's copies by accident.
  */
-import { describe, test, expect, beforeEach, afterEach } from "bun:test"
+import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test"
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { homedir, tmpdir } from "node:os"
+import * as os from "node:os"
 import { configDir, configPath, defaultConfigDir } from "../configDir"
 import {
   loadProfilesFromDisk,
@@ -22,8 +22,11 @@ import {
 import { loadAdapterInstances } from "../proxy/adapterInstances"
 import { getPricingOverrides, setPricingOverride } from "../telemetry/pricingStore"
 
-const legacyDir = join(homedir(), ".config", "meridian")
-const root = join(tmpdir(), `meridian-config-dir-${process.pid}`)
+const root = join(os.tmpdir(), `meridian-config-dir-${process.pid}`)
+/** A test may resolve the default directory only in a temporary home (src/liveState.ts). */
+const home = join(root, "home")
+const legacyDir = join(home, ".config", "meridian")
+let homeSpy: ReturnType<typeof spyOn>
 
 /**
  * A fresh pair of directories per test. loadProfilesFromDisk caches for 5s
@@ -38,6 +41,7 @@ let savedConfigDir: string | undefined
 
 beforeEach(() => {
   savedConfigDir = process.env.MERIDIAN_CONFIG_DIR
+  homeSpy = spyOn(os, "homedir").mockReturnValue(home)
   testCase++
   dirA = join(root, `a${testCase}`)
   dirB = join(root, `b${testCase}`)
@@ -47,6 +51,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  homeSpy.mockRestore()
   if (savedConfigDir !== undefined) process.env.MERIDIAN_CONFIG_DIR = savedConfigDir
   else delete process.env.MERIDIAN_CONFIG_DIR
   rmSync(root, { recursive: true, force: true })

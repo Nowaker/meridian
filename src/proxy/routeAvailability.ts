@@ -4,6 +4,7 @@ import type { RateLimitEntry } from "./rateLimitStore"
 import { newestClaudeWindows } from "./usageReserve"
 
 const MAX_USAGE_AGE_MS = 30_000
+const ANSWERED_USAGE_MAX_AGE_MS = 5 * 60_000
 
 interface RouteQuery {
   readonly provider: string
@@ -61,12 +62,46 @@ export function claudeReturnUsage(model: string, snapshot: OAuthUsageSnapshot, s
     if (modelSlug.startsWith("mythos_")) scoped.add("seven_day_mythos")
   }
   const governing = (type: string) => type === "five_hour" || type === "seven_day" || scoped.has(type)
-  if (snapshot.stale || snapshot.unreadableWindowTypes?.some(governing) || !snapshot.windows.some(window => window.type === "five_hour") ||
+  // An account without a five-hour limit (20x plans) reports no such window;
+  // one Anthropic sent but Meridian could not read is listed as unreadable.
+  if (snapshot.stale || snapshot.unreadableWindowTypes?.some(governing) ||
     !snapshot.windows.some(window => window.type === "seven_day")) return undefined
   if (family === "fable" && !snapshot.windows.some(({ type }) => type === tierScope || FABLE_ALLOWANCE.some(bucket => bucket === type))) return undefined
+  // Claude Code reports an ordinary admitted request as `allowed` with no
+  // utilization; only a refusal, a warning it cannot size, or a request paid
+  // from Extra Usage says less room.
   if (sdk.some(event => event.observedAt >= snapshot.fetchedAt &&
     (!event.rateLimitType || governing(event.rateLimitType)) &&
-    (event.status === "rejected" || event.utilization === undefined || event.resetsAt === undefined))) return undefined
+    (event.status === "rejected" || event.isUsingOverage === true ||
+      (event.status !== "allowed" && event.utilization === undefined)))) return undefined
   const windows = newestClaudeWindows(snapshot, sdk).filter(window => governing(window.type))
   return { fetchedAt: snapshot.fetchedAt, windows }
+}
+
+/**
+ * One account's return evidence, observed at the newer of two times: a clean
+ * usage reading at most 30 seconds old, or the account's last answered turn
+ * at most 30 seconds old on top of a reading at most five minutes old. The
+ * second keeps a busy account whose usage reads are being rate-limited. A
+ * refusal since the reading rules out both.
+ */
+export function claudeReturnEvidence(model: string, input: {
+  readonly now: number
+  /** The last good reading taken with the current credential. */
+  readonly reading: OAuthUsageSnapshot | undefined
+  /** Whether a later read of it failed. */
+  readonly readingFailed: boolean
+  readonly answeredAt: number | undefined
+  readonly refusedAt: number | undefined
+  readonly sdk: readonly RateLimitEntry[]
+}): Usage | undefined {
+  const { now, reading, answeredAt, refusedAt } = input
+  if (!reading || (refusedAt !== undefined && refusedAt >= reading.fetchedAt)) return undefined
+  const usage = claudeReturnUsage(model, reading, input.sdk)
+  if (!usage) return undefined
+  const recent = (at: number, maxAge: number) => Number.isFinite(at) && at <= now && now - at <= maxAge
+  const observed: number[] = []
+  if (!input.readingFailed && recent(reading.fetchedAt, MAX_USAGE_AGE_MS)) observed.push(reading.fetchedAt)
+  if (answeredAt !== undefined && recent(answeredAt, MAX_USAGE_AGE_MS) && recent(reading.fetchedAt, ANSWERED_USAGE_MAX_AGE_MS)) observed.push(answeredAt)
+  return observed.length > 0 ? { ...usage, fetchedAt: Math.max(...observed) } : undefined
 }

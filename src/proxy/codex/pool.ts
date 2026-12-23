@@ -27,6 +27,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { homedir } from "node:os"
+import { liveDefault } from "../../liveState"
 import type { CodexPoolError } from "./types"
 
 const POOL_FILE_NAME = "oc-codex-multi-auth-accounts.json"
@@ -66,7 +67,8 @@ export interface CodexPool {
  */
 export function codexPoolPath(): string {
   const override = process.env.MERIDIAN_CODEX_POOL_PATH
-  return override ? override : join(homedir(), ".opencode", POOL_FILE_NAME)
+  return override ? override
+    : liveDefault(join(homedir(), ".opencode", POOL_FILE_NAME), "set MERIDIAN_CODEX_POOL_PATH to a scratch file")
 }
 
 export interface CodexPoolResult {

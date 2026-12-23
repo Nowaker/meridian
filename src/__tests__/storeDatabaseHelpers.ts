@@ -1,20 +1,27 @@
 /**
  * Direct access to a session store's SQLite database, for tests that need to
  * see or leave rows the way another process, or an earlier version, would.
+ *
+ * In this process it goes through the store's own SQLite library. A second one
+ * (libsql) does not know which locks the first holds on the file, and closing
+ * its connection drops them all, which left "database disk image is malformed".
  */
 
 import { spyOn } from "bun:test"
-import Database from "libsql"
 import { join } from "node:path"
+import { closeDriver, NativeStatement, openDriver, type NativeDatabase } from "../proxy/session/bookkeeping/nativeDatabase"
 import { closeStoreDatabase, StoreDatabase, type WriteOutcome, type WriteTransaction } from "../proxy/session/storeDatabase"
 
-function withStoreDatabase<T>(dir: string, use: (database: Database.Database) => T): T {
-  const database = new Database(join(dir, "sessions.db"))
+function withStoreDatabase<T>(dir: string, use: (database: Pick<NativeDatabase, "exec" | "prepare">) => T): T {
+  const driver = openDriver(join(dir, "sessions.db"))
   try {
-    database.exec("PRAGMA busy_timeout = 10000")
-    return use(database)
+    driver.exec("PRAGMA busy_timeout = 10000")
+    return use({
+      exec: sql => { driver.exec(sql) },
+      prepare: sql => new NativeStatement(driver, sql),
+    })
   } finally {
-    database.close()
+    closeDriver(driver)
   }
 }
 

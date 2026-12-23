@@ -24,6 +24,7 @@
 
 import { join } from "node:path"
 import { homedir } from "node:os"
+import { chosenDirectory, liveDefault } from "./liveState"
 
 /** The directory used when MERIDIAN_CONFIG_DIR is unset. */
 export function defaultConfigDir(): string {
@@ -32,7 +33,9 @@ export function defaultConfigDir(): string {
 
 /** The directory Meridian's configuration lives in. */
 export function configDir(): string {
-  return process.env.MERIDIAN_CONFIG_DIR || defaultConfigDir()
+  const isolation = "set MERIDIAN_CONFIG_DIR to a scratch directory"
+  const chosen = process.env.MERIDIAN_CONFIG_DIR
+  return chosen ? chosenDirectory(chosen, defaultConfigDir(), isolation) : liveDefault(defaultConfigDir(), isolation)
 }
 
 /** A path inside the config directory, e.g. `configPath("profiles.json")`. */

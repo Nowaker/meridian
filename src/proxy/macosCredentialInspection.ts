@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process"
 import { fileURLToPath } from "node:url"
+import { LiveStateInTestError, inTemporaryDirectory, inTestProcess } from "../liveState"
 
 type CredentialInspection = "apple-tool" | "absent" | "incompatible" | "unavailable"
 type CredentialItem = { readonly service: string; readonly account: string }
@@ -18,6 +19,9 @@ export function inspectMacosCredential(item: CredentialItem, signal?: AbortSigna
       : "./native/meridian-macos-credential-inspection",
     moduleUrl,
   ))
+  if (inTestProcess() && !inTemporaryDirectory(helper)) {
+    return Promise.reject(new LiveStateInTestError("the login Keychain", "mock macosCredentialCommand and macosCredentialInspection"))
+  }
   return new Promise((resolve) => {
     execFile(helper, args, {
       encoding: "utf8",

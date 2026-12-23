@@ -104,6 +104,9 @@ if (phase === "seed-force" || phase === "check-force" || phase === "check-mismat
       const env = {
         HOME: home,
         USERPROFILE: home,
+        // The child runs a test file, so its home must count as scratch (src/liveState.ts).
+        TMPDIR: root,
+        MERIDIAN_DESIGN_TOKEN_PATH: join(root, "design-token.json"),
         MERIDIAN_CONFIG_DIR: join(root, "config"),
         MERIDIAN_SESSION_DIR: join(root, "sessions"),
         MERIDIAN_DEFAULT_PROFILE: "own",

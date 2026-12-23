@@ -25,8 +25,8 @@
 
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync } from "node:fs"
-import { join, dirname } from "node:path"
-import { homedir } from "node:os"
+import { dirname } from "node:path"
+import { configPath } from "../configDir"
 import { claudeLog } from "../logger"
 import { createPlatformCredentialStore, type CredentialStore } from "./tokenRefresh"
 
@@ -45,10 +45,7 @@ const MAX_ORGANIZATION_NAME_LENGTH = 200
 /** Same resolution as settings.ts, per call rather than at import, so tests
  *  can redirect it (see `src/__tests__/preload.ts`). */
 function organizationsFile(): string {
-  const override = process.env.MERIDIAN_CONFIG_DIR
-  return override
-    ? join(override, "organizations.json")
-    : join(homedir(), ".config", "meridian", "organizations.json")
+  return configPath("organizations.json")
 }
 
 /**

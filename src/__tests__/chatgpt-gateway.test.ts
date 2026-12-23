@@ -17,6 +17,7 @@ import { fakeHookCommand } from "./fakeHookCommand"
 import { hookDispatcherTestOverrides } from "../proxy/hooks"
 import { CHATGPT_MODELS } from "../proxy/upstream/provider"
 
+const savedPoolPath = process.env.MERIDIAN_CODEX_POOL_PATH
 let sdkCalls = 0
 installSdkMock(() => ({
   query: (params: unknown) => {
@@ -230,7 +231,8 @@ afterEach(() => {
   })
   globalThis.fetch = realFetch
   delete process.env.MERIDIAN_CHATGPT_CREDENTIALS
-  delete process.env.MERIDIAN_CODEX_POOL_PATH
+  if (savedPoolPath === undefined) delete process.env.MERIDIAN_CODEX_POOL_PATH
+  else process.env.MERIDIAN_CODEX_POOL_PATH = savedPoolPath
   delete process.env.MERIDIAN_CHATGPT_STORE_PATH
   rmSync(dir, { recursive: true, force: true })
   if (priorConfigDir === undefined) delete process.env.MERIDIAN_CONFIG_DIR

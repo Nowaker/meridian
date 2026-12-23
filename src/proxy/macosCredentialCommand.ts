@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import { LiveStateInTestError, inTestProcess } from "../liveState"
 
 export type MacosCredentialItem = {
   readonly service: string
@@ -77,6 +78,9 @@ function runSecurity(
   options: MacosCredentialCommandOptions, signal: AbortSignal,
   invocation: { readonly args: readonly string[]; readonly input?: string },
 ): Promise<CommandResult> {
+  if (!options.securityCommand && inTestProcess()) {
+    return Promise.reject(new LiveStateInTestError("the login Keychain", "mock macosCredentialCommand or pass a securityCommand"))
+  }
   const [file, ...prefix] = options.securityCommand ?? SECURITY_COMMAND
   return new Promise((resolve) => {
     if (signal.aborted) return resolve(failure("timeout"))

@@ -7,6 +7,7 @@
 
 import { mapStoreMutation } from "./storeMutationResult"
 import { LRUMap } from "../../utils/lruMap"
+import { LiveStateInTestError } from "../../liveState"
 import { diagnosticLog } from "../../telemetry"
 import {
   lookupSharedSession,
@@ -195,7 +196,8 @@ export async function clearSessionCache(): Promise<void> {
     } else {
       await withBookkeepingWriteAsync(directory, { scope: "store" }, clearDurable)
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof LiveStateInTestError) throw error
     return // Preserve the exported cleanup's existing best-effort error policy.
   }
 }

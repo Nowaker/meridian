@@ -15,6 +15,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
+import { chosenDirectory, liveDefault } from "../liveState"
 import { basename, isAbsolute, join } from "node:path"
 import type { BranchOrigin, TokenUsage } from "./session/lineage"
 import { isInstructionSectionState, type InstructionSectionState } from "./session/instructionSections"
@@ -260,12 +261,14 @@ export function setSessionStoreDir(dir: string | null, _opts?: { skipLocking?: b
   sessionDirOverride = dir
 }
 
+const STORE_ISOLATION = "set MERIDIAN_SESSION_DIR to a scratch directory"
+
 /** Return the directory containing the cross-process session store. */
 export function getSessionStoreDir(): string {
-  return sessionDirOverride
+  const chosen = sessionDirOverride
     || process.env.MERIDIAN_SESSION_DIR
     || process.env.CLAUDE_PROXY_SESSION_DIR
-    || getDefaultCacheDir()
+  return chosen ? chosenDirectory(chosen, join(homedir(), ".cache", "meridian"), STORE_ISOLATION) : getDefaultCacheDir()
 }
 
 /**
@@ -274,7 +277,7 @@ export function getSessionStoreDir(): string {
  * creates a symlink so sessions are preserved without user action.
  */
 function getDefaultCacheDir(): string {
-  const newDir = join(homedir(), ".cache", "meridian")
+  const newDir = liveDefault(join(homedir(), ".cache", "meridian"), STORE_ISOLATION)
   const oldDir = join(homedir(), ".cache", "opencode-claude-max-proxy")
 
   // Already using the new directory

@@ -16,6 +16,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { configPath } from "../configDir"
 import { envBool } from "../env"
+import { refuseInstalledClaude } from "../liveState"
 import { claudeLog } from "../logger"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery"
 import { uncheckedClaudeLogin, type UncheckedClaudeLogin } from "./authStatusGuard"
@@ -281,6 +282,7 @@ async function getAuthStatus(configDir: string, resolved?: ReturnType<typeof res
 }
 
 function checkProfileAuthStatus(executable: string, configDir: string): ClaudeAuthProbe {
+  refuseInstalledClaude(executable)
   const result = spawnSync(executable, ["auth", "status"], {
     encoding: "utf8",
     timeout: 5000,
@@ -536,6 +538,7 @@ async function completeManualOAuthLogin(profileId: string, configDir: string): P
 }
 
 function runNativeClaudeLogin(profileId: string, executable: string, configDir: string | undefined, options: AuthLoginOptions): boolean {
+  refuseInstalledClaude(executable)
   // The subprocess chooses and owns its browser redirect. Its exit status
   // cannot tell Meridian whether the user used the native paste fallback.
   logClaudeSignInStart(console.log, "cli", profileId, "delegated", "native_cli")

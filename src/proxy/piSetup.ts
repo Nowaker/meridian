@@ -17,6 +17,7 @@
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
+import { liveDefault } from "../liveState"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { randomUUID } from "node:crypto"
@@ -133,7 +134,7 @@ function isMeridianInstalledCopy(directory: string): boolean {
  */
 export function installPiExtension(
   pluginRoot: string,
-  agentDirectory: string = piAgentDirectory(),
+  agentDirectory: string = liveDefault(piAgentDirectory(), "pass a scratch agent directory"),
 ): PiSetupResult {
   const files = piExtensionFiles(pluginRoot)
   const target = piExtensionDirectory(agentDirectory)

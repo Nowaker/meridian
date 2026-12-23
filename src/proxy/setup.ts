@@ -13,6 +13,7 @@
 import spawn from "cross-spawn"
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs"
 import { homedir, platform } from "os"
+import { liveDefault } from "../liveState"
 import { basename, dirname, join } from "path"
 import { fileURLToPath } from "url"
 import { applyEdits, modify, parse as parseJsonc, type ParseError } from "jsonc-parser"
@@ -395,7 +396,7 @@ export function runSetup(
   configPath?: string,
   generation: OpenCodeGeneration = "v1",
 ): SetupResult {
-  const path = configPath ?? findOpencodeConfigPath()
+  const path = configPath ?? liveDefault(findOpencodeConfigPath(), "pass a scratch config path")
   const dir = dirname(path)
   const targetField = generation === "v2" ? "plugins" : "plugin"
   const otherField = generation === "v2" ? "plugin" : "plugins"

@@ -28,7 +28,7 @@ import { getPricingOverrides } from '../telemetry/pricingStore'
 import { computeSummary } from '../telemetry/percentiles'
 import { CATALOG_CLIENT_VERSION, chatGptModelList, createChatGptModelCatalog, type CatalogModel } from './chatgpt/catalog'
 import { createHash } from 'node:crypto'
-import { claudeReturnUsage, isExactClaudeWireModel, routeAvailability } from './routeAvailability'
+import { claudeReturnEvidence, isExactClaudeWireModel, routeAvailability } from './routeAvailability'
 import { freshPlanExhaustion } from './freshPlanExhaustion'
 import { capacityObservationIsFresh, CYBERSEC_PRESERVATION_HEADER, parseManagedExclusionEvidence, POLICY_PRESERVED_REASON, resolveCybersecPreservation, type ManagedExclusionEvidence } from './managedExclusionEvidence'
 import { CHATGPT_MANAGED_PROTECTION_REASONS, chatGptRefusalPoolKey, proveChatGptRouteRefusal } from './chatgpt/routeRefusal'
@@ -57,6 +57,7 @@ import type { Server } from "node:http"
 import { hostname } from "node:os"
 import { join, resolve } from "node:path"
 import { configPath } from "../configDir"
+import { refuseClaudeOnLiveLogin } from "../liveState"
 import { query } from "@anthropic-ai/claude-agent-sdk"
 import { rateLimitStore } from "./rateLimitStore"
 import { guardUpstreamIdle, UpstreamIdleError, type LateIdleDeadline } from "./streamIdleGuard"
@@ -95,7 +96,7 @@ import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { describeClaudeRenewalNotice, heldClaudeRenewal, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
+import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekLastGoodOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { buildProfileCatalog, cachedProfileCatalog, displayClaudeFacts, listChatGptPlaceholders, profileCatalogSchema, type ChatGptCatalogEntry } from "./profileCatalog"
 import { importProfileCatalog } from "./profileCatalogImport"
@@ -2100,6 +2101,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if ((custody.managedAccess || injection) && process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE === "1") {
         throw new ManagedClaudeSdkUnavailable("process-gate")
       }
+      try {
+        const env = params.options?.env ?? process.env
+        refuseClaudeOnLiveLogin(params.options?.pathToClaudeCodeExecutable,
+          env.CLAUDE_CONFIG_DIR ? resolveQueryConfigDir(env, false, params.options?.cwd) : undefined,
+          env.CLAUDE_SECURESTORAGE_CONFIG_DIR || undefined)
+      } catch (refusal) {
+        if (process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE !== "1") throw refusal
+        // Most tests install an SDK double, which starts no process and never calls this.
+        ;(params.options ??= {}).spawnClaudeCodeProcess = () => { throw refusal }
+      }
       const endTranscriptLock = clock?.start("meridian.lock.transcript")
       for (const locator of activeLocators) {
         await ensureTranscriptJournaled(locator, admissionLifecycleOptions)
@@ -2544,6 +2555,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // every request through it was being refused).
   const spentProfiles = new SpentStore()
   const claudeRefusalEvidence = new WeakMap<object, ClaudeRefusalEvidence>()
+  /** When each Claude account last answered work (not a cache warm-up). */
+  const claudeAnsweredAt = new Map<string, number>()
   const profileFactsRefresh = new ProfileFactsRefresh()
   const failoverEvents = new FailoverEventLog()
 
@@ -2853,8 +2866,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
-  /** A Claude account answered work: the pool has capacity again, so an open incident closes. */
+  /** A Claude account answered work: the pool has capacity again, so an open incident closes. A debug capture answers nothing. */
   function noteClaudeServed(profileId: string, requestId: string, routing: RoutingMode | undefined): void {
+    claudeAnsweredAt.set(profileId, Date.now())
     const spent = spentProfiles.get(profileId)
     if (spent) claudeRefusalEvidence.delete(spent)
     const recovered = failoverEvents.served({ profile: profileId, requestId, routing: routing ?? "active" })
@@ -5365,6 +5379,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           }
           return refreshed.generation
         }
+        // For a turn whose publication lost: its mapping was cleared or evicted
+        // meanwhile, not replaced. Nobody else advanced the conversation and
+        // nothing is left to resume, so the answer stands and the next turn
+        // replays the client's history (session spec, *Lost publications*). A
+        // priority turn still needs its atomic publication.
+        const mappingIsGone = (): boolean => !options.priorityPublication && durableMappingKey !== undefined
+          && lookupSharedSessionResult(durableMappingKey).status === "missing"
         // A resumed turn that must replay fresh first evicts the mapping it
         // could not continue. A fork of a borrowed source never owned that
         // mapping, so it replays without touching it.
@@ -8233,7 +8254,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             isResume,
             passthrough
           )
-          if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+          if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
           recordRequestMetric({
             ...attribution,
             requestId: requestMeta.requestId,
@@ -8385,9 +8406,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     throw new Error("Request canceled after non-stream publication")
                   }
                   if (!mappingStored && !publicationDeferred) {
-                    // A resumed keyed turn answered from durable state that
-                    // changed under it, so its answer is not authoritative.
-                    if (profileSessionId && resumeSessionId) {
+                    // Another writer advanced the conversation this resumed
+                    // keyed turn answered from: its answer is not authoritative.
+                    if (profileSessionId && resumeSessionId && !mappingIsGone()) {
                       throw new Error("Shared session mapping changed before publication")
                     }
                     // A fresh turn answered from the client's own history, so
@@ -10011,9 +10032,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     throw new Error("Request canceled after stream publication")
                   }
                   if (!mappingStored && !publicationDeferred) {
-                    // A resumed keyed turn answered from durable state that
-                    // changed under it, so its answer is not authoritative.
-                    if (profileSessionId && resumeSessionId) {
+                    // Another writer advanced the conversation this resumed
+                    // keyed turn answered from: its answer is not authoritative.
+                    if (profileSessionId && resumeSessionId && !mappingIsGone()) {
                       throw new Error("Shared session mapping changed before publication")
                     }
                     // A fresh turn answered from the client's own history, so
@@ -10670,7 +10691,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   isResume,
                   passthrough
                 )
-                if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+                if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
                 recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
@@ -11160,9 +11181,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   }
                   if (!mappingStored) {
                     // Recovered tool calls remain incomplete on the wire unless
-                    // their exact fork wins publication. A fingerprint CAS loss
-                    // is not authority to expose a terminal checkpoint either.
-                    throw new Error("Shared session mapping changed before recovery publication")
+                    // their exact fork wins publication or no mapping is left,
+                    // as after the eviction above. A fingerprint CAS loss is not
+                    // authority to expose a terminal checkpoint either: chats
+                    // without a session id take no turn lock.
+                    if (!profileSessionId || !mappingIsGone()) {
+                      throw new Error("Shared session mapping changed before recovery publication")
+                    }
+                    claudeLog("session.keyed_publication_lost", { mode: "recovery" })
+                    void sweepSessionGc()
                   } else {
                     mappingExpectedGeneration = mappingStored
                     if (managedForkTarget?.sessionId === currentSessionId) {
@@ -11226,7 +11253,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 if (lastUsage) logUsage(requestMeta.requestId, lastUsage)
                 const recoverTotalMs = Date.now() - requestStartAt
                 const recoverQueueWaitMs = totalQueueWaitMs(requestMeta)
-                if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+                if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
                 recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
@@ -11382,7 +11409,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 if (lastUsage) logUsage(requestMeta.requestId, lastUsage)
                 const cappedTotalMs = Date.now() - requestStartAt
                 const cappedQueueWaitMs = totalQueueWaitMs(requestMeta)
-                if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+                if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
                 recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
@@ -12615,7 +12642,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         heldProfileIds: routingHeldProfileIds(),
       })
       const observed = await Promise.all(pool().profiles.flatMap(profile => {
-        if ((profile.type ?? "claude-max") !== "claude-max" || !peekSuccessfulOAuthUsage(profile.id)) return []
+        if ((profile.type ?? "claude-max") !== "claude-max" || !peekLastGoodOAuthUsage(profile.id)) return []
         const account = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, profile.id)
         const store = credentialStoreForProfile(account)
         if (!store) return []
@@ -12634,10 +12661,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           typeof credential?.accessToken !== "string" || !credential.accessToken || !Number.isFinite(credential.expiresAt) || credential.expiresAt <= checkedAt ||
           authLifecycleFor(store.refreshKey)?.firstUnauthedAt !== undefined) return []
         const tokenDigest = createHash("sha256").update(credential.accessToken).digest("hex")
-        const snapshot = peekSuccessfulOAuthUsage(id, tokenDigest)
+        const snapshot = peekLastGoodOAuthUsage(id, tokenDigest)
         if (!snapshot?.extraUsage) return []
-        const sdk = rateLimitStore.getAll(id)
-        const usage = claudeReturnUsage(model, snapshot, sdk)
+        const usage = claudeReturnEvidence(model, { now: checkedAt, reading: snapshot,
+          readingFailed: !peekSuccessfulOAuthUsage(id, tokenDigest), answeredAt: claudeAnsweredAt.get(id),
+          refusedAt: spentProfiles.get(id)?.at, sdk: rateLimitStore.getAll(id) })
         if (!usage || !routeAvailability(query, [usage], checkedAt).available || usageReserveHold(usage.windows, reserves[id], checkedAt)) return []
         if (accountOffersModelEffort(id, query, { now: checkedAt, tokenDigest })) return [usage]
         if (accountModelReadDue(id, checkedAt, tokenDigest)) catalogProbe ??= candidate

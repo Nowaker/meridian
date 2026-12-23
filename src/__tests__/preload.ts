@@ -6,6 +6,7 @@
 import { afterAll } from "bun:test"
 import { mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
+import { join } from "node:path"
 import "./fixtures/bookkeeping-engine-preload.mjs"
 import { removeTestDir, sweepStaleTestDirs, testDirsFor } from "./test-tmp-dirs"
 
@@ -77,6 +78,12 @@ afterAll(() => {
 })
 process.env.MERIDIAN_CONFIG_DIR = configDir
 process.env.MERIDIAN_SESSION_DIR = sessionDir
+// These defaults ignore MERIDIAN_CONFIG_DIR, and a test process may not use
+// them (src/liveState.ts).
+process.env.MERIDIAN_DESIGN_TOKEN_PATH = join(configDir, "design-token.json")
+process.env.MERIDIAN_UPDATE_CHECK_PATH = join(configDir, "update-check.json")
+process.env.MERIDIAN_PLUGIN_UPDATE_CHECK_PATH = join(configDir, "plugin-update-check.json")
+process.env.MERIDIAN_CODEX_POOL_PATH = join(configDir, "codex-pool.json")
 // `os.tmpdir()` reads TMPDIR on every call (TMP and TEMP on Windows).
 process.env.TMPDIR = tempDir
 process.env.TMP = tempDir

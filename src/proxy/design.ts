@@ -14,6 +14,7 @@
  * This module holds all logic; server.ts only mounts routes.
  */
 import { homedir } from "node:os"
+import { liveDefault } from "../liveState"
 import { join, dirname } from "node:path"
 import { mkdir, readFile } from "node:fs/promises"
 import { claudeLog } from "../logger"
@@ -55,7 +56,8 @@ export interface DesignTokenStore {
 }
 
 export function defaultDesignTokenPath(): string {
-  return process.env.MERIDIAN_DESIGN_TOKEN_PATH || join(homedir(), ".config", "meridian", "design-token.json")
+  return process.env.MERIDIAN_DESIGN_TOKEN_PATH
+    || liveDefault(join(homedir(), ".config", "meridian", "design-token.json"), "set MERIDIAN_DESIGN_TOKEN_PATH to a scratch file")
 }
 
 export function createFileDesignTokenStore(path: string = defaultDesignTokenPath()): DesignTokenStore {

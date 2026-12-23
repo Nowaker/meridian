@@ -117,7 +117,7 @@ let proxy: ReturnType<typeof createProxyServer>
 let requests: number
 let configured: ProfileConfig[]
 let defaultUsable: boolean
-const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_SESSION_STORE_DIR", "MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_CLAUDE_SDK_ACCESS_ONLY", "MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER", "MERIDIAN_CACHE_KEEPALIVE", "CLAUDE_CODE_OAUTH_TOKEN", "MERIDIAN_PASSTHROUGH", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER"] as const
+const environment = ["CLAUDE_CONFIG_DIR", "MERIDIAN_CONFIG_DIR", "MERIDIAN_SESSION_STORE_DIR", "MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_CLAUDE_SDK_ACCESS_ONLY", "MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER", "MERIDIAN_CACHE_KEEPALIVE", "CLAUDE_CODE_OAUTH_TOKEN", "MERIDIAN_PASSTHROUGH", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER"] as const
 let saved: ReadonlyArray<string | undefined>
 
 beforeEach(() => {
@@ -784,6 +784,8 @@ test.each(["api", "setup"] as const)("opt-in preserves %s auth and does not trac
   configured[0] = mode === "api"
     ? { id: "fixture-profile", type: "api", apiKey: suppliedKey }
     : { id: "fixture-profile", type: "oauth-token", oauthToken: suppliedSetup }
+  // An API-key profile has no config directory of its own.
+  if (mode === "api") process.env.CLAUDE_CONFIG_DIR = join(root, "api-claude")
   await registerKeepalive()
   expect(await (await requestBeat()).json()).toMatchObject({ outcome: "untracked" })
   expect(launches).toEqual([mode])
