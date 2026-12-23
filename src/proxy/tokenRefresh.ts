@@ -350,12 +350,20 @@ function buildFileStore(filePath: string): CredentialStore {
         mkdirSync(dirname(absPath), { recursive: true })
         const contents = Buffer.from(serializeCredentials(credentials))
         // Over the old contents, not after emptying the file: a write that
-        // fails (a full disk) must leave the stored login as it was. Not a
-        // rename either, which would replace a symlink or a bind-mounted file.
-        const fd = openSync(absPath, existsSync(absPath) ? "r+" : "w")
+        // fails part way (a full disk) can then put the stored login back into
+        // the space the file still has. Not a rename, which would replace a
+        // symlink or a bind-mounted file.
+        const previous = existsSync(absPath) ? readFileSync(absPath) : undefined
+        const fd = openSync(absPath, previous ? "r+" : "w")
+        const overwrite = (bytes: Buffer) => {
+          for (let at = 0; at < bytes.length;) at += writeSync(fd, bytes, at, bytes.length - at, at)
+          ftruncateSync(fd, bytes.length)
+        }
         try {
-          if (writeSync(fd, contents, 0, contents.length, 0) !== contents.length) throw new Error("short write")
-          ftruncateSync(fd, contents.length)
+          overwrite(contents)
+        } catch (error) {
+          if (previous) overwrite(previous)
+          throw error
         } finally {
           closeSync(fd)
         }
@@ -467,8 +475,9 @@ export async function readStoredCredentialPresence(store: CredentialStore): Prom
  * Returns true when readers of the store in this process now get a renewed
  * token, false on any failure. That includes a renewal the store could not
  * take yet: it is held and saved in the background (claudeRenewalCustody.ts),
- * and asking again saves it rather than renewing a second time, unless it is
- * itself within `dueWithinMs` of expiry. Concurrent calls share one in-flight
+ * and asking again saves it rather than renewing a second time, unless its
+ * access token is within `dueWithinMs` of expiry or was refused upstream
+ * (`noteClaudeTokenRejected`). Concurrent calls share one in-flight
  * request so only one network round-trip is made.
  *
  * @param store  Override the credential store (for testing).
@@ -549,7 +558,7 @@ async function doRefresh(store: CredentialStore, dueWithinMs: number): Promise<b
     const { outcome } = await saveClaudeRenewal(held)
     if (outcome !== "superseded") {
       const renewed = held.over(held.base)
-      if (renewed.claudeAiOauth.expiresAt - Date.now() > dueWithinMs) return true
+      if (!held.rejected && renewed.claudeAiOauth.expiresAt - Date.now() > dueWithinMs) return true
       // The store still has a retired refresh token, so the held one is the only one that can renew.
       if (outcome === "unsaved") return exchangeRefreshToken(store, renewed, [...held.replaced, held.pair])
     }

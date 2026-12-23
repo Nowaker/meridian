@@ -12,7 +12,9 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { settleAuthLifecycleWrites } from "../proxy/authLifecycle"
 import { onClaudeRenewalNotice, settleClaudeRenewals, type ClaudeRenewalNotice } from "../proxy/claudeRenewalCustody"
+import * as fs from "node:fs"
 import * as keychain from "../proxy/macosCredentialCommand"
+import { fetchOAuthUsageResult } from "../proxy/oauthUsage"
 import { deadClaudeLogin, liveOwnClaudeCredential } from "../proxy/profileLoginState"
 import { applyProfileRemove } from "../proxy/profileRemove"
 import { applyProfileRename } from "../proxy/profileRename"
@@ -317,6 +319,45 @@ test("a held login that is itself due renews with its own refresh token, and rep
   expect(await retry()).toMatchObject({ state: "saved" })
 
   expect(inKeychain()).toMatchObject({ accessToken: "access-2", refreshToken: "refresh-2" })
+})
+
+test("a 401 renews the held login with its own token only when the held access token drew it", async () => {
+  await holdRenewal()
+  const usage = (rejected: string) => fetchOAuthUsageResult({ store: platformStore(), force: true, profileId: `held-${rejected}`,
+    fetchImpl: async (_url, init) => new Headers(init?.headers).get("authorization") === `Bearer ${rejected}`
+      ? new Response(null, { status: 401 }) : Response.json({}) })
+
+  await usage("access-0")
+  expect(await refreshOAuthToken(platformStore())).toBe(true)
+  expect(endpoint.sent).toEqual(["refresh-0"])
+
+  await usage("access-1")
+  expect(endpoint.sent).toEqual(["refresh-0", "refresh-1"])
+  expect((await platformStore().read())?.claudeAiOauth.accessToken).toBe("access-2")
+  expect(inKeychain()).toMatchObject({ refreshToken: "refresh-0" })
+})
+
+test("a file write that fails part way puts the stored login back", async () => {
+  setCredentialStorePlatformForTests("linux")
+  const file = configDirToCredentialsFile(profileDir())
+  const before = JSON.stringify(login(0))
+  writeFileSync(file, before)
+  const real = fs.writeSync
+  const write = spyOn(fs, "writeSync")
+  write.mockImplementationOnce(((fd: number, contents: Buffer, offset: number, length: number, position: number) =>
+    real(fd, contents, offset, Math.floor(length / 2), position)) as typeof fs.writeSync)
+  write.mockImplementationOnce(() => { throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" }) })
+  try {
+    expect(await platformStore().write(login("longer-than-the-first"))).toBe(false)
+    expect(readFileSync(file, "utf8")).toBe(before)
+
+    write.mockImplementationOnce(((fd: number, contents: Buffer, offset: number, length: number, position: number) =>
+      real(fd, contents, offset, Math.floor(length / 2), position)) as typeof fs.writeSync)
+    expect(await platformStore().write(login(7))).toBe(true)
+    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ claudeAiOauth: { refreshToken: "refresh-7" } })
+  } finally {
+    write.mockRestore()
+  }
 })
 
 test("a second renewal recognises the first one's write that landed unseen", async () => {

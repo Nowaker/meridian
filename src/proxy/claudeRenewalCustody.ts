@@ -55,6 +55,8 @@ export interface HeldClaudeRenewal extends ClaudeRenewal {
   settled?: SettledSave
   /** A save was tried before, so an earlier write may have landed or the store may have moved on. */
   tried?: boolean
+  /** Upstream answered 401 to the held access token, so serving it on is no use. */
+  rejected?: boolean
   timer?: ReturnType<typeof setTimeout>
   retryMs: number
   /** The last notice sent, so only a change is reported. */
@@ -70,6 +72,16 @@ const isHeld = (renewal: HeldClaudeRenewal) => held.get(keyOf(renewal.store)) ==
 
 export function heldClaudeRenewal(store: CredentialStore): HeldClaudeRenewal | undefined {
   return held.get(keyOf(store))
+}
+
+/**
+ * Upstream refused `accessToken`. If it is the held one, the next refresh
+ * renews it with the held refresh token. A 401 for the login it replaced, from
+ * a request that started earlier, says nothing about it.
+ */
+export function noteClaudeTokenRejected(store: CredentialStore, accessToken: string): void {
+  const renewal = heldClaudeRenewal(store)
+  if (renewal?.pair.accessToken === accessToken) renewal.rejected = true
 }
 
 /** Take custody of a renewal. Synchronous and first after the reply, so nothing can fail in between. */

@@ -730,6 +730,17 @@ test("access-only custody serves a held login without waiting for its save", asy
   expect(launches).toEqual(["renewed"])
 })
 
+test("a 401 on a held login renews it although the store still refuses the save", async () => {
+  setUpProfile(true)
+  await holdRenewal()
+  rejectRenewed = true
+  beforeRefusal = async () => { rejectRenewed = false }
+
+  expect((await request()).status).toBe(200)
+  expect(launches).toEqual(["renewed", "renewed"])
+  expect(requests).toBe(1)
+})
+
 async function registerKeepalive(): Promise<void> {
   rejectInitial = false
   emitKeepaliveUsage = true

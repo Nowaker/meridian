@@ -93,7 +93,7 @@ import { CLAUDE_SIGN_IN_RELAY, claudeSignInRelayUrl, handleClaudeSignInRelay, is
 import { claudeLoopbackProbeMarker, createClaudeCallbackRelay } from "./claudeCallbackRelay"
 import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
-import { describeClaudeRenewalNotice, heldClaudeRenewal, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
+import { describeClaudeRenewalNotice, heldClaudeRenewal, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
@@ -2143,6 +2143,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         yield message
       }
     } catch (error) {
+      if (sdkQuery && managedAccess && custody.managedAccess?.store && error instanceof Error && isExpiredTokenError(error.message)) {
+        noteClaudeTokenRejected(custody.managedAccess.store, managedAccess.accessToken)
+      }
       if (sdkQuery && !signal.aborted) {
         const oauthRefusal = ClaudeSdkOAuthRefusal.fromTerminalError(error, () => injection
           ? { kind: "injected", id: injection.generation }
@@ -17165,7 +17168,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     const sweep = () => {
       profileTokenSweeps = Promise.all([profileTokenSweeps,
         ensureFreshTokenForProfiles(finalConfig, injections, () => closePromise !== undefined)
-          .catch((error: unknown) => console.error("[PROXY] Profile token sweep failed:", error))])
+          .catch((error: unknown) => console.error("[PROXY] Profile token sweep failed:", error))]).then(() => undefined)
     }
     sweep()
     profileTokenRefreshInterval = setInterval(sweep, PROFILE_TOKEN_REFRESH_MS)
