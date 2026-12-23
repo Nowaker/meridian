@@ -49,19 +49,19 @@
 
     "@anthropic-ai/claude-agent-sdk-win32-x64": ["@anthropic-ai/claude-agent-sdk-win32-x64@0.2.141", "", { "os": "win32", "cpu": "x64" }, "sha512-IXuP29YJuWbR5Q6xOHrjFVGG54V2s1FC61UVNwEN5fpxL09MwPnbwtQL6fqgzt/U1MP7vWAwpXZriYAklkH/mg=="],
 
-    "@anthropic-ai/claude-code": ["@anthropic-ai/claude-code@2.1.354", "", { "optionalDependencies": { "@anthropic-ai/claude-code-darwin-arm64": "2.1.354", "@anthropic-ai/claude-code-darwin-x64": "2.1.354", "@anthropic-ai/claude-code-linux-arm64": "2.1.354", "@anthropic-ai/claude-code-linux-arm64-musl": "2.1.354", "@anthropic-ai/claude-code-linux-x64": "2.1.354", "@anthropic-ai/claude-code-linux-x64-musl": "2.1.354", "@anthropic-ai/claude-code-win32-arm64": "2.1.354", "@anthropic-ai/claude-code-win32-x64": "2.1.354" }, "hasInstallScript": true, "bin": { "claude": "bin/claude.exe" } }, "sha512-dAmxxACA5GCdVTKSOaCAVYEQE6Ni7rDi9eDGBHdIIP0psf/d4u3IobnpmMTINtMmbu6Svkn4My8G01H5PjhOGA=="],
+    "@anthropic-ai/claude-code": ["@anthropic-ai/claude-code@2.1.354", "", { "optionalDependencies": { "@anthropic-ai/claude-code-darwin-arm64": "2.1.354", "@anthropic-ai/claude-code-darwin-x64": "2.1.354", "@anthropic-ai/claude-code-linux-arm64": "2.1.354", "@anthropic-ai/claude-code-linux-arm64-musl": "2.1.354", "@anthropic-ai/claude-code-linux-x64": "2.1.354", "@anthropic-ai/claude-code-linux-x64-musl": "2.1.354", "@anthropic-ai/claude-code-win32-arm64": "2.1.354", "@anthropic-ai/claude-code-win32-x64": "2.1.354" }, "bin": { "claude": "bin/claude.exe" } }, "sha512-dAmxxACA5GCdVTKSOaCAVYEQE6Ni7rDi9eDGBHdIIP0psf/d4u3IobnpmMTINtMmbu6Svkn4My8G01H5PjhOGA=="],
 
     "@anthropic-ai/claude-code-darwin-arm64": ["@anthropic-ai/claude-code-darwin-arm64@2.1.354", "", { "os": "darwin", "cpu": "arm64" }, "sha512-ssJKq5FuFMEhszkBsV61YFcT0slAqs6cpok9pzAVDIyW4V1lEFy+nnPfIxhXETD2DwMPHw7SexmAIRKNro++yQ=="],
 
     "@anthropic-ai/claude-code-darwin-x64": ["@anthropic-ai/claude-code-darwin-x64@2.1.354", "", { "os": "darwin", "cpu": "x64" }, "sha512-TTAWcs9aGo/vL7mjM75ELcvUOLmTyKEyKbjQmjtr54JV+WjKPGyJc7OqA379L3xiUmXVJIRaz4+/n4sTfeTqyQ=="],
 
-    "@anthropic-ai/claude-code-linux-arm64": ["@anthropic-ai/claude-code-linux-arm64@2.1.354", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-7NuhmtpsLy/A4SAg7MU1StPMSjnu20Ax1tB3Y22a1rinZR9bh2xl58eqotU8hltbcrQfrhvHkeUa0tfPl0TL4A=="],
+    "@anthropic-ai/claude-code-linux-arm64": ["@anthropic-ai/claude-code-linux-arm64@2.1.354", "", { "os": "linux", "cpu": "arm64" }, "sha512-7NuhmtpsLy/A4SAg7MU1StPMSjnu20Ax1tB3Y22a1rinZR9bh2xl58eqotU8hltbcrQfrhvHkeUa0tfPl0TL4A=="],
 
-    "@anthropic-ai/claude-code-linux-arm64-musl": ["@anthropic-ai/claude-code-linux-arm64-musl@2.1.354", "", { "os": "linux", "cpu": "arm64", "libc": "musl" }, "sha512-BZemWV5BaBaN/cKThLIedYpVbmg+l5iAWZZQnalLNnHo9Nu3HNra8DRaEIX3m/FN8jwOiBELvS5NbxqP05pxLA=="],
+    "@anthropic-ai/claude-code-linux-arm64-musl": ["@anthropic-ai/claude-code-linux-arm64-musl@2.1.354", "", { "os": "linux", "cpu": "arm64" }, "sha512-BZemWV5BaBaN/cKThLIedYpVbmg+l5iAWZZQnalLNnHo9Nu3HNra8DRaEIX3m/FN8jwOiBELvS5NbxqP05pxLA=="],
 
-    "@anthropic-ai/claude-code-linux-x64": ["@anthropic-ai/claude-code-linux-x64@2.1.354", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ=="],
+    "@anthropic-ai/claude-code-linux-x64": ["@anthropic-ai/claude-code-linux-x64@2.1.354", "", { "os": "linux", "cpu": "x64" }, "sha512-+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ=="],
 
-    "@anthropic-ai/claude-code-linux-x64-musl": ["@anthropic-ai/claude-code-linux-x64-musl@2.1.354", "", { "os": "linux", "cpu": "x64", "libc": "musl" }, "sha512-ABWSe5mD22csZpf7r87d0tJYDZDwphMLr1RqFzJgLdqtJk+7pnq3FO8dmB2bZKIpW9gbm/hJA0y/SZ+5rRb/WA=="],
+    "@anthropic-ai/claude-code-linux-x64-musl": ["@anthropic-ai/claude-code-linux-x64-musl@2.1.354", "", { "os": "linux", "cpu": "x64" }, "sha512-ABWSe5mD22csZpf7r87d0tJYDZDwphMLr1RqFzJgLdqtJk+7pnq3FO8dmB2bZKIpW9gbm/hJA0y/SZ+5rRb/WA=="],
 
     "@anthropic-ai/claude-code-win32-arm64": ["@anthropic-ai/claude-code-win32-arm64@2.1.354", "", { "os": "win32", "cpu": "arm64" }, "sha512-ekn2Ni4huU8nalrAu5Zsap6mnvs3G6SQ7CgF69vPWcouCbkp7vaZvWWIOw07Ik2Qkq6sa6UqPNOSe8pltR026Q=="],
 
