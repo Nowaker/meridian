@@ -56,9 +56,11 @@ describe("GIT_STATUS_PROVENANCE_NOTE", () => {
   it("contradicts the preset's 'start of the conversation' claim", () => {
     // The note is useful only if it names the preset's false temporal claim;
     // a vague "git status may be stale" would not explain that the snapshot is
-    // current for this request rather than fixed at conversation start.
+    // taken when the SDK session starts, which a replay moves past the
+    // conversation's start.
     expect(GIT_STATUS_PROVENANCE_NOTE).toContain("start of the conversation")
-    expect(GIT_STATUS_PROVENANCE_NOTE).toContain("recomputed at the start of every turn")
+    expect(GIT_STATUS_PROVENANCE_NOTE).toContain("does not update afterwards")
+    expect(GIT_STATUS_PROVENANCE_NOTE).toContain("replays an earlier conversation into a fresh session")
   })
 
   it("tells the model the block is not evidence of provenance", () => {

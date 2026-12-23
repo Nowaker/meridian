@@ -495,32 +495,36 @@ export function buildCwdNote(
  * long-lived process serves the whole conversation, so the snapshot really is
  * from its start.
  *
- * Meridian breaks that invariant. Every turn is a separate HTTP request and a
- * separate `query()`, so the SDK recomputes the block each time while it keeps
- * asserting it is the conversation's starting state. Files the model created in
- * earlier turns therefore reappear as apparently pre-existing work, and the
- * model concludes it overwrote the user's uncommitted changes — #694, where it
- * reported destroying two work-in-progress files it had written itself.
+ * Meridian breaks that invariant whenever it starts a fresh SDK session for a
+ * conversation already under way: a replay of the client's history (after a
+ * lost mapping or a compaction, for example) gets a block computed at that
+ * moment, still labelled the conversation's starting state. Files the
+ * model created in earlier turns then appear as apparently pre-existing work,
+ * and the model concludes it overwrote the user's uncommitted changes — #694,
+ * where it reported destroying two work-in-progress files it had written
+ * itself.
  *
- * Verified live: a file created by a third party after session start appears in
- * the block under the "start of the conversation" caveat, on a session whose
- * lineage is an unbroken continuation chain. This is not a history-loss bug, so
- * the resume fixes (#705, #719) do not address it.
+ * #694 was verified live as a block recomputed on every turn of an unbroken
+ * continuation chain. Claude Code 2.1.354 no longer does that: on `--resume`,
+ * fork or not, it resends the first turn's block from the transcript, so the
+ * block is frozen when the SDK session starts and only a replay recomputes it.
  *
  * Only meaningful alongside the preset — it is the preset that injects the block
- * being corrected — so it is appended in that branch only.
+ * being corrected — so it is appended in that branch only, and not for a
+ * passthrough child that runs without the block (suppressesGitContext).
  */
 export const GIT_STATUS_PROVENANCE_NOTE =
   `\n\n<meridian-note>\n` +
-  `You are reached through a proxy that issues a separate request per turn, so ` +
-  `the \`gitStatus\` block in your system prompt is recomputed at the start of ` +
-  `every turn — despite its claim to describe "the start of the conversation". ` +
-  `Read it as the working tree as of this turn and nothing more. It is not ` +
-  `evidence that a file predates the conversation: files you yourself created or ` +
-  `edited in earlier turns appear in it exactly like pre-existing changes. To ` +
-  `judge whether something predates the conversation, rely on the conversation ` +
-  `history and your own prior tool calls, and run \`git status\` when you need ` +
-  `the current tree.\n` +
+  `You are reached through a proxy. The \`gitStatus\` block in your context was ` +
+  `taken when this SDK session started and does not update afterwards. That can ` +
+  `be later than the start of the conversation, despite the block's claim to ` +
+  `describe "the start of the conversation": when the proxy replays an earlier ` +
+  `conversation into a fresh session, the block is taken at that replay. It is ` +
+  `not evidence that a file predates the conversation: files you yourself ` +
+  `created or edited in earlier turns can appear in it exactly like ` +
+  `pre-existing changes. To judge whether something predates the conversation, ` +
+  `rely on the conversation history and your own prior tool calls, and run ` +
+  `\`git status\` when you need the current tree.\n` +
   `</meridian-note>`
 
 /**
