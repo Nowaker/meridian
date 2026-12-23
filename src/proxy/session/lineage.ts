@@ -629,16 +629,28 @@ export function holdsLastReply(session: SessionState, message: { role: string; c
  * assistant message after the next user or system message is not that reply
  * (another provider's turn after an automatic switch, an unclaimed partial
  * answer), and a resume would drop it without a word.
+ *
+ * With `checkCalls` (passthrough under a client's own key) the reply's calls
+ * are checked too. A passthrough session publishes a reply that showed the
+ * client calls only with exactly those calls pending; every other such turn
+ * drops its mapping (server.ts, where a tool turn without a completed early
+ * stop is invalidated or evicted). So a call that is not pending, such as
+ * another provider's after the session's own text reply was undone, is not
+ * the session's. A text reply in that place cannot be told apart.
  */
 export function hasForeignSteps(
   result: LineageResult,
   messages: ReadonlyArray<{ role: string; content: unknown }>,
+  checkCalls: boolean,
 ): boolean {
   if (result.type !== "continuation" && result.type !== "compaction") return false
+  const pending = checkCalls ? new Set(result.session.passthroughToolCallIds ?? []) : undefined
   // A delta opening inside the stored history's last user message carries the
   // rest of it first; the reply follows that message.
   let next = result.type === "continuation" && result.resumeContentFrom !== undefined ? result.resumeFrom + 1 : result.resumeFrom
-  while (next < messages.length && messages[next]!.role === "assistant") next++
+  for (; next < messages.length && messages[next]!.role === "assistant"; next++) {
+    if (pending && toolCallIds(messages[next]!.content).some(id => !pending.has(id as string))) return true
+  }
   return messages.slice(next).some(message => message.role === "assistant")
 }
 

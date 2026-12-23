@@ -321,37 +321,48 @@ describe("transcript-format imitation (#496 self-talk regression)", () => {
   const transcriptMarker = /(^|\n)(Human|Assistant): /
 
   it("resume delta: no transcript markers, assistant delta dropped, results attributed", async () => {
-    const app = createTestApp()
-    // Turn 1 — establish the session
-    await postWithSession(app, "sess-selftalk", [
-      { role: "user", content: "edit the config file" },
-    ], "sdk-selftalk")
-    const initialSessionId = getCaptured()?.options?.sessionId
-    expect(initialSessionId).toMatch(/^[0-9a-f-]{36}$/)
+    // The text rendering of a resumed tool round. In passthrough the session
+    // would have forwarded the call and resume at its checkpoint with
+    // structured results, and a session that answered with text (as turn 1
+    // does here) never showed the client a call to return.
+    const savedPassthrough = process.env.MERIDIAN_PASSTHROUGH
+    process.env.MERIDIAN_PASSTHROUGH = "0"
+    try {
+      const app = createTestApp()
+      // Turn 1 — establish the session
+      await postWithSession(app, "sess-selftalk", [
+        { role: "user", content: "edit the config file" },
+      ], "sdk-selftalk")
+      const initialSessionId = getCaptured()?.options?.sessionId
+      expect(initialSessionId).toMatch(/^[0-9a-f-]{36}$/)
 
-    // Turn 2 — client returns the executed tool round-trip
-    capturedParams = null
-    await postWithSession(app, "sess-selftalk", [
-      { role: "user", content: "edit the config file" },
-      { role: "assistant", content: [
-        { type: "text", text: "I'll edit that file now." },
-        { type: "tool_use", id: "tu_st1", name: "edit", input: { filePath: "a.yml", oldString: "x", newString: "y" } },
-      ]},
-      { role: "user", content: [
-        { type: "tool_result", tool_use_id: "tu_st1", content: "Edit applied successfully." },
-      ]},
-    ], "sdk-selftalk")
+      // Turn 2 — client returns the executed tool round-trip
+      capturedParams = null
+      await postWithSession(app, "sess-selftalk", [
+        { role: "user", content: "edit the config file" },
+        { role: "assistant", content: [
+          { type: "text", text: "I'll edit that file now." },
+          { type: "tool_use", id: "tu_st1", name: "edit", input: { filePath: "a.yml", oldString: "x", newString: "y" } },
+        ]},
+        { role: "user", content: [
+          { type: "tool_result", tool_use_id: "tu_st1", content: "Edit applied successfully." },
+        ]},
+      ], "sdk-selftalk")
 
-    expect(getCaptured()?.options?.resume).toBe(initialSessionId)
-    const prompt = promptToString(getCaptured()?.prompt)
-    expect(prompt).not.toMatch(transcriptMarker)
-    // The assistant's delta text must NOT be replayed — the resumed SDK
-    // session already contains that turn; re-sending it as user text is the
-    // imitation seed.
-    expect(prompt).not.toContain("I'll edit that file now.")
-    // The tool result (the genuinely new information) must be present + attributed.
-    expect(prompt).toContain("Edit applied successfully.")
-    expect(prompt).toContain("[your edit a.yml")
+      expect(getCaptured()?.options?.resume).toBe(initialSessionId)
+      const prompt = promptToString(getCaptured()?.prompt)
+      expect(prompt).not.toMatch(transcriptMarker)
+      // The assistant's delta text must NOT be replayed — the resumed SDK
+      // session already contains that turn; re-sending it as user text is the
+      // imitation seed.
+      expect(prompt).not.toContain("I'll edit that file now.")
+      // The tool result (the genuinely new information) must be present + attributed.
+      expect(prompt).toContain("Edit applied successfully.")
+      expect(prompt).toContain("[your edit a.yml")
+    } finally {
+      if (savedPassthrough === undefined) delete process.env.MERIDIAN_PASSTHROUGH
+      else process.env.MERIDIAN_PASSTHROUGH = savedPassthrough
+    }
   })
 
   it("fresh multi-turn replay: assistant turns bracketed, no transcript markers", async () => {

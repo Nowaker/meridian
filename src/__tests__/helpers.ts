@@ -227,3 +227,38 @@ export const BASH_TOOL = {
     required: ["command"],
   },
 }
+
+// --- Passthrough forwarding ---
+
+const FORWARDED = Symbol("forwarded through PreToolUse")
+
+/**
+ * An SDK turn that calls one client tool as passthrough forwards it: the call,
+ * the denial that hands it to the client, and the query's result, which is
+ * what lets Meridian publish the session with the call pending. A mock passes
+ * each message it yields to {@link forwardThroughHook}.
+ */
+export function forwardedToolTurn(id: string, name: string, input: Record<string, unknown> = {}, lead?: string): SDKMessage[] {
+  const call = assistantMessage([...(lead ? [{ type: "text", text: lead }] : []), { type: "tool_use", id, name, input }])
+  Object.defineProperty(call, FORWARDED, { value: true })
+  return [call, {
+    type: "user",
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "forwarded to client", is_error: true }] },
+    parent_tool_use_id: null,
+    uuid: crypto.randomUUID(),
+    session_id: "test-session",
+  } as unknown as SDKMessage, { type: "result", subtype: "success", is_error: false, session_id: "test-session" } as unknown as SDKMessage]
+}
+
+/**
+ * The SDK asks PreToolUse before each tool a forwarded turn calls. Not awaited:
+ * passthrough holds the denial until the turn's boundary.
+ */
+export function forwardThroughHook(message: unknown, options: { hooks?: unknown } | undefined): void {
+  if (!message || !(message as Record<symbol, unknown>)[FORWARDED]) return
+  const hook = (options?.hooks as { PreToolUse?: Array<{ hooks: Array<(input: unknown, id: unknown, ctx: unknown) => unknown> }> } | undefined)
+    ?.PreToolUse?.[0]?.hooks?.[0]
+  for (const block of ((message as { message?: { content?: unknown[] } }).message?.content ?? []) as Array<{ type?: string; id?: string; name?: string; input?: unknown }>) {
+    if (block?.type === "tool_use") void Promise.resolve(hook?.({ tool_name: block.name, tool_use_id: block.id, tool_input: block.input }, undefined, { signal: new AbortController().signal }))
+  }
+}

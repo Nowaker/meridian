@@ -5959,7 +5959,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // the source's raw lineage, and a durable checkpoint advanced by
         // interleaved calls and results resumes as before.
         const foreignSteps = isResume && !borrowsForkSource && !advancesDurableCheckpoint
-          && hasForeignSteps(lineageResult, lineageMessages)
+          && hasForeignSteps(lineageResult, lineageMessages, passthrough && !carriesSynthesizedSessionKey)
         const executionReplay = executionHistory.changed || Boolean(cachedSession && !cachedSession.lineageHash)
           || agentContextReplay || systemPromptReset || reaskedReply || foreignSteps
         const executionReplayToolSessionId = executionReplay && isResume ? resumeSessionId : undefined

@@ -139,11 +139,14 @@ It covers:
 - rarely, a note or queued message the client places before the session's
   reply, which makes that reply look like a step after it: it replays.
 
-Not detected yet: a step that takes the reply's own place, such as another
-provider's tool call right after the stored history, after the session's own
-text reply was undone. It needs positive evidence of which calls the session
-showed the client in its last reply; missing pending tool ids do not prove
-that, since a session published without an early stop stores none.
+A step can also take the reply's own place: another provider's tool call
+right after the stored history, after the session's own text reply was undone.
+In passthrough under the client's own key, a call there that the session does
+not hold pending replays: a passthrough session publishes a reply that showed
+the client calls only with exactly those calls pending, and every other such
+turn drops its mapping (a tool turn without a completed early stop is
+invalidated or evicted, `MERIDIAN_PASSTHROUGH_EARLY_STOP=0` included). Still
+open: a text reply in that place, which cannot be told from the session's own.
 
 ## Packed chat identity
 

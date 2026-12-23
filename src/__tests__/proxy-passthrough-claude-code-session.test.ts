@@ -26,7 +26,7 @@ import { describe, it, expect, beforeEach, afterEach } from "bun:test"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
-import { assistantMessage, resolveMockSdkSessionId } from "./helpers"
+import { assistantMessage, forwardedToolTurn, forwardThroughHook, resolveMockSdkSessionId } from "./helpers"
 
 let mockMessages: unknown[] = []
 let capturedOptions: any[] = []
@@ -37,7 +37,10 @@ installSdkMock(() => ({
     capturedOptions.push(options)
     const sessionId = resolveMockSdkSessionId(options, "cc-gateway-session")
     return (async function* () {
-      for (const msg of mockMessages) yield { ...(msg as object), session_id: sessionId }
+      for (const msg of mockMessages) {
+        yield { ...(msg as object), session_id: sessionId }
+        forwardThroughHook(msg, options)
+      }
     })()
   },
   createSdkMcpServer: () => ({ type: "sdk", name: "test", instance: {} }),
@@ -71,10 +74,15 @@ async function post(app: any, body: any, headers: Record<string, string> = {}) {
 /** The real header value shape: a CLI session UUID. */
 const CC_SESSION = "b2004dfc-6042-48d9-9c23-b4475f64b6f5"
 
+// Claude Code declares Read, and the session's first turn forwards the call
+// the tool round returns (forwardTu1): a session that answered with text never
+// showed the client one.
+const READ = { name: "Read", description: "Read a file", input_schema: { type: "object", properties: { file_path: { type: "string" } } } }
 const TURN_1 = {
   model: "claude-sonnet-4-5",
   max_tokens: 1024,
   stream: false,
+  tools: [READ],
   messages: [{ role: "user", content: "read alpha.txt and tell me what it says" }],
 }
 
@@ -98,6 +106,14 @@ const TURN_3 = {
   ],
 }
 
+/** Turn 1 forwards the Read call; the turns after it answer with text. */
+const forwardTu1 = () => {
+  mockMessages = forwardedToolTurn("tu1", "Read", { file_path: "alpha.txt" })
+}
+const answerWithText = () => {
+  mockMessages = [assistantMessage([{ type: "text", text: "ok" }])]
+}
+
 describe("gateway-fronted Claude Code session identity", () => {
   const gateway = { "x-meridian-agent": "passthrough", "x-claude-code-session-id": CC_SESSION }
 
@@ -115,7 +131,9 @@ describe("gateway-fronted Claude Code session identity", () => {
   // lineage lookup AND the end-of-turn store.
   it("resumes a tool-result round instead of bypassing it", async () => {
     const app = createTestApp()
+    forwardTu1()
     expect((await post(app, TURN_1, gateway)).status).toBe(200)
+    answerWithText()
     expect((await post(app, TURN_2, gateway)).status).toBe(200)
     expect(capturedOptions).toHaveLength(2)
     expect(capturedOptions[0].resume).toBeUndefined()
@@ -124,7 +142,9 @@ describe("gateway-fronted Claude Code session identity", () => {
 
   it("keeps resuming across a following plain turn", async () => {
     const app = createTestApp()
+    forwardTu1()
     await post(app, TURN_1, gateway)
+    answerWithText()
     await post(app, TURN_2, gateway)
     await post(app, TURN_3, gateway)
     expect(capturedOptions).toHaveLength(3)
@@ -146,7 +166,9 @@ describe("gateway-fronted Claude Code session identity", () => {
   it("resumes a keyed LiteLLM conversation as before", async () => {
     const app = createTestApp()
     const keyed = { "x-meridian-agent": "passthrough", "x-litellm-session-id": "litellm-forwarded" }
+    forwardTu1()
     await post(app, TURN_1, keyed)
+    answerWithText()
     await post(app, TURN_2, keyed)
     expect(capturedOptions).toHaveLength(2)
     expect(capturedOptions[1].resume).toBe(capturedOptions[0].sessionId)

@@ -244,41 +244,52 @@ describe("Session lineage: normal continuation", () => {
   })
 
   it("resumes with only a late parallel tool result plus later user output", async () => {
-    const app = createTestApp()
-    const toolResult = (id: string, content: string) => ({
-      type: "tool_result",
-      tool_use_id: id,
-      content,
-    })
-    const stored = [
-      { role: "user", content: [{ type: "text", text: "run both" }] },
-      { role: "assistant", content: [
-        { type: "tool_use", id: "call-a", name: "bash", input: { command: "a" } },
-        { type: "tool_use", id: "call-b", name: "bash", input: { command: "b" } },
-      ] },
-      { role: "user", content: [toolResult("call-a", "seen-a-result")] },
-    ]
+    // The text rendering of an appended late result. In passthrough the
+    // session would have forwarded call-c and resume at its checkpoint with
+    // structured results, and a session that answered with text (as the mock
+    // does here) never showed the client call-c.
+    const savedPassthrough = process.env.MERIDIAN_PASSTHROUGH
+    process.env.MERIDIAN_PASSTHROUGH = "0"
+    try {
+      const app = createTestApp()
+      const toolResult = (id: string, content: string) => ({
+        type: "tool_result",
+        tool_use_id: id,
+        content,
+      })
+      const stored = [
+        { role: "user", content: [{ type: "text", text: "run both" }] },
+        { role: "assistant", content: [
+          { type: "tool_use", id: "call-a", name: "bash", input: { command: "a" } },
+          { type: "tool_use", id: "call-b", name: "bash", input: { command: "b" } },
+        ] },
+        { role: "user", content: [toolResult("call-a", "seen-a-result")] },
+      ]
 
-    await post(app, "sess-parallel", stored, "sdk-parallel")
-    await post(app, "sess-parallel", [
-      stored[0]!,
-      stored[1]!,
-      { role: "user", content: [
-        toolResult("call-a", "seen-a-result"),
-        toolResult("call-b", "late-b-result"),
-      ] },
-      { role: "assistant", content: [
-        { type: "tool_use", id: "call-c", name: "bash", input: { command: "c" } },
-      ] },
-      { role: "user", content: [toolResult("call-c", "new-c-result")] },
-    ], "sdk-parallel")
+      await post(app, "sess-parallel", stored, "sdk-parallel")
+      await post(app, "sess-parallel", [
+        stored[0]!,
+        stored[1]!,
+        { role: "user", content: [
+          toolResult("call-a", "seen-a-result"),
+          toolResult("call-b", "late-b-result"),
+        ] },
+        { role: "assistant", content: [
+          { type: "tool_use", id: "call-c", name: "bash", input: { command: "c" } },
+        ] },
+        { role: "user", content: [toolResult("call-c", "new-c-result")] },
+      ], "sdk-parallel")
 
-    expect(getCaptured()?.options?.resume).toBeDefined()
-    const prompt = getCaptured()?.prompt
-    expect(typeof prompt).toBe("string")
-    expect(prompt as string).toContain("late-b-result")
-    expect(prompt as string).toContain("new-c-result")
-    expect(prompt as string).not.toContain("seen-a-result")
+      expect(getCaptured()?.options?.resume).toBeDefined()
+      const prompt = getCaptured()?.prompt
+      expect(typeof prompt).toBe("string")
+      expect(prompt as string).toContain("late-b-result")
+      expect(prompt as string).toContain("new-c-result")
+      expect(prompt as string).not.toContain("seen-a-result")
+    } finally {
+      if (savedPassthrough === undefined) delete process.env.MERIDIAN_PASSTHROUGH
+      else process.env.MERIDIAN_PASSTHROUGH = savedPassthrough
+    }
   })
 })
 

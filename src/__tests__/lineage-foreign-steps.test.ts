@@ -13,20 +13,26 @@ import { join } from "node:path"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
-import { assistantMessage, READ_TOOL, withMockSdkSessionId } from "./helpers"
+import { assistantMessage, forwardedToolTurn, forwardThroughHook, READ_TOOL, withMockSdkSessionId } from "./helpers"
 
 type QueryInput = { prompt: unknown; options?: { resume?: string; mcpServers?: Record<string, unknown> } }
 let captured: QueryInput[] = []
 /** When set, the query with this index reports `started` and waits for `release` before it answers. */
 let hold: { index: number; started: () => void; release: Promise<void> } | undefined
+/** Per-query SDK scripts, consumed one per query; empty answers with text. */
+let scripts: object[][] = []
 installSdkMock(() => ({
   query: (input: QueryInput) => {
     const index = captured.push(input) - 1
     const held = hold?.index === index ? hold : undefined
     held?.started()
+    const script = scripts.shift() ?? [assistantMessage([{ type: "text", text: "ok" }])]
     return (async function* () {
       if (held) await held.release
-      yield withMockSdkSessionId(assistantMessage([{ type: "text", text: "ok" }]), input.options)
+      for (const message of script) {
+        yield withMockSdkSessionId(message as any, input.options)
+        forwardThroughHook(message, input.options as any)
+      }
     })()
   },
   createSdkMcpServer: () => ({ type: "sdk", name: "test", instance: { tool: () => {}, registerTool: () => ({}) } }),
@@ -57,8 +63,8 @@ const sessionFor = (messages: Message[], overrides: Partial<SessionState> = {}):
   lineageHash: computeLineageHash(messages as any), messageHashes: computeMessageHashes(messages as any),
   messageBlockHashes: computeMessageBlockHashes(messages as any), ...overrides,
 })
-const foreign = (incoming: Message[], session = sessionFor(stored)) =>
-  hasForeignSteps(verifyLineage(session, incoming as any), incoming)
+const foreign = (incoming: Message[], session = sessionFor(stored), checkCalls = false) =>
+  hasForeignSteps(verifyLineage(session, incoming as any), incoming, checkCalls)
 
 describe("hasForeignSteps", () => {
   it.each([
@@ -84,26 +90,38 @@ describe("hasForeignSteps", () => {
     expect(foreign([...stored, ...steps, user("NEXT")])).toBe(true)
   })
 
+  it("checks the reply's calls against the session's pending ones, when asked to", () => {
+    const pending = sessionFor(stored, { passthroughToolCallIds: ["t1", "t2"] })
+    const echo = [...stored, assistant(text("reading"), call("t1")), assistant(call("t2")), results("t1", "t2")]
+    const other = [...stored, assistant(call("g1")), results("g1")]
+
+    expect(foreign(echo, pending, true)).toBe(false)
+    expect(foreign(other, pending, true)).toBe(true)
+    expect(foreign(other, sessionFor(stored), true)).toBe(true)
+    expect(foreign([...stored, assistant(text("done")), user("NEXT")], sessionFor(stored), true)).toBe(false)
+    expect(foreign(other, sessionFor(stored), false)).toBe(false)
+  })
+
   it("judges a compaction's new messages the same way, after its preserved suffix", () => {
     const compaction: LineageResult = { type: "compaction", session: sessionFor(stored), resumeFrom: 3, suffixOverlap: 2 }
     const summary = [user("summary"), assistant(text("noted")), user("go on")]
 
-    expect(hasForeignSteps(compaction, [...summary, assistant(text("done")), user("NEXT")])).toBe(false)
-    expect(hasForeignSteps(compaction, [...summary, assistant(text("done")), user("more"), assistant(text("GPT")), user("NEXT")])).toBe(true)
+    expect(hasForeignSteps(compaction, [...summary, assistant(text("done")), user("NEXT")], false)).toBe(false)
+    expect(hasForeignSteps(compaction, [...summary, assistant(text("done")), user("more"), assistant(text("GPT")), user("NEXT")], false)).toBe(true)
   })
 
   it("reads a delta that opens inside the stored last user message from the reply after it", () => {
     const appended: LineageResult = { type: "continuation", session: sessionFor(stored), resumeFrom: 2, resumeContentFrom: 1 }
 
-    expect(hasForeignSteps(appended, [...stored, assistant(text("done")), user("NEXT")])).toBe(false)
-    expect(hasForeignSteps(appended, [...stored, assistant(text("done")), user("more"), assistant(text("GPT"))])).toBe(true)
+    expect(hasForeignSteps(appended, [...stored, assistant(text("done")), user("NEXT")], false)).toBe(false)
+    expect(hasForeignSteps(appended, [...stored, assistant(text("done")), user("more"), assistant(text("GPT"))], false)).toBe(true)
   })
 
   it("finds none for undo or divergence", () => {
     const messages = [...stored, assistant(text("a")), user("b"), assistant(text("c"))]
     const undo: LineageResult = { type: "undo", session: sessionFor(stored), prefixOverlap: 2, rollbackUuid: "u" }
 
-    expect([hasForeignSteps(undo, messages), hasForeignSteps({ type: "diverged", reason: "not-found" }, messages)]).toEqual([false, false])
+    expect([hasForeignSteps(undo, messages, false), hasForeignSteps({ type: "diverged", reason: "not-found" }, messages, false)]).toEqual([false, false])
   })
 })
 
@@ -112,6 +130,7 @@ describe("a conversation returning to Claude over HTTP (opencode adapter)", () =
   let app: { fetch: (request: Request) => Response | Promise<Response> }
   beforeEach(async () => {
     captured = []
+    scripts = []
     hold = undefined
     await clearSessionCache()
     logSpy?.mockRestore()
@@ -168,6 +187,31 @@ describe("a conversation returning to Claude over HTTP (opencode adapter)", () =
       expect(turn.prompt).not.toContain("HEAD_MARKER")
     })
   }
+
+  it("resumes the turn after a foreign-steps replay", async () => {
+    const key = await storeKey("after-replay")
+    const replayed = [...stored, assistant(text("CLAUDE_REPLY")), user("switch"), assistant(text("GPT_STEP")), user("NEXT_MARKER")]
+    expect((await send(key, replayed)).resume).toBeUndefined()
+
+    const next = await send(key, [...replayed, assistant(text("ok")), user("AFTER_MARKER")])
+
+    expect(next.resume).toBeDefined()
+    expect(next.prompt).toContain("AFTER_MARKER")
+    expect(next.prompt).not.toContain("GPT_STEP")
+  })
+
+  it("replays a tool call in its reply's place that the session never had pending", async () => {
+    // Claude's text reply was undone, ChatGPT answered with a call, and
+    // Claude takes over after its result.
+    const key = await storeKey("foreign-call")
+    const messages = [...stored, assistant(text("GPT_CALLS"), call("g1")), results("g1"), user("NEXT_MARKER")]
+
+    const turn = await send(key, messages, { tools: [READ_TOOL] })
+
+    expect(turn.resume).toBeUndefined()
+    expect(turn.prompt).toContain("GPT_CALLS")
+    expect(requestLines().at(-1)).toContain("replay=foreign-steps")
+  })
 
   it("keeps the session's tools when it replays a turn whose client sent none", async () => {
     const key = `tools-${crypto.randomUUID()}`
@@ -247,6 +291,7 @@ describe("a conversation moving between two Meridians with their own stores", ()
 
   beforeEach(() => {
     captured = []
+    scripts = []
     current = undefined
     logSpy = spyOn(console, "error")
     apps = { a: createProxyServer({ port: 0, host: "127.0.0.1" }).app, b: createProxyServer({ port: 0, host: "127.0.0.1" }).app }
@@ -266,6 +311,7 @@ describe("a conversation moving between two Meridians with their own stores", ()
 
     // B serves the next request and several tool steps.
     history.push(assistant(text("A_REPLY_2")), user("third"))
+    scripts = [forwardedToolTurn("b1", "read", { path: "b1" }, "B_CALLS_1"), forwardedToolTurn("b2", "read", { path: "b2" })]
     await turn("b", history)
     history.push(assistant(text("B_CALLS_1"), call("b1")), results("b1"))
     expect((await turn("b", history)).resume).toBeDefined()

@@ -18,7 +18,7 @@ import { describe, it, expect, mock, beforeEach, afterEach } from "bun:test"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
-import { assistantMessage, resolveMockSdkSessionId } from "./helpers"
+import { assistantMessage, forwardedToolTurn, forwardThroughHook, resolveMockSdkSessionId } from "./helpers"
 
 let mockMessages: unknown[] = []
 let capturedOptions: any[] = []
@@ -29,7 +29,10 @@ installSdkMock(() => ({
     capturedOptions.push(options)
     const sessionId = resolveMockSdkSessionId(options, "test-session")
     return (async function* () {
-      for (const msg of mockMessages) yield { ...(msg as object), session_id: sessionId }
+      for (const msg of mockMessages) {
+        yield { ...(msg as object), session_id: sessionId }
+        forwardThroughHook(msg, options)
+      }
     })()
   },
   createSdkMcpServer: () => ({ type: "sdk", name: "test", instance: {} }),
@@ -162,14 +165,20 @@ describe("OMP body session identity survives the tool-result bypass (#734)", () 
     metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
   })
 
+  // The session forwards OMP's `read` call (forwardTu1), so the tool loop in
+  // the next turn is its own: OMP declares the tool on both.
+  const READ = { name: "read", description: "Read a file", input_schema: { type: "object", properties: { p: { type: "string" } } } }
+  const forwardTu1 = () => { mockMessages = forwardedToolTurn("tu1", "read", { p: "a" }) }
   const TOOL_TURN_1 = {
     ...TURN_1,
     ...OMP("omp-main-734"),
+    tools: [READ],
   }
   /** Ends in user[tool_result] — the shape that triggered the bypass. */
   const TOOL_TURN_2 = {
     ...TURN_1,
     ...OMP("omp-main-734"),
+    tools: [READ],
     messages: [
       ...TURN_1.messages,
       { role: "assistant", content: [{ type: "tool_use", id: "tu1", name: "read", input: { p: "a" } }] },
@@ -189,6 +198,7 @@ describe("OMP body session identity survives the tool-result bypass (#734)", () 
   it("resumes a tool-result turn when the body carries an OMP session id", async () => {
     const app = createTestApp()
     const headers = { "x-meridian-agent": "pi" }
+    forwardTu1()
     expect((await post(app, TOOL_TURN_1, headers)).status).toBe(200)
     expect((await post(app, TOOL_TURN_2, headers)).status).toBe(200)
     expect(capturedOptions).toHaveLength(2)
@@ -223,6 +233,7 @@ describe("OMP body session identity survives the tool-result bypass (#734)", () 
   it("x-session-affinity still wins over the body id", async () => {
     const app = createTestApp()
     const headers = { "x-meridian-agent": "pi", "x-session-affinity": "hdr-734" }
+    forwardTu1()
     await post(app, TOOL_TURN_1, headers)
     await post(app, { ...TOOL_TURN_2, ...OMP("a-different-body-id") }, headers)
     expect(capturedOptions).toHaveLength(2)
