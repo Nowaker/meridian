@@ -1354,6 +1354,14 @@ before the first try is answered, so its header can be missing or too low; the
 comment is always final. Use the comment when there is one, else the header.
 Streamed Chat Completions and Responses answers carry the header only.
 
+A request that ends in an error carries the header as well, unless it is a stream
+whose headers had already left: then there is no comment either, because there is
+no answer it could describe, and the final value is in the telemetry row.
+
+When the model refuses a replay as too long, Meridian cuts it by the token counts
+the refusal names and tries again, at most twice, before any part of an answer
+was sent. Without counts it halves its budget.
+
 ### Stopping a turn
 
 Stopping a streaming turn after its output started (Stop or Esc in the client,

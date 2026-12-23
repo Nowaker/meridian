@@ -522,6 +522,8 @@ Requested by the owner (2026-12-20): say whether a slow first byte was Meridian 
 
 The value goes out as `x-meridian-history-omitted` with the headers and, on a `/v1/messages` stream, as an SSE comment directly before `message_start`. The comment is final because every retry that can cut again runs only until the attempt's first stream event, and `message_start` is one or comes after the last attempt ended. A retry allowed after it would break that promise to clients.
 
+**A refused replay is cut by what the refusal counted.** The CLI reduces Anthropic's `prompt is too long: N tokens > M maximum` to its first words, but keeps the text in the refused session's transcript, where `overflowRefusal.ts` reads it (`bundled-cli-context-window.test.ts` pins that against the bundled CLI). N against Meridian's own estimate gives the real size of an estimated token. The estimate must include the system prompt and the tools, which the model counts and the budget does not. A refused resume or a model fallback replays through `runFallbackReplay`, which cuts and retries the same way. A prompt the CLI refuses by its own estimate has no counts; the budget is halved then.
+
 ## Zed Chat Completions
 
 - **Zed's thinking switch is authoritative for its request.** Zed's Chat

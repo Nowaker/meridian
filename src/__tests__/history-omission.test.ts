@@ -145,7 +145,12 @@ describe("history left out of a replay", () => {
     })
   })
 
-  it("writes no comment when no answer began", async () => {
+  it("is on the error a refused request gets, but not in a stream whose headers left", async () => {
+    scripts = [[{ fail: OVERFLOW }], [{ fail: OVERFLOW }], [{ fail: OVERFLOW }]]
+    const { response, header, row } = await post(false)
+    expect(response.status).toBe(400)
+    expect(header).toStartWith(`messages=${omittedIn(prompts.at(-1)!)};of=21;`)
+    expect(row.historyOmittedMessages).toBe(omittedIn(prompts.at(-1)!))
     scripts = [[{ fail: "Not logged in" }]]
     expect((await post(true)).comments).toEqual([])
   })

@@ -5,12 +5,17 @@
  * OpenCode's compaction (a subagent request holding the whole conversation)
  * failed with "Prompt is too long" on every claude-opus-5-6 session.
  *
+ * A prompt the API refuses reaches the SDK as a bare "Prompt is too long"; the
+ * replay retry needs the counts the CLI keeps in its transcript.
+ *
  * Runs the real bundled CLI against a loopback API: no credentials, no network.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { query } from "@anthropic-ai/claude-agent-sdk"
+import { recordedOverflowCounts } from "../proxy/overflowRefusal"
 
 const cli = join(import.meta.dir, "../../node_modules/@anthropic-ai/claude-code/bin/claude.exe")
 // About 350k tokens: over the 200k default, well inside 1M.
@@ -65,6 +70,7 @@ describe("bundled CLI context window", () => {
           PATH: process.env.PATH ?? "",
           HOME: home,
           CLAUDE_CONFIG_DIR: join(home, ".claude"),
+          CLAUDE_SECURESTORAGE_CONFIG_DIR: join(home, ".claude"),
           ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
           ANTHROPIC_API_KEY: "sk-fixture",
           ANTHROPIC_DEFAULT_OPUS_MODEL: model,
@@ -81,4 +87,27 @@ describe("bundled CLI context window", () => {
       ])
     }, 60_000)
   }
+
+  it("keeps the counts of a refused prompt in the transcript", async () => {
+    const api = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ type: "error", error: {
+      type: "invalid_request_error", message: "prompt is too long: 1187233 tokens > 1000000 maximum",
+    } }, { status: 400 }) })
+    const configDir = join(home, "refused")
+    const sessionId = crypto.randomUUID()
+    try {
+      const run = async () => {
+        for await (const _ of query({ prompt: "hello", options: {
+          pathToClaudeCodeExecutable: cli, model: "opus", cwd: home, sessionId,
+          env: {
+            PATH: process.env.PATH ?? "", HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SECURESTORAGE_CONFIG_DIR: configDir,
+            ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.port}`, ANTHROPIC_API_KEY: "sk-fixture", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+          },
+        } })) { /* the refusal ends the turn */ }
+      }
+      await expect(run()).rejects.toThrow(/^Claude Code returned an error result: Prompt is too long/)
+      expect(await recordedOverflowCounts({ sessionId, configDir })).toEqual({ tokens: 1_187_233, limit: 1_000_000 })
+    } finally {
+      api.stop(true)
+    }
+  }, 60_000)
 })

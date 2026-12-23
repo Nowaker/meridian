@@ -129,7 +129,8 @@ export type {
 // transforms through the same runner meridian uses internally.
 export { runTransformHook, runObserveHook, buildPipeline, createRequestContext } from "./transform"
 import { claudeLog } from "../logger"
-import { contextWindowFor, replayBudgetFor, trimReplayHistory, type ReplayTrim } from "./replayBudget"
+import { contextWindowFor, estimateTokens, replayBudgetFor, replayBudgetWithin, trimReplayHistory, type ReplayTrim } from "./replayBudget"
+import { parseOverflowCounts, recordedOverflowCounts } from "./overflowRefusal"
 import { HISTORY_OMITTED_HEADER, historyOmissionComment, historyOmissionHeaders, type HistoryOmission } from "./historyOmission"
 import {
   capClientToolResults,
@@ -6296,10 +6297,62 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         plog(`[PROXY] ${line}`)
         diagnosticLog.log({ level: "warn", category: "session", message: line, requestId: requestMeta.requestId })
       }
-      const buildFallbackPrompt = (attempt: string) => {
-        const budget = modelReplayBudget()
-        return buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, budget, attempt, toolResultLimits,
-          (trimmed, of) => noteReplayTrim(trimmed, of, budget, attempt))
+      // What the last replay built for this request held, in the budget's units.
+      let replayKeptTokens = 0
+      // Sent along with every replay, so counted by the model but not by the
+      // budget. A deferred tool's schema is not sent.
+      const replayFixedTokens = (): number => estimateTokens(extractSystemText(body.system) ?? "")
+        + (Array.isArray(body.tools) ? body.tools : []).reduce((sum: number, tool: { defer_loading?: unknown }) =>
+          sum + (tool?.defer_loading === true ? 0 : estimateTokens(JSON.stringify(tool))), 0)
+      /** After a refused replay: a budget its counts say will fit, or half the last one. */
+      const shrinkReplayBudget = async (errMsg: string): Promise<boolean> => {
+        if (replayTrimRetries >= 2 || extractSdkTermination(errMsg).reason !== "context_overflow") return false
+        const counts = parseOverflowCounts(errMsg)
+          ?? (managedForkTarget ? await recordedOverflowCounts(managedForkTarget) : undefined)
+        const fixed = replayFixedTokens()
+        const counted = counts && replayBudgetWithin(counts.limit, counts.tokens / (replayKeptTokens + fixed), fixed)
+        currentReplayBudget = Math.min(modelReplayBudget(),
+          counted !== undefined && counted < replayKeptTokens ? counted : Math.floor(currentReplayBudget * 0.5))
+        return true
+      }
+      /**
+       * Replay into a fresh session after the session this request resumed could
+       * not serve it. Too long a history is cut and tried again as on the main
+       * path, for as long as nothing of an answer has arrived.
+       */
+      async function* runFallbackReplay(
+        cause: string,
+        mode: string,
+        buildAttempt: (prompt: ReturnType<typeof buildFreshPrompt>) => Parameters<typeof query>[0],
+        restart: () => void,
+      ) {
+        currentReplayBudget = modelReplayBudget()
+        let refused: { error: unknown; kept: number } | undefined
+        while (true) {
+          const prompt = buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, currentReplayBudget, cause, toolResultLimits, (trimmed, of) => {
+            // The same cut again would only be refused again.
+            if (refused?.kept === trimmed.keptTokens) throw refused.error
+            replayKeptTokens = trimmed.keptTokens
+            noteReplayTrim(trimmed, of, currentReplayBudget, refused ? "overflow" : cause)
+          })
+          if (refused) {
+            replayTrimRetries++
+            await rotateManagedCreationTarget(`${cause}_overflow`)
+          }
+          restart()
+          let answered = false
+          try {
+            for await (const event of runSdkQueryAttempt(buildAttempt(prompt), requestAbort.controller.signal, requestMeta, mode, managedSdkAttemptLocators())) {
+              if (event.type === "stream_event" || (event.type === "assistant" && !event.error)) answered = true
+              yield event
+            }
+            return
+          } catch (error) {
+            if (answered || options.priorityAttemptExposure?.committed
+              || !(await shrinkReplayBudget(error instanceof Error ? error.message : String(error)))) throw error
+            refused = { error, kept: replayKeptTokens }
+          }
+        }
       }
       const trimReplay = (cause: string): boolean => {
         const trimmed = trimReplayHistory(replaySource, currentReplayBudget)
@@ -6307,6 +6360,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           trimmed.omittedMessages !== replayOmittedMessages
         messagesToConvert = trimmed.messages
         replayOmittedMessages = trimmed.omittedMessages
+        replayKeptTokens = trimmed.keptTokens
         if (changed) noteReplayTrim(trimmed, replaySource.length, currentReplayBudget, cause)
         return changed
       }
@@ -6659,15 +6713,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
       // Re-estimate from the original input: trimming an already marked replay
       // would count our own omission notice as history and lose its provenance.
-      function retryReplayOverflow(errMsg: string): boolean {
+      async function retryReplayOverflow(errMsg: string): Promise<boolean> {
         // Resume owns hidden SDK history; shortening its delta cannot compact
         // that history, and replay recovery must not silently replace a resume.
-        if (!freshReplay || replayTrimRetries >= 2 || extractSdkTermination(errMsg).reason !== "context_overflow") return false
-        const counts = errMsg.match(/(\d+)\s*tokens\s*>\s*(\d+)\s*maximum/i)
-        const shrunkBudget = counts
-          ? Math.floor(currentReplayBudget * (Number(counts[2]) / Number(counts[1])) * 0.9)
-          : Math.floor(currentReplayBudget * 0.5)
-        currentReplayBudget = Math.min(shrunkBudget, modelReplayBudget())
+        if (!freshReplay || !(await shrinkReplayBudget(errMsg))) return false
         // A live tail is indivisible. Reissuing the same kept history only
         // spends another upstream attempt to obtain the identical overflow.
         if (!trimReplay("overflow")) return false
@@ -7267,6 +7316,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             cliRejectedTools.clear()
             nonStreamLastAttemptMaxTurns = undefined
           }
+          /** Forget what an attempt that gave no answer left behind. */
+          const resetRefusedAttempt = (): void => {
+            currentSessionId = managedForkTarget?.sessionId
+            contentBlocks.length = 0
+            compactions.length = 0
+            compactionNotes.length = 0
+            sawResultError = false
+            assistantRefusal = null
+            resetToolUseCausalOrder()
+            resetNonStreamRejectionTracking()
+          }
 
           try {
             claudeExecutable = await executableProbeOwner.run(requestAbort.controller.signal, resolveClaudeExecutableAsync)
@@ -7300,6 +7360,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               let managedCreationAttemptStarted = false
               let singleTurnCapLifted = false
               while (true) {
+                // A refused attempt's error arrives as an assistant message too.
+                contentBlocks.length = 0
                 compactions.length = 0
                 compactionNotes.length = 0
                 sawResultError = false
@@ -7385,7 +7447,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // Tool hooks and structured output are committed exposure
                   // even when the iterator has not yielded assistant content.
                   if (didYieldContent || options.priorityAttemptExposure?.committed) throw error
-                  if (retryReplayOverflow(errMsg)) continue
+                  if (await retryReplayOverflow(errMsg)) continue
 
                   // Retry: the resume was refused, not answered. Both refusals
                   // that mean "not right now" — the session is busy, or it could
@@ -7440,30 +7502,29 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     await evictBeforeFreshFallback("resume")
                     await replaceWithFreshTarget("non_stream_resume_replay")
                     publishFreshInstructionSections()
-                    currentSessionId = managedForkTarget?.sessionId
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
-                    resetToolUseCausalOrder()
-                    resetNonStreamRejectionTracking()
-                    const attemptQuery = buildQueryOptions({
-                      prompt: buildFallbackPrompt("non_stream_resume_replay"),
-                      model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                      passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
-                      resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
-                      effort, thinking, taskBudget, outputFormat, betas, settingSources,
-                      codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
-                    memory: sdkFeatures.memory, dreaming: sdkFeatures.dreaming, sharedMemory: sdkFeatures.sharedMemory,
-                    webFetchPreflight: sdkFeatures.webFetchPreflight, transcriptRetentionDays,
-                    claudeAiConnectors: sdkFeatures.claudeAiConnectors,
-                      maxBudgetUsd: sdkFeatures.maxBudgetUsd, maxOutputTokens: clientMaxOutputTokens, fallbackModel: sdkFeatures.fallbackModel,
-                      sdkDebug: sdkFeatures.sdkDebug,
-                      additionalDirectories: sdkFeatures.additionalDirectories
-                        ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
-                        : undefined,
-                      advisorModel,
-                    }, requestAbort.controller)
-                    nonStreamLastAttemptMaxTurns = attemptQuery.options.maxTurns
-                    yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "non_stream_fresh", managedSdkAttemptLocators())
+                    yield* runFallbackReplay("non_stream_resume_replay", "non_stream_fresh", (prompt) => {
+                      const attemptQuery = buildQueryOptions({
+                        prompt,
+                        model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
+                        passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                        resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
+                        effort, thinking, taskBudget, outputFormat, betas, settingSources,
+                        codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
+                      memory: sdkFeatures.memory, dreaming: sdkFeatures.dreaming, sharedMemory: sdkFeatures.sharedMemory,
+                      webFetchPreflight: sdkFeatures.webFetchPreflight, transcriptRetentionDays,
+                      claudeAiConnectors: sdkFeatures.claudeAiConnectors,
+                        maxBudgetUsd: sdkFeatures.maxBudgetUsd, maxOutputTokens: clientMaxOutputTokens, fallbackModel: sdkFeatures.fallbackModel,
+                        sdkDebug: sdkFeatures.sdkDebug,
+                        additionalDirectories: sdkFeatures.additionalDirectories
+                          ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
+                          : undefined,
+                        advisorModel,
+                      }, requestAbort.controller)
+                      nonStreamLastAttemptMaxTurns = attemptQuery.options.maxTurns
+                      return attemptQuery
+                    }, resetRefusedAttempt)
                     return
                   }
 
@@ -7501,34 +7562,29 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     await evictBeforeFreshFallback("model")
                     await replaceWithFreshTarget("non_stream_model_fallback")
                     publishFreshInstructionSections()
-                    currentSessionId = managedForkTarget?.sessionId
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
-                    compactions.length = 0
-                    compactionNotes.length = 0
-                    sawResultError = false
-                    assistantRefusal = null
-                    resetToolUseCausalOrder()
-                    resetNonStreamRejectionTracking()
-                    const attemptQuery = buildQueryOptions({
-                      prompt: buildFallbackPrompt("non_stream_model_fallback"),
-                      model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                      passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
-                      resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
-                      effort, thinking, taskBudget, outputFormat, betas, settingSources,
-                      codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
-                      memory: sdkFeatures.memory, dreaming: sdkFeatures.dreaming, sharedMemory: sdkFeatures.sharedMemory,
-                    webFetchPreflight: sdkFeatures.webFetchPreflight, transcriptRetentionDays,
-                    claudeAiConnectors: sdkFeatures.claudeAiConnectors,
-                      maxBudgetUsd: sdkFeatures.maxBudgetUsd, maxOutputTokens: clientMaxOutputTokens, fallbackModel: sdkFeatures.fallbackModel,
-                      sdkDebug: sdkFeatures.sdkDebug,
-                      additionalDirectories: sdkFeatures.additionalDirectories
-                        ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
-                        : undefined,
-                      advisorModel,
-                    }, requestAbort.controller)
-                    nonStreamLastAttemptMaxTurns = attemptQuery.options.maxTurns
-                    yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "non_stream_fresh", managedSdkAttemptLocators())
+                    yield* runFallbackReplay("non_stream_model_fallback", "non_stream_fresh", (prompt) => {
+                      const attemptQuery = buildQueryOptions({
+                        prompt,
+                        model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
+                        passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                        resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
+                        effort, thinking, taskBudget, outputFormat, betas, settingSources,
+                        codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
+                        memory: sdkFeatures.memory, dreaming: sdkFeatures.dreaming, sharedMemory: sdkFeatures.sharedMemory,
+                      webFetchPreflight: sdkFeatures.webFetchPreflight, transcriptRetentionDays,
+                      claudeAiConnectors: sdkFeatures.claudeAiConnectors,
+                        maxBudgetUsd: sdkFeatures.maxBudgetUsd, maxOutputTokens: clientMaxOutputTokens, fallbackModel: sdkFeatures.fallbackModel,
+                        sdkDebug: sdkFeatures.sdkDebug,
+                        additionalDirectories: sdkFeatures.additionalDirectories
+                          ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
+                          : undefined,
+                        advisorModel,
+                      }, requestAbort.controller)
+                      nonStreamLastAttemptMaxTurns = attemptQuery.options.maxTurns
+                      return attemptQuery
+                    }, resetRefusedAttempt)
                     return
                   }
 
@@ -8769,6 +8825,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               cliRejectedTools.clear()
               lastAttemptMaxTurns = undefined
             }
+            /** Forget what an attempt that gave no answer left behind. */
+            const resetRefusedAttempt = (): void => {
+              currentSessionId = managedForkTarget?.sessionId
+              unstreamedAssistants.length = 0
+              pendingCompactionNotes.length = 0
+              sawResultError = false
+              assistantRefusal = null
+              resetStreamRejectionTracking()
+            }
             let pendingStructuredFrames: Array<{ payload: Uint8Array; source: string }> = []
             let pendingStructuredTextLength = 0
             let terminalDeltaSent = false
@@ -9084,6 +9149,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 let singleTurnCapLifted = false
 
                 while (true) {
+                  unstreamedAssistants.length = 0
                   pendingCompactionNotes.length = 0
                   sawResultError = false
                   assistantRefusal = null
@@ -9150,7 +9216,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     // Tool hooks and structured output are committed exposure
                     // even before the first client-visible SSE event.
                     if (didYieldClientEvent || options.priorityAttemptExposure?.committed) throw error
-                    if (retryReplayOverflow(errMsg)) continue
+                    if (await retryReplayOverflow(errMsg)) continue
 
                     // Retry: the resume was refused, not answered — see the
                     // non-stream branch above for the full rationale. The busy
@@ -9194,29 +9260,29 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       await evictBeforeFreshFallback("resume")
                       await replaceWithFreshTarget("stream_resume_replay")
                       publishFreshInstructionSections()
-                      currentSessionId = managedForkTarget?.sessionId
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
-                      resetStreamRejectionTracking()
-                      const attemptQuery = buildQueryOptions({
-                        prompt: buildFallbackPrompt("stream_resume_replay"),
-                        model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                        passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
-                        resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
-                        effort, thinking, taskBudget, outputFormat, betas, settingSources,
-                        codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
-                    memory: sdkFeatures.memory, dreaming: sdkFeatures.dreaming, sharedMemory: sdkFeatures.sharedMemory,
-                    webFetchPreflight: sdkFeatures.webFetchPreflight, transcriptRetentionDays,
-                    claudeAiConnectors: sdkFeatures.claudeAiConnectors,
-                        maxBudgetUsd: sdkFeatures.maxBudgetUsd, maxOutputTokens: clientMaxOutputTokens, fallbackModel: sdkFeatures.fallbackModel,
-                        sdkDebug: sdkFeatures.sdkDebug,
-                        additionalDirectories: sdkFeatures.additionalDirectories
-                          ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
-                          : undefined,
-                        advisorModel,
-                      }, requestAbort.controller)
-                      lastAttemptMaxTurns = attemptQuery.options.maxTurns
-                      yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "stream_fresh", managedSdkAttemptLocators())
+                      yield* runFallbackReplay("stream_resume_replay", "stream_fresh", (prompt) => {
+                        const attemptQuery = buildQueryOptions({
+                          prompt,
+                          model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
+                          passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                          resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
+                          effort, thinking, taskBudget, outputFormat, betas, settingSources,
+                          codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
+                      memory: sdkFeatures.memory, dreaming: sdkFeatures.dreaming, sharedMemory: sdkFeatures.sharedMemory,
+                      webFetchPreflight: sdkFeatures.webFetchPreflight, transcriptRetentionDays,
+                      claudeAiConnectors: sdkFeatures.claudeAiConnectors,
+                          maxBudgetUsd: sdkFeatures.maxBudgetUsd, maxOutputTokens: clientMaxOutputTokens, fallbackModel: sdkFeatures.fallbackModel,
+                          sdkDebug: sdkFeatures.sdkDebug,
+                          additionalDirectories: sdkFeatures.additionalDirectories
+                            ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
+                            : undefined,
+                          advisorModel,
+                        }, requestAbort.controller)
+                        lastAttemptMaxTurns = attemptQuery.options.maxTurns
+                        return attemptQuery
+                      }, resetRefusedAttempt)
                       return
                     }
 
@@ -9250,32 +9316,29 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       await evictBeforeFreshFallback("model")
                       await replaceWithFreshTarget("stream_model_fallback")
                       publishFreshInstructionSections()
-                      currentSessionId = managedForkTarget?.sessionId
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
-                      pendingCompactionNotes.length = 0
-                      sawResultError = false
-                      assistantRefusal = null
-                      resetStreamRejectionTracking()
-                      const attemptQuery = buildQueryOptions({
-                        prompt: buildFallbackPrompt("stream_model_fallback"),
-                        model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
-                        passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
-                        resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
-                        effort, thinking, taskBudget, outputFormat, betas, settingSources,
-                        codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
-                        memory: sdkFeatures.memory, dreaming: sdkFeatures.dreaming, sharedMemory: sdkFeatures.sharedMemory,
-                        webFetchPreflight: sdkFeatures.webFetchPreflight, transcriptRetentionDays,
-                        claudeAiConnectors: sdkFeatures.claudeAiConnectors,
-                        maxBudgetUsd: sdkFeatures.maxBudgetUsd, maxOutputTokens: clientMaxOutputTokens, fallbackModel: sdkFeatures.fallbackModel,
-                        sdkDebug: sdkFeatures.sdkDebug,
-                        additionalDirectories: sdkFeatures.additionalDirectories
-                          ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
-                          : undefined,
-                        advisorModel,
-                      }, requestAbort.controller)
-                      lastAttemptMaxTurns = attemptQuery.options.maxTurns
-                      yield* runSdkQueryAttempt(attemptQuery, requestAbort.controller.signal, requestMeta, "stream_fresh", managedSdkAttemptLocators())
+                      yield* runFallbackReplay("stream_model_fallback", "stream_fresh", (prompt) => {
+                        const attemptQuery = buildQueryOptions({
+                          prompt,
+                          model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
+                          passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
+                          resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
+                          effort, thinking, taskBudget, outputFormat, betas, settingSources,
+                          codeSystemPrompt: sdkFeatures.codeSystemPrompt, clientSystemPrompt: sdkFeatures.clientSystemPrompt === false ? false : undefined,
+                          memory: sdkFeatures.memory, dreaming: sdkFeatures.dreaming, sharedMemory: sdkFeatures.sharedMemory,
+                          webFetchPreflight: sdkFeatures.webFetchPreflight, transcriptRetentionDays,
+                          claudeAiConnectors: sdkFeatures.claudeAiConnectors,
+                          maxBudgetUsd: sdkFeatures.maxBudgetUsd, maxOutputTokens: clientMaxOutputTokens, fallbackModel: sdkFeatures.fallbackModel,
+                          sdkDebug: sdkFeatures.sdkDebug,
+                          additionalDirectories: sdkFeatures.additionalDirectories
+                            ? sdkFeatures.additionalDirectories.split(",").map(d => d.trim()).filter(Boolean)
+                            : undefined,
+                          advisorModel,
+                        }, requestAbort.controller)
+                        lastAttemptMaxTurns = attemptQuery.options.maxTurns
+                        return attemptQuery
+                      }, resetRefusedAttempt)
                       return
                     }
 
@@ -11877,7 +11940,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           }),
           {
             status: classified.status,
-            headers: { "Content-Type": "application/json", ...retryAfterHeaders(retryAfter) },
+            headers: { "Content-Type": "application/json", ...retryAfterHeaders(retryAfter), ...historyOmissionHeaders(historyOmission) },
           }
         )
       } finally {

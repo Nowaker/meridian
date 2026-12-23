@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test"
-import { contextWindowFor, estimateTokens, replayBudgetFor, replayReserveFor, trimReplayHistory } from "../proxy/replayBudget"
+import { contextWindowFor, estimateTokens, replayBudgetFor, replayBudgetWithin, replayReserveFor, trimReplayHistory } from "../proxy/replayBudget"
+import { parseOverflowCounts } from "../proxy/overflowRefusal"
 
 const user = (content: string) => ({ role: "user", content })
 const assistant = (content: string) => ({ role: "assistant", content })
@@ -164,6 +165,38 @@ describe("replay budget", () => {
     } finally {
       if (saved === undefined) delete process.env.MERIDIAN_REPLAY_BUDGET_TOKENS
       else process.env.MERIDIAN_REPLAY_BUDGET_TOKENS = saved
+    }
+  })
+})
+
+describe("a refusal's counts", () => {
+  it("are read from either wording, and from nothing else", () => {
+    expect(parseOverflowCounts("prompt is too long: 1187233 tokens > 1000000 maximum")).toEqual({ tokens: 1_187_233, limit: 1_000_000 })
+    expect(parseOverflowCounts("input length and `max_tokens` exceed context limit: 990000 + 32000 > 1000000, decrease input length")).toEqual({ tokens: 990_000, limit: 968_000 })
+    expect(parseOverflowCounts("Claude Code returned an error result: Prompt is too long")).toBeUndefined()
+  })
+  it("give a budget whose real size stays inside the limit, fixed part included", () => {
+    const fixed = 90_000
+    const scale = 1_300_000 / (716_000 + fixed)
+    const budget = replayBudgetWithin(1_000_000, scale, fixed)
+    expect((budget + fixed) * scale).toBeLessThanOrEqual(950_000)
+    expect((budget + fixed) * scale).toBeGreaterThan(949_000)
+    // A fixed part that alone fills the window leaves nothing for history.
+    expect(replayBudgetWithin(200_000, 2, 100_000)).toBe(0)
+  })
+  it("never separate a tool result from its call, whatever the budget", () => {
+    const messages = [user("objective"), ...Array.from({ length: 30 }, (_, index) => [
+      user(`question ${index}`),
+      { role: "assistant", content: [{ type: "tool_use", id: `t${index}`, name: "read", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: `t${index}`, content: text(index * 7) }] },
+      assistant("done"),
+    ]).flat(), user("live")]
+    for (let budget = 0; budget < 3_500; budget += 50) {
+      const { messages: kept } = trimReplayHistory<{ role: string; content: unknown }>(messages, budget)
+      const ids = (type: string, key: string) => kept.flatMap(message => Array.isArray(message.content) ? message.content.filter(block => block.type === type).map(block => block[key]) : [])
+      expect(ids("tool_result", "tool_use_id")).toEqual(ids("tool_use", "id"))
+      expect(kept.at(-1)).toBe(messages.at(-1)!)
+      if (budget >= 50) expect(kept[0]).toBe(messages[0]!)
     }
   })
 })

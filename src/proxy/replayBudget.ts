@@ -66,6 +66,19 @@ export function replayBudgetFor(
   return Math.floor(contextWindowFor(model, resolvedModel, disable1mContext) * 0.9) - replayReserveFor(model, resolvedModel, disable1mContext)
 }
 
+/**
+ * The history budget, in estimateTokens' units, for a prompt whose real size is
+ * known to be `scale` tokens per estimated one. `fixed` is the estimate of what
+ * goes along with every replay: the system prompt and the tools. The model
+ * counts them too, and with some hundred tools they are 150k tokens of the
+ * window. A twentieth of the window stays free, at least 20k tokens, for the
+ * answer and for what the estimate of a different cut gets wrong.
+ */
+export function replayBudgetWithin(limit: number, scale: number, fixed: number): number {
+  const room = limit - Math.max(20_000, limit * 0.05)
+  return Math.max(0, Math.floor(room / scale - fixed))
+}
+
 /** Test-only override. Proving the trim against a real model otherwise needs a
  *  six-figure-token conversation, which no gate can afford; with this the live
  *  gate drives the same code path from a handful of turns. */
