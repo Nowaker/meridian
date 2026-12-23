@@ -588,6 +588,9 @@ export type SessionFork<Refusal extends string> = {
   /** The SDK assistant UUID to fork at, when the fork point is an older reply
    *  without tool calls. An older tool call is the lineage's own checkpoint. */
   rewindUuid?: string
+  /** A refused branch whose history still opens or ends like the parent's: the
+   *  parent's was edited or compacted since its last turn. */
+  relatedHistory?: true
 }
 
 /** An auxiliary request the conversation's session can answer as a fork. */
@@ -746,10 +749,13 @@ export function branchLineage(
       case "not-found": return replay("no-parent-session")
       case "unverifiable": return replay("unproved-history")
       case "replayed-request": return replay("no-new-prompt")
-      default: return replay("history-mismatch")
+      default: return {
+        ...replay("history-mismatch"),
+        ...(result.prefixOverlap || result.reason === "compaction" ? { relatedHistory: true as const } : {}),
+      }
     }
   }
-  if (result.type === "compaction") return replay("history-mismatch")
+  if (result.type === "compaction") return { ...replay("history-mismatch"), relatedHistory: true }
   const stored = result.session
   if (!stored.lineageHash) return replay("unproved-history")
 

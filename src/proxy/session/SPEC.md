@@ -265,7 +265,9 @@ where the parent's SDK session can be forked:
   history forks the parent, else where any such request does. A `continue` child
   that replayed therefore stays in Meridian's own directory, even when its
   history is the parent's and only the rollback point is missing. A child whose
-  history does not match gets no `branchOrigin` either.
+  history shares neither its opening nor its recent part with the parent's gets
+  no `branchOrigin` either; one the parent edited or compacted since its last
+  turn keeps it.
 - The fork point is the last reply both histories hold. That is the end of the
   session or its pending tool call, or an older reply through its SDK UUID, the
   way an undo forks. An older tool call becomes the fork's checkpoint, so the

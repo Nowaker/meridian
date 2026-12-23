@@ -802,6 +802,20 @@ describe("an OpenCode subsession branching off its parent", () => {
     expect(queries[2]).toMatchObject({ model: "opus", resume: queries[1]!.target })
   })
 
+  it("keeps the parent's tier when the parent's history was edited or compacted since its last turn", async () => {
+    const turn = (index: number) => [{ role: "user", content: `question ${index}` }, { role: "assistant", content: `reply ${index}` }]
+    const history = [...[0, 1, 2, 3].flatMap(turn), NEXT]
+    await post(app, history, parentHeaders)
+    const edited = [...turn(0), { role: "user", content: "an edited question" }, ...history.slice(3)]
+    const compacted = [{ role: "user", content: "What did we do so far?" }, { role: "assistant", content: "a summary" }, ...history.slice(4)]
+    for (const [session, messages] of [["ses_edited", edited], ["ses_compacted", compacted]] as const) {
+      const index = queries.length
+      expect(await post(app, [...messages, { role: "assistant", content: "reply" }, PROMPT], child("continue", session))).toBe("replayed;reason=history-mismatch")
+      expect(queries[index]!.model).toBe("opus[1m]")
+      expect(mapping(childKey(session))!.branchOrigin).toEqual({ rootKey: PARENT, agentMode: "primary" })
+    }
+  })
+
   it("keeps the parent's tier when the history is the parent's but cannot be forked", async () => {
     await post(app, [FIRST], parentHeaders)
     expect(await post(app, [FIRST, PROMPT], child("continue"))).toBe("replayed;reason=no-shared-reply")

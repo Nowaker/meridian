@@ -4028,11 +4028,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           ?? body.messages
         const branchKey = adapter.getBranchRequest ? adapter.getSessionId(c, body) : undefined
         const branchParent = branch ? latestCopyOf(branch.parentKey) : undefined
-        const parentRefusal = branchParent ? branchForkOf(branchParent.key, lineageMessages).refusal : undefined
+        const parentFork = branchParent ? branchForkOf(branchParent.key, lineageMessages) : undefined
+        const parentRefusal = parentFork?.refusal
         // Naming a parent is not enough: a child whose history is another one
         // takes nothing from it, or it would keep that parent's tier for life.
+        // One the parent edited or compacted since its last turn is still its own.
         const branchOrigin = branchKey
-          ? branchOriginOf(branchKey, parentRefusal === "history-mismatch" ? undefined : branch)
+          ? branchOriginOf(branchKey, parentRefusal === "history-mismatch" && !parentFork?.relatedHistory ? undefined : branch)
           : undefined
         if (branchKey && branchOrigin) branchOrigins.set(branchKey, branchOrigin)
         // Where the reply sits in the client's next request, which is where its

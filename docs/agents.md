@@ -259,7 +259,8 @@ it forks, on every turn. When it replays, it runs in Meridian's own directory,
 as any such request does, and a `continue` subsession then stays there: for
 instance after `no-rollback-point`, although its history is the parent's. Name
 the directory in the subsession's prompt to avoid that. A subsession answered
-with `history-mismatch` does not take the parent's context window either.
+with `history-mismatch` does not take the parent's context window either, unless
+the parent only edited or compacted its history since its last turn.
 
 These headers work on the Claude route only. A GPT model ignores them; there, a
 subsession that sends its parent's `prompt_cache_key` goes to the parent's
