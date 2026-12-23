@@ -254,6 +254,13 @@ before Claude or the account can refuse.
 | `extra-usage` | The parent's context window needs Extra Usage the account does not have |
 | `replay-<cause>` | The request had to be replayed for a cause of its own, such as a system prompt reset |
 
+A subsession whose prompt names no working directory runs in its parent's when
+it forks, on every turn. When it replays, it runs in Meridian's own directory,
+as any such request does, and a `continue` subsession then stays there: for
+instance after `no-rollback-point`, although its history is the parent's. Name
+the directory in the subsession's prompt to avoid that. A subsession answered
+with `history-mismatch` does not take the parent's context window either.
+
 These headers work on the Claude route only. A GPT model ignores them; there, a
 subsession that sends its parent's `prompt_cache_key` goes to the parent's
 account.

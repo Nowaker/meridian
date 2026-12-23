@@ -3947,9 +3947,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           return unknownProfileResponse(unknownPin)
         }
         const branch = requestMeta.branch === "invalid" ? undefined : requestMeta.branch
-        const branchKey = adapter.getBranchRequest ? adapter.getSessionId(c, options.body) : undefined
-        const branchOrigin = branchKey ? branchOriginOf(branchKey, branch) : undefined
-        if (branchKey && branchOrigin) branchOrigins.set(branchKey, branchOrigin)
         const cacheTtl = cacheTtlFromHeader(c.req.header(CACHE_TTL_HEADER))
         if (!cacheTtl.ok) {
           claudeLog("cache_ttl.invalid", { requestId: requestMeta.requestId })
@@ -4027,6 +4024,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // not persist it as durable conversation ancestry.
         const lineageMessages = adapter.canonicalizeMessagesForLineage?.(body.messages)
           ?? body.messages
+        const branchKey = adapter.getBranchRequest ? adapter.getSessionId(c, body) : undefined
+        const branchParent = branch ? latestCopyOf(branch.parentKey) : undefined
+        const parentRefusal = branchParent ? branchForkOf(branchParent.key, lineageMessages).refusal : undefined
+        // Naming a parent is not enough: a child whose history is another one
+        // takes nothing from it, or it would keep that parent's tier for life.
+        const branchOrigin = branchKey
+          ? branchOriginOf(branchKey, parentRefusal === "history-mismatch" ? undefined : branch)
+          : undefined
+        if (branchKey && branchOrigin) branchOrigins.set(branchKey, branchOrigin)
         // Where the reply sits in the client's next request, which is where its
         // SDK message UUID is recorded: after the messages the conversation
         // keeps. A trailing turn sent for this request only is gone by then.
@@ -4847,10 +4853,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           if (!branchKey || !branchOrigin) return undefined
           const own = latestCopyOf(branchKey)
           if (own) return own.session.currentTranscript?.projectDir
-          const parent = branch ? latestCopyOf(branch.parentKey) : undefined
-          return branch && parent && !branchForkOf(parent.key, lineageMessages).refusal
-            ? parent.session.currentTranscript?.projectDir
-            : undefined
+          return parentRefusal ? undefined : branchParent?.session.currentTranscript?.projectDir
         }
         const cwdResolution = resolveSdkWorkingDirectory({
           envOverride: process.env.MERIDIAN_WORKDIR ?? process.env.CLAUDE_PROXY_WORKDIR,

@@ -632,6 +632,24 @@ describe("an OpenCode subsession branching off its parent", () => {
     })
   })
 
+  it.each(["once", "continue"] as const)("does not give %s the tier of a parent whose history it does not share", async (kind) => {
+    await post(app, [FIRST], parentHeaders)
+    const other = [{ role: "user", content: "what did they say?" }, ANSWER, PROMPT]
+    expect(await post(app, other, child(kind))).toBe("replayed;reason=history-mismatch")
+    expect(queries[1]!.model).toBe("opus")
+    if (kind === "once") return
+    expect(mapping(childKey())!.branchOrigin).toBeUndefined()
+    await post(app, [...other, { role: "assistant", content: "reply 1" }, NEXT], childOf(CHILD))
+    expect(queries[2]).toMatchObject({ model: "opus", resume: queries[1]!.target })
+  })
+
+  it("keeps the parent's tier when the history is the parent's but cannot be forked", async () => {
+    await post(app, [FIRST], parentHeaders)
+    expect(await post(app, [FIRST, PROMPT], child("continue"))).toBe("replayed;reason=no-shared-reply")
+    expect(queries[1]!.model).toBe("opus[1m]")
+    expect(mapping(childKey())!.branchOrigin).toEqual({ rootKey: PARENT, agentMode: "primary" })
+  })
+
   it.each(["pi", "cherry"])("is not offered to other clients (%s)", async (agent) => {
     await post(app, [FIRST], parentHeaders)
     expect(await post(app, [FIRST, ANSWER, PROMPT], {

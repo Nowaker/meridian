@@ -234,7 +234,10 @@ where the parent's SDK session can be forked:
   parent's stored hashes up to the fork point, so a request that names a foreign
   session learns only that its history does not match. The same proof decides
   where a child without an `<env>` block runs: in its parent's project when the
-  history forks the parent, else where any such request does.
+  history forks the parent, else where any such request does. A `continue` child
+  that replayed therefore stays in Meridian's own directory, even when its
+  history is the parent's and only the rollback point is missing. A child whose
+  history does not match gets no `branchOrigin` either.
 - The fork point is the last reply both histories hold. That is the end of the
   session or its pending tool call, or an older reply through its SDK UUID, the
   way an undo forks. An older tool call becomes the fork's checkpoint, so the
