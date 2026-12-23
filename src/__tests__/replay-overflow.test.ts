@@ -220,6 +220,30 @@ describe("a replay the model refuses as too long", () => {
       })
     })
 
+    it("measures the results a refused resume replays as they are sent, not as the client sent them", async () => {
+      const saved = process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES
+      process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = "4000"
+      try {
+        const target = app()
+        const first = historyOf(103)
+        expect((await post(target, first)).status).toBe(200)
+        const next = later(first, 103, 108).map((message): Message => JSON.stringify(message.content).includes("result 107 ")
+          ? { role: "user", content: [{ type: "tool_result", tool_use_id: "call_107", content: `result 107 ${"r".repeat(300_000)}` }] } : message)
+        await clearSessionCache()
+        const prior = next.slice(0, -1)
+        await storeSession("only:ses_overflow", prior, "overflow-prior", "/tmp/test", prior.map(() => null))
+        prompts = []
+        failures = ["No message found with message.uuid of: 6f1c0f4e-0a1e-4d61-9a2f-7b0c1d2e3f40"]
+        expect((await post(target, next)).status).toBe(200)
+        expect(prompts).toHaveLength(2)
+        expect(count(prompts[1]!)).toBeLessThanOrEqual(window)
+        expect(prompts[1]).not.toContain("were omitted")
+      } finally {
+        if (saved === undefined) delete process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES
+        else process.env.MERIDIAN_MAX_TOOL_RESULT_BYTES = saved
+      }
+    })
+
     it.each([
       ["another model with the same window", "claude-opus-4-6", "opus[1m]", "claude-sonnet-4-6"],
       ["another version of the same model", "claude-sonnet-5-6", "sonnet[1m]", "claude-sonnet-4-6"],

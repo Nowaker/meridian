@@ -870,19 +870,8 @@ function buildFreshPrompt(
   sanitizeOpts: import("./sanitize").SanitizeOptions = {},
   renderToolName?: (name: string) => string,
   budget?: number,
-  attempt = "fallback",
-  toolResultLimits?: ToolResultLimits,
   onTrim?: (trim: ReplayTrim<{ role: string; content: any }>, of: number) => void,
 ): string | AsyncIterable<any> {
-  if (toolResultLimits && isToolResultLimitsActive(toolResultLimits)) {
-    // Bound client tool results before the replay budget estimates them: a
-    // result the model will never see must not drop history to make room.
-    const capped = capClientToolResults(messages, toolResultLimits, buildToolUseIndex(messages))
-    messages = capped.messages
-    for (const cut of capped.cuts) {
-      claudeLog("session.tool_result_withheld", { ...cut, windowTokens: toolResultLimits.windowTokens, attempt })
-    }
-  }
   if (budget !== undefined) {
     const trimmed = trimReplayHistory(messages, budget)
     onTrim?.(trimmed, messages.length)
@@ -6372,10 +6361,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         buildAttempt: (prompt: ReturnType<typeof buildFreshPrompt>) => Parameters<typeof query>[0],
         restart: () => void,
       ) {
-        currentReplayBudget = firstTryBudget(executionMessages)
+        // Bound client tool results before anything estimates them: a result the
+        // model will never see must not drop history to make room.
+        const capped = capClientToolResults(executionMessages, toolResultLimits, buildToolUseIndex(executionMessages))
+        for (const cut of capped.cuts) {
+          claudeLog("session.tool_result_withheld", { ...cut, windowTokens: toolResultLimits.windowTokens, attempt: cause })
+        }
+        currentReplayBudget = firstTryBudget(capped.messages)
         let refused: { error: unknown; kept: number } | undefined
         while (true) {
-          const prompt = buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, currentReplayBudget, cause, toolResultLimits, (trimmed, of) => {
+          const prompt = buildFreshPrompt(capped.messages, sanitizeOpts, renderReplayToolName, currentReplayBudget, (trimmed, of) => {
             // The same cut again would only be refused again.
             if (refused?.kept === trimmed.keptTokens) throw refused.error
             replayKeptTokens = trimmed.keptTokens

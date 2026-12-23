@@ -450,7 +450,7 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   resumed path and fresh/fallback replay apply identical assistant-partition
   turn budgets. The cap runs once per request on the
   prompt messages before replay budgeting and lineage-neutral rendering, and
-  inside `buildFreshPrompt` for fallback replays; lineage and SDK UUID mappings
+  inside `runFallbackReplay` for fallback replays; lineage and SDK UUID mappings
   retain the client's original messages.
 - **Compaction observability and opt-in notes (`compactionNote.ts`).** Every
   SDK `system`/`compact_boundary` message is logged (`context_compacted` in
