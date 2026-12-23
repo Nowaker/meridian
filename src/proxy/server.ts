@@ -372,6 +372,7 @@ import {
   auxiliaryLineage,
   branchLineage,
   formatDivergence,
+  type BranchFork,
   type BranchOrigin,
   type LineageResult,
   type TokenUsageIteration,
@@ -1213,8 +1214,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** A conversation's copy on an account is kept under the client's key scoped to that account. */
   const mappingKeyOn = (profileId: string, sessionId: string): string =>
     profileId !== "default" ? `${profileId}:${sessionId}` : sessionId
-  /** The most recently used copy of a conversation on any account. */
-  const latestCopyOf = (sessionId: string): { profileId: string; session: StoredSession } | undefined => {
+  type ConversationCopy = { profileId: string; key: string; session: StoredSession }
+  /** A conversation's copies, on every account that has one. */
+  const copiesOf = (sessionId: string): ConversationCopy[] => {
     const profiles = getEffectiveProfiles(finalConfig.profiles).map(profile => profile.id)
     let latest: { profileId: string; session: StoredSession } | undefined
     for (const profileId of profiles.length > 0 ? profiles : ["default"]) {
@@ -1240,6 +1242,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // stands in when the mapping was evicted, by a stopped turn for instance:
   // the next turn then replays a history that only fits the parent's tier.
   const branchOrigins = new LRUMap<string, BranchOrigin>(getMaxSessionsLimit())
+  /** Where a branch holding these messages can fork the parent mapped under this key. */
+  const branchForkOf = (parentMappingKey: string, messages: Array<{ role: string; content: unknown }>): BranchFork =>
+    branchLineage(lookupSession(parentMappingKey, messages), messages)
   /** Where the conversation under this key, or the branch it asks for, comes from. */
   const branchOriginOf = (sessionId: string, branch?: RequestMeta["branch"]): BranchOrigin | undefined => {
     const own = latestCopyOf(sessionId)?.session.branchOrigin ?? branchOrigins.get(sessionId)
@@ -3941,12 +3946,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const branchKey = adapter.getBranchRequest ? adapter.getSessionId(c, options.body) : undefined
         const branchOrigin = branchKey ? branchOriginOf(branchKey, branch) : undefined
         if (branchKey && branchOrigin) branchOrigins.set(branchKey, branchOrigin)
-        // The SDK finds a transcript by its working directory. A one-shot agent
-        // sends no <env> block to read one from, so a branch that names none
-        // runs where its parent, and then its own session, ran.
-        const branchDirectory = branchKey && branchOrigin
-          ? (latestCopyOf(branchKey) ?? (branch ? latestCopyOf(branch.parentKey) : undefined))?.session.currentTranscript?.projectDir
-          : undefined
         const cacheTtl = cacheTtlFromHeader(c.req.header(CACHE_TTL_HEADER))
         if (!cacheTtl.ok) {
           claudeLog("cache_ttl.invalid", { requestId: requestMeta.requestId })
@@ -4839,6 +4838,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           envOverride: process.env.MERIDIAN_WORKDIR ?? process.env.CLAUDE_PROXY_WORKDIR,
           // Adapters that hand back an SDK-safe path win. Otherwise fall back to
           // the CLIENT's path (claude-code deliberately returns undefined above
+        const namedDirectory = adapter.extractWorkingDirectory(body) ?? extractedClientWorkingDirectory
+        // The SDK finds a transcript by its working directory. A one-shot agent
+        // sends no <env> block to read one from, so a branch that names none
+        // runs where its parent, and then its own session, ran. Naming a parent
+        // is not enough: only a history that forks it may run in its project.
+        const branchDirectory = (): string | undefined => {
+          if (!branchKey || !branchOrigin) return undefined
+          const own = latestCopyOf(branchKey)
+          if (own) return own.session.currentTranscript?.projectDir
+          const parent = branch ? latestCopyOf(branch.parentKey) : undefined
+          return branch && parent && !branchForkOf(parent.key, lineageMessages).refusal
+            ? parent.session.currentTranscript?.projectDir
+            : undefined
+        }
           // so the subprocess never chdirs into a layout that may not exist
           // here). resolveSdkWorkingDirectory validates existence, so this is
           // only adopted when the directory is genuinely present on the proxy
@@ -4850,7 +4863,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // while reporting success (#744). Adopting the client's path when it
           // exists removes the contradiction at the source rather than relying
           // on the cwd note to argue the model out of it.
-          adapterCwd: adapter.extractWorkingDirectory(body) ?? extractedClientWorkingDirectory ?? branchDirectory,
+          adapterCwd: namedDirectory ?? branchDirectory(),
           fallback: process.cwd(),
         })
         const workingDirectory = cwdResolution.workingDirectory
@@ -5468,7 +5481,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // mapping yet, so nothing of the parent's is written by either.
         const branchParentKey = branch ? mappingKeyOn(profile.id, branch.parentKey) : undefined
         const borrowedFork = branchParentKey
-          ? branchLineage(lookupSession(branchParentKey, lineageMessages, profileScopedCwd), lineageMessages)
+          ? branchForkOf(branchParentKey, lineageMessages)
           : independentCause === "auxiliary-request" && adapter.forksAuxiliaryRequests === true
             ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages)
             : undefined

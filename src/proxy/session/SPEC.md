@@ -232,7 +232,9 @@ where the parent's SDK session can be forked:
 
 - The naming proves nothing. The child's messages must verify against the
   parent's stored hashes up to the fork point, so a request that names a foreign
-  session learns only that its history does not match.
+  session learns only that its history does not match. The same proof decides
+  where a child without an `<env>` block runs: in its parent's project when the
+  history forks the parent, else where any such request does.
 - The fork point is the last reply both histories hold. That is the end of the
   session or its pending tool call, or an older reply through its SDK UUID, the
   way an undo forks. An older tool call becomes the fork's checkpoint, so the

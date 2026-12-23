@@ -22,7 +22,7 @@ import { readSessionGcSnapshot } from "../proxy/sessionLifecycle"
 type ScriptBlock = { type?: string; id?: string; name?: string; input?: unknown }
 type ScriptMessage = { type?: string; message?: { content?: unknown } }
 type Query = {
-  resume?: string; fork: boolean; resumeAt?: string; target?: string; model?: string
+  resume?: string; fork: boolean; resumeAt?: string; target?: string; model?: string; cwd?: string
   prompt?: unknown; tools: unknown; env?: Record<string, string | undefined>
 }
 
@@ -55,6 +55,7 @@ installSdkMock(() => ({
       resumeAt: text(options.resumeSessionAt),
       target: text(options.sessionId),
       model: text(options.model),
+      cwd: text(options.cwd),
       prompt: params.prompt,
       tools: options.allowedTools,
       env: options.env as Record<string, string | undefined> | undefined,
@@ -589,3 +590,13 @@ describe("an OpenCode subsession branching off its parent", () => {
     expect(await promptText(queries[2]!.prompt)).toBe(NEXT.content)
   })
 })
+  it.each(["once", "continue"] as const)("does not run %s in the directory of a parent it only names", async (kind) => {
+    const directory = realpathSync(storeDir)
+    await post(app, [FIRST], parentHeaders, { system: `<env>\n  Working directory: ${directory}\n</env>` })
+    const other = [{ role: "user", content: "what did they say?" }, ANSWER, PROMPT]
+    expect(await post(app, other, child(kind), { system: "You are a helper." })).toBe("replayed;reason=history-mismatch")
+    expect(queries[1]!.cwd).toBe(process.cwd())
+    if (kind === "continue") expect(mapping(childKey())?.currentTranscript?.projectDir).toBe(process.cwd())
+    else expect(mapping(childKey())).toBeUndefined()
+  })
+
