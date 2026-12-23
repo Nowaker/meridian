@@ -105,7 +105,7 @@ describe("exact Claude Opus return availability", () => {
       expect(answered({ reading: { ...reading, fetchedAt: NOW - 5 * 60_000 } }).available).toBe(true)
     })
 
-    it.each([
+    it.each<[string, Parameters<typeof answered>[0]]>([
       ["an answer older than 30 seconds", { answeredAt: NOW - 30_001 }],
       ["an answer from the future", { answeredAt: NOW + 1 }],
       ["no answer", { answeredAt: undefined }],
@@ -116,7 +116,7 @@ describe("exact Claude Opus return availability", () => {
       ["a rejected SDK event since the reading", { sdk: [{ status: "rejected" as const, rateLimitType: "seven_day" as const,
         resetsAt: NOW + 86_400_000, observedAt: reading.fetchedAt + 1 }] }],
       ["a spent window", { reading: { ...reading, windows: [plan[0]!, { ...plan[1]!, utilization: 1 }] } }],
-    ] as const)("does not count on %s", (_name, input) => {
+    ])("does not count on %s", (_name, input) => {
       expect(answered(input)).toEqual(unavailable)
     })
 
