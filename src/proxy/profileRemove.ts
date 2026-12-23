@@ -24,6 +24,7 @@ import { existsSync, realpathSync, rmSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { getSetting, saveSettings, type MeridianSettings } from "../settings"
 import { removeAuthLifecycleKeys } from "./authLifecycle"
+import { forgetClaudeRenewal } from "./claudeRenewalCustody"
 import { readProfileConfigForUpdate, withProfileConfigLockSync } from "./profileConfigStore"
 import type { ProfileConfig } from "./profiles"
 import { defaultProfilesConfigFile, defaultProfilesDir, saveProfileConfigTo } from "./profileRename"
@@ -225,9 +226,11 @@ function applyProfileRemoveLocked(id: string, options: ApplyProfileRemoveOptions
   // The login history is keyed by where a credential lives; a deleted
   // directory's history describes a credential that no longer exists.
   const orphaned = new Set(dirsOrphaned.map(entry => entry.dir))
-  removeAuthLifecycleKeys(plan.dirsToRemove
+  const removedStores = plan.dirsToRemove
     .filter(dir => !orphaned.has(dir))
-    .map(dir => createPlatformCredentialStore({ claudeConfigDir: dir }).refreshKey))
+    .map(dir => createPlatformCredentialStore({ claudeConfigDir: dir }))
+  removeAuthLifecycleKeys(removedStores.map(store => store.refreshKey))
+  for (const store of removedStores) forgetClaudeRenewal(store)
 
   return {
     ok: true,

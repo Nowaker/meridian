@@ -291,7 +291,13 @@ if (args[0] === "instance-import") {
 
 if (args[0] === "refresh-token") {
   const { refreshOAuthToken } = await import("../src/proxy/tokenRefresh")
+  const { settleClaudeRenewals } = await import("../src/proxy/claudeRenewalCustody")
   const success = await refreshOAuthToken()
+  // The renewed login exists only in this process until the store has it.
+  if (await settleClaudeRenewals({ budgetMs: 60_000 }) > 0) {
+    console.error("The token was renewed, but the credential store could not be written, so the login is lost. Run: claude login")
+    process.exit(1)
+  }
   if (success) {
     console.log("Token refreshed successfully")
     process.exit(0)

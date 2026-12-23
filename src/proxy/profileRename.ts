@@ -25,6 +25,7 @@ import { join } from "node:path"
 import { configPath } from "../configDir"
 import { getSetting, setSetting } from "../settings"
 import { renameAuthLifecycleKey } from "./authLifecycle"
+import { moveClaudeRenewal } from "./claudeRenewalCustody"
 import { publishProfileConfig, readProfileConfigForUpdate, withProfileConfigLockSync } from "./profileConfigStore"
 import type { ProfileConfig } from "./profiles"
 import { createPlatformCredentialStore } from "./tokenRefresh"
@@ -222,11 +223,12 @@ function applyProfileRenameLocked(from: string, to: string, options: ApplyProfil
   }
 
   // The login history is keyed by where the credential lives, which just moved.
+  // So is a renewed login still waiting to be saved into it.
   if (movedDir) {
-    renameAuthLifecycleKey(
-      createPlatformCredentialStore({ claudeConfigDir: movedDir.from }).refreshKey,
-      createPlatformCredentialStore({ claudeConfigDir: movedDir.to }).refreshKey,
-    )
+    const oldStore = createPlatformCredentialStore({ claudeConfigDir: movedDir.from })
+    const newStore = createPlatformCredentialStore({ claudeConfigDir: movedDir.to })
+    renameAuthLifecycleKey(oldStore.refreshKey, newStore.refreshKey)
+    moveClaudeRenewal(oldStore, newStore)
   }
 
   // The active profile is stored as a name, so it has to follow the rename or

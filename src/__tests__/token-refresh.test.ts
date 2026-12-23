@@ -170,11 +170,13 @@ describe("refreshOAuthToken", () => {
   // Write failures
   // -------------------------------------------------------------------------
 
-  it("returns false when credential write fails", async () => {
+  it("holds a renewal whose write fails instead of renewing again", async () => {
     const store = makeFailingWriteStore()
-    mockFetch(mock(async () => makeSuccessResponse(MOCK_TOKEN_RESPONSE)))
+    const tokenCalls = countTokenRefreshes()
     const { refreshOAuthToken } = await import("../proxy/tokenRefresh")
-    expect(await refreshOAuthToken(store)).toBe(false)
+    expect(await refreshOAuthToken(store)).toBe(true)
+    expect(await refreshOAuthToken(store)).toBe(true)
+    expect(tokenCalls()).toBe(1)
   })
 
   // -------------------------------------------------------------------------

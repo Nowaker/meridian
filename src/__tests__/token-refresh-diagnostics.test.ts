@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { settleAuthLifecycleWrites } from "../proxy/authLifecycle"
 import * as keychain from "../proxy/macosCredentialCommand"
-import { configDirToCredentialsFile, createPlatformCredentialStore, refreshOAuthToken, setCredentialStorePlatformForTests } from "../proxy/tokenRefresh"
+import { configDirToCredentialsFile, createPlatformCredentialStore, refreshOAuthToken, resetInflightRefresh, setCredentialStorePlatformForTests } from "../proxy/tokenRefresh"
 import { installLoggerMock, setLoggerMock } from "./loggerMock"
 
 const originalFetch = globalThis.fetch
@@ -61,6 +61,7 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  resetInflightRefresh()
   await settleAuthLifecycleWrites()
   spyOn(console, "error").mockRestore()
   globalThis.fetch = originalFetch
@@ -129,8 +130,11 @@ test("an unreadable replacement suppresses publication without claiming a write 
     return Response.json({ access_token: accessToken, refresh_token: rotatedGrant, expires_in: 3_600 })
   })
 
-  expect(await refreshOAuthToken(createPlatformCredentialStore({ claudeConfigDir: dir }))).toBe(false)
+  expect(await refreshOAuthToken(createPlatformCredentialStore({ claudeConfigDir: dir }))).toBe(true)
 
+  expect(events("token_refresh.renewal_custody")).toEqual([expect.objectContaining({
+    state: "held", reason: "unverified", refreshTokenId: fingerprint(rotatedGrant),
+  })])
   expect(events("token_refresh.publication_skipped")).toEqual([expect.objectContaining({ reason: "unverified" })])
   expect(events("token_refresh.file_write_failed")).toEqual([])
   expect(events("token_refresh.store_written")).toEqual([])

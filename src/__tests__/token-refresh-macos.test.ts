@@ -9,6 +9,7 @@ import {
   onMacosCredentialAccessFailure,
   readStoredCredentialSnapshot,
   refreshOAuthToken,
+  resetInflightRefresh,
   setCredentialStorePlatformForTests,
   type CredentialsFile,
   type MacosCredentialAccessFailure,
@@ -62,6 +63,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  resetInflightRefresh()
   spyOn(keychain, "readMacosCredential").mockRestore()
   spyOn(keychain, "writeMacosCredential").mockRestore()
   setCredentialStorePlatformForTests(null)
@@ -221,12 +223,14 @@ test.each([
     expect(grants).toBe(1)
     expect(planReads).toBe(1)
     expect(f.write).toHaveBeenCalledTimes(1)
-    expect(refreshed).toBe(!failure)
-    const persisted = await f.store().readAuthoritative?.()
-    expect(persisted?.claudeAiOauth).toMatchObject(failure ? login.claudeAiOauth : {
+    expect(refreshed).toBe(true)
+    // A renewal the item could not take is what readers get; the item keeps its login.
+    expect((await f.store().readAuthoritative?.())?.claudeAiOauth).toMatchObject({ accessToken: "rotated-access", refreshToken, expiresAt })
+    const persisted: CredentialsFile = JSON.parse(Buffer.from(f.stored() ?? "", "hex").toString())
+    expect(persisted.claudeAiOauth).toMatchObject(failure ? login.claudeAiOauth : {
       accessToken: "rotated-access", refreshToken, expiresAt, rateLimitTier: savedTier,
     })
-    if (savedTier === "old-tier") expect(persisted?.claudeAiOauth.planCheckedAt).toBe(1)
+    if (savedTier === "old-tier") expect(persisted.claudeAiOauth.planCheckedAt).toBe(1)
     expect(failures).toEqual(failure ? [{ key: f.key, operation: "write", reason: failure }] : [])
   } finally {
     stop()

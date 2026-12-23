@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { withClaudeLogContext } from "../logger"
 import { settleAuthLifecycleWrites } from "../proxy/authLifecycle"
-import { createPlatformCredentialStore, ensureFreshToken, refreshOAuthToken, setCredentialStorePlatformForTests } from "../proxy/tokenRefresh"
+import { createPlatformCredentialStore, ensureFreshToken, refreshOAuthToken, resetInflightRefresh, setCredentialStorePlatformForTests } from "../proxy/tokenRefresh"
 import { installLoggerMock, setLoggerMock } from "./loggerMock"
 
 const HELPER = "MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER"
@@ -126,6 +126,7 @@ fi
   })
 
   afterEach(async () => {
+    resetInflightRefresh()
     await settleAuthLifecycleWrites()
     if (existsSync(file("stalled")) && (!existsSync(file("receipt")) || existsSync(file("overlap")))) {
       const pid = Number(readFileSync(file("stalled"), "utf8"))
@@ -174,9 +175,10 @@ fi
       if (kind === "read-only mode") process.env[READONLY] = "1"
       if (kind === "unchanged bearer") serveToken(OLD_ACCESS)
 
-      expect(await refreshOAuthToken(target)).toBe(kind === "unchanged bearer")
+      // A failed write leaves the renewal held in memory, so it counts as renewed but is not announced yet.
+      expect(await refreshOAuthToken(target)).toBe(kind === "unchanged bearer" || kind === "write failure")
 
-      expect((await store.read())?.claudeAiOauth).toMatchObject({
+      expect(JSON.parse(readFileSync(file(".credentials.json"), "utf8")).claudeAiOauth).toMatchObject({
         accessToken: OLD_ACCESS, refreshToken: kind === "unchanged bearer" ? NEW_GRANT : "synthetic-original-grant",
       })
       expect(await observe(wasCalled, QUIET_MS)).toBe(false)
