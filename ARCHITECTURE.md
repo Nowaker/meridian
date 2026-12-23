@@ -733,6 +733,7 @@ Every request verifies that incoming messages are a valid continuation of the ca
 | **Compaction** | Suffix preserved, beginning changed | Resume after the matched suffix |
 | **Undo** | Prefix preserved, suffix changed | Fork at rollback point |
 | **Diverged** | No overlap, unverifiable state, or a changed cached prefix followed by new messages | Start fresh and replay the complete client history |
+| *(Steps the session never produced)* | A continuation or compaction whose new messages hold an assistant message after a user or system message (`ownTurnLineage`) | Diverged (`foreign-steps`): replay, since a resume sends only the user side |
 
 Lineage verification is side-effect free. A classification may select an SDK
 session and a replay boundary, but updated message counts and hashes are only

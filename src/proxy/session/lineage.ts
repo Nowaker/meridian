@@ -213,6 +213,9 @@ export type LineageDivergenceReason =
   /** The client stopped this conversation's last turn mid-stream and its next
    *  request carries content the kept session lacks (see InterruptedTurn). */
   | "interrupted-turn-kept"
+  /** The new messages hold assistant steps the stored session never produced
+   *  (ownTurnLineage). */
+  | "foreign-steps"
 
 // --- Hashing ---
 
@@ -640,6 +643,32 @@ export function auxiliaryLineage(
   }
   if (next !== side) return replay("not-side-prompt")
   return inFlight ? { lineage: result, inFlight } : { lineage: result }
+}
+
+/**
+ * The lineage a conversation's own turn is served from, given the lineage of
+ * its body against the stored session.
+ *
+ * A resume sends the SDK only the user side of the new messages, because the
+ * session already holds the assistant side: its last reply, which the client
+ * returns right after the stored history, as one message or split into
+ * several. An assistant message after the next user or system message is a
+ * step this session never produced, such as another provider's turns after an
+ * automatic switch (OpenCode moving between ChatGPT and Claude). Resuming
+ * would drop it without a word, so the history is replayed in full instead.
+ */
+export function ownTurnLineage(
+  result: LineageResult,
+  messages: ReadonlyArray<{ role: string; content: unknown }>,
+): LineageResult {
+  if (result.type !== "continuation" && result.type !== "compaction") return result
+  // A delta opening inside the stored history's last user message carries the
+  // rest of it first; the reply follows that message.
+  let next = result.type === "continuation" && result.resumeContentFrom !== undefined ? result.resumeFrom + 1 : result.resumeFrom
+  while (next < messages.length && messages[next]!.role === "assistant") next++
+  return messages.slice(next).some(message => message.role === "assistant")
+    ? { type: "diverged", reason: "foreign-steps" }
+    : result
 }
 
 /**

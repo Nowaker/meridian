@@ -170,7 +170,7 @@ import { PendingSystemPromptResets, requestsSystemPromptReset, SYSTEM_PROMPT_RES
 import { hasInstructionSectionChange, instructionSectionState, planInstructionSections, renderInstructionSectionReminder } from "./session/instructionSections"
 import { getOpenCodeSourceFeatureOverrides } from "./adapters/opencodeSourceFeatures"
 import { detectServerTools, serverToolErrorMessage } from "./tools"
-import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
+import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
 import { checkEmptyToolInputs, checkUndeliveredToolUses, type EnvelopeViolation } from "./envelopeIntegrity"
 import { classifyTurnOutcome, createRecoveryLifter, hasTruncatableText, shouldAttemptRecovery, shouldInjectSilentTurn, SILENT_TURN_NUDGE } from "./turnOutcome"
 import { resolveAgentAlias } from "./agentMatch"
@@ -370,6 +370,7 @@ import {
   inheritSdkUuids,
   independentRequestCause,
   auxiliaryLineage,
+  ownTurnLineage,
   formatDivergence,
   type LineageResult,
   type TokenUsageIteration,
@@ -5429,7 +5430,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         let lineageResult: LineageResult = auxiliaryResume
           ?? (isIndependentSession
             ? { type: "diverged", reason: "independent-request" }
-            : lookupSession(profileSessionId, lineageMessages, profileScopedCwd))
+            : ownTurnLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages))
         // The stored mapping withholds its resume proof while it is
         // interrupted. Restore it only when this request adds nothing but user
         // content to what the session holds; otherwise the client kept output
@@ -5971,14 +5972,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             passthroughToolCallIds ?? [],
             trailingSystemReminderOptions,
           )
-        // A settled batch followed by an interrupted turn: a full replay would
-        // re-read the entire session and can exceed the context window the
-        // resumed session fits in.
-        const settledThenContinued = !checkpointContinuation && settlesCheckpointThenContinues(
-          messagesToConvert,
-          passthroughToolCallIds ?? [],
-          trailingSystemReminderOptions,
-        )
         if (checkpointContinuation) {
           const checkpointIds = auxiliaryResume && lineageResult === auxiliaryResume && forkCheckpointDelta
             ? (forkPending ?? [])
@@ -5986,7 +5979,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           coalesceCappedDelta = (capped) =>
             coalesceCompleteToolResultContinuation(capped, checkpointIds, trailingSystemReminderOptions)
             ?? checkpointContinuation
-        } else if (carriesSynthesizedSessionKey || settledThenContinued) {
+        } else if (carriesSynthesizedSessionKey) {
           // The checkpoint is Meridian's own inference, not a client contract.
           // A synthesized key means the client sent no session header and never
           // agreed to echo the exact tool-call ids Meridian forwarded, so an
@@ -6000,11 +5993,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // (OpenCode, pylon, jcode, any header-keyed client) keeps today's
           // exact behaviour: for it the key is a contract the client chose, so
           // an unsettled checkpoint is a real mismatch worth replaying for.
-          // The one header-keyed exception is a batch the client did settle in
-          // full before continuing (settledThenContinued above).
           claudeLog("passthrough.checkpoint_resume_preferred", {
             expectedToolIds: passthroughToolCallIds?.length ?? 0,
-            reason: carriesSynthesizedSessionKey ? "synthesized_session_key" : "settled_then_continued",
+            reason: "synthesized_session_key",
           })
           passthroughToolCallAssistantUuid = undefined
           coalesceCappedDelta = undefined

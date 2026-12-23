@@ -100,6 +100,30 @@ Management*, *Lineage Verification*, *SQLite bookkeeping boundary*, *Transcript
 publication lifetime*, *Session store write cost*, *Lineage hash encoding* and
 *Appended content and transient hooks*.
 
+## Steps the session never produced
+
+A resume sends the SDK only the user side of the new messages: the session
+already holds the assistant side, which is its own last reply, returned by the
+client right after the stored history as one message or split into several.
+Any assistant message after the next user or system message is a step this
+session never produced, and a resume would drop it without a word.
+`ownTurnLineage` (`lineage.ts`) therefore turns the conversation's own
+continuation or compaction into `diverged=foreign-steps`, a full replay, when
+its new messages carry such a step. Side calls, branches and the copy-elsewhere
+check read the unwrapped lineage.
+
+It covers:
+
+- another provider's turns after an automatic switch (OpenCode moving between
+  ChatGPT and Claude) and another Claude account's turns after a move and back
+  whose newer copy is gone;
+- an unclaimed partial answer: a turn that broke off without an
+  interrupted-turn claim, whose partial the client kept, so the session never
+  received it. It replays, after settled tool results too. A replay near the
+  model's window drops the oldest history with a note (`trimReplayHistory`).
+  A turn with an interrupted-turn claim is still decided by
+  `classifyInterruptedContinuation` below and resumes when it may.
+
 ## Packed chat identity
 
 The trusted internal Chat Completions hop in unkeyed, packed-history mode
@@ -206,9 +230,9 @@ a terminal path added later cannot release the lease before the marking lands.
 A headerless (fingerprint-keyed) conversation takes no turn lease, so a
 request that arrives during the stopped turn's cleanup can read the mapping
 before the marking, as it can read it before the eviction main performs
-there. It is then answered from the unmarked source as an ordinary
-continuation, so a client that kept the partial is answered without it. If
-the marking lands first, that request's publication fails the store's
+there. It then reads the unmarked source, where the kept partial follows the
+stopped user message, so the request replays (*Steps the session never
+produced*). If the marking lands first, that request's publication fails the store's
 generation check (its answer is still delivered), and since the marked
 session lacks that answer, the check replays the next request. If its
 publication lands first, the marking fails and the publication stands. Both
