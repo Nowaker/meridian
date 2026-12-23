@@ -18,7 +18,7 @@ import { join, dirname } from "node:path"
 import { mkdir, readFile } from "node:fs/promises"
 import { claudeLog } from "../logger"
 import { claudeFilePublicationLockTarget, withClaudeCredentialPublication } from "./claudeCredentialPublication"
-import { heldClaudeRenewal, holdClaudeRenewal, saveClaudeRenewal, withHeldClaudeRenewal } from "./claudeRenewalCustody"
+import { awaitingClaudeRenewal, heldClaudeRenewal, holdClaudeRenewal, saveClaudeRenewal, withHeldClaudeRenewal, type HeldClaudeRenewal } from "./claudeRenewalCustody"
 import { overwriteFile } from "./lockedFile"
 import { runCredentialMaintenance } from "./planRecheck"
 import type { CredentialsFile, CredentialStore } from "./tokenRefresh"
@@ -167,7 +167,13 @@ async function renewDesignToken(store: CredentialStore, fetchFn: FetchLike, now:
   const token = credentials.claudeAiOauth
   // Renewed, or signed in again, since the caller looked.
   if (isDesignTokenFresh(token, now)) return true
+  return awaitingClaudeRenewal(store, () => sendDesignRefreshToken(store, credentials, unsaved, fetchFn, now))
+}
 
+async function sendDesignRefreshToken(
+  store: CredentialStore, credentials: CredentialsFile, unsaved: HeldClaudeRenewal | undefined, fetchFn: FetchLike, now: number,
+): Promise<boolean> {
+  const token = credentials.claudeAiOauth
   let response: Response
   try {
     response = await fetchFn(OAUTH_TOKEN_URL, {

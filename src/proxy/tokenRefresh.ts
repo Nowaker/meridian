@@ -24,7 +24,7 @@ import { claudeLog } from "../logger"
 import { authLifecycleFor, noteRefreshRejected, noteRefreshSucceeded, recordInBackground, refreshTokenId } from "./authLifecycle"
 import { ClaudeCredentialPublicationError, claudeFilePublicationLockTarget, withClaudeCredentialPublication } from "./claudeCredentialPublication"
 import { notifyClaudeRenewal } from "./claudeRenewalNotice"
-import { heldClaudeRenewal, holdClaudeRenewal, resetClaudeRenewals, saveClaudeRenewal, withHeldClaudeRenewal, type TokenPair } from "./claudeRenewalCustody"
+import { awaitingClaudeRenewal, heldClaudeRenewal, holdClaudeRenewal, resetClaudeRenewals, saveClaudeRenewal, withHeldClaudeRenewal, type TokenPair } from "./claudeRenewalCustody"
 import { isCredentialsReadOnly, refuseCredentialWrite } from "./credentialsMode"
 import { overwriteFile } from "./lockedFile"
 import { createMacosCredentialCache } from "./macosCredentialCache"
@@ -572,7 +572,12 @@ async function exchangeRefreshToken(store: CredentialStore, credentials: Credent
     claudeLog("token_refresh.no_refresh_token", {})
     return false
   }
+  return awaitingClaudeRenewal(store, () => sendRefreshToken(store, credentials, replaced ?? [tokenPair(priorOauth)]))
+}
 
+async function sendRefreshToken(store: CredentialStore, credentials: CredentialsFile, replaced: readonly TokenPair[]): Promise<boolean> {
+  const priorOauth = credentials.claudeAiOauth
+  const { refreshToken } = priorOauth
   const previousAccessToken = priorOauth.accessToken
   const sentRefreshTokenId = refreshTokenId(refreshToken)
   let response: Response
@@ -656,7 +661,7 @@ async function exchangeRefreshToken(store: CredentialStore, credentials: Credent
   // the only copy of the login: hold it before anything can fail or wait.
   const held = holdClaudeRenewal(store, {
     pair: { accessToken, refreshToken: renewedToken },
-    replaced: replaced ?? [tokenPair(priorOauth)],
+    replaced,
     base: credentials,
     over(stored) {
       const rotated = { ...stored, claudeAiOauth: { ...stored.claudeAiOauth, ...rotation } }

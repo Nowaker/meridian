@@ -16,6 +16,7 @@ import * as fs from "node:fs"
 import * as keychain from "../proxy/macosCredentialCommand"
 import { fetchOAuthUsageResult } from "../proxy/oauthUsage"
 import { deadClaudeLogin, liveOwnClaudeCredential } from "../proxy/profileLoginState"
+import { createFileDesignTokenStore, getDesignAccessToken } from "../proxy/design"
 import { applyProfileRemove } from "../proxy/profileRemove"
 import { applyProfileRename } from "../proxy/profileRename"
 import { createProxyServer, startProxyServer } from "../proxy/server"
@@ -457,6 +458,32 @@ test("exiting reports a renewal the endpoint has not answered", async () => {
   expect(await settleClaudeRenewals({ budgetMs: 1 })).toBe(1)
 
   expect(notices).toEqual([{ state: "unanswered-at-exit", key: platformStore().refreshKey! }])
+})
+
+test("exiting does not report a renewal that has sent nothing yet", async () => {
+  const reading = Promise.withResolvers<void>()
+  spyOn(keychain, "readMacosCredential").mockImplementation(async () => {
+    reading.resolve()
+    return new Promise<never>(() => {})
+  })
+  void refreshOAuthToken(platformStore())
+  await reading.promise
+
+  expect(await settleClaudeRenewals({ budgetMs: 1 })).toBe(0)
+
+  expect(notices).toEqual([])
+  expect(endpoint.sent).toEqual([])
+})
+
+test("exiting reports a design token whose renewal is unanswered", async () => {
+  const asked = Promise.withResolvers<void>()
+  const path = join(root, "design-token.json")
+  writeFileSync(path, JSON.stringify({ accessToken: "design-0", refreshToken: "design-refresh-0", expiresAt: 1 }))
+  void getDesignAccessToken({ store: createFileDesignTokenStore(path), fetchFn: async () => { asked.resolve(); return new Promise<Response>(() => {}) } })
+  await asked.promise
+
+  expect(await settleClaudeRenewals({ budgetMs: 1 })).toBe(1)
+  expect(notices).toEqual([{ state: "unanswered-at-exit", key: `design-token:${path}` }])
 })
 
 test.each(["GET /v1/models", "POST /profiles/work/refresh"])("a 401 on %s marks the held token as refused", async route => {

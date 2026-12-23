@@ -66,6 +66,8 @@ export interface HeldClaudeRenewal extends ClaudeRenewal {
 }
 
 const held = new Map<string | CredentialStore, HeldClaudeRenewal>()
+/** Stores whose refresh token is at the endpoint: it may be retired already, and the reply is not here yet. */
+const sent = new Set<string | CredentialStore>()
 
 const keyOf = (store: CredentialStore) => store.refreshKey ?? store
 const isHeld = (renewal: HeldClaudeRenewal) => held.get(keyOf(renewal.store)) === renewal
@@ -84,6 +86,16 @@ export function noteClaudeTokenRejected(store: CredentialStore, accessToken: str
   if (renewal?.pair.accessToken === accessToken) renewal.rejected = true
 }
 
+/**
+ * Run a renewal that sends its request at once, so an exit meanwhile can tell
+ * it from one still reading its store, which has nothing to lose.
+ */
+export async function awaitingClaudeRenewal<T>(store: CredentialStore, exchange: () => Promise<T>): Promise<T> {
+  const key = keyOf(store)
+  sent.add(key)
+  try { return await exchange() } finally { sent.delete(key) }
+}
+
 /** Take custody of a renewal. Synchronous and first after the reply, so nothing can fail in between. */
 export function holdClaudeRenewal(store: CredentialStore, renewal: ClaudeRenewal): HeldClaudeRenewal {
   const previous = heldClaudeRenewal(store)
@@ -92,6 +104,7 @@ export function holdClaudeRenewal(store: CredentialStore, renewal: ClaudeRenewal
     ...renewal, store, retryMs: 0, noticed: previous?.noticed, released: Promise.withResolvers<void>(),
   }
   held.set(keyOf(store), next)
+  sent.delete(keyOf(store))
   return next
 }
 
@@ -231,8 +244,8 @@ export async function settleClaudeRenewals(options: { readonly budgetMs: number;
   clearTimeout(timer)
   for (const renewal of held.values()) notice(renewal, { state: "unsaved-at-exit" })
   // The endpoint may have rotated these already; their reply would be the only copy.
-  const unanswered = [...pendingCredentialMaintenance()].filter(([key, { kind }]) => kind === "token" && !held.has(key))
-  for (const [key] of unanswered) announce(key, { state: "unanswered-at-exit" })
+  const unanswered = [...sent].filter(key => !held.has(key))
+  for (const key of unanswered) announce(typeof key === "string" ? key : undefined, { state: "unanswered-at-exit" })
   return held.size + unanswered.length
 }
 
@@ -272,6 +285,7 @@ export function forgetClaudeRenewal(store: CredentialStore): void {
 /** For testing only. */
 export function resetClaudeRenewals(): void {
   for (const renewal of [...held.values()]) release(renewal)
+  sent.clear()
 }
 
 // --- Notices ----------------------------------------------------------------------
