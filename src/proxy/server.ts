@@ -1375,10 +1375,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     })
   }
   // The last replay of each conversation the model accepted (firstReplayBudget),
-  // with where it ended in the client's history: a compaction or an undo may
-  // since have taken out what was measured. Losing one, to a restart or the
+  // with the messages it covered: a compaction, an undo or an edit may since
+  // have taken out what was measured. Losing one, to a restart or the
   // bound, costs one refused request.
-  const measuredReplays = new LRUMap<string, MeasuredReplay & { model: string; messages: number; lastHash: string }>(getMaxSessionsLimit())
+  const measuredReplays = new LRUMap<string, MeasuredReplay & { model: string; messages: number; hash: string }>(getMaxSessionsLimit())
 
   /**
    * An account's identity as `/profiles/list` shows it: its own organization
@@ -8538,7 +8538,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // session also holds thinking, and history from before it was cut.
       let replayMeasured = false
       const measureReplay = (event: any): void => {
-        if (replayMeasured || !replaySent) return
+        // A side call shares the conversation's key, not its history.
+        if (replayMeasured || !replaySent || requestMeta.auxiliaryRequest) return
         const usage: TokenUsage | undefined = event.type === "assistant" && !event.error ? event.message?.usage
           : event.type === "stream_event" && event.event?.type === "message_start" ? event.event.message?.usage : undefined
         if (!usage) return
@@ -8547,7 +8548,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (!agentSessionId || tokens === 0) return
         measuredReplays.set(agentSessionId, {
           tokens, estimate: replayKeptTokens + replayFixedTokens(),
-          model: replayModelId(), messages: replaySent.length, lastHash: hashMessage(replaySent.at(-1)!),
+          model: replayModelId(), messages: replaySent.length, hash: computeLineageHash(replaySent),
         })
       }
       /** The concrete model behind the alias, whose tokenizer did the counting. */
@@ -8555,8 +8556,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const firstTryBudget = (messages: Array<{ role: string; content: any }>): number => {
         replaySent = messages
         const last = agentSessionId ? measuredReplays.get(agentSessionId) : undefined
-        const end = last && messages[last.messages - 1]
-        const measured = last && end && last.model === replayModelId() && last.lastHash === hashMessage(end) ? last : undefined
+        const measured = last && last.messages <= messages.length && last.model === replayModelId()
+          && last.hash === computeLineageHash(messages.slice(0, last.messages)) ? last : undefined
         return firstReplayBudget({
           cap: modelReplayBudget(),
           window: contextWindowFor(model, servedModel(), contextOptions()),
