@@ -16,7 +16,7 @@ import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
 import { assistantMessage, messageDelta, messageStart, messageStop, resolveMockSdkSessionId, textBlockStart, textDelta, blockStop } from "./helpers"
-import { lookupSharedSessionResult, setSessionStoreDir } from "../proxy/sessionStore"
+import { evictSharedSession, lookupSharedSessionResult, setSessionStoreDir } from "../proxy/sessionStore"
 import { readSessionGcSnapshot } from "../proxy/sessionLifecycle"
 
 type ScriptBlock = { type?: string; id?: string; name?: string; input?: unknown }
@@ -79,6 +79,11 @@ installSdkMock(() => ({
         throw new Error(`No conversation found with session ID: ${goneSession}`)
       }
       for (const msg of script) {
+        if ((msg as ScriptMessage).type === "explode") throw new Error("upstream exploded")
+        if ((msg as ScriptMessage).type === "wait") {
+          await (msg as { until: Promise<void> }).until
+          continue
+        }
         yield { ...msg, session_id: sessionId }
         const { type, message } = msg as ScriptMessage
         const content = type === "assistant" && Array.isArray(message?.content) ? message.content as ScriptBlock[] : []
@@ -155,6 +160,8 @@ const promptText = async (prompt: unknown): Promise<string> => {
   return JSON.stringify(messages)
 }
 
+/** Forget the child's own conversation, so that its next request branches again. */
+const clearChild = () => evictSharedSession(childKey())
 const mapping = (key: string) => {
   const found = lookupSharedSessionResult(key)
   return found.status === "found" ? found.session : undefined
@@ -437,6 +444,73 @@ describe("an OpenCode subsession branching off its parent", () => {
       expect(requestLines()[3]).toContain("rewind")
     })
 
+    describe("when the parent asks the same prompt again", () => {
+      const second = [FIRST, ANSWER, NEXT]
+      const partial = [...second, { role: "assistant", content: "a different ans" }, PROMPT]
+      // The new answer's start reaches the client, then the turn stops there.
+      const started = [messageStart("msg_again"), textBlockStart(0), textDelta(0, "a different ans")]
+      /** `reply 1` is gone from the client, so its session is forked before it. */
+      const expectForkBeforeOldReply = async (target: App) => {
+        const index = queries.length
+        expect(await post(target, partial, child(kind))).toBe("forked")
+        expect(queries[index]!.resumeAt).toBe(replyUuids[0])
+        const sent = await promptText(queries[index]!.prompt)
+        expect(sent).toContain(NEXT.content)
+        expect(sent).toContain("a different ans")
+      }
+
+      beforeEach(async () => {
+        await post(app, [FIRST], parentHeaders)
+        await post(app, second, parentHeaders)
+      })
+
+      it("forks before the old reply while the new one streams, and at the new one after", async () => {
+        const before = mapping(PARENT)!
+        const held = hold(2)
+        const again = post(app, second, parentHeaders)
+        await held.started
+        await expectForkBeforeOldReply(app)
+        // Only noted on the parent's record, which the next publication replaces.
+        expect(mapping(PARENT)).toEqual({ ...before, lastReplyReasked: true })
+        held.release()
+        await again
+        expect(mapping(PARENT)!.lastReplyReasked).toBeUndefined()
+        const index = queries.length
+        expect(await post(app, [...second, { role: "assistant", content: "reply 2" }, PROMPT], child(kind, "ses_after"))).toBe("forked")
+        expect(queries[index]).toMatchObject({ resume: queries[2]!.target, resumeAt: undefined })
+      })
+
+      it("forks before the old reply after the new one broke off, across a restart too", async () => {
+        scripts = [[...started, { type: "explode" }]]
+        const res = await send(app, second, parentHeaders, { stream: true })
+        expect(await res.text()).toContain("a different ans")
+        await expectForkBeforeOldReply(app)
+        await clearChild()
+        await expectForkBeforeOldReply(createProxyServer({ port: 0, host: "127.0.0.1" }).app)
+      })
+
+      it("forks before the old reply when Meridian died during the new one", async () => {
+        const held = hold(2)
+        const lost = post(app, second, parentHeaders)
+        await held.started
+        await expectForkBeforeOldReply(createProxyServer({ port: 0, host: "127.0.0.1" }).app)
+        held.release()
+        await lost
+      })
+
+      it("replays when the user stopped the new one, which drops the parent's session", async () => {
+        const held = Promise.withResolvers<void>()
+        scripts = [[...started, { type: "wait", until: held.promise }]]
+        const res = await send(app, second, parentHeaders, { stream: true })
+        const reader = res.body!.getReader()
+        let seen = ""
+        while (!seen.includes("a different ans")) seen += new TextDecoder().decode((await reader.read()).value)
+        await reader.cancel()
+        held.resolve()
+        expect(await post(app, partial, child(kind))).toBe("replayed;reason=no-parent-session")
+      })
+    })
+
     it("forks at an older tool call and settles it with its own results", async () => {
       const turn = toolTurn("t1")
       scripts = [turn.script]
@@ -580,16 +654,6 @@ describe("an OpenCode subsession branching off its parent", () => {
     expect(await post(app, [FIRST, ANSWER, PROMPT], child("continue", "ses_elsewhere"), other)).toBe("replayed;reason=transcript-locator-changed")
   })
 
-  it("does not repeat the child's instruction files, or withdraw the parent's", async () => {
-    const system = "Instructions from: /repo/AGENTS.md\nBe brief."
-    await post(app, [FIRST], parentHeaders, { system })
-    // A one-shot agent sends no instruction files of its own.
-    await post(app, [FIRST, ANSWER, PROMPT], child("continue"), { system: "You are a helper." })
-    expect(await promptText(queries[1]!.prompt)).toBe(PROMPT.content)
-    await post(app, [FIRST, ANSWER, PROMPT, { role: "assistant", content: "reply 1" }, NEXT], childOf(CHILD), { system: "You are a helper." })
-    expect(await promptText(queries[2]!.prompt)).toBe(NEXT.content)
-  })
-})
   it.each(["once", "continue"] as const)("does not run %s in the directory of a parent it only names", async (kind) => {
     const directory = realpathSync(storeDir)
     await post(app, [FIRST], parentHeaders, { system: `<env>\n  Working directory: ${directory}\n</env>` })
@@ -600,3 +664,13 @@ describe("an OpenCode subsession branching off its parent", () => {
     else expect(mapping(childKey())).toBeUndefined()
   })
 
+  it("does not repeat the child's instruction files, or withdraw the parent's", async () => {
+    const system = "Instructions from: /repo/AGENTS.md\nBe brief."
+    await post(app, [FIRST], parentHeaders, { system })
+    // A one-shot agent sends no instruction files of its own.
+    await post(app, [FIRST, ANSWER, PROMPT], child("continue"), { system: "You are a helper." })
+    expect(await promptText(queries[1]!.prompt)).toBe(PROMPT.content)
+    await post(app, [FIRST, ANSWER, PROMPT, { role: "assistant", content: "reply 1" }, NEXT], childOf(CHILD), { system: "You are a helper." })
+    expect(await promptText(queries[2]!.prompt)).toBe(NEXT.content)
+  })
+})

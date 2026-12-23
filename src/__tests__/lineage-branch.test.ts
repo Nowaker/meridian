@@ -54,6 +54,16 @@ describe("branchLineage", () => {
     expect(branch(PARENT, [...HISTORY.slice(0, 4), joined]).rewindUuid).toBe("u3")
   })
 
+  it("does not take a reply by position once the parent's client asked for it again", () => {
+    const reasked = { ...PARENT, lastReplyReasked: true }
+    const child = [...HISTORY, says("anoth"), user("branch")]
+    expect(branch(reasked, child)).toMatchObject({ rewindUuid: "u3", lineage: { resumeFrom: 3 }, inFlight: { from: 5, to: 7 } })
+    expect(branch({ ...stored([user("one")], [null, "u1"]), lastReplyReasked: true }, [user("one"), says("anoth"), user("branch")]).refusal).toBe("no-shared-reply")
+    // Tool ids still prove which reply it is.
+    const pending = { ...stored([user("one")], [null, "u1"], ["a"]), lastReplyReasked: true }
+    expect(branch(pending, [user("one"), calls("a"), results(["a"], "branch")]).lineage).toMatchObject({ type: "continuation", resumeFrom: 1 })
+  })
+
   it("settles the tool calls of the reply it forks at, pending or older", () => {
     const history = [user("one"), calls("a", "b"), results(["a", "b"]), calls("c")]
     const pending = stored(history.slice(0, 3), [null, "u1", null, "u3"], ["c"])

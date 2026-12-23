@@ -239,7 +239,7 @@ before Claude or the account can refuse.
 | Reason | Meaning |
 |--------|---------|
 | `invalid-headers` | A header is missing or malformed, or the parent is the request's own session |
-| `no-parent-session` | Meridian holds no conversation for the parent |
+| `no-parent-session` | Meridian holds no conversation for the parent, for instance because its last turn was stopped midway |
 | `other-account` | Another account served the request than the one holding the parent's session |
 | `history-mismatch` | The messages are not the parent's |
 | `unproved-history` | The parent's last turn was stopped, or its record is too old to compare |

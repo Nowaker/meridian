@@ -240,6 +240,16 @@ where the parent's SDK session can be forked:
   way an undo forks. An older tool call becomes the fork's checkpoint, so the
   child's results settle it natively. A UUID is known only for replies produced
   since the parent last replayed.
+- A text reply at the session's end is recognized by its position, since the
+  mapping holds no hash of it. That fails once the parent's client asks for the
+  reply again (an undo, then the same prompt): the client may show the new
+  answer there while the session still ends with the old one. The conversation's
+  own turn therefore notes `lastReplyReasked` on the mapping before it runs,
+  under its lease and without a new generation, so no turn or signed route loses
+  its mapping to it. The branch then forks one reply earlier and gets what
+  follows as text. The note outlives a turn that broke off and a restart, and
+  goes with the record at the next publication or eviction. A stopped stream
+  evicts the mapping instead, so its branch replays.
 - One reply the session never received may follow, the one the parent is still
   streaming. An auxiliary fork drops it; a branch passes it on as text
   (`renderUnheldReply`), because the child's client shows it and a published
@@ -255,6 +265,17 @@ where the parent's SDK session can be forked:
   mode, which decides the model tier. A tier change would lose the cache and
   could shrink the window below the history. An in-memory copy covers an evicted
   mapping; once that is gone too (a restart), the child has its own mode's tier.
+
+An auxiliary fork cannot publish an old reply, because it publishes nothing. It
+does recognize the last reply by position too, so an Oh My Pi side call made
+while its conversation asks for a reply again can still be answered from the old
+one, once.
+
+**Rollback to 1.100.0.** That version reads these mappings but knows neither
+field. A branched child then runs on its own mode's tier, so it loses the
+parent's cache and, as a subagent, the 1M window; its next publication drops
+`branchOrigin`, which upgrading again does not bring back. `lastReplyReasked` is
+ignored, which is harmless there, since 1.100.0 serves no branches.
 
 `diverged` reasons never reach the client. The refusals that do are the fixed
 words of `BranchRefusal` and those listed in `docs/agents.md`.

@@ -77,6 +77,9 @@ export interface StoredSession {
   previousTranscript?: TranscriptLocator
   /** Set on a conversation that began as a branch of another one, for its lifetime. */
   branchOrigin?: BranchOrigin
+  /** The client sent the turn this session ends with again, so the session's
+   *  last reply may no longer be the client's (markLastReplyReasked). */
+  lastReplyReasked?: true
 }
 
 export type StoredSessionGeneration = string
@@ -350,6 +353,9 @@ function validateStoredSession(key: string, value: unknown): asserts value is St
   }
   if (entry.branchOrigin !== undefined && !isBranchOrigin(entry.branchOrigin)) {
     throw new Error(`session store entry ${JSON.stringify(key)} has invalid branchOrigin`)
+  }
+  if (entry.lastReplyReasked !== undefined && entry.lastReplyReasked !== true) {
+    throw new Error(`session store entry ${JSON.stringify(key)} has invalid lastReplyReasked`)
   }
   const stringArrays = ["messageHashes", "passthroughToolCallIds"] as const
   for (const field of stringArrays) {
@@ -2101,6 +2107,27 @@ export async function attachSharedTranscriptLocator(
     return true
   }, beforePublish)
   return attachedGeneration
+}
+
+/**
+ * Record that the client is asking again for the last reply of these mappings.
+ * The conversation's own turn writes this under its lease, before it runs. The
+ * generation stays: what a turn may resume and publish over is the same, and
+ * neither that turn nor a signed route may lose its mapping to this note. The
+ * next publication writes a whole new record, which ends it.
+ */
+export async function markLastReplyReasked(mappings: ReadonlyArray<{ key: string; claudeSessionId: string }>): Promise<void> {
+  await mutateStore(({ sessions: store }) => {
+    let marked = false
+    for (const { key, claudeSessionId } of mappings) {
+      const existing = store[key]
+      // A legacy entry's generation is a hash of the whole record.
+      if (!existing?.generationId || existing.claudeSessionId !== claudeSessionId || existing.lastReplyReasked) continue
+      store[key] = { ...existing, lastReplyReasked: true }
+      marked = true
+    }
+    return marked
+  })
 }
 
 /** Ensure a single session is absent from the shared file store.

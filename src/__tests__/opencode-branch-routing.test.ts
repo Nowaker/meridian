@@ -17,8 +17,10 @@ import { assistantMessage, blockStop, messageDelta, messageStart, messageStop, r
 import { createPriorityAttestation } from "../../plugin/priority-attestation"
 import { setSessionStoreDir } from "../proxy/sessionStore"
 
-type Query = { account: string; resume?: string; target?: string }
+type Query = { account: string; resume?: string; resumeAt?: string; target?: string }
 let queries: Query[] = []
+/** The SDK UUID of each query's reply. */
+let replyUuids: string[] = []
 let failing = new Set<string>()
 
 installSdkMock(() => ({
@@ -29,15 +31,18 @@ installSdkMock(() => ({
     queries.push({
       account,
       resume: typeof options.resume === "string" ? options.resume : undefined,
+      resumeAt: typeof options.resumeSessionAt === "string" ? options.resumeSessionAt : undefined,
       target: typeof options.sessionId === "string" ? options.sessionId : undefined,
     })
     const session_id = resolveMockSdkSessionId(options, "branch-routing-session")
+    const answer = assistantMessage([{ type: "text", text: "ok" }])
+    replyUuids.push(String(answer.uuid))
     return (async function* () {
       if (failing.has(account)) throw new Error("429 rate limit reached for this account")
       const frames = options.includePartialMessages
         ? [messageStart(), textBlockStart(0), textDelta(0, "ok"), blockStop(0), messageDelta("end_turn"), messageStop()]
         : []
-      for (const message of [...frames, assistantMessage([{ type: "text", text: "ok" }]), { type: "result", subtype: "success", is_error: false }]) {
+      for (const message of [...frames, answer, { type: "result", subtype: "success", is_error: false }]) {
         yield { ...message, session_id }
       }
     })()
@@ -111,14 +116,15 @@ describe("the account of a branch", () => {
     setSetting("usageReserves", {})
     setSetting("routingExcludedProfiles", [])
     setSetting("routingManagedExcludedProfiles", [])
+    setSetting("routingHeldProfiles", [])
   }
 
   beforeEach(async () => {
     storeDir = mkdtempSync(join(tmpdir(), "meridian-branch-routing-"))
     setSessionStoreDir(storeDir)
-    setSetting("routingHeldProfiles", [])
     for (const name of ENV) savedEnv[name] = process.env[name]
     queries = []
+    replyUuids = []
     failing = new Set()
     telemetryStore.clear()
     await clearSessionCache()
@@ -223,6 +229,23 @@ describe("the account of a branch", () => {
     expect(header).toBe(stream ? "forked" : "replayed;reason=other-account")
     expect(accounts().at(-1)).toBe("work")
     expect(telemetryStore.getRecent({ limit: 1 })[0]).toMatchObject({ profileId: "work", branch: "replayed;reason=other-account" })
+  })
+
+  it("does not fork the reply its parent is asking for again on another account", async () => {
+    const app = createApp()
+    await parentOnPersonal(app)
+    const second = [user("first"), reply, user("again")]
+    await post(app, second, { ...parentHeaders, "x-meridian-profile": "personal" })
+    // The re-ask is refused on `work`, so the mapping on `personal` stays the newest.
+    failing.add("work")
+    const refused = await app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...parentHeaders, "x-meridian-profile": "work" },
+      body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 64, stream: false, messages: second }),
+    }))
+    expect(refused.status).toBe(429)
+    expect(await post(app, [...second, { role: "assistant", content: "new wor" }, user("branch prompt")], branching("once"))).toBe("forked")
+    expect(queries.at(-1)).toMatchObject({ account: "personal", resumeAt: replyUuids[0] })
   })
 
   it("is the pointer's in active mode, which routes every unpinned request", async () => {

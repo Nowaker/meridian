@@ -412,6 +412,7 @@ import {
 } from "./session/crossProcessTurnCoordinator"
 import {
   attachSharedTranscriptLocator,
+  markLastReplyReasked,
   getSessionStoreDir,
   lookupSessionRecovery,
   lookupSharedSession,
@@ -1218,15 +1219,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** A conversation's copies, on every account that has one. */
   const copiesOf = (sessionId: string): ConversationCopy[] => {
     const profiles = getEffectiveProfiles(finalConfig.profiles).map(profile => profile.id)
-    let latest: { profileId: string; session: StoredSession } | undefined
-    for (const profileId of profiles.length > 0 ? profiles : ["default"]) {
-      const found = lookupSharedSessionResult(mappingKeyOn(profileId, sessionId))
-      if (found.status === "found" && (!latest || found.session.lastUsedAt > latest.session.lastUsedAt)) {
-        latest = { profileId, session: found.session }
-      }
-    }
-    return latest
+    return (profiles.length > 0 ? profiles : ["default"]).flatMap(profileId => {
+      const key = mappingKeyOn(profileId, sessionId)
+      const found = lookupSharedSessionResult(key)
+      return found.status === "found" ? [{ profileId, key, session: found.session }] : []
+    })
   }
+  /** The most recently used copy of a conversation on any account. */
+  const latestCopyOf = (sessionId: string): ConversationCopy | undefined =>
+    copiesOf(sessionId).reduce<ConversationCopy | undefined>(
+      (latest, copy) => !latest || copy.session.lastUsedAt > latest.session.lastUsedAt ? copy : latest, undefined)
+  /** Whether a session was published for exactly these messages, so that sending them asks for its last reply again. */
+  const answers = (session: StoredSession, adapter: AgentAdapter, messages: Array<{ role: string; content: unknown }>): boolean =>
+    session.messageCount === messages.length
+      && computeLineageHash(adapter.canonicalizeMessagesForLineage?.(messages) ?? messages) === (session.lineageHash || session.clientLineageHash)
   /**
    * Whether a session key holds a conversation this request is a later turn
    * of. A mapping of exactly these messages is not one: the client is sending
@@ -1234,17 +1240,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
    */
   const hasOwnConversation = (adapter: AgentAdapter, sessionId: string, messages: Array<{ role: string; content: unknown }>): boolean => {
     const own = latestCopyOf(sessionId)?.session
-    if (!own) return false
-    return own.messageCount !== messages.length
-      || computeLineageHash(adapter.canonicalizeMessagesForLineage?.(messages) ?? messages) !== (own.lineageHash || own.clientLineageHash)
+    return own !== undefined && !answers(own, adapter, messages)
   }
+  /** Where a branch holding these messages can fork the parent mapped under this key. */
+  const branchForkOf = (parentMappingKey: string, messages: Array<{ role: string; content: unknown }>): BranchFork =>
+    branchLineage(lookupSession(parentMappingKey, messages), messages)
   // The origin of a branched conversation is kept with its mapping. This copy
   // stands in when the mapping was evicted, by a stopped turn for instance:
   // the next turn then replays a history that only fits the parent's tier.
   const branchOrigins = new LRUMap<string, BranchOrigin>(getMaxSessionsLimit())
-  /** Where a branch holding these messages can fork the parent mapped under this key. */
-  const branchForkOf = (parentMappingKey: string, messages: Array<{ role: string; content: unknown }>): BranchFork =>
-    branchLineage(lookupSession(parentMappingKey, messages), messages)
   /** Where the conversation under this key, or the branch it asks for, comes from. */
   const branchOriginOf = (sessionId: string, branch?: RequestMeta["branch"]): BranchOrigin | undefined => {
     const own = latestCopyOf(sessionId)?.session.branchOrigin ?? branchOrigins.get(sessionId)
@@ -4834,10 +4838,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // would otherwise fail with a misleading "binary not found" error.
         // resolveSdkWorkingDirectory falls back to process.cwd() in that case.
         const extractedClientWorkingDirectory = adapter.extractClientWorkingDirectory?.(body)
-        const cwdResolution = resolveSdkWorkingDirectory({
-          envOverride: process.env.MERIDIAN_WORKDIR ?? process.env.CLAUDE_PROXY_WORKDIR,
-          // Adapters that hand back an SDK-safe path win. Otherwise fall back to
-          // the CLIENT's path (claude-code deliberately returns undefined above
         const namedDirectory = adapter.extractWorkingDirectory(body) ?? extractedClientWorkingDirectory
         // The SDK finds a transcript by its working directory. A one-shot agent
         // sends no <env> block to read one from, so a branch that names none
@@ -4852,6 +4852,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             ? parent.session.currentTranscript?.projectDir
             : undefined
         }
+        const cwdResolution = resolveSdkWorkingDirectory({
+          envOverride: process.env.MERIDIAN_WORKDIR ?? process.env.CLAUDE_PROXY_WORKDIR,
+          // Adapters that hand back an SDK-safe path win. Otherwise fall back to
+          // the CLIENT's path (claude-code deliberately returns undefined above
           // so the subprocess never chdirs into a layout that may not exist
           // here). resolveSdkWorkingDirectory validates existence, so this is
           // only adopted when the directory is genuinely present on the proxy
@@ -12188,6 +12192,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // Decided under the turn lease: an earlier copy of this request may have
       // been answered, and published, while this one waited.
       if (branch && !auxiliaryRequest && agentSessionId && hasOwnConversation(adapter, agentSessionId, body.messages)) branch = undefined
+      // A client that asks for the last reply again (an undo, then the same
+      // prompt) may hold another reply there from now on. Noted before this turn
+      // runs, and in the store, so that no branch made while it streams, after
+      // it failed or after a restart takes the old reply for the new one.
+      if (adapter.getBranchRequest && agentSessionId && !auxiliaryRequest && Array.isArray(body?.messages)) {
+        const reasked = copiesOf(agentSessionId).filter(({ session }) => !session.lastReplyReasked && answers(session, adapter, body.messages))
+        if (reasked.length > 0) {
+          try {
+            await admitSessionStoreWrite(() => markLastReplyReasked(
+              reasked.map(({ key, session }) => ({ key, claudeSessionId: session.claudeSessionId }))), sessionGcOptions)
+          } catch (error) {
+            // The turn does not depend on it; only a branch could be misled.
+            claudeLog("session.reask_mark_failed", { requestId, error: error instanceof Error ? error.message : String(error) })
+          }
+        }
+      }
 
       const requestMeta: RequestMeta = {
         requestId,

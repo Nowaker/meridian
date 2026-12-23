@@ -280,6 +280,7 @@ function stateFromSharedSession(
     contextUsage: shared.contextUsage,
     currentTranscript: shared.currentTranscript,
     previousTranscript: shared.previousTranscript,
+    lastReplyReasked: shared.lastReplyReasked,
   }
 }
 

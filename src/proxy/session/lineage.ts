@@ -82,6 +82,8 @@ export interface SessionState {
   /** Exact SDK transcript roots for cross-process lifecycle retention. */
   currentTranscript?: { sessionId: string; configDir: string; projectDir?: string }
   previousTranscript?: { sessionId: string; configDir: string; projectDir?: string }
+  /** The client asked again for the reply this session ends with (sessionStore.ts). */
+  lastReplyReasked?: boolean
 }
 
 /**
@@ -691,8 +693,9 @@ export function auxiliaryLineage(
  *
  * - the session's own last reply, or its pending tool call: the session's end
  *   or checkpoint, as the parent's next turn would resume it;
- * - an older reply, when the child branches from an earlier point or its
- *   history stops before the session's last reply: that reply's SDK UUID, as
+ * - an older reply, when the child branches from an earlier point, its history
+ *   stops before the session's last reply, or the parent's client has asked for
+ *   that last reply again (`lastReplyReasked`): that reply's SDK UUID, as
  *   an undo forks. An older tool call is returned as the checkpoint the
  *   session had then, so the results settle it natively.
  *
@@ -730,7 +733,12 @@ export function branchLineage(
   let session = stored
   let reply = shared
   let rewindUuid: string | undefined
-  if (!echoed || echoed.length !== pending.length || !pending.every(id => echoed.includes(id))) {
+  // Tool ids identify the session's last reply. A text reply is taken for it by
+  // position, which fails once the client asked for that reply again: what the
+  // child holds there may be the new one, so it is handled as a streaming one.
+  const holdsLastReply = echoed !== undefined && echoed.length === pending.length && pending.every(id => echoed.includes(id))
+    && !(pending.length === 0 && stored.lastReplyReasked)
+  if (!holdsLastReply) {
     do reply-- ; while (reply >= 0 && messages[reply]!.role !== "assistant")
     if (reply < 0) return replay("no-shared-reply")
     const uuid = stored.sdkMessageUuids?.[reply]
