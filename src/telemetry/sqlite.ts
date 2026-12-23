@@ -63,7 +63,10 @@ CREATE TABLE IF NOT EXISTS metrics (
   stages               TEXT,
   upstream_ttft_ms     REAL,
   client_address       TEXT,
-  branch               TEXT
+  branch               TEXT,
+  history_omitted_messages INTEGER,
+  history_omitted_tokens   INTEGER,
+  history_trim_tries       INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_ts    ON metrics(timestamp);
 CREATE INDEX IF NOT EXISTS idx_metrics_model ON metrics(model);
@@ -102,6 +105,9 @@ const METRICS_MIGRATIONS = [
   "ALTER TABLE metrics ADD COLUMN upstream_ttft_ms REAL",
   "ALTER TABLE metrics ADD COLUMN client_address TEXT",
   "ALTER TABLE metrics ADD COLUMN branch TEXT",
+  "ALTER TABLE metrics ADD COLUMN history_omitted_messages INTEGER",
+  "ALTER TABLE metrics ADD COLUMN history_omitted_tokens INTEGER",
+  "ALTER TABLE metrics ADD COLUMN history_trim_tries INTEGER",
 ]
 
 const LOGS_SCHEMA = `
@@ -182,7 +188,8 @@ class SqliteTelemetryStore implements ITelemetryStore {
         reasoning_output_tokens, fallback_from_model, routing_require,
         cybersec_preservation, cybersec_preservation_source,
         client_name, client_version, client_installation, client_device, purpose,
-        stages, upstream_ttft_ms, client_address, branch
+        stages, upstream_ttft_ms, client_address, branch,
+        history_omitted_messages, history_omitted_tokens, history_trim_tries
       ) VALUES (
         @requestId, @timestamp, @adapter, @requestSource, @model, @requestModel, @resolvedModel, @mode,
         @isResume, @isPassthrough, @lineageType,
@@ -196,7 +203,8 @@ class SqliteTelemetryStore implements ITelemetryStore {
         @reasoningOutputTokens, @fallbackFromModel, @routingRequire,
         @cybersecPreservation, @cybersecPreservationSource,
         @clientName, @clientVersion, @clientInstallation, @clientDevice, @purpose,
-        @stages, @upstreamTtftMs, @clientAddress, @branch
+        @stages, @upstreamTtftMs, @clientAddress, @branch,
+        @historyOmittedMessages, @historyOmittedTokens, @historyTrimTries
       )
     `)
 
@@ -267,6 +275,9 @@ class SqliteTelemetryStore implements ITelemetryStore {
         upstreamTtftMs: metric.upstreamTtftMs ?? null,
         clientAddress: metric.clientAddress ?? null,
         branch: metric.branch ?? null,
+        historyOmittedMessages: metric.historyOmittedMessages ?? null,
+        historyOmittedTokens: metric.historyOmittedTokens ?? null,
+        historyTrimTries: metric.historyTrimTries ?? null,
       })
     } catch (err) {
       this.coverage.lastLossAt = Date.now()
@@ -542,6 +553,9 @@ function rowToMetric(r: Record<string, unknown>): RequestMetric {
     ...(typeof r.upstream_ttft_ms === "number" ? { upstreamTtftMs: r.upstream_ttft_ms } : {}),
     ...(typeof r.client_address === "string" ? { clientAddress: r.client_address } : {}),
     ...(typeof r.branch === "string" ? { branch: r.branch } : {}),
+    ...(typeof r.history_omitted_messages === "number" ? { historyOmittedMessages: r.history_omitted_messages } : {}),
+    ...(typeof r.history_omitted_tokens === "number" ? { historyOmittedTokens: r.history_omitted_tokens } : {}),
+    ...(typeof r.history_trim_tries === "number" ? { historyTrimTries: r.history_trim_tries } : {}),
   }
 }
 

@@ -129,7 +129,8 @@ export type {
 // transforms through the same runner meridian uses internally.
 export { runTransformHook, runObserveHook, buildPipeline, createRequestContext } from "./transform"
 import { claudeLog } from "../logger"
-import { contextWindowFor, replayBudgetFor, trimReplayHistory } from "./replayBudget"
+import { contextWindowFor, replayBudgetFor, trimReplayHistory, type ReplayTrim } from "./replayBudget"
+import { HISTORY_OMITTED_HEADER, historyOmissionComment, historyOmissionHeaders, type HistoryOmission } from "./historyOmission"
 import {
   capClientToolResults,
   formatBytes,
@@ -870,6 +871,7 @@ function buildFreshPrompt(
   budget?: number,
   attempt = "fallback",
   toolResultLimits?: ToolResultLimits,
+  onTrim?: (trim: ReplayTrim<{ role: string; content: any }>, of: number) => void,
 ): string | AsyncIterable<any> {
   if (toolResultLimits && isToolResultLimitsActive(toolResultLimits)) {
     // Bound client tool results before the replay budget estimates them: a
@@ -882,10 +884,8 @@ function buildFreshPrompt(
   }
   if (budget !== undefined) {
     const trimmed = trimReplayHistory(messages, budget)
+    onTrim?.(trimmed, messages.length)
     messages = trimmed.messages
-    if (trimmed.omittedMessages > 0) claudeLog("session.replay_trimmed", {
-      omittedMessages: trimmed.omittedMessages, omittedTokens: trimmed.omittedTokens, budget, attempt,
-    })
   }
   messages = coalesceTrailingSystemReminders(messages)
   const hasMultimodal = messages.some((m) => hasMultimodalContent(m.content))
@@ -959,6 +959,7 @@ function copyHeaders(from: Headers, names: readonly string[]): Record<string, st
 
 function copyWithheldHeaders(from: Headers): Record<string, string> {
   return copyHeaders(from, [
+    HISTORY_OMITTED_HEADER,
     TOOL_RESULTS_WITHHELD_HEADER,
     TOOL_RESULTS_WITHHELD_LIVE_HEADER,
     TOOL_RESULTS_WITHHELD_TOOLS_HEADER,
@@ -3617,6 +3618,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       ...(isMeridianWarm(c.req.raw.headers) ? meridianWarmAttribution : readClientAttribution(c.req.raw.headers)),
     }
     const branchHeaders = (): Record<string, string> => attribution.branch ? { [BRANCH_HEADER]: attribution.branch } : {}
+    // What the last replay built for this attempt left out (historyOmission.ts).
+    let historyOmission: HistoryOmission | undefined
     const requestSignal = options.turnWatchdogSignal
       ? AbortSignal.any([c.req.raw.signal, options.turnWatchdogSignal])
       : c.req.raw.signal
@@ -6281,19 +6284,33 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       let currentReplayBudget = modelReplayBudget()
       let replayTrimRetries = 0
       let replayOmittedMessages = 0
-      const trimReplay = (attempt: number, reason?: string): boolean => {
+      const noteReplayTrim = (trimmed: ReplayTrim<unknown>, of: number, budget: number, cause: string): void => {
+        if (trimmed.omittedMessages === 0) return
+        historyOmission = { messages: trimmed.omittedMessages, of, tokens: trimmed.omittedTokens }
+        attribution.historyOmittedMessages = trimmed.omittedMessages
+        attribution.historyOmittedTokens = Math.round(trimmed.omittedTokens)
+        attribution.historyTrimTries = (attribution.historyTrimTries ?? 0) + 1
+        const line = `${requestMeta.requestId} replay_trimmed session=${requestMeta.clientSessionId ?? profileSessionId ?? "none"}`
+          + ` messages=${trimmed.omittedMessages} of=${of} bytes=${trimmed.omittedBytes} tokens=~${Math.round(trimmed.omittedTokens)}`
+          + ` budget=${budget} try=${attribution.historyTrimTries} cause=${cause} model=${model}`
+        plog(`[PROXY] ${line}`)
+        diagnosticLog.log({ level: "warn", category: "session", message: line, requestId: requestMeta.requestId })
+      }
+      const buildFallbackPrompt = (attempt: string) => {
+        const budget = modelReplayBudget()
+        return buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, budget, attempt, toolResultLimits,
+          (trimmed, of) => noteReplayTrim(trimmed, of, budget, attempt))
+      }
+      const trimReplay = (cause: string): boolean => {
         const trimmed = trimReplayHistory(replaySource, currentReplayBudget)
         const changed = trimmed.messages.length !== messagesToConvert.length ||
           trimmed.omittedMessages !== replayOmittedMessages
         messagesToConvert = trimmed.messages
         replayOmittedMessages = trimmed.omittedMessages
-        if (reason || (changed && trimmed.omittedMessages > 0)) claudeLog("session.replay_trimmed", {
-          omittedMessages: trimmed.omittedMessages, omittedTokens: trimmed.omittedTokens,
-          budget: currentReplayBudget, model, attempt, ...(reason ? { reason } : {}),
-        })
+        if (changed) noteReplayTrim(trimmed, replaySource.length, currentReplayBudget, cause)
         return changed
       }
-      if (freshReplay) trimReplay(0)
+      if (freshReplay) trimReplay("first_try")
 
       // Multimodal blocks and passthrough tool results must remain structured.
       // In particular, a continuation resumed at an assistant tool_use expects
@@ -6636,7 +6653,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Stripping [1m] changes capacity, not only billing: the previously
         // valid replay must fit the smaller window before another SDK call.
         currentReplayBudget = modelReplayBudget()
-        trimReplay(replayTrimRetries, reason)
+        trimReplay(reason)
         rebuildReplayPrompt()
       }
 
@@ -6653,7 +6670,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         currentReplayBudget = Math.min(shrunkBudget, modelReplayBudget())
         // A live tail is indivisible. Reissuing the same kept history only
         // spends another upstream attempt to obtain the identical overflow.
-        if (!trimReplay(replayTrimRetries + 1)) return false
+        if (!trimReplay("overflow")) return false
         replayTrimRetries++
         rebuildReplayPrompt()
         return true
@@ -7429,7 +7446,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     resetToolUseCausalOrder()
                     resetNonStreamRejectionTracking()
                     const attemptQuery = buildQueryOptions({
-                      prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_resume_replay", toolResultLimits),
+                      prompt: buildFallbackPrompt("non_stream_resume_replay"),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                       resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
@@ -7494,7 +7511,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     resetToolUseCausalOrder()
                     resetNonStreamRejectionTracking()
                     const attemptQuery = buildQueryOptions({
-                      prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "non_stream_model_fallback", toolResultLimits),
+                      prompt: buildFallbackPrompt("non_stream_model_fallback"),
                       model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                       resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
@@ -8490,6 +8507,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               "X-Claude-Session-ID": responseSessionId,
               ...withheldHeaders,
               ...branchHeaders(),
+              ...historyOmissionHeaders(historyOmission),
               ...formatCompactionHeaders(compactions),
             }
           })
@@ -8617,6 +8635,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               return undefined
             }
 
+            // Every retry that can leave out more history runs before the
+            // first stream event, so what is known here is final.
+            let historyOmissionSent = false
             const safeEnqueue = (payload: Uint8Array, source: string): boolean => {
               if (streamClosed) return false
               try {
@@ -8624,6 +8645,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 if (stageComment) {
                   controller.enqueue(stageComment)
                   bytesSent += stageComment.byteLength
+                }
+                if (!historyOmissionSent && source.includes("message_start")) {
+                  historyOmissionSent = true
+                  if (historyOmission) {
+                    const comment = encoder.encode(historyOmissionComment(historyOmission))
+                    controller.enqueue(comment)
+                    bytesSent += comment.byteLength
+                  }
                 }
                 controller.enqueue(payload)
                 // Heartbeats and stage timings are SSE comments, not turn frames.
@@ -9170,7 +9199,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                       resetStreamRejectionTracking()
                       const attemptQuery = buildQueryOptions({
-                        prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_resume_replay", toolResultLimits),
+                        prompt: buildFallbackPrompt("stream_resume_replay"),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                         passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                         resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
@@ -9229,7 +9258,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       assistantRefusal = null
                       resetStreamRejectionTracking()
                       const attemptQuery = buildQueryOptions({
-                        prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback", toolResultLimits),
+                        prompt: buildFallbackPrompt("stream_model_fallback"),
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                         passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
                         resumeSessionId: undefined, isUndo: false, resumeSessionAtUuid: undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
@@ -11733,6 +11762,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             Connection: "keep-alive",
             ...withheldHeaders,
             ...branchHeaders(),
+            ...historyOmissionHeaders(historyOmission),
           }
         })
         responseCompletions.set(streamResponse, streamCompletion)

@@ -82,14 +82,24 @@ function startsReplayGroup(message: { role: string; content: unknown }): boolean
     message.content.every(block => block?.type === "tool_result"))
 }
 
+/** A replay cut to a budget. Tokens are estimateTokens', not the model's. */
+export interface ReplayTrim<T> {
+  messages: T[]
+  omittedMessages: number
+  omittedTokens: number
+  omittedBytes: number
+  keptTokens: number
+}
+
 /** Keep the objective and a contiguous suffix; result-only turns belong to
  * the preceding user request, not a new independently droppable group. */
 export function trimReplayHistory<T extends { role: string; content: unknown }>(
   messages: T[], budget: number,
-): { messages: T[]; omittedMessages: number; omittedTokens: number } {
+): ReplayTrim<T> {
   const costs = messages.map(message => estimateTokens(message.content))
   const total = costs.reduce((sum, cost) => sum + cost, 0)
-  if (total <= budget) return { messages, omittedMessages: 0, omittedTokens: 0 }
+  const whole = { messages, omittedMessages: 0, omittedTokens: 0, omittedBytes: 0, keptTokens: total }
+  if (total <= budget) return whole
   const lastUser = messages.findLastIndex(startsReplayGroup)
   // No user boundary means there is no safe historical group to discard.
   const liveStart = Math.max(0, lastUser)
@@ -111,7 +121,7 @@ export function trimReplayHistory<T extends { role: string; content: unknown }>(
   }
   const omittedMessages = keptStart - (keepHead ? 1 : 0)
   const omittedTokens = total - keptTokens
-  if (!omittedMessages) return { messages, omittedMessages: 0, omittedTokens: 0 }
+  if (!omittedMessages) return whole
   const marker = {
     role: "user",
     content: `[Meridian: ${omittedMessages} earlier messages (~${Math.round(omittedTokens)} tokens) were omitted from this replay to fit the model's context window.]`,
@@ -120,5 +130,8 @@ export function trimReplayHistory<T extends { role: string; content: unknown }>(
     messages: [...(keepHead ? [messages[0]!] : []), marker, ...messages.slice(keptStart)],
     omittedMessages,
     omittedTokens,
+    omittedBytes: messages.slice(middleStart, keptStart).reduce((sum, { content }) =>
+      sum + Buffer.byteLength(typeof content === "string" ? content : JSON.stringify(content) ?? ""), 0),
+    keptTokens,
   }
 }

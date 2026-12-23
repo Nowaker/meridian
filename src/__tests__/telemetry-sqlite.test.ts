@@ -233,6 +233,15 @@ describe("SqliteTelemetryStore", () => {
     expect(summary.upstreamTtft.p50).toBe(2000)
   })
 
+  it("keeps what a replay left out", () => {
+    const omission = { historyOmittedMessages: 2460, historyOmittedTokens: 1_890_000, historyTrimTries: 2 }
+    store.record(makeMetric({ requestId: "trimmed", ...omission }))
+    store.record(makeMetric({ requestId: "whole" }))
+    const rows = Object.fromEntries(store.getRecent({ limit: 10 }).map(row => [row.requestId, row]))
+    expect(rows.trimmed).toMatchObject(omission)
+    expect(rows.whole!).not.toHaveProperty("historyOmittedMessages")
+  })
+
   it("keeps how a branch was served", () => {
     store.record(makeMetric({ requestId: "branch", branch: "replayed;reason=other-account" }))
     store.record(makeMetric({ requestId: "plain" }))

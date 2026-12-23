@@ -170,6 +170,13 @@ export interface RequestMetric extends RequestAttribution {
    *  fork after a stream's headers were sent. Absent on every other request. */
   branch?: string
 
+  /** What this request's last replay left out to fit the model's window: the
+   *  client's messages, Meridian's token estimate of them, and on how many
+   *  tries history was cut. Absent when the whole history was sent. */
+  historyOmittedMessages?: number
+  historyOmittedTokens?: number
+  historyTrimTries?: number
+
   /** Whether deferred tool loading was active (auto-defer or client defer_loading) */
   hasDeferredTools?: boolean
 

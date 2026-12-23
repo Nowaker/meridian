@@ -203,6 +203,8 @@ Record what Meridian did and show it to the operator:
 
 - **`branch` says how an OpenCode subsession's first request was served**: `forked`, or `replayed;reason=<word>`, null on every other request. It is the final word: a stream's `x-meridian-branch` header leaves before the SDK or the account can refuse the fork, the row is written after.
 
+- **`history_omitted_messages`, `history_omitted_tokens` and `history_trim_tries` say what the request's last replay left out** to fit the model's window (`proxy` → *History left out of a replay*), null when the whole history was sent. The tokens are Meridian's estimate. Like `branch`, they are the final word on a stream.
+
 User-facing behavior is documented in `MONITORING.md`.
 
 ## Known limitations

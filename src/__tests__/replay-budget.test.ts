@@ -8,7 +8,7 @@ const text = (tokens: number) => "a".repeat(tokens * 7 / 2)
 describe("replay budget", () => {
   it("returns the same array when it fits", () => {
     const messages = [user("hello")]
-    expect(trimReplayHistory(messages, 100)).toEqual({ messages, omittedMessages: 0, omittedTokens: 0 })
+    expect(trimReplayHistory(messages, 100)).toEqual({ messages, omittedMessages: 0, omittedTokens: 0, omittedBytes: 0, keptTokens: 2 })
     expect(trimReplayHistory(messages, 100).messages).toBe(messages)
   })
   it("keeps a small head, drops oldest groups, and reports exact omissions without mutation", () => {
