@@ -1,5 +1,6 @@
 import { LRUMap } from "../utils/lruMap"
 import { applyObservation, authLifecycleFor, authLifecycleLoggedOut, observeCredentialInBackground, type AuthLifecycleRecord, type UnauthedReason } from "./authLifecycle"
+import { heldClaudeRenewalServes } from "./claudeRenewalCustody"
 import { AUTH_STATUS_CACHE_TTL_MS, AUTH_STATUS_SPAWN_TIMEOUT_MS, type ClaudeAuthStatus } from "./models"
 import { peekSuccessfulOAuthUsage } from "./oauthUsage"
 import type { ResolvedProfile } from "./profiles"
@@ -183,8 +184,11 @@ export async function deadClaudeLogin(store: CredentialStore, stored: StoredCred
 /**
  * A profile's login state from `claude auth status` (`auth`, possibly the
  * answer remembered from an earlier check), how that check went (`check`,
- * from getAuthCacheInfo), the stored credential and its login history.
- * `auth` comes back with `loggedIn: false` when the state is needs_login.
+ * from getAuthCacheInfo), the stored credential and its login history. A
+ * renewed login this process still holds unsaved is a live positive answer:
+ * the check does not run on it, and the renewal itself proved it.
+ * `auth` comes back with `loggedIn` true for that login, and false when the
+ * state is needs_login.
  */
 export async function reconcileClaudeProfileAuth(
   auth: ClaudeAuthStatus | null,
@@ -205,6 +209,13 @@ export async function reconcileClaudeProfileAuth(
   const profileStore = input.store ?? createPlatformCredentialStore({ claudeConfigDir: profile.env.CLAUDE_CONFIG_DIR })
   const stored = await readStoredCredentialSnapshot(profileStore)
   const lifecycle = observeCredentialInBackground(profileStore.refreshKey, stored)
-  const state = profileLoginState({ ...answer, presence: stored.presence, loggedOut: storedLoginLoggedOut(lifecycle, stored, Date.now()) })
-  return { auth: state === "needs_login" ? { ...auth, loggedIn: false } : auth, state }
+  const now = Date.now()
+  const renewed = heldClaudeRenewalServes(profileStore, stored.refreshTokenId, stored.accessTokenExpiresAt, now)
+  const state = profileLoginState({
+    ...(renewed ? { loggedIn: true } : answer),
+    presence: stored.presence,
+    loggedOut: storedLoginLoggedOut(lifecycle, stored, now),
+  })
+  if (state === "needs_login") return { auth: { ...auth, loggedIn: false }, state }
+  return { auth: renewed ? { ...auth, loggedIn: true } : auth, state }
 }

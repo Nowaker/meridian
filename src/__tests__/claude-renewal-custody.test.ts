@@ -11,7 +11,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { settleAuthLifecycleWrites } from "../proxy/authLifecycle"
-import { onClaudeRenewalNotice, settleClaudeRenewals, type ClaudeRenewalNotice } from "../proxy/claudeRenewalCustody"
+import { noteClaudeTokenRejected, onClaudeRenewalNotice, settleClaudeRenewals, type ClaudeRenewalNotice } from "../proxy/claudeRenewalCustody"
 import * as fs from "node:fs"
 import * as keychain from "../proxy/macosCredentialCommand"
 import { fetchOAuthUsageResult } from "../proxy/oauthUsage"
@@ -583,6 +583,43 @@ test("/profiles/list says when the login it describes is not in the store yet", 
     keychainWrites = "ok"
     await retry()
     expect(await listed()).toMatchObject({ renewalUnsaved: false })
+  } finally {
+    await closeBackend?.()
+  }
+})
+
+test("/health counts a login renewed by this process as logged in while it is unsaved, until upstream refuses it", async () => {
+  process.env.MERIDIAN_CLAUDE_PATH = "/usr/bin/false"
+  const { app, closeBackend } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles: [{ id: "work", claudeConfigDir: profileDir() }] })
+  const health = async () => await (await app.fetch(new Request("http://localhost/health"))).json()
+  try {
+    await holdRenewal()
+    for (const reads of ["ok", "failing"] as const) {
+      keychainReads = reads
+      expect(await health()).toMatchObject({ status: "healthy", auth: { loggedIn: true, loginState: "authenticated", credentialSource: "own" } })
+    }
+    noteClaudeTokenRejected(platformStore(), "access-1")
+    expect(await health()).toMatchObject({ status: "degraded", auth: { loggedIn: null, loginState: "unverified" } })
+  } finally {
+    await closeBackend?.()
+  }
+})
+
+test("/health does not vouch for a held login that has run out, or for another login in the store", async () => {
+  process.env.MERIDIAN_CLAUDE_PATH = "/usr/bin/false"
+  const { app, closeBackend } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles: [{ id: "work", claudeConfigDir: profileDir() }] })
+  const loggedIn = async () => (await (await app.fetch(new Request("http://localhost/health"))).json() as { auth: { loggedIn: unknown } }).auth.loggedIn
+  try {
+    endpoint.lifetimeMs = -1_000
+    await holdRenewal()
+    expect(await loggedIn()).toBeNull()
+
+    endpoint.lifetimeMs = 8 * HOUR
+    expect(await ensureFreshToken(platformStore())).toBe(true)
+    expect(await loggedIn()).toBe(true)
+    setKeychain(login("other", Date.now() + HOUR))
+    await platformStore().readStored!()
+    expect(await loggedIn()).toBeNull()
   } finally {
     await closeBackend?.()
   }

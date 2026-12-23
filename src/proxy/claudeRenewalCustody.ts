@@ -87,6 +87,17 @@ export function noteClaudeTokenRejected(store: CredentialStore, accessToken: str
 }
 
 /**
+ * Whether the login just read (`loginId`, expiring at `expiresAt`) is one the
+ * endpoint issued to this process, still unsaved and good to serve. That reply
+ * is newer evidence than any `claude auth status`, which does not run now.
+ */
+export function heldClaudeRenewalServes(store: CredentialStore, loginId: string | undefined, expiresAt: number | undefined, now = Date.now()): boolean {
+  const renewal = heldClaudeRenewal(store)
+  return renewal !== undefined && !renewal.rejected
+    && refreshTokenId(renewal.pair.refreshToken) === loginId && expiresAt !== undefined && expiresAt > now
+}
+
+/**
  * Run a renewal that sends its request at once, so an exit meanwhile can tell
  * it from one still reading its store, which has nothing to lose.
  */
