@@ -17,14 +17,16 @@ import { assistantMessage, blockStop, messageDelta, messageStart, messageStop, r
 import { createPriorityAttestation } from "../../plugin/priority-attestation"
 import { setSessionStoreDir } from "../proxy/sessionStore"
 
-type Query = { account: string; resume?: string; resumeAt?: string; target?: string }
+type Query = { account: string; resume?: string; resumeAt?: string; target?: string; prompt?: unknown }
 let queries: Query[] = []
 /** The SDK UUID of each query's reply. */
 let replyUuids: string[] = []
 let failing = new Set<string>()
+/** The next query sends the start of an answer, then waits for this and fails. */
+let cutOff: Promise<void> | undefined
 
 installSdkMock(() => ({
-  query: (params: { options?: Record<string, unknown> }) => {
+  query: (params: { prompt?: unknown; options?: Record<string, unknown> }) => {
     const options = params.options ?? {}
     const env = options.env as Record<string, string | undefined> | undefined
     const account = String(env?.CLAUDE_CODE_OAUTH_TOKEN ?? "").replace("token-", "")
@@ -33,11 +35,19 @@ installSdkMock(() => ({
       resume: typeof options.resume === "string" ? options.resume : undefined,
       resumeAt: typeof options.resumeSessionAt === "string" ? options.resumeSessionAt : undefined,
       target: typeof options.sessionId === "string" ? options.sessionId : undefined,
+      prompt: params.prompt,
     })
     const session_id = resolveMockSdkSessionId(options, "branch-routing-session")
     const answer = assistantMessage([{ type: "text", text: "ok" }])
     replyUuids.push(String(answer.uuid))
+    const cut = cutOff
+    cutOff = undefined
     return (async function* () {
+      if (cut) {
+        for (const message of [messageStart(), textBlockStart(0), textDelta(0, "a different ans")]) yield { ...message, session_id }
+        await cut
+        throw new Error("upstream exploded")
+      }
       if (failing.has(account)) throw new Error("429 rate limit reached for this account")
       const frames = options.includePartialMessages
         ? [messageStart(), textBlockStart(0), textDelta(0, "ok"), blockStop(0), messageDelta("end_turn"), messageStop()]
@@ -126,6 +136,7 @@ describe("the account of a branch", () => {
     queries = []
     replyUuids = []
     failing = new Set()
+    cutOff = undefined
     telemetryStore.clear()
     await clearSessionCache()
     resetRouting()
@@ -246,6 +257,48 @@ describe("the account of a branch", () => {
     expect(refused.status).toBe(429)
     expect(await post(app, [...second, { role: "assistant", content: "new wor" }, user("branch prompt")], branching("once"))).toBe("forked")
     expect(queries.at(-1)).toMatchObject({ account: "personal", resumeAt: replyUuids[0] })
+  })
+
+  it.each([
+    ["broke off", true], ["broke off", false], ["was stopped", true], ["was stopped", false],
+  ] as const)("a signed conversation does not go on from a reply it asked for again when the new one %s (partial kept: %p)", async (how, kept) => {
+    const key = Buffer.alloc(32, 0x71)
+    process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY = key.toString("base64url")
+    const now = Math.floor(Date.now() / 1000)
+    const signed = (turn: number) => ({
+      ...parentHeaders,
+      "x-meridian-opencode-turn": createPriorityAttestation({ generation: "oc1", sessionId: PARENT, agentId: "build", humanMessageId: `msg_${turn}`, issuedAt: now + turn }, key)!,
+    })
+    const app = createApp()
+    const second = [user("first"), reply, user("again")]
+    await post(app, [user("first")], signed(1), true)
+    await post(app, second, signed(2), true)
+    const stop = Promise.withResolvers<void>()
+    cutOff = stop.promise
+    const response = await app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...signed(3) },
+      body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 64, stream: true, messages: second }),
+    }))
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    let seen = ""
+    while (!seen.includes("a different ans")) seen += decoder.decode((await reader.read()).value, { stream: true })
+    if (how === "broke off") {
+      stop.resolve()
+      while (!(await reader.read()).done);
+    } else {
+      await reader.cancel()
+      stop.resolve()
+    }
+    const next = [...second, ...(kept ? [{ role: "assistant", content: "a different ans" }] : []), user("go on")]
+    await post(createApp(), next, signed(4), true)
+    expect(queries[3]).toMatchObject({ account: "work", resume: undefined })
+    const sent = String(queries[3]!.prompt)
+    for (const text of ["again", "go on", ...(kept ? ["a different ans"] : [])]) expect(sent).toContain(text)
+    // The route went on with the new session.
+    await post(createApp(), [...next, reply, user("more")], signed(5), true)
+    expect(queries[4]).toMatchObject({ account: "work", resume: queries[3]!.target })
   })
 
   it("is the pointer's in active mode, which routes every unpinned request", async () => {

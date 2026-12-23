@@ -17,7 +17,7 @@ import {
 } from "../proxy/session/cache"
 import { computeLineageHash } from "../proxy/session/lineage"
 import { interruptedTurnOf, type InterruptedTurn } from "../proxy/session/interruptedTurn"
-import { lookupSharedSessionResult, setSessionStoreDir, storeSharedSession } from "../proxy/sessionStore"
+import { lookupSharedSessionResult, markLastReplyReasked, setSessionStoreDir, storeSharedSession } from "../proxy/sessionStore"
 import { commitRawSession, readCommittedSession, releaseStoreDatabase } from "./storeDatabaseHelpers"
 
 type Message = { role: string; content: any }
@@ -65,6 +65,18 @@ async function publishAndMark(): Promise<string> {
 }
 
 describe("markSessionInterrupted", () => {
+  it("keeps the note that the session's last reply was asked for again", async () => {
+    const published = await storeSession(KEY, PREFIX, SOURCE.claudeSessionId)
+    if (!published) throw new Error("publication failed")
+    await markLastReplyReasked([{ key: KEY, claudeSessionId: SOURCE.claudeSessionId }])
+    expect(await markSessionInterrupted(KEY, undefined, STOPPED, published, SOURCE, turn())).toBeTruthy()
+    const { session, generation } = found()
+    expect(takeInterruptedTurn(KEY, generation, session)?.restored.lastReplyReasked).toBe(true)
+    // Another session ends with another reply.
+    await storeSession(KEY, STOPPED, "sess-2")
+    expect(found().session.lastReplyReasked).toBeUndefined()
+  })
+
   it("keeps the session and its hashes but withholds the resume proof durably", async () => {
     await publishAndMark()
     const { session } = found()

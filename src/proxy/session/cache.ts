@@ -261,7 +261,7 @@ function touchSession(state: SessionState): SessionState {
   return state
 }
 
-function stateFromSharedSession(
+export function stateFromSharedSession(
   shared: NonNullable<ReturnType<typeof lookupSharedSession>>,
 ): SessionState {
   return {

@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from "bun:test"
-import { branchLineage, computeLineageHash, computeMessageBlockHashes, computeMessageHashes, verifyLineage, type SessionState } from "../proxy/session/lineage"
+import { asksForLastReply, branchLineage, computeLineageHash, computeMessageBlockHashes, computeMessageHashes, verifyLineage, type SessionState } from "../proxy/session/lineage"
 
 type Message = { role: string; content: unknown }
 const user = (text: string): Message => ({ role: "user", content: text })
@@ -99,5 +99,24 @@ describe("branchLineage", () => {
     expect(branch(stored([user("one")], [null, "u1"]), [user("one"), user("branch")]).refusal).toBe("no-shared-reply")
     const stopped = { ...PARENT, lineageHash: "", clientLineageHash: PARENT.lineageHash }
     expect(branch(stopped, [...HISTORY, says("third"), user("branch")]).refusal).toBe("unproved-history")
+  })
+})
+
+describe("asksForLastReply", () => {
+  const block = (text: string) => ({ type: "text", text })
+  const session = stored([...HISTORY.slice(0, 4), user("a"), user("b")], [])
+
+  it("recognizes the same messages, however the client groups its user messages", () => {
+    expect(asksForLastReply(session, [...HISTORY.slice(0, 4), user("a"), user("b")])).toBe(true)
+    expect(asksForLastReply(session, [...HISTORY.slice(0, 4), { role: "user", content: [block("a"), block("b")] }])).toBe(true)
+    const split = stored([{ role: "user", content: [block("x"), block("y")] }, says("first"), user("two")], [])
+    expect(asksForLastReply(split, [user("x"), user("y"), says("first"), user("two")])).toBe(true)
+  })
+
+  it("is not taken in by another turn of the conversation", () => {
+    expect(asksForLastReply(session, [...HISTORY.slice(0, 4), user("a"), user("b"), says("new"), user("b")])).toBe(false)
+    expect(asksForLastReply(session, [...HISTORY.slice(0, 4), user("a"), user("c")])).toBe(false)
+    expect(asksForLastReply(session, HISTORY.slice(0, 3))).toBe(false)
+    expect(asksForLastReply(session, [])).toBe(false)
   })
 })

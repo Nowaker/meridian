@@ -371,6 +371,8 @@ import {
   independentRequestCause,
   auxiliaryLineage,
   branchLineage,
+  asksForLastReply,
+  holdsLastReply,
   formatDivergence,
   type BranchFork,
   type BranchOrigin,
@@ -385,6 +387,7 @@ import {
   lookupSession,
   copyElsewhereHoldingMore,
   messagesHeld,
+  stateFromSharedSession,
   storeSession,
   rollbackPrioritySessionPublication,
   finalizePrioritySessionPublication,
@@ -1231,8 +1234,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       (latest, copy) => !latest || copy.session.lastUsedAt > latest.session.lastUsedAt ? copy : latest, undefined)
   /** Whether a session was published for exactly these messages, so that sending them asks for its last reply again. */
   const answers = (session: StoredSession, adapter: AgentAdapter, messages: Array<{ role: string; content: unknown }>): boolean =>
-    session.messageCount === messages.length
-      && computeLineageHash(adapter.canonicalizeMessagesForLineage?.(messages) ?? messages) === (session.lineageHash || session.clientLineageHash)
+    asksForLastReply(stateFromSharedSession(session), adapter.canonicalizeMessagesForLineage?.(messages) ?? messages)
   /**
    * Whether a session key holds a conversation this request is a later turn
    * of. A mapping of exactly these messages is not one: the client is sending
@@ -5944,13 +5946,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // fresh session renders the client's current one.
         const systemPromptReset = Boolean(cachedSession) && (systemPromptResetArmed
           || requestsSystemPromptReset(c.req.header(SYSTEM_PROMPT_RESET_HEADER)))
+        // The session ends with a reply the client asked for again, and what the
+        // client holds there now is not known to be that one. The answer given
+        // since may have broken off, so only its history says what it holds. A
+        // branch or side call sees the same note and forks before that reply.
+        const reaskedReply = Boolean(cachedSession?.lastReplyReasked && isResume && !borrowsForkSource
+          && !holdsLastReply(cachedSession, lineageMessages[resumeFrom!]))
         const executionReplay = executionHistory.changed || Boolean(cachedSession && !cachedSession.lineageHash)
-          || agentContextReplay || systemPromptReset
+          || agentContextReplay || systemPromptReset || reaskedReply
         const executionReplayToolSessionId = executionReplay && isResume ? resumeSessionId : undefined
         const executionReplayReason = !executionReplay ? undefined
           : executionHistory.changed ? "transformed_history"
             : agentContextReplay ? "changed_or_unproved_primary_agent"
-              : systemPromptReset ? "system_prompt_reset" : "unproved_sdk_prefix"
+              : systemPromptReset ? "system_prompt_reset"
+                : reaskedReply ? "reasked_reply" : "unproved_sdk_prefix"
         if (executionReplay) {
           claudeLog("session.execution_replay", { reason: executionReplayReason })
           isResume = false
@@ -12197,18 +12206,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if (branch && !auxiliaryRequest && agentSessionId && hasOwnConversation(adapter, agentSessionId, body.messages)) branch = undefined
       // A client that asks for the last reply again (an undo, then the same
       // prompt) may hold another reply there from now on. Noted before this turn
-      // runs, and in the store, so that no branch made while it streams, after
-      // it failed or after a restart takes the old reply for the new one.
-      if (adapter.getBranchRequest && agentSessionId && !auxiliaryRequest && Array.isArray(body?.messages)) {
-        const reasked = copiesOf(agentSessionId).filter(({ session }) => !session.lastReplyReasked && answers(session, adapter, body.messages))
-        if (reasked.length > 0) {
-          try {
+      // runs, and in the store, so that neither the next turn nor a branch takes
+      // the old reply for the new one, after a failure or a restart either.
+      if (agentSessionId && !auxiliaryRequest) {
+        try {
+          const reasked = copiesOf(agentSessionId).filter(({ session }) => !session.lastReplyReasked && answers(session, adapter, body.messages))
+          if (reasked.length > 0) {
             await admitSessionStoreWrite(() => markLastReplyReasked(
               reasked.map(({ key, session }) => ({ key, claudeSessionId: session.claudeSessionId }))), sessionGcOptions)
-          } catch (error) {
-            // The turn does not depend on it; only a branch could be misled.
-            claudeLog("session.reask_mark_failed", { requestId, error: error instanceof Error ? error.message : String(error) })
           }
+        } catch (error) {
+          // This turn does not depend on it; only one after a failure would.
+          claudeLog("session.reask_mark_failed", { requestId, error: error instanceof Error ? error.message : String(error) })
         }
       }
 

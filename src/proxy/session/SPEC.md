@@ -222,6 +222,34 @@ outcomes are main's, with the eviction in place of the marking.
 A prompt-cache keepalive stops tracking the session at the client abort, as
 before; a later turn that writes the one-hour tier tracks it again.
 
+## A reply asked for again
+
+A client that undoes a reply and sends the same prompt again gets a fresh
+replay (`replayed-request`), and the mapping keeps the session that ends with the
+old reply until the new one is published. If the new one breaks off, the next
+request holds the same prefix, so it would verify as a continuation, with the
+partial answer taken for the old reply by its position, and the model would go on
+from a reply the client no longer shows.
+
+- Before it runs, the turn that asks again notes `lastReplyReasked` on the
+  conversation's mapping, on every account that has one. It holds the turn lease
+  and leaves the generation alone, so no turn or signed route loses its mapping
+  to the note. A failed write is logged (`session.reask_mark_failed`) and the turn
+  goes on.
+- `asksForLastReply` recognizes the request, also when the client regrouped its
+  user messages. It compares the whole history only when the message count or the
+  last content block is the stored one's, so an ordinary turn hashes one message.
+- A continuation or compaction of a noted session replays in full
+  (`replay=reasked-reply`), unless the client shows the very tool call the
+  session ends with: tool ids identify a reply, its position does not
+  (`holdsLastReply`). This is decided after the turn-conflict guard, which still
+  sees a continuation. An undo forks before that reply and needs no check.
+- The note outlives a failed turn, a stopped one and a restart. It goes with the
+  record at the next publication or eviction.
+
+A request without a session key, a mapping from before `generationId`, and a
+re-ask whose last message the client also gave another reminder are not noted.
+
 ## Branching off a parent
 
 An OpenCode subsession can start with a copy of its parent's history. Its
@@ -246,13 +274,10 @@ where the parent's SDK session can be forked:
 - A text reply at the session's end is recognized by its position, since the
   mapping holds no hash of it. That fails once the parent's client asks for the
   reply again (an undo, then the same prompt): the client may show the new
-  answer there while the session still ends with the old one. The conversation's
-  own turn therefore notes `lastReplyReasked` on the mapping before it runs,
-  under its lease and without a new generation, so no turn or signed route loses
-  its mapping to it. The branch then forks one reply earlier and gets what
-  follows as text. The note outlives a turn that broke off and a restart, and
-  goes with the record at the next publication or eviction. A stopped stream
-  evicts the mapping instead, so its branch replays.
+  answer there while the session still ends with the old one. The mapping notes
+  that (*A reply asked for again*), and the branch then forks one reply earlier
+  and gets what follows as text. A stopped stream evicts the mapping instead, so
+  its branch replays.
 - One reply the session never received may follow, the one the parent is still
   streaming. An auxiliary fork drops it; a branch passes it on as text
   (`renderUnheldReply`), because the child's client shows it and a published
@@ -278,7 +303,8 @@ one, once.
 field. A branched child then runs on its own mode's tier, so it loses the
 parent's cache and, as a subagent, the 1M window; its next publication drops
 `branchOrigin`, which upgrading again does not bring back. `lastReplyReasked` is
-ignored, which is harmless there, since 1.100.0 serves no branches.
+ignored, so a conversation goes on from the old reply again when a re-asked one
+breaks off, as it always did there.
 
 `diverged` reasons never reach the client. The refusals that do are the fixed
 words of `BranchRefusal` and those listed in `docs/agents.md`.
@@ -569,8 +595,8 @@ This fork keeps the lifecycle journal in `sessions.db` and never installs upstre
   are priority publications, which the interrupted-turn rule skips. A stopped
   turn there leaves the routed mapping resumable with its proof, as main
   does, so a client that kept the partial (OpenCode) has its next turn
-  resumed without it. Applying the check to priority publications is a
-  follow-up.
+  resumed without it, unless that turn asked for the last reply again. Applying
+  the check to priority publications is a follow-up.
 - **Mixed proxy versions replay.** v1 lineage digests cannot prove a v2 prefix,
   so alternating old and new proxies repeats a full-history replay until every
   participating proxy is upgraded.

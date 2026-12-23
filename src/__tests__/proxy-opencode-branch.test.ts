@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, spyOn, setSystemTime } from "bun:test"
-import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { cpSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { installSdkMock } from "./sdkMock"
@@ -629,6 +629,165 @@ describe("an OpenCode subsession branching off its parent", () => {
       await post(app, [FIRST], parentHeaders)
       const headers = child(kind)
       await expectReplay("invalid-headers", [FIRST, ANSWER, PROMPT], { ...headers, "x-meridian-branch-kind": "twice" })
+    })
+  })
+
+  describe("the conversation's own turn after its last reply was asked for again", () => {
+    const second = [FIRST, ANSWER, NEXT]
+    const started = [messageStart("msg_again"), textBlockStart(0), textDelta(0, "a different ans")]
+    const AFTER = { role: "user", content: "go on from there" }
+    const partial = [...second, { role: "assistant", content: "a different ans" }, AFTER]
+    const restart = (): App => createProxyServer({ port: 0, host: "127.0.0.1" }).app
+    /** Ask for `messages` again; the new answer breaks off after its start reached the client. */
+    const breakOff = async (messages: Message[], headers = parentHeaders as Record<string, string>, extra: Record<string, unknown> = {}) => {
+      scripts = [[...started, { type: "explode" }]]
+      expect(await (await send(app, messages, headers, { stream: true, ...extra })).text()).toContain("a different ans")
+    }
+    /** The next turn runs on what the client shows, not on the session that ends with `reply 1`. */
+    const expectReplay = async (target: App, messages = partial, headers = parentHeaders as Record<string, string>) => {
+      const index = queries.length
+      await post(target, messages, headers)
+      expect(queries[index]!.resume).toBeUndefined()
+      const sent = await promptText(queries[index]!.prompt)
+      for (const message of messages) expect(sent).toContain(String(message.content))
+      expect(sent).not.toContain("reply 1")
+      expect(requestLines().at(-1)).toContain("lineage=continuation session=new replay=reasked-reply")
+      // An ordinary conversation again from here on.
+      await post(target, [...messages, { role: "assistant", content: `reply ${index}` }, NEXT], headers)
+      expect(queries[index + 1]).toMatchObject({ resume: queries[index]!.target, resumeAt: undefined })
+      expect(await promptText(queries[index + 1]!.prompt)).toBe(NEXT.content)
+    }
+
+    describe("a text reply", () => {
+      beforeEach(async () => {
+        await post(app, [FIRST], parentHeaders)
+        await post(app, second, parentHeaders)
+      })
+
+      it("replays when the new one broke off, whether the client keeps the partial answer or not", async () => {
+        await breakOff(second)
+        await expectReplay(app)
+        await breakOff([...partial, { role: "assistant", content: "reply 3" }, NEXT])
+        await expectReplay(app, [...partial, { role: "assistant", content: "reply 3" }, NEXT, AFTER])
+      })
+
+      it("replays after a restart", async () => {
+        await breakOff(second)
+        await expectReplay(restart())
+      })
+
+      it("replays when Meridian died during the new one", async () => {
+        const held = hold(2)
+        const lost = post(app, second, parentHeaders)
+        await held.started
+        // What a dead process leaves is its store as it was then, and a turn lock that expires.
+        const left = mkdtempSync(join(tmpdir(), "meridian-branch-test-"))
+        cpSync(storeDir, left, { recursive: true, filter: path => !path.endsWith("turn-locks") })
+        held.release()
+        await lost
+        try {
+          setSessionStoreDir(left)
+          queries.length = 2
+          await expectReplay(restart())
+        } finally {
+          await clearSessionCache()
+          setSessionStoreDir(storeDir)
+          rmSync(left, { recursive: true, force: true })
+        }
+      })
+
+      it("answers a message queued behind the new one that broke off", async () => {
+        const held = hold(2)
+        failAt = 2
+        const again = send(app, second, parentHeaders)
+        await held.started
+        const queued = post(app, [...second, AFTER], parentHeaders)
+        held.release()
+        expect((await again).status).toBeGreaterThanOrEqual(500)
+        await queued
+        expect(queries[3]!.resume).toBeUndefined()
+      })
+
+      it("replays when the client regrouped its user messages as it asked again", async () => {
+        const grouped = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
+        await post(app, [...second, { role: "assistant", content: "reply 1" }, grouped("one"), grouped("two")], parentHeaders)
+        const again = [...second, { role: "assistant", content: "reply 1" }, { role: "user", content: [...grouped("one").content, ...grouped("two").content] }]
+        await breakOff(again)
+        expect(mapping(PARENT)!.lastReplyReasked).toBe(true)
+        await post(app, [...again, { role: "assistant", content: "a different ans" }, AFTER], parentHeaders)
+        expect(queries[4]!.resume).toBeUndefined()
+      })
+
+      it("resumes the new reply when that turn completed, on the first try or a later one", async () => {
+        for (const tries of [0, 1]) {
+          for (let index = 0; index < tries; index++) await breakOff(second)
+          await post(app, second, parentHeaders)
+          expect(mapping(PARENT)!.lastReplyReasked).toBeUndefined()
+          const index = queries.length
+          await post(app, [...second, { role: "assistant", content: `reply ${index - 1}` }, AFTER], parentHeaders)
+          expect(queries[index]).toMatchObject({ resume: queries[index - 1]!.target, resumeAt: undefined })
+          expect(await promptText(queries[index]!.prompt)).toBe(AFTER.content)
+          await post(app, second, parentHeaders)
+        }
+      })
+
+      it("still forks at the undo when the prompt is edited after the new one broke off", async () => {
+        await breakOff(second)
+        const edited = { role: "user", content: "something else" }
+        await post(app, [FIRST, ANSWER, edited], parentHeaders)
+        expect(queries[3]).toMatchObject({ resume: queries[1]!.target, resumeAt: replyUuids[0] })
+        expect(await promptText(queries[3]!.prompt)).toBe(edited.content)
+      })
+    })
+
+    it("holds for a client that has no branches", async () => {
+      const pi = { "x-meridian-agent": "pi", "x-session-affinity": "pi-conversation" }
+      await post(app, [FIRST], pi)
+      await post(app, second, pi)
+      await breakOff(second, pi)
+      await expectReplay(app, partial, pi)
+    })
+
+    it("resumes a tool call asked for again only when the client shows that very call", async () => {
+      const tools = { tools: TOOLS }
+      const turn = toolTurn("t1")
+      await post(app, [FIRST], parentHeaders, tools)
+      scripts = [turn.script]
+      await post(app, second, parentHeaders, tools)
+      await breakOff(second, parentHeaders, tools)
+      // The client went back to the call it had and ran it after all.
+      await post(app, [...second, call("t1"), { role: "user", content: [result("t1", "42 lines")] }], parentHeaders, tools)
+      expect(queries[3]).toMatchObject({ resume: queries[1]!.target, resumeAt: turn.uuid })
+    })
+
+    it("replays when the client shows text in place of a tool call it asked for again", async () => {
+      const tools = { tools: TOOLS }
+      await post(app, [FIRST], parentHeaders, tools)
+      scripts = [toolTurn("t1").script]
+      await post(app, second, parentHeaders, tools)
+      await breakOff(second, parentHeaders, tools)
+      await post(app, partial, parentHeaders, tools)
+      expect(queries[3]!.resume).toBeUndefined()
+      expect(await promptText(queries[3]!.prompt)).toContain("a different ans")
+    })
+
+    it("leaves a conversation without an undo alone", async () => {
+      const tools = { tools: TOOLS }
+      const history: Message[] = [FIRST]
+      const turn = async (reply: Message, next: Message) => {
+        await post(app, history, parentHeaders, tools)
+        expect(mapping(PARENT)!.lastReplyReasked).toBeUndefined()
+        history.push(reply, next)
+      }
+      await turn(ANSWER, NEXT)
+      for (const id of ["t1", "t2"]) {
+        scripts = [toolTurn(id).script]
+        await turn(call(id), { role: "user", content: [result(id, `result of ${id}`)] })
+      }
+      // The same prompt again as a new message is not an undo.
+      for (const index of [3, 4, 5]) await turn({ role: "assistant", content: `reply ${index}` }, NEXT)
+      for (const [index, query] of queries.entries()) if (index > 0) expect(query.resume).toBe(queries[index - 1]!.target)
+      expect(requestLines().slice(1).every(line => line.includes("lineage=continuation") && !line.includes("replay="))).toBe(true)
     })
   })
 

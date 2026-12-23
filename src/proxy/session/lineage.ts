@@ -604,6 +604,35 @@ const toolResultIds = (content: unknown): unknown[] =>
 const isUserOrNote = (role: string): boolean => role === "user" || role === "system"
 
 /**
+ * Whether `message`, the client's right after what the session was asked, is
+ * the reply the session ends with. Tool ids identify it. A text reply is taken
+ * for it by position, which fails once the client asked for that reply again
+ * (`lastReplyReasked`): what it holds there may be the new one.
+ */
+export function holdsLastReply(session: SessionState, message: { role: string; content: unknown } | undefined): boolean {
+  if (message?.role !== "assistant") return false
+  const pending = session.passthroughToolCallIds ?? []
+  const calls = toolCallIds(message.content)
+  return calls.length === pending.length && pending.every(id => calls.includes(id))
+    && !(pending.length === 0 && session.lastReplyReasked)
+}
+
+/**
+ * Whether the session was published for exactly these messages, however the
+ * client groups its user messages now, so that sending them asks for its last
+ * reply again. Runs on every turn, so the whole history is compared only when
+ * its length or its last content block is the stored one's.
+ */
+export function asksForLastReply(session: SessionState, messages: Array<{ role: string; content: any }>): boolean {
+  if (messages.length === 0) return false
+  if (messages.length !== session.messageCount
+    && session.messageBlockHashes?.at(-1)?.at(-1) !== computeMessageBlockHashes(messages.slice(-1))[0]!.at(-1)) return false
+  // With a reply appended, such a request continues the session right there.
+  const answered = verifyLineage(session, [...messages, { role: "assistant", content: "" }])
+  return answered.type === "continuation" && answered.resumeFrom === messages.length
+}
+
+/**
  * The lineage an auxiliary request is served from, given the conversation's
  * own lineage for its body.
  *
@@ -728,17 +757,11 @@ export function branchLineage(
   const shared = result.type === "undo" ? result.prefixOverlap : result.resumeFrom
   const holdsAll = result.type === "continuation" && result.resumeContentFrom === undefined
   const echo = holdsAll ? messages[shared] : undefined
-  const pending = stored.passthroughToolCallIds ?? []
-  const echoed = echo?.role === "assistant" ? toolCallIds(echo.content) : undefined
   let session = stored
   let reply = shared
   let rewindUuid: string | undefined
-  // Tool ids identify the session's last reply. A text reply is taken for it by
-  // position, which fails once the client asked for that reply again: what the
-  // child holds there may be the new one, so it is handled as a streaming one.
-  const holdsLastReply = echoed !== undefined && echoed.length === pending.length && pending.every(id => echoed.includes(id))
-    && !(pending.length === 0 && stored.lastReplyReasked)
-  if (!holdsLastReply) {
+  // A reply that is not known to be the session's is handled as a streaming one.
+  if (!holdsLastReply(stored, echo)) {
     do reply-- ; while (reply >= 0 && messages[reply]!.role !== "assistant")
     if (reply < 0) return replay("no-shared-reply")
     const uuid = stored.sdkMessageUuids?.[reply]

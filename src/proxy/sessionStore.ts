@@ -1450,6 +1450,8 @@ export async function storeSharedSession(
       ...(previousTranscript ? { previousTranscript: { ...previousTranscript } } : {}),
       ...(previousClaudeSessionId ? { previousClaudeSessionId } : {}),
       ...branchOriginField(branchOrigin ?? existing?.branchOrigin),
+      // Another session ends with another reply; the same one still ends with this.
+      ...(!sessionIdChanged && existing?.lastReplyReasked ? { lastReplyReasked: true as const } : {}),
     }
 
     // Prune only mappings that are not exact route authorities. If the
