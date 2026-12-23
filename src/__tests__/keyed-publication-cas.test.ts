@@ -272,7 +272,7 @@ describe("keyed turn publication", () => {
       // third turn waited for the second to finish, cleanup included.
       const resource = Object.values(readSessionGcSnapshot(sessionDir).resources as Record<string, { locator: { sessionId: string }; state: string }>)
         .find(candidate => candidate.locator.sessionId === fork)
-      expect(resource?.state).not.toBe("live")
+      expect(resource?.state).toBe("retired")
     }, 20_000)
   }
 

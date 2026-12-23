@@ -11022,13 +11022,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     // Recovered tool calls remain incomplete on the wire unless
                     // their exact fork wins publication or no mapping is left,
                     // as after the eviction above. A fingerprint CAS loss is not
-                    // authority to expose a terminal checkpoint either.
-                    if (!mappingIsGone()) {
+                    // authority to expose a terminal checkpoint either: chats
+                    // without a session id take no turn lock.
+                    if (!profileSessionId || !mappingIsGone()) {
                       throw new Error("Shared session mapping changed before recovery publication")
                     }
-                    claudeLog(profileSessionId
-                      ? "session.keyed_publication_lost"
-                      : "session.fingerprint_publication_lost", { mode: "recovery" })
+                    claudeLog("session.keyed_publication_lost", { mode: "recovery" })
                     void sweepSessionGc()
                   } else {
                     mappingExpectedGeneration = mappingStored

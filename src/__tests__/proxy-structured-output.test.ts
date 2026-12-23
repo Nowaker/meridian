@@ -37,8 +37,8 @@ installMcpToolsMock(() => ({
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const {
   clearSharedSessions,
-  evictSharedSession,
   lookupSharedSessionResult,
+  storeSharedSession,
 } = await import("../proxy/sessionStore")
 
 const schema = {
@@ -174,7 +174,7 @@ describe("native structured output", () => {
     expect(body).toContain("event: message_stop")
   })
 
-  it("withholds resumed structured success when exact publication loses its CAS", async () => {
+  it("withholds resumed structured success when another writer replaced its mapping", async () => {
     const app = createProxyServer({ port: 0, host: "127.0.0.1" }).app
     const sessionId = "structured-publication-order"
     mockMessages = [resultMessage({ answer: "seed" })]
@@ -200,7 +200,7 @@ describe("native structured output", () => {
 
     for (let index = 0; index < 1_000 && queryCalls < 2; index++) await Bun.sleep(1)
     expect(queryCalls).toBe(2)
-    expect(await evictSharedSession(sessionId, source.generation)).toBe(true)
+    expect(await storeSharedSession(sessionId, "sdk-winner", 3)).toBeTruthy()
     releaseResult()
 
     const response = await responsePromise

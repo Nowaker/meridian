@@ -532,6 +532,29 @@ describe("Integration: passthrough early stop", () => {
     }, 20_000)
   }
 
+  it("capped stream: a chat without a session id gets no terminal for a call whose checkpoint was lost", async () => {
+    const send = (messages: unknown[]) => app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "claude-sonnet-4-5", max_tokens: 400, stream: true, tools: [READ_TOOL], messages }),
+    }))
+    const history = [{ role: "user", content: `hello without a session ${TEST_RUN_ID}` }]
+    mockMessages = [assistantMessage([{ type: "text", text: "hello" }])]
+    await (await send(history)).text()
+
+    mockMessages = [
+      messageStart(), toolUseBlockStart(0, "read", "tu1"), inputJsonDelta(0, '{"file_path":"x"}'), blockStop(0), messageDelta("tool_use"),
+      assistantMessage([{ type: "tool_use", id: "tu1", name: "read", input: { file_path: "x" } }]),
+      userDenyMessage("tu1"),
+      { type: "test_run", run: () => clearSessionCache() },
+      { type: "result", subtype: "error_max_turns", is_error: true },
+    ]
+    mockTerminalError = new Error("Claude Code returned an error result: Reached maximum number of turns (1)")
+    const wire = await (await send([...history, { role: "assistant", content: "hello" }, { role: "user", content: "read x" }])).text()
+    expect(capturedQueryParams.options.resume).toBe(initialManagedSessionId())
+    expect(wire).toContain("Shared session mapping changed before recovery publication")
+    expect(wire).not.toContain('"stop_reason":"tool_use"')
+  }, 20_000)
+
   it("non-stream: replays changed earlier history even when pending tool IDs match", async () => {
     const assistantToolTurn = assistantMessage([
       { type: "tool_use", id: "tu-envelope", name: "read", input: { file_path: "x" } },
