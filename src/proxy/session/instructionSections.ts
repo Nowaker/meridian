@@ -15,6 +15,22 @@ export interface InstructionSection {
 export interface InstructionSectionState {
   /** The sections the resumed transcript's model has been given most recently. */
   seen: Record<string, string>
+  /** The passthrough tools it has been told about (planToolNotice). Held here
+   *  in memory, stored as the mapping's own `toolNotice` (storedResumeState). */
+  tools?: ToolNoticeState
+}
+
+/**
+ * Passthrough tool names a transcript's model has been told about: loaded in
+ * its tool list or named in its deferred-tools note. Names, not digests: a
+ * removed tool has to be named to say it is gone.
+ */
+export interface ToolNoticeState {
+  /** Tool search was on when the session started. Without it Claude Code keeps
+   *  tool search off for the conversation and sends the live tool list. */
+  toolSearch: boolean
+  /** Sorted SDK tool names. */
+  names: string[]
 }
 
 const DIGEST = /^[a-f0-9]{64}$/
@@ -37,10 +53,47 @@ function isDigestMap(value: unknown): value is Record<string, string> {
     && Object.entries(value).every(([key, digest]) => DIGEST.test(key) && typeof digest === "string" && DIGEST.test(digest))
 }
 
+const MAX_TOOL_NAMES = 4096
+const MAX_TOOL_NAME_LENGTH = 512
+
+export function isToolNoticeState(value: unknown): value is ToolNoticeState {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const { toolSearch, names, ...rest } = value as Record<string, unknown>
+  return Object.keys(rest).length === 0 && typeof toolSearch === "boolean" && Array.isArray(names)
+    && names.length <= MAX_TOOL_NAMES
+    && names.every(name => typeof name === "string" && name.length > 0 && name.length <= MAX_TOOL_NAME_LENGTH)
+}
+
+/** The stored shape, `seen` alone: builds before the tool notice reject any other key. */
 export function isInstructionSectionState(value: unknown): value is InstructionSectionState {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false
   const keys = Object.keys(value)
   return keys.length === 1 && keys[0] === "seen" && isDigestMap((value as { seen: unknown }).seen)
+}
+
+/**
+ * How a mapping stores the state: the section digests under
+ * `instructionSections`, exactly as builds before the tool notice read them,
+ * and the notice as its own `toolNotice`, which those builds ignore and drop
+ * on their next write. After such a rollback the next turn takes the current
+ * tools as told, silently, as for any mapping without a notice.
+ */
+export function storedResumeState(state: InstructionSectionState | undefined): {
+  instructionSections?: InstructionSectionState
+  toolNotice?: ToolNoticeState
+} {
+  if (!state) return { instructionSections: undefined }
+  const { tools, ...sections } = state
+  return { instructionSections: sections, ...(tools ? { toolNotice: tools } : {}) }
+}
+
+/** The in-memory state of a stored mapping (storedResumeState, reversed). */
+export function joinedResumeState(entry: {
+  readonly instructionSections?: InstructionSectionState
+  readonly toolNotice?: ToolNoticeState
+}): InstructionSectionState | undefined {
+  if (!entry.toolNotice) return entry.instructionSections
+  return { seen: entry.instructionSections?.seen ?? {}, tools: entry.toolNotice }
 }
 
 export interface InstructionSectionChange {
@@ -113,4 +166,96 @@ export function planInstructionSections(
   const current = instructionSectionState(sections)
   if (!resumed || !stored) return { state: current, change: { changed: [], removed: 0 } }
   return { state: stored, change: diffInstructionSections(stored.seen, sections) }
+}
+
+export interface ToolNoticeChange {
+  /** Tools the model has not been told about: not in its restored tool list. */
+  added: string[]
+  /** Tools it has been told about that the client no longer sends. */
+  removed: string[]
+  /** The names this turn's notice compares with (`added` and `removed` come from them). */
+  told: readonly string[]
+  current: readonly string[]
+}
+
+/**
+ * The tool notice to publish for a turn, and what to tell a resumed model.
+ *
+ * A resumed Claude Code session keeps the tool list and deferred-tools note
+ * its first turn recorded (measured on 2.1.354): a tool the client adds later,
+ * deferred or not, is reachable only through ToolSearch, and one it drops stays
+ * declared. `current` is this turn's passthrough tools, with `toolSearch` true
+ * when its deferred-tools note applies; undefined without passthrough tools.
+ * A notice is due only in a session that started with tool search. On a turn
+ * with nothing deferred the CLI sends the current tools in full, so only the
+ * removed ones are named: the recorded note still offers them through a
+ * ToolSearch the turn does not have. A mapping published without a notice
+ * takes the current tools as told, silently: listing hundreds of tools in every
+ * running conversation would cost more than the model's view of them is worth,
+ * and it knows them as well as before. It is told from the next change on.
+ */
+export function planToolNotice(
+  stored: ToolNoticeState | undefined,
+  current: { toolSearch: boolean; names: readonly string[] } | undefined,
+  resumed: boolean,
+): { state: ToolNoticeState | undefined; change?: ToolNoticeChange } {
+  if (!current) return { state: stored }
+  const names = [...new Set(current.names)].sort()
+  if (!resumed) return { state: { toolSearch: current.toolSearch, names } }
+  if (stored?.toolSearch === false || (!stored && !current.toolSearch)) return { state: stored }
+  if (!stored) return { state: { toolSearch: true, names } }
+  const told = new Set(stored.names)
+  const now = new Set(names)
+  const added = names.filter(name => !told.has(name))
+  const removed = stored.names.filter(name => !now.has(name))
+  if (added.length === 0 && removed.length === 0) return { state: stored }
+  const state = { toolSearch: true, names }
+  // Without tool search the added tools arrive loaded in full: nothing to say.
+  if (!current.toolSearch) return removed.length > 0 ? { state, change: { added: [], removed, told: stored.names, current: names } } : { state }
+  return { state, change: { added, removed, told: stored.names, current: names } }
+}
+
+/** The server part of a tool name: `mcp__oc__dh-claude-gmail_` of `mcp__oc__dh-claude-gmail_create_draft`. */
+function toolPrefix(name: string): string | undefined {
+  return /^((?:mcp__.+?__)?[^_]+_)./.exec(name)?.[1]
+}
+
+/**
+ * `names` with every prefix (toolPrefix) that `other` has no tool of folded
+ * into one entry: each says what it covers literally, so a server that went or
+ * came as a whole is one line and ToolSearch finds its tools by the prefix.
+ */
+function foldByPrefix(names: readonly string[], other: readonly string[]): { prefixes: Array<{ prefix: string; count: number }>; single: string[] } {
+  const elsewhere = new Set(other.map(toolPrefix))
+  const counts = new Map<string, number>()
+  for (const name of names) {
+    const prefix = toolPrefix(name)
+    if (prefix !== undefined && !elsewhere.has(prefix)) counts.set(prefix, (counts.get(prefix) ?? 0) + 1)
+  }
+  const folded = new Set([...counts].filter(([, count]) => count > 1).map(([prefix]) => prefix))
+  return {
+    prefixes: [...folded].sort().map(prefix => ({ prefix, count: counts.get(prefix)! })),
+    single: names.filter(name => { const prefix = toolPrefix(name); return prefix === undefined || !folded.has(prefix) }),
+  }
+}
+
+/** The reminder that brings a resumed model's view of the client's tools up to date. */
+export function renderToolNoticeReminder(change: ToolNoticeChange): string {
+  const parts: string[] = []
+  const all = ({ prefix, count }: { prefix: string; count: number }) => `all ${count} tools starting with ${prefix}`
+  if (change.added.length > 0) {
+    const { prefixes, single } = foldByPrefix(change.added, change.told)
+    const lines = [
+      ...(single.length > 0 ? [`\`select:${single.join(",")}\``] : []),
+      ...prefixes.map(group => `${all(group)} (search for that prefix)`),
+    ]
+    parts.push("These client tools became available after your tool list was recorded, so they are not in it. Load "
+      + "the ones you need with ToolSearch before calling them:\n" + lines.join("\n"))
+  }
+  if (change.removed.length > 0) {
+    const { prefixes, single } = foldByPrefix(change.removed, change.current)
+    parts.push("These client tools are not available at the moment, though they may come back. Do not call them, "
+      + "even where your tool list still declares them.\n" + [...prefixes.map(all), ...single].join("\n"))
+  }
+  return `<system-reminder>\n${parts.join("\n\n")}\n</system-reminder>`
 }

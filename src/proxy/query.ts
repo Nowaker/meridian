@@ -637,6 +637,24 @@ function catalogCoversDeferredTools(systemContext: string, mcp: NonNullable<Quer
   })
 }
 
+/** Whether a query carries the deferred-tools note: a passthrough query with
+ *  deferred tools whose child has the CLI's own attachments, and with them its
+ *  `deferred_tools_delta`, turned off. */
+export function deferredToolsNoteApplies(
+  passthrough: boolean,
+  hasDeferredTools: boolean,
+  envOverrides: Record<string, string | undefined> | undefined,
+  cleanEnv: Record<string, string | undefined>,
+): boolean {
+  return passthrough && hasDeferredTools && ["1", "true", "yes", "on"].includes(
+    String(
+      envOverrides?.CLAUDE_CODE_DISABLE_ATTACHMENTS ??
+        cleanEnv.CLAUDE_CODE_DISABLE_ATTACHMENTS ??
+        (process.env.MERIDIAN_SUPPRESS_IMPLICIT_ATTACHMENTS !== "0" ? "1" : ""),
+    ).toLowerCase().trim(),
+  )
+}
+
 /**
  * Lists deferred MCP tools when the CLI's native `deferred_tools_delta` attachment is suppressed (#1368).
  * With a complete client catalog, the short form gives only the prefix and ToolSearch selector.
@@ -770,17 +788,7 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
         codeSystemPrompt,
         clientSystemPrompt,
         cwdNote,
-        passthrough &&
-        hasDeferredTools &&
-        ["1", "true", "yes", "on"].includes(
-          String(
-            ctx.envOverrides?.CLAUDE_CODE_DISABLE_ATTACHMENTS ??
-              cleanEnv.CLAUDE_CODE_DISABLE_ATTACHMENTS ??
-              (process.env.MERIDIAN_SUPPRESS_IMPLICIT_ATTACHMENTS !== "0" ? "1" : ""),
-          )
-            .toLowerCase()
-            .trim(),
-        )
+        deferredToolsNoteApplies(passthrough, hasDeferredTools, ctx.envOverrides, cleanEnv)
           ? buildDeferredToolsNote(
               passthroughMcp?.deferredToolNames ?? [],
               !resumeSessionId && clientSystemPrompt !== false && systemContext && passthroughMcp &&
