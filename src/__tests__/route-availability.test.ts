@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { routeAvailability, claudeReturnUsage } from "../proxy/routeAvailability"
+import { routeAvailability, claudeReturnEvidence, claudeReturnUsage } from "../proxy/routeAvailability"
 import type { CodexUsageWindow } from "../proxy/codex/types"
 
 const NOW = 1_800_000_000_000
@@ -55,5 +55,72 @@ describe("exact Claude Opus return availability", () => {
     }])
 
     expect([missing, refused]).toEqual([undefined, undefined])
+  })
+
+  const weekly = plan.slice(1)
+  it("governs an account without a five-hour limit by its weekly windows", () => {
+    const usage = claudeReturnUsage(claude.model, { ...snapshot, windows: weekly }, [])
+
+    expect(routeAvailability(claude, usage ? [usage] : [], NOW)).toEqual({
+      ...claude, version: 1, available: true, routable_allotment: 0.25, observed_at: NOW - 1_000,
+    })
+  })
+
+  it("still needs the weekly window, and a five-hour window it could not read", () => {
+    const noWeek = claudeReturnUsage(claude.model, { ...snapshot, windows: [plan[0]!, ...plan.slice(2)] }, [])
+    const unreadable = claudeReturnUsage(claude.model, { ...snapshot, windows: weekly, unreadableWindowTypes: ["five_hour"] }, [])
+
+    expect([noWeek, unreadable]).toEqual([undefined, undefined])
+  })
+
+  it("keeps an account that answered since its reading, as a normal allowed event says", () => {
+    // What Claude Code emits for an ordinary admitted request: no utilization.
+    const allowed = { status: "allowed" as const, rateLimitType: "seven_day" as const, resetsAt: NOW + 86_400_000,
+      isUsingOverage: false, observedAt: NOW - 10 }
+    const warned = { ...allowed, status: "allowed_warning" as const }
+    const usage = claudeReturnUsage(claude.model, snapshot, [allowed])
+
+    expect(usage && routeAvailability(claude, [usage], NOW).routable_allotment).toBe(0.25)
+    expect(claudeReturnUsage(claude.model, snapshot, [warned])).toBeUndefined()
+  })
+
+  describe("an account that has just answered", () => {
+    const reading = { ...snapshot, fetchedAt: NOW - 4 * 60_000 }
+    const answered = (input: Partial<Parameters<typeof claudeReturnEvidence>[1]>) =>
+      routeAvailability(claude, [claudeReturnEvidence(claude.model, {
+        now: NOW, reading, readingFailed: true, answeredAt: NOW - 5_000, refusedAt: undefined, sdk: [], ...input,
+      })].filter(usage => usage !== undefined), NOW)
+    const unavailable = { ...claude, version: 1, available: false, routable_allotment: 0, observed_at: null }
+
+    it("counts on a reading up to five minutes old, observed when it answered", () => {
+      expect(answered({})).toEqual({ ...claude, version: 1, available: true, routable_allotment: 0.25, observed_at: NOW - 5_000 })
+      expect(answered({ reading: { ...reading, fetchedAt: NOW - 5 * 60_000 } }).available).toBe(true)
+    })
+
+    it.each([
+      ["an answer older than 30 seconds", { answeredAt: NOW - 30_001 }],
+      ["an answer from the future", { answeredAt: NOW + 1 }],
+      ["no answer", { answeredAt: undefined }],
+      ["a reading older than five minutes", { reading: { ...reading, fetchedAt: NOW - 5 * 60_000 - 1 } }],
+      ["a refusal since the reading", { refusedAt: reading.fetchedAt + 1 }],
+      ["a rejected SDK event since the reading", { sdk: [{ status: "rejected" as const, rateLimitType: "seven_day" as const,
+        resetsAt: NOW + 86_400_000, observedAt: reading.fetchedAt + 1 }] }],
+      ["a spent window", { reading: { ...reading, windows: [plan[0]!, { ...plan[1]!, utilization: 1 }] } }],
+    ] as const)("does not count on %s", (_name, input) => {
+      expect(answered(input)).toEqual(unavailable)
+    })
+
+    it("needs a clean reading at most 30 seconds old when it has not answered", () => {
+      const idle = { answeredAt: undefined, readingFailed: false }
+
+      expect(answered({ ...idle, reading: { ...reading, fetchedAt: NOW - 30_000 } }).observed_at).toBe(NOW - 30_000)
+      expect(answered({ ...idle, reading: { ...reading, fetchedAt: NOW - 30_001 } })).toEqual(unavailable)
+      expect(answered({ answeredAt: undefined, reading: { ...reading, fetchedAt: NOW - 1_000 } })).toEqual(unavailable)
+    })
+
+    it("reports the newer of a clean reading and an answer", () => {
+      expect(answered({ readingFailed: false, reading: { ...reading, fetchedAt: NOW - 2_000 } }).observed_at).toBe(NOW - 2_000)
+      expect(answered({ readingFailed: false, reading: { ...reading, fetchedAt: NOW - 9_000 } }).observed_at).toBe(NOW - 5_000)
+    })
   })
 })

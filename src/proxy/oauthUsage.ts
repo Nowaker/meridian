@@ -995,8 +995,13 @@ export function peekOAuthUsage(profileId?: string | null): OAuthUsageSnapshot | 
 const usageTokenDigests = new WeakMap<OAuthUsageSnapshot, string>()
 
 export function peekSuccessfulOAuthUsage(profileId: string, tokenDigest?: string): OAuthUsageSnapshot | undefined {
+  return failureByProfile.has(profileId) ? undefined : peekLastGoodOAuthUsage(profileId, tokenDigest)
+}
+
+/** The last good reading, even when a later read failed; with a digest, only one read with that token. */
+export function peekLastGoodOAuthUsage(profileId: string, tokenDigest?: string): OAuthUsageSnapshot | undefined {
   const snapshot = peekOAuthUsage(profileId)
-  return !snapshot || failureByProfile.has(profileId) || snapshot.stale ||
+  return !snapshot || snapshot.stale ||
     (tokenDigest !== undefined && usageTokenDigests.get(snapshot) !== tokenDigest) ? undefined : snapshot
 }
 

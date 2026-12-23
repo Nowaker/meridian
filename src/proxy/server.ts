@@ -28,7 +28,7 @@ import { getPricingOverrides } from '../telemetry/pricingStore'
 import { computeSummary } from '../telemetry/percentiles'
 import { CATALOG_CLIENT_VERSION, chatGptModelList, createChatGptModelCatalog, type CatalogModel } from './chatgpt/catalog'
 import { createHash } from 'node:crypto'
-import { claudeReturnUsage, isExactClaudeWireModel, routeAvailability } from './routeAvailability'
+import { claudeReturnEvidence, isExactClaudeWireModel, routeAvailability } from './routeAvailability'
 import { freshPlanExhaustion } from './freshPlanExhaustion'
 import { capacityObservationIsFresh, CYBERSEC_PRESERVATION_HEADER, parseManagedExclusionEvidence, POLICY_PRESERVED_REASON, resolveCybersecPreservation, type ManagedExclusionEvidence } from './managedExclusionEvidence'
 import { CHATGPT_MANAGED_PROTECTION_REASONS, chatGptRefusalPoolKey, proveChatGptRouteRefusal } from './chatgpt/routeRefusal'
@@ -96,7 +96,7 @@ import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { describeClaudeRenewalNotice, heldClaudeRenewal, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
+import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekLastGoodOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { buildProfileCatalog, cachedProfileCatalog, displayClaudeFacts, listChatGptPlaceholders, profileCatalogSchema, type ChatGptCatalogEntry } from "./profileCatalog"
 import { importProfileCatalog } from "./profileCatalogImport"
@@ -2511,6 +2511,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // every request through it was being refused).
   const spentProfiles = new SpentStore()
   const claudeRefusalEvidence = new WeakMap<object, ClaudeRefusalEvidence>()
+  /** When each Claude account last answered work (not a cache warm-up). */
+  const claudeAnsweredAt = new Map<string, number>()
   const profileFactsRefresh = new ProfileFactsRefresh()
   const failoverEvents = new FailoverEventLog()
 
@@ -2822,6 +2824,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   /** A Claude account answered work: the pool has capacity again, so an open incident closes. */
   function noteClaudeServed(profileId: string, requestId: string, routing: RoutingMode | undefined): void {
+    claudeAnsweredAt.set(profileId, Date.now())
     const spent = spentProfiles.get(profileId)
     if (spent) claudeRefusalEvidence.delete(spent)
     const recovered = failoverEvents.served({ profile: profileId, requestId, routing: routing ?? "active" })
@@ -12479,7 +12482,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         heldProfileIds: routingHeldProfileIds(),
       })
       const observed = await Promise.all(pool().profiles.flatMap(profile => {
-        if ((profile.type ?? "claude-max") !== "claude-max" || !peekSuccessfulOAuthUsage(profile.id)) return []
+        if ((profile.type ?? "claude-max") !== "claude-max" || !peekLastGoodOAuthUsage(profile.id)) return []
         const account = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, profile.id)
         const store = credentialStoreForProfile(account)
         if (!store) return []
@@ -12498,10 +12501,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           typeof credential?.accessToken !== "string" || !credential.accessToken || !Number.isFinite(credential.expiresAt) || credential.expiresAt <= checkedAt ||
           authLifecycleFor(store.refreshKey)?.firstUnauthedAt !== undefined) return []
         const tokenDigest = createHash("sha256").update(credential.accessToken).digest("hex")
-        const snapshot = peekSuccessfulOAuthUsage(id, tokenDigest)
+        const snapshot = peekLastGoodOAuthUsage(id, tokenDigest)
         if (!snapshot?.extraUsage) return []
-        const sdk = rateLimitStore.getAll(id)
-        const usage = claudeReturnUsage(model, snapshot, sdk)
+        const usage = claudeReturnEvidence(model, { now: checkedAt, reading: snapshot,
+          readingFailed: !peekSuccessfulOAuthUsage(id, tokenDigest), answeredAt: claudeAnsweredAt.get(id),
+          refusedAt: spentProfiles.get(id)?.at, sdk: rateLimitStore.getAll(id) })
         if (!usage || !routeAvailability(query, [usage], checkedAt).available || usageReserveHold(usage.windows, reserves[id], checkedAt)) return []
         if (accountOffersModelEffort(id, query, { now: checkedAt, tokenDigest })) return [usage]
         if (accountModelReadDue(id, checkedAt, tokenDigest)) catalogProbe ??= candidate
