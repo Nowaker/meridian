@@ -700,6 +700,8 @@ interface RequestMeta {
   injectedClaudeRetryRefusal?: InjectedClaudeAccessRefused | ClaudeSdkOAuthRefusal
   /** Set for an `x-meridian-debug: capture` request: the SDK runs against a recorder. */
   debugCapture?: CaptureContext
+  /** The client runs the tools, so the child's PATH may hide `security` (managedClaudeSdkAuth.ts). */
+  passthrough?: boolean
 }
 
 /** Pushed access that cannot serve: another push is to be expected, or somebody has to sign in. */
@@ -2427,10 +2429,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       noteSessionTurnProgress: requestMeta.noteSessionTurnProgress,
       onOwnTool: requestMeta.runsOwnTools ? () => { requestMeta.ownToolRan = true } : undefined,
     }
+    const keychainStub = requestMeta.passthrough === true
     // A debug capture never hands the child a real credential.
     const custody = requestMeta.debugCapture ? { debugCapture: requestMeta.debugCapture, ...common }
-      : injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined }, ...common }
-      : store ? { managedAccess: { store }, ...common } : { nativeStore: requestMeta.claudeSdkNativeStore, ...common }
+      : injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined, keychainStub }, ...common }
+      : store ? { managedAccess: { store, keychainStub }, ...common } : { nativeStore: requestMeta.claudeSdkNativeStore, ...common }
     if (!keepalive) {
       try {
         yield* runGatedSdkQuery(params, signal, lease, mode, activeLocators, custody)
@@ -2492,7 +2495,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly nativeStore?: CredentialStore; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock; readonly loanerDispatchAllowed?: () => boolean; readonly onOwnTool?: () => void; readonly noteSessionTurnProgress?: () => void } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore; readonly keychainStub?: boolean }; readonly nativeStore?: CredentialStore; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean; readonly keychainStub?: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock; readonly loanerDispatchAllowed?: () => boolean; readonly onOwnTool?: () => void; readonly noteSessionTurnProgress?: () => void } = {},
   ) {
     // Explicit, not read from AsyncLocalStorage: a keepalive beat's timer
     // inherits the context of the turn that scheduled it.
@@ -2561,9 +2564,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             claudeLog("injected_access.unavailable", { mode, reason: "snapshot_changed_before_dispatch" })
             throw new ManagedClaudeSdkUnavailable("credential")
           }
-          managedAccess = await prepareInjectedClaudeSdkAccess(injection)
+          managedAccess = await prepareInjectedClaudeSdkAccess(injection, { keychainStub: custody.injectedAccess?.keychainStub })
         } else if (custody.managedAccess) {
-          managedAccess = await prepareManagedClaudeSdkAccess(custody.managedAccess.store).catch(async (error: unknown) => {
+          managedAccess = await prepareManagedClaudeSdkAccess(custody.managedAccess.store, { keychainStub: custody.managedAccess.keychainStub }).catch(async (error: unknown) => {
             const { store } = custody.managedAccess!
             const dead = store && error instanceof ManagedClaudeSdkUnavailable && error.reason === "credential"
               && await readStoredCredentialSnapshot(store, "authoritative").then(stored => deadClaudeLogin(store, stored)).catch(() => null)
@@ -7655,6 +7658,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               ? pipelineCtx.passthrough
               : envBool("PASSTHROUGH")
         requestMeta.runsOwnTools = !passthrough
+        requestMeta.passthrough = passthrough
         // A synthesized key is Meridian's own inference, not a client contract.
         // The client never asked for a session and cannot "retry with a
         // distinct session ID" as the conflict message instructs, so a lost
