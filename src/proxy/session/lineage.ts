@@ -1111,6 +1111,14 @@ function classifyHistory(
     // for a summary, so one that stands in for as few is no shorter. A summary
     // the stored history lacks is a compaction there too.
     const storedHeadLength = cached.messageHashes.length - suffixOverlap
+    // A longer head is no compaction: the stored tail matched a later copy of
+    // its last messages, and what stands between them was never resumed.
+    if (suffixStartInIncoming > storedHeadLength) {
+      return {
+        type: "diverged", reason: "modified-history",
+        mismatch: describeLineageMismatch(cached, messages, incomingHashes),
+      }
+    }
     const summarized = suffixStartInIncoming < storedHeadLength
       || (opensWithSummary(messages) && cached.messageHashes[1] !== incomingHashes[1])
     if (summarized && !options.compactionSurvival) {
