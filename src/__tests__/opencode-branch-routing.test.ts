@@ -116,6 +116,7 @@ describe("the account of a branch", () => {
   beforeEach(async () => {
     storeDir = mkdtempSync(join(tmpdir(), "meridian-branch-routing-"))
     setSessionStoreDir(storeDir)
+    setSetting("routingHeldProfiles", [])
     for (const name of ENV) savedEnv[name] = process.env[name]
     queries = []
     failing = new Set()
@@ -180,20 +181,37 @@ describe("the account of a branch", () => {
     expect(queries[2]!.resume).toBe(queries[1]!.target)
   })
 
-  it.each([
-    ["is excluded by hand", () => setSetting("routingExcludedProfiles", ["personal"])],
-    ["is excluded by the supervisor", () => setSetting("routingManagedExcludedProfiles", ["personal"])],
-    ["is held back by its usage reserve", () => {
-      setSetting("usageReserves", { personal: { seven_day: { floor: 95, ceiling: 95 } } })
-      rateLimitStore.record("personal", { status: "allowed", rateLimitType: "seven_day", utilization: 0.97, resetsAt: Date.now() + 86_400_000 })
-    }],
-  ] as const)("is another one while the parent's %s", async (_why, close) => {
-    const app = createApp()
-    await parentOnPersonal(app)
-    close()
-    expect(await post(app, BRANCHED, branching("once"))).toBe("replayed;reason=other-account")
-    expect(await post(app, BRANCHED, branching("continue"))).toBe("replayed;reason=other-account")
-    expect(accounts()).toEqual(["personal", "work", "work"])
+  const preserve = async (app: App) => {
+    const response = await app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        routingManagedExcludedProfiles: ["personal"],
+        routingManagedExclusionEvidence: { version: 1, observedAt: Date.now(), reasons: { personal: "cybersec-preserved" } },
+      }),
+    }))
+    expect(response.status).toBe(200)
+  }
+  describe.each(["priority", "active+priority"])("under %s", (routing) => {
+    it.each([
+      ["is excluded by hand", () => setSetting("routingExcludedProfiles", ["personal"])],
+      ["is excluded by the supervisor", () => setSetting("routingManagedExcludedProfiles", ["personal"])],
+      ["is held", () => setSetting("routingHeldProfiles", ["personal"])],
+      ["is preserved for cybersec work", preserve],
+      ["is held back by its usage reserve", () => {
+        setSetting("usageReserves", { personal: { seven_day: { floor: 95, ceiling: 95 } } })
+        rateLimitStore.record("personal", { status: "allowed", rateLimitType: "seven_day", utilization: 0.97, resetsAt: Date.now() + 86_400_000 })
+      }],
+    ] as const)("is another one while the parent's %s, for repeated requests too", async (_why, close) => {
+      process.env.MERIDIAN_ROUTING = routing
+      const app = createApp()
+      await parentOnPersonal(app)
+      await close(app)
+      for (const kind of ["once", "once", "continue", "continue"] as const) {
+        expect(await post(app, BRANCHED, branching(kind))).toBe("replayed;reason=other-account")
+      }
+      expect(accounts()).toEqual(["personal", "work", "work", "work", "work"])
+    })
   })
 
   it.each([false, true])("fails over like any request when the parent's refuses (stream=%s)", async (stream) => {

@@ -4454,8 +4454,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // that account may not serve it: every exclusion, hold, reserve
               // and bench below applies to it as to any assignment. Only a
               // durable route the child's own signed turn made outranks it.
-              const parentProfile = branch && !(assignment && durableRoute) ? latestCopyOf(branch.parentKey)?.profileId : undefined
-              if (parentProfile !== undefined && configuredOrder.includes(parentProfile)) {
+              // An account outside this request's own pool is never considered.
+              const parentCopy = branch && !(assignment && durableRoute) ? latestCopyOf(branch.parentKey)?.profileId : undefined
+              const parentProfile = parentCopy !== undefined && configuredOrder.includes(parentCopy) ? parentCopy : undefined
+              if (parentProfile !== undefined) {
                 assignment = { profileId: parentProfile, requestId: undefined }
               }
 

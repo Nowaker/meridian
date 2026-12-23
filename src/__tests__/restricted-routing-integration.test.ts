@@ -270,6 +270,28 @@ describe("unpinned restricted work", () => {
     expect(served).toEqual(["token-team2"])
   })
 
+  it("keeps an OpenCode branch off its parent's account when that holds CVP, on every request of the child", async () => {
+    const server = await app()
+    await setActive(server, "team2")
+    const send = (messages: unknown[], headers: Record<string, string>) => server("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: 64, messages }),
+    })
+    const first = { role: "user", content: "say ok" }
+    await send([first], { "x-meridian-profile": "team", "x-opencode-session": "ses_parent", "x-opencode-agent-name": "build", "x-opencode-agent-mode": "primary" })
+    const branched = [first, { role: "assistant", content: "ok from token-team" }, { role: "user", content: "branch" }]
+    // The second request of each kind finds the account the first one was given.
+    for (const kind of ["once", "once", "continue", "continue"]) {
+      const response = await send(branched, { ...RESTRICTED,
+        "x-opencode-session": `ses_${kind}`, "x-opencode-agent-name": "general", "x-opencode-agent-mode": "subagent",
+        "x-meridian-branch-from": "ses_parent", "x-meridian-branch-kind": kind, "x-meridian-branch-agent": "build;primary" })
+      expect(response.status).toBe(200)
+      expect(response.headers.get("x-meridian-branch")).toBe("replayed;reason=other-account")
+    }
+    expect(served).toEqual(["token-team", "token-team2", "token-team2", "token-team2", "token-team2"])
+  })
+
   it("fails over only within the restricted accounts", async () => {
     const server = await app()
     failTokens = new Set(["token-max"])

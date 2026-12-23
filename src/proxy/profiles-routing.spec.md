@@ -96,7 +96,9 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   off its parent (`session` → *Branching off a parent*) can fork only where the
   parent's session is, so under the priority modes that account stands in as its
   assignment, ahead of the active profile too: the branch has no conversation
-  for the pointer to move, and its first request reads the cache only there.
+  for the pointer to move, and its first request reads the cache only there. An
+  account outside the request's own pool, as a CVP holder is for `restricted`
+  work, is never considered, whatever account the child had before.
   Exclusions, holds, reserves and benches apply as to any assignment, and a
   signed route of the child's own outranks it. `sticky` hashes the root
   conversation's key on every turn of the branch. `active` and pins are
