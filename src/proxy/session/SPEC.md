@@ -300,6 +300,10 @@ the turn-lock rule through the same token set:
 A release that finds a different owner does not retry and drops the token
 like any other finished release.
 
+## SDK process gate wait
+
+On POSIX the gate wrapper (`sdkPosixGate.ts`) waits in the shell's builtin `read` on an inherited pipe (fd 4) and starts no process while it waits. The parent writes `open` there only after the gate file is published; until then nothing runs. A parent that dies or cancels before that closes the pipe, and the wrapper exits 75 without reading the gate. The parent kills a wrapper whose gate has not opened within `SDK_GATE_OPEN_TIMEOUT_MS` (60 s). The managed access token still travels only on its own private pipe (fd 3). Windows keeps its Node wrapper.
+
 ## Process-lifetime files
 
 The `session-gc.json.lock` candidate (`sessionLifecycle.ts`), SDK process gates

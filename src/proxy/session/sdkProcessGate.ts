@@ -17,7 +17,9 @@ import {
   captureProcessIncarnationAsync,
   type ProcessIncarnation,
 } from "./processIncarnation"
-import { posixGateScript, sendPosixGateAccessToken, spawnPosixGateWrapper } from "./sdkPosixGate"
+import { openPosixGate, posixGateScript, sendPosixGateAccessToken, spawnPosixGateWrapper } from "./sdkPosixGate"
+
+export const SDK_GATE_OPEN_TIMEOUT_MS = 60_000
 
 export interface SdkProcessGate {
   readonly executor: ProcessIncarnation
@@ -170,6 +172,7 @@ export async function createSdkProcessGate(
   root: string,
   attachExecutor: (executor: ProcessIncarnation, recoverableAfterCrash: boolean) => Promise<void>,
   onStderr?: (data: string) => void,
+  openTimeoutMs = SDK_GATE_OPEN_TIMEOUT_MS,
 ): Promise<SdkProcessGate> {
   mkdirSync(root, { recursive: true, mode: 0o700 })
   const token = `${process.pid}-${randomUUID()}`
@@ -207,6 +210,12 @@ export async function createSdkProcessGate(
       resolveExit()
     })
   })
+  let openDeadline: ReturnType<typeof setTimeout> | undefined
+  if (process.platform !== "win32") {
+    openDeadline = setTimeout(() => killOwned("SIGKILL"), openTimeoutMs)
+    openDeadline.unref?.()
+    void exited.then(() => clearTimeout(openDeadline))
+  }
   let attached = false
   let spawned = false
   let publication: Promise<void> = Promise.resolve()
@@ -243,11 +252,18 @@ export async function createSdkProcessGate(
       // already waits for the gate, so the publication finishes in the
       // background. A gate that cannot be published must not leave the
       // wrapper waiting.
-      const publish = () => publishGate(gatePath, gateContents(options, privateOAuthAccessToken !== undefined))
+      const publish = async (): Promise<void> => {
+        await publishGate(gatePath, gateContents(options, privateOAuthAccessToken !== undefined))
+        if (process.platform === "win32" || options.signal.aborted) return
+        await openPosixGate(child)
+        clearTimeout(openDeadline)
+      }
       publication = (privateOAuthAccessToken === undefined ? publish()
         : sendPosixGateAccessToken(child, privateOAuthAccessToken).then(publish)).catch((error: unknown) => {
-        if (privateOAuthAccessToken === undefined) console.error("[sdkProcessGate] gate publication failed:", error)
-        else console.error("[sdkProcessGate] managed credential gate publication failed")
+        // A cancelled wrapper can close its end before the open signal lands.
+        const cancelled = options.signal.aborted
+        if (!cancelled && privateOAuthAccessToken === undefined) console.error("[sdkProcessGate] gate publication failed:", error)
+        else if (!cancelled) console.error("[sdkProcessGate] managed credential gate publication failed")
         killOwned("SIGKILL")
       })
       return asSpawnedProcess(child, killOwned)

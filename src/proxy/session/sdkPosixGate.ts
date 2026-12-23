@@ -23,20 +23,37 @@ export function posixGateScript(options: SpawnOptions, hasPrivateAccessToken: bo
   ].filter((line): line is string => line !== undefined).join("\n")
 }
 
+const OPEN_SIGNAL = "open"
+
+/** The wrapper blocks in the shell's builtin `read` on fd 4 until the parent
+ *  writes the open signal after publishing the gate, so waiting starts no
+ *  process. Only the parent holds the other end: a parent that dies before
+ *  opening closes it, and the wrapper exits on EOF without running anything.
+ *  The parent bounds the wait (`createSdkProcessGate`'s open deadline). */
 export function spawnPosixGateWrapper(gatePath: string): ChildProcess {
   const wrapper = String.raw`
 gate=$1
-remaining=6000
-while [ ! -r "$gate" ]; do
-  [ "$remaining" -le 0 ] && exit 75
-  remaining=$((remaining - 1))
-  sleep 0.01
-done
+IFS= read -r opened <&4 || exit 75
+[ "$opened" = ${OPEN_SIGNAL} ] || exit 75
+exec 4<&-
+[ -r "$gate" ] || exit 75
 . "$gate"
 exit $?
 `
   return spawn("/bin/sh", ["-c", wrapper, "meridian-sdk-gate", gatePath], {
-    stdio: ["pipe", "pipe", "pipe", "pipe"], windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"], windowsHide: true,
+  })
+}
+
+export async function openPosixGate(child: ChildProcess): Promise<void> {
+  const pipe = child.stdio[4]
+  if (!(pipe instanceof Writable)) throw new Error("SDK gate open pipe is unavailable")
+  await new Promise<void>((resolve, reject) => {
+    pipe.once("error", reject)
+    pipe.end(`${OPEN_SIGNAL}\n`, (error?: Error | null) => {
+      if (error) reject(error)
+      else resolve()
+    })
   })
 }
 

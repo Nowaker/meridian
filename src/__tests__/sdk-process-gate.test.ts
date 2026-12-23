@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test"
 import * as childProcess from "node:child_process"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { open, type FileHandle } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, isAbsolute, join } from "node:path"
@@ -332,6 +332,93 @@ describe("SDK process gate", () => {
       await joining
       await gate.closeAndJoin()
     }
+  })
+
+  // Every request opens a gate. Polling the gate file with `sleep 0.01`
+  // started a process per 10 ms of waiting, the largest source of process
+  // launches on a busy host.
+  it("waits for its gate without starting a process", async () => {
+    if (process.platform === "win32") return
+    const root = mkdtempSync(join(tmpdir(), "meridian-sdk-gate-"))
+    roots.push(root)
+    const shims = join(root, "shims")
+    const log = join(root, "started.log")
+    mkdirSync(shims)
+    for (const name of ["sleep", "cat", "head", "dd", "test", "true", "timeout"]) {
+      const real = Bun.which(name)
+      if (!real) continue
+      writeFileSync(join(shims, name), `#!/bin/sh\necho ${name} >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 })
+    }
+    const originalPath = process.env.PATH
+    process.env.PATH = shims
+    let gate: Awaited<ReturnType<typeof createSdkProcessGate>>
+    try {
+      gate = await createSdkProcessGate(root, async () => undefined)
+    } finally {
+      process.env.PATH = originalPath
+    }
+    const disk = holdDisk()
+    const restore = await replaceFileHandleWrite(root, async (write) => {
+      await disk.held
+      return write()
+    })
+    let output = ""
+    try {
+      const child = gate.spawnClaudeCodeProcess({
+        command: process.execPath,
+        args: ["-e", 'process.stdout.write("gated")'],
+        env: { ...process.env },
+        signal: new AbortController().signal,
+      })
+      const drained = new Promise<void>((resolve) => child.stdout.once("end", () => resolve()))
+      child.stdout.on("data", (chunk) => { output += chunk.toString() })
+      await Bun.sleep(300)
+      expect(output).toBe("")
+      disk.release()
+      await drained
+    } finally {
+      disk.release()
+      restore()
+    }
+    expect(output).toBe("gated")
+    expect(await gate.closeAndJoin()).toBe(true)
+    expect(existsSync(log) ? readFileSync(log, "utf8") : "").toBe("")
+  })
+
+  it("ends a waiting wrapper at once when its parent dies, without running the command", async () => {
+    if (process.platform === "win32") return
+    const root = mkdtempSync(join(tmpdir(), "meridian-sdk-gate-"))
+    roots.push(root)
+    const helper = join(root, "parent.ts")
+    writeFileSync(helper, [
+      `import { createSdkProcessGate } from ${JSON.stringify(join(import.meta.dir, "../proxy/session/sdkProcessGate.ts"))}`,
+      `const gate = await createSdkProcessGate(${JSON.stringify(join(root, "gates"))}, async () => undefined)`,
+      `process.stdout.write(gate.executor.pid + "\\n")`,
+      `setInterval(() => {}, 1000)`,
+    ].join("\n"))
+    const parent = childProcess.spawn(process.execPath, [helper], { stdio: ["ignore", "pipe", "inherit"] })
+    const wrapperPid = await new Promise<number>((resolve, reject) => {
+      let text = ""
+      parent.stdout!.on("data", (chunk) => {
+        text += chunk.toString()
+        if (text.includes("\n")) resolve(Number(text.trim()))
+      })
+      parent.once("exit", () => reject(new Error("gate parent exited early")))
+    })
+    expect(wrapperPid).toBeGreaterThan(0)
+    process.kill(parent.pid!, "SIGKILL")
+    const reaped = await waitUntilReaped(wrapperPid, 3_000)
+    if (!reaped) process.kill(wrapperPid, "SIGKILL")
+    expect(reaped).toBe(true)
+  })
+
+  it("stops a wrapper whose gate was not opened in time", async () => {
+    if (process.platform === "win32") return
+    const root = mkdtempSync(join(tmpdir(), "meridian-sdk-gate-"))
+    roots.push(root)
+    const gate = await createSdkProcessGate(root, async () => undefined, undefined, 200)
+    expect(await waitUntilReaped(gate.executor.pid, 3_000)).toBe(true)
+    expect(await gate.closeAndJoin()).toBe(true)
   })
 
   it("stops the wrapper instead of opening the command when the gate cannot be published", async () => {
