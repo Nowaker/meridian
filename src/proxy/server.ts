@@ -166,7 +166,7 @@ import { describeLocalBootIdentity } from "./session/processIncarnation"
 import { openCodePrimaryAgentContextHash, requiresOpenCodeAgentReplay } from "./adapters/opencodeAgentContext"
 import { openCodeInstructionSections } from "./adapters/opencodeInstructionSections"
 import { PendingSystemPromptResets, requestsSystemPromptReset, SYSTEM_PROMPT_RESET_HEADER } from "./systemPromptReset"
-import { hasInstructionSectionChange, instructionSectionState, planInstructionSections, renderInstructionSectionReminder } from "./session/instructionSections"
+import { hasInstructionSectionChange, instructionSectionState, planInstructionSections, planToolNotice, renderInstructionSectionReminder, renderToolNoticeReminder, type InstructionSectionState, type ToolNoticeState } from "./session/instructionSections"
 import { getOpenCodeSourceFeatureOverrides } from "./adapters/opencodeSourceFeatures"
 import { detectServerTools, serverToolErrorMessage } from "./tools"
 import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
@@ -237,7 +237,7 @@ import {
 import { setCookie, deleteCookie } from "hono/cookie"
 import { detectAdapter } from "./adapters/detect"
 import { rootSessionIdOf } from "./adapter"
-import { buildQueryOptions, isCliThinkingDisplay, promptCachingDisabled, passthroughThinking, resolveQueryConfigDir, singleTurnCapLiftRaisesBudget, type QueryContext } from "./query"
+import { buildQueryOptions, deferredToolsNoteApplies, isCliThinkingDisplay, promptCachingDisabled, passthroughThinking, resolveQueryConfigDir, singleTurnCapLiftRaisesBudget, type QueryContext } from "./query"
 import { resolveTranscriptRetention } from "./transcriptRetention"
 import { conversationRetentionSettings, measureTranscripts, type TranscriptMeasurement } from "./conversationRetention"
 import {
@@ -6045,8 +6045,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         : undefined
       // A fallback that replays into a fresh session renders the current prompt.
       let instructionSectionPublication = instructionPlan?.state
+      // The same holds for its passthrough tools (planToolNotice, set once the
+      // tools are registered below); both are published in one state.
+      let toolNoticePublication: ToolNoticeState | undefined
+      let freshToolNotice: ToolNoticeState | undefined
+      let toolNoticeReminder: string | undefined
+      const resumeStatePublication = (): InstructionSectionState | undefined => toolNoticePublication
+        ? { seen: (instructionSectionPublication ?? cachedSession?.instructionSections)?.seen ?? {}, tools: toolNoticePublication }
+        : instructionSectionPublication
       const publishFreshInstructionSections = () => {
         if (instructionSections) instructionSectionPublication = instructionSectionState(instructionSections)
+        if (freshToolNotice) toolNoticePublication = freshToolNotice
+        toolNoticeReminder = undefined
       }
       // The resumed model is told what changed in this turn's input; once
       // published, the transcript holds it, so the current sections are seen.
@@ -6437,11 +6447,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
       // Create a fresh prompt value — can be called multiple times for retry
       function makePrompt(): string | AsyncIterable<any> {
+        const reminder = [instructionReminder, toolNoticeReminder].filter(Boolean).join("\n\n") || undefined
         if (structuredMessages) {
-          const msgs = instructionReminder ? withTrailingText(structuredMessages, instructionReminder) : structuredMessages
+          const msgs = reminder ? withTrailingText(structuredMessages, reminder) : structuredMessages
           return (async function* () { for (const msg of msgs) yield msg })()
         }
-        return instructionReminder ? `${instructionReminder}\n\n${textPrompt!}` : textPrompt!
+        return reminder ? `${reminder}\n\n${textPrompt!}` : textPrompt!
       }
 
       // Passthrough tool_use capture. `capturedToolUses` holds the DISTINCT
@@ -6625,6 +6636,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
       }
       const hasDeferredTools = passthroughMcp?.hasDeferredTools ?? false
+      // NOTE: applies to every adapter whose passthrough query carries the
+      // deferred-tools note. A turn with nothing new adds nothing to its input.
+      const toolNoticeCurrent = passthroughMcp
+        ? { toolSearch: deferredToolsNoteApplies(passthrough, hasDeferredTools, envOverrides, profileEnv), names: passthroughMcp.toolNames }
+        : undefined
+      const toolNoticePlan = planToolNotice(cachedSession?.instructionSections?.tools, toolNoticeCurrent, !freshReplay)
+      toolNoticePublication = toolNoticePlan.state
+      freshToolNotice = planToolNotice(undefined, toolNoticeCurrent, false).state
+      if (toolNoticePlan.change) {
+        claudeLog("session.tool_notice_changed", {
+          added: toolNoticePlan.change.added.length,
+          removed: toolNoticePlan.change.removed.length,
+          full: toolNoticePlan.change.full,
+        })
+        toolNoticeReminder = renderToolNoticeReminder(toolNoticePlan.change)
+      }
       const sdkOwnsPrefixedSearch = passthrough
         && sdkOwnsPrefixedToolSearch(requestTools, hasDeferredTools, passthroughMcp?.clientNameByAlias)
       // Prompt-cache keepalive (src/proxy/SPEC.md → Decisions). Only a real
@@ -8178,7 +8205,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                           options.priorityPublication,
                           !executionHistory.changed,
                           resumeContextHash,
-                          instructionSectionPublication,
+                          resumeStatePublication(),
                           assertDurableWritesAllowed,
                         ), stored => {
                           // JSON cancellation shares this request queue; SQL flags wait for COMMIT below.
@@ -9811,7 +9838,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         options.priorityPublication,
                         !executionHistory.changed,
                         resumeContextHash,
-                        instructionSectionPublication,
+                        resumeStatePublication(),
                         assertDurableWritesAllowed,
                       ), stored => {
                         // JSON cancellation shares this request queue; SQL flags wait for COMMIT below.
@@ -10164,7 +10191,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         options.priorityPublication,
                         !executionHistory.changed,
                         resumeContextHash,
-                        instructionSectionPublication,
+                        resumeStatePublication(),
                         assertDurableWritesAllowed,
                       ), stored => {
                         // JSON cancellation shares this request queue; SQL flags wait for COMMIT below.
@@ -10957,7 +10984,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         options.priorityPublication,
                         !executionHistory.changed,
                         resumeContextHash,
-                        instructionSectionPublication,
+                        resumeStatePublication(),
                         assertDurableWritesAllowed,
                       ), stored => {
                         // JSON cancellation shares this request queue; SQL flags wait for COMMIT below.

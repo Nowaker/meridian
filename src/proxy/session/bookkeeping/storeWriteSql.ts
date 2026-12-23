@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { checkParameters } from "./connection"
+// This backend stores the section digests only: its mapping rows accept no tool notice.
+import { storedResumeState } from "../instructionSections"
 import { getMaxStoredSessionsLimit } from "../../sessionStore"
 import { mappingDigest } from "./mappingMetadata"
 import { readMapping, readMappingGeneration, writeMappingRow } from "./mappings"
@@ -41,7 +43,7 @@ export function storeSharedSession(directory: string, ...args: StoreSessionArgum
         : resumeContextHash ?? undefined,
       instructionSections: instructionSections === undefined
         ? changed ? undefined : existing?.instructionSections
-        : instructionSections ?? undefined,
+        : storedResumeState(instructionSections ?? undefined).instructionSections,
       messageHashes: messageHashes ?? existing?.messageHashes,
       messageBlockHashes: messageBlockHashes ?? existing?.messageBlockHashes,
       sdkMessageUuids: sdkMessageUuids ?? existing?.sdkMessageUuids,

@@ -46,7 +46,7 @@ import {
   type InterruptedTurn,
   type InterruptedTurnRecord,
 } from "./interruptedTurn"
-import type { InstructionSectionState } from "./instructionSections"
+import { joinedResumeState, type InstructionSectionState } from "./instructionSections"
 
 export type { InterruptedSessionSource }
 
@@ -268,7 +268,7 @@ function stateFromSharedSession(
     lineageHash: shared.lineageHash || "",
     clientLineageHash: shared.clientLineageHash,
     resumeContextHash: shared.resumeContextHash,
-    instructionSections: shared.instructionSections,
+    instructionSections: joinedResumeState(shared),
     messageHashes: shared.messageHashes,
     messageBlockHashes: shared.messageBlockHashes,
     sdkMessageUuids: shared.sdkMessageUuids,

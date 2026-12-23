@@ -609,6 +609,24 @@ export const SCRATCHPAD_COUNTER_INSTRUCTION =
   `or system temporary directory as requested by the user.\n` +
   `</meridian-note>`
 
+/** Whether a query carries the deferred-tools note: a passthrough query with
+ *  deferred tools whose child has the CLI's own attachments, and with them its
+ *  `deferred_tools_delta`, turned off. */
+export function deferredToolsNoteApplies(
+  passthrough: boolean,
+  hasDeferredTools: boolean,
+  envOverrides: Record<string, string | undefined> | undefined,
+  cleanEnv: Record<string, string | undefined>,
+): boolean {
+  return passthrough && hasDeferredTools && ["1", "true", "yes", "on"].includes(
+    String(
+      envOverrides?.CLAUDE_CODE_DISABLE_ATTACHMENTS ??
+        cleanEnv.CLAUDE_CODE_DISABLE_ATTACHMENTS ??
+        (process.env.MERIDIAN_SUPPRESS_IMPLICIT_ATTACHMENTS !== "0" ? "1" : ""),
+    ).toLowerCase().trim(),
+  )
+}
+
 /**
  * Compact listing of deferred MCP tool names for passthrough turns when
  * `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` suppresses the CLI's native
@@ -744,17 +762,7 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
         codeSystemPrompt,
         clientSystemPrompt,
         cwdNote,
-        passthrough &&
-        hasDeferredTools &&
-        ["1", "true", "yes", "on"].includes(
-          String(
-            ctx.envOverrides?.CLAUDE_CODE_DISABLE_ATTACHMENTS ??
-              cleanEnv.CLAUDE_CODE_DISABLE_ATTACHMENTS ??
-              (process.env.MERIDIAN_SUPPRESS_IMPLICIT_ATTACHMENTS !== "0" ? "1" : ""),
-          )
-            .toLowerCase()
-            .trim(),
-        )
+        deferredToolsNoteApplies(passthrough, hasDeferredTools, ctx.envOverrides, cleanEnv)
           ? buildDeferredToolsNote(passthroughMcp?.deferredToolNames ?? [])
           : "",
       ),

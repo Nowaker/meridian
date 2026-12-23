@@ -708,6 +708,32 @@ proof is unchanged. It is appended after any `tool_result` blocks, which must
 open a user turn. Each reminder adds to the transcript, so a client that wants
 removed or contradicting rules gone entirely uses the reset below.
 
+The same record covers a passthrough conversation's tools. With tool search on,
+a resume resends the first request's tool list and its deferred-tools note
+(measured on Claude Code 2.1.354), and Meridian turns the CLI's own
+`deferred_tools_delta` attachment off. A tool the client adds later, deferred or
+not, is then reachable only through ToolSearch under a name the model was never
+given, and a tool it drops stays declared. `planToolNotice` keeps the tool names
+the transcript's model has been told about, with whether tool search was on when
+the session started: a conversation that started without it keeps tool search
+off and a live tool list, so it needs no notice. The mapping stores them as its
+own `toolNotice` field (names rather than digests, because a removed tool has to
+be named), published with the sections. `instructionSections` keeps only `seen`,
+the one key builds before the notice accept; those builds ignore `toolNotice`
+and drop it on their next write, so after a rollback and back the next turn with
+deferred tools sends the full list once. A resumed turn whose deferred-tools note
+applies compares its passthrough tools with that set and appends one
+`<system-reminder>` naming the added tools as a ready `select:` query and the
+removed ones as not available at the moment, then publishes the current set. A
+resumed turn with nothing deferred gets its current tools in full, and they stay
+declared on later resumes, but the recorded note still names deferred tools that
+may be gone: it names only the removed ones and records the current set. A turn
+with no change adds nothing, so its input is unchanged. A mapping published
+without a notice gets the full current list once, on a turn with deferred tools.
+A fresh replay renders the current note and records the current set. It applies to every adapter, by the same condition as the note
+(`deferredToolsNoteApplies`), and like the section reminder it never enters
+lineage or UUID hashing.
+
 An explicit reset (`systemPromptReset.ts`: the `x-meridian-system-prompt-reset`
 request header, or `POST /v1/sessions/:key/system-prompt-reset`, which arms the
 next publishing turn of that client key in this process) takes the existing
