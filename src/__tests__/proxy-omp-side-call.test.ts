@@ -80,6 +80,9 @@ installMcpToolsMock(() => ({
 
 // Imported after the mocks above are installed, which a static import would precede.
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
+const sessionStore = await import("../proxy/sessionStore")
+const lifecycle = await import("../proxy/sessionLifecycle")
+const { SessionLifecycleQueueStalledError } = await import("../proxy/session/lifecycleErrors")
 
 const SESSION = "omp-main-session"
 const metadataFor = (session: string) => ({ user_id: JSON.stringify({ session_id: session }) })
@@ -404,6 +407,41 @@ describe("Oh My Pi side calls", () => {
     expect(sent).toContain("Summarise where this session stands.")
     expect(sent).not.toContain("running them")
     expect(sent).not.toContain("t9")
+  })
+
+  it("replay a side call over a reply where a finished turn that kept its lease would have answered", async () => {
+    // A turn whose publication and cleanup both failed keeps the lease on
+    // purpose, but it is no longer answering: a reply at its position came
+    // from elsewhere.
+    const session = `omp-fenced-${crypto.randomUUID()}`
+    const main = { "x-meridian-agent": "pi", "x-claude-code-session-id": session }
+    const side = { "x-meridian-agent": "pi", "x-claude-code-session-id": `${session}:side:15d02de42621c9eb` }
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    const turnHere = turnOf(session)
+    await post(app, turnHere(FIRST), main)
+    const next = { role: "user", content: "and the tests?" }
+    const publication = spyOn(lifecycle, "publishPinnedTranscript").mockImplementation(async () => {
+      throw new SessionLifecycleQueueStalledError("active lifecycle holder stalled for /store/session-gc.json.lock")
+    })
+    const invalidation = spyOn(sessionStore, "evictSharedSession").mockImplementation(() => {
+      throw new Error("controlled durable invalidation failure")
+    })
+    try {
+      await (await app.fetch(new Request("http://localhost/v1/messages", {
+        method: "POST", headers: { "Content-Type": "application/json", ...main }, body: JSON.stringify(turnHere(FIRST, ANSWER, next)),
+      }))).text()
+    } finally {
+      publication.mockRestore()
+      invalidation.mockRestore()
+    }
+    expect(errSpy.mock.calls.some((call: unknown[]) => String(call[0]).includes("retaining session turn fence"))).toBe(true)
+
+    const elsewhere = { role: "assistant", content: [{ type: "text", text: "ANSWERED_ELSEWHERE" }] }
+    await post(app, turnHere(FIRST, ANSWER, next, elsewhere, RECAP), side)
+
+    expect(requestLines().at(-1)).toContain("auxiliary=replay:no-turn-in-flight")
+    expect(queries.at(-1)?.resume).toBeUndefined()
+    expect(await promptText(queries.at(-1)?.prompt)).toContain("ANSWERED_ELSEWHERE")
   })
 
   it("replay a side call whose reply sits before the running turn's own, keeping that reply", async () => {

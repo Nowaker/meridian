@@ -11958,6 +11958,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // Releasing the lease is deliberately separate from finishing the request:
     // the watchdog must be able to unblock the session without also corrupting
     // the in-flight count that the shutdown drain reads.
+    const forgetRunningTurnReply = () => {
+      if (heldTurnKey && runningTurnReplies.get(heldTurnKey)?.requestId === requestId) runningTurnReplies.delete(heldTurnKey)
+    }
     const releaseSessionTurn = (forced: boolean) => {
       if (leaseWatchdog) {
         clearTimeout(leaseWatchdog)
@@ -11970,7 +11973,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         plog(`[PROXY] ${requestId} session turn lease force-released after ${SESSION_TURN_MAX_HOLD_MS}ms`)
       }
       sessionTurnLease?.release()
-      if (heldTurnKey && runningTurnReplies.get(heldTurnKey)?.requestId === requestId) runningTurnReplies.delete(heldTurnKey)
+      forgetRunningTurnReply()
       if (crossProcessTurnLease) {
         void crossProcessTurnLease.release().catch((error) => {
           const message = error instanceof Error ? error.message : String(error)
@@ -11982,6 +11985,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const finishRequest = () => {
       if (finished) return
       finished = true
+      // The turn is no longer answering, even when it keeps its lease below.
+      forgetRunningTurnReply()
       if (retainSessionTurnFence && (sessionTurnLease || crossProcessTurnLease)) {
         leaseReleased = true
         if (leaseWatchdog) clearTimeout(leaseWatchdog)
