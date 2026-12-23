@@ -35,12 +35,13 @@ function run(args: string[], cwd: string, extra: Record<string, string> = {}) {
 
 const filesInHome = () => readdirSync(home, { recursive: true, withFileTypes: true }).filter(entry => !entry.isDirectory()).map(entry => entry.name).sort()
 
-test("without the preload, every default location is refused before anything is opened or created", () => {
+// `bun test` keeps an exported NODE_ENV, so the running file has to tell too.
+test.each<Record<string, string>>([{}, { NODE_ENV: "development" }])("without the preload, every default location is refused before anything is opened or created (%j)", extra => {
   const store = join(home, ".cache", "meridian", "sessions.db")
   const login = join(home, ".claude", ".credentials.json")
   writeFileSync(store, "live sessions")
   writeFileSync(login, JSON.stringify({ claudeAiOauth: { accessToken: "live", refreshToken: "live", expiresAt: 1 } }))
-  const { status, output } = run(["test", join(SOURCE, "__tests__", "fixtures", "live-state-probe.ts")], join(root, "cwd"))
+  const { status, output } = run(["test", join(SOURCE, "__tests__", "fixtures", "live-state-probe.ts")], join(root, "cwd"), extra)
   expect({ status, output }).toMatchObject({ status: 0 })
   expect(readFileSync(store, "utf8")).toBe("live sessions")
   expect(filesInHome()).toEqual([".credentials.json", "sessions.db"])

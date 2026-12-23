@@ -5,7 +5,9 @@
  * so its preload never redirected anything, and `clearSessionCache()` emptied
  * the live session store of a serving Meridian. Every default location under
  * the home directory therefore passes through here, before it is opened or
- * created. Nothing changes outside NODE_ENV=test, which `bun test` sets.
+ * created. A Claude Code installed on the machine is live state too: it renews
+ * the stored login, which only the Meridian serving it may do. Nothing changes
+ * outside a test process.
  */
 import { homedir, tmpdir } from "node:os"
 import { realpathSync } from "node:fs"
@@ -28,9 +30,15 @@ function inside(path: string, directory: string): boolean {
   return from === "" || (from !== ".." && !from.startsWith(`..${sep}`) && !isAbsolute(from))
 }
 
-/** Bracketed so that no bundler replaces it with the value at build time. */
+const TEST_FILE = /[._](?:test|spec)\.[cm]?[jt]sx?$/
+
+/**
+ * `bun test` sets NODE_ENV=test but keeps an exported one, and it always names
+ * the running file. NODE_ENV is bracketed so that no bundler replaces it with
+ * the value at build time.
+ */
 export function inTestProcess(): boolean {
-  return process.env["NODE_ENV"] === "test"
+  return process.env["NODE_ENV"] === "test" || TEST_FILE.test(process.argv[1] ?? "")
 }
 
 export function inTemporaryDirectory(path: string): boolean {
@@ -46,4 +54,17 @@ export function liveDefault(path: string, isolation: string): string {
   if (inTestProcess() && inside(resolve(path), resolve(homedir()))
     && !inTemporaryDirectory(homedir()) && !inTemporaryDirectory(path)) throw new LiveStateInTestError(path, isolation)
   return path
+}
+
+/** Before a `claude auth` command: only a fake one, in the temporary directory, may run in a test process. */
+export function refuseInstalledClaude(executable: string): void {
+  if (inTestProcess() && !inTemporaryDirectory(executable)) {
+    throw new LiveStateInTestError(`the real Claude at ${executable}`, "point MERIDIAN_CLAUDE_PATH at a fake in the temporary directory")
+  }
+}
+
+/** Before a turn: the installed Claude may run in a test process whose login and transcripts are all scratch (`directories`). */
+export function refuseClaudeOnLiveLogin(executable: string | undefined, directories: readonly string[]): void {
+  if (!inTestProcess() || (executable !== undefined && directories.every(inTemporaryDirectory))) return
+  refuseInstalledClaude(executable ?? "the SDK's default path")
 }

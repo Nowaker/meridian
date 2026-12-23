@@ -117,7 +117,7 @@ let proxy: ReturnType<typeof createProxyServer>
 let requests: number
 let configured: ProfileConfig[]
 let defaultUsable: boolean
-const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_SESSION_STORE_DIR", "MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_CLAUDE_SDK_ACCESS_ONLY", "MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER", "MERIDIAN_CACHE_KEEPALIVE", "CLAUDE_CODE_OAUTH_TOKEN", "MERIDIAN_PASSTHROUGH", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER"] as const
+const environment = ["HOME", "MERIDIAN_CONFIG_DIR", "MERIDIAN_SESSION_STORE_DIR", "MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_CLAUDE_SDK_ACCESS_ONLY", "MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER", "MERIDIAN_CACHE_KEEPALIVE", "CLAUDE_CODE_OAUTH_TOKEN", "MERIDIAN_PASSTHROUGH", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER"] as const
 let saved: ReadonlyArray<string | undefined>
 
 beforeEach(() => {
@@ -125,6 +125,8 @@ beforeEach(() => {
   profile = join(root, "profile")
   mkdirSync(profile)
   saved = environment.map(key => process.env[key])
+  // An API-key profile runs in the home directory's own .claude.
+  process.env.HOME = root
   process.env.MERIDIAN_CONFIG_DIR = root
   process.env.MERIDIAN_SESSION_STORE_DIR = join(root, "sessions")
   setSessionStoreDir(process.env.MERIDIAN_SESSION_STORE_DIR)

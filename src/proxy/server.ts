@@ -57,6 +57,7 @@ import type { Server } from "node:http"
 import { hostname } from "node:os"
 import { join, resolve } from "node:path"
 import { configPath } from "../configDir"
+import { refuseClaudeOnLiveLogin } from "../liveState"
 import { query } from "@anthropic-ai/claude-agent-sdk"
 import { rateLimitStore } from "./rateLimitStore"
 import { guardUpstreamIdle, UpstreamIdleError, type LateIdleDeadline } from "./streamIdleGuard"
@@ -2055,6 +2056,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     try {
       if ((custody.managedAccess || injection) && process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE === "1") {
         throw new ManagedClaudeSdkUnavailable("process-gate")
+      }
+      try {
+        const env = params.options?.env ?? process.env
+        const secureStorage = env.CLAUDE_SECURESTORAGE_CONFIG_DIR
+        refuseClaudeOnLiveLogin(params.options?.pathToClaudeCodeExecutable,
+          [resolveQueryConfigDir(env, false, params.options?.cwd), ...(secureStorage ? [secureStorage] : [])])
+      } catch (refusal) {
+        if (process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE !== "1") throw refusal
+        // Most tests install an SDK double, which starts no process and never calls this.
+        ;(params.options ??= {}).spawnClaudeCodeProcess = () => { throw refusal }
       }
       const endTranscriptLock = clock?.start("meridian.lock.transcript")
       for (const locator of activeLocators) {

@@ -1,7 +1,7 @@
 /** Run by live-state-guard.test.ts, as a bare `bun test` with no preload, against a throwaway home directory. */
 import { expect, test } from "bun:test"
-import { mkdtempSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 
 // Loading the server already reads the settings, so load it isolated and take the isolation away afterwards.
@@ -13,6 +13,9 @@ const { resolveTelemetryConfig } = await import("../../telemetry")
 const { installPiExtension } = await import("../../proxy/piSetup")
 const { readMacosCredential, writeMacosCredential } = await import("../../proxy/macosCredentialCommand")
 const { inspectMacosCredential } = await import("../../proxy/macosCredentialInspection")
+const { startAuthStatusProcess } = await import("../../proxy/authStatusProcess")
+const { getClaudeAuthStatusAsync } = await import("../../proxy/models")
+const { profileList, profileLogin } = await import("../../proxy/profileCli")
 const { priorityAttestationKeyPath, ensurePriorityAttestationKey } = await import("../../proxy/priorityAttestation")
 const { checkPluginPackages } = await import("../../proxy/pluginUpdateCheck")
 const { checkForUpdate } = await import("../../proxy/updateCheck")
@@ -28,7 +31,7 @@ delete process.env.MERIDIAN_CONFIG_DIR
 delete process.env.MERIDIAN_SESSION_DIR
 
 const REFUSED = /^A test process must not use /
-/** The plugin judges by the running file, so this names one. */
+/** The guard and the plugin also judge by the running file, so this names one. */
 process.argv[1] = "live-state-probe.test.ts"
 const login = { claudeAiOauth: { accessToken: "synthetic", refreshToken: "synthetic", expiresAt: 1 } }
 
@@ -84,3 +87,58 @@ test.skipIf(process.platform !== "darwin")("the login Keychain is neither inspec
   // Inspected for real, so an unguarded write stops at "absent" with no value to store.
   await expect(writeMacosCredential(item, Buffer.alloc(0), { inspect: inspectMacosCredential })).resolves.toMatchObject({ ok: false, kind: "precheck-failed" })
 })
+
+/**
+ * Stands in for the installed Claude Code: like it, outside the temporary
+ * directory. A real one renews the stored login behind the Meridian that owns it.
+ */
+const installed = join(homedir(), "installed-claude")
+const ran = join(homedir(), "claude-ran")
+
+async function withInstalledClaude(use: () => unknown, env: Record<string, string> = {}): Promise<{ readonly ran: string; readonly said: string }> {
+  writeFileSync(installed, `#!/bin/sh\necho "$1 $2" >> ${JSON.stringify(ran)}\necho '{"loggedIn":true}'\n`)
+  chmodSync(installed, 0o755)
+  writeFileSync(join(isolated, "profiles.json"), JSON.stringify([{ id: "live", claudeConfigDir: join(homedir(), ".claude") }]))
+  const set: Record<string, string> = { MERIDIAN_CONFIG_DIR: isolated, MERIDIAN_SESSION_DIR: isolated, MERIDIAN_CLAUDE_PATH: installed,
+    MERIDIAN_DESIGN_TOKEN_PATH: join(isolated, "design-token.json"), MERIDIAN_CODEX_POOL_PATH: join(isolated, "codex-pool.json"),
+    MERIDIAN_UPDATE_CHECK_PATH: join(isolated, "update-check.json"), MERIDIAN_PLUGIN_UPDATE_CHECK_PATH: join(isolated, "plugin-update-check.json"), ...env }
+  Object.assign(process.env, set)
+  try {
+    const said = await Promise.resolve().then(use).then(String, String)
+    return { ran: existsSync(ran) ? readFileSync(ran, "utf8") : "", said }
+  } finally {
+    for (const key of Object.keys(set)) delete process.env[key]
+    for (const path of [installed, ran]) rmSync(path, { force: true })
+  }
+}
+
+async function claudeTurn(): Promise<string> {
+  const { app } = createProxyServer({ port: 0, silent: true })
+  const response = await app.fetch(new Request("http://localhost/v1/messages", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+  }))
+  return response.text()
+}
+
+const launches: ReadonlyArray<readonly [what: string, use: () => unknown, env: Record<string, string>]> = [
+  ["a login check", () => startAuthStatusProcess(installed, { timeoutMs: 5000 }).result, {}],
+  ["the server's login check", () => getClaudeAuthStatusAsync(), {}],
+  ["`meridian profile list`", () => profileList(), {}],
+  ["`meridian profile login`", () => profileLogin("live"), {}],
+  ["a turn", claudeTurn, {}],
+  ["a turn without the process gate", claudeTurn, { MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE: "1" }],
+]
+
+test.each(launches)("%s does not start the installed Claude on a live login", async (what, use, env) => {
+  const result = await withInstalledClaude(use, env)
+  expect(result.ran).toBe("")
+  // The server reports a failed check in its log only.
+  if (what !== "the server's login check") expect(result.said).toContain("A test process must not use the real Claude")
+}, 30_000)
+
+test("a turn may start the installed Claude in a scratch config directory", async () => {
+  const result = await withInstalledClaude(claudeTurn, { CLAUDE_CONFIG_DIR: isolated })
+  expect(result.ran).not.toBe("")
+  expect(result.said).not.toContain("A test process must not use")
+}, 30_000)

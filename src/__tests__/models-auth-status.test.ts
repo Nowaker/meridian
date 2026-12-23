@@ -729,7 +729,7 @@ describe("auth refresh process ownership", () => {
 
   it("does not treat the callback, exit or one closed pipe as complete cleanup", async () => {
     const { startAuthStatusProcess } = await import("../proxy/authStatusProcess")
-    const process = startAuthStatusProcess("/fake/claude", { timeoutMs: 10_000 })
+    const process = startAuthStatusProcess(ownedExecutable, { timeoutMs: 10_000 })
     await tick()
     const fake = fakeAuthChildren[0]!
     fake.callback(null, { stdout: "{}", stderr: "" })
@@ -747,7 +747,7 @@ describe("auth refresh process ownership", () => {
 
   it("bounds a missing close witness without inventing an exit or pipe join", async () => {
     const { startAuthStatusProcess } = await import("../proxy/authStatusProcess")
-    const process = startAuthStatusProcess("/fake/claude", { timeoutMs: 10_000, killGraceMs: 5, joinGraceMs: 10 })
+    const process = startAuthStatusProcess(ownedExecutable, { timeoutMs: 10_000, killGraceMs: 5, joinGraceMs: 10 })
     await tick()
     const fake = fakeAuthChildren[0]!
     await expect(process.cancel()).rejects.toThrow("cleanup is unconfirmed")
@@ -761,7 +761,7 @@ describe("auth refresh process ownership", () => {
 
   it("never signals an exited child whose pipe close is still missing", async () => {
     const { startAuthStatusProcess } = await import("../proxy/authStatusProcess")
-    const process = startAuthStatusProcess("/fake/claude", { timeoutMs: 10_000, killGraceMs: 5, joinGraceMs: 10 })
+    const process = startAuthStatusProcess(ownedExecutable, { timeoutMs: 10_000, killGraceMs: 5, joinGraceMs: 10 })
     await tick()
     const fake = fakeAuthChildren[0]!
     fake.callback(null, { stdout: "{}", stderr: "" }); fake.child.emit("exit", 0, null)

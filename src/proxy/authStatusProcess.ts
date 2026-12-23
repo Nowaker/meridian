@@ -1,4 +1,5 @@
 import { exec, execFile, type ChildProcess } from 'child_process'
+import { refuseInstalledClaude } from '../liveState'
 import type { CompletedAuthStatusProcess } from './claudeAuthProbe'
 
 interface ProcessOptions {
@@ -33,6 +34,7 @@ type ProcessCompletion = {
 }
 
 export function startAuthStatusProcess(file: string, options: ProcessOptions): AuthStatusProcess<CompletedAuthStatusProcess> {
+  refuseInstalledClaude(file)
   return startClaudeProcess({ file, args: ['auth', 'status'] }, options, ({ error, status, signal, stdout, stderr }) => {
     if (error && (!('code' in error) || error.code !== status
       || ('killed' in error && error.killed === true) || ('signal' in error && error.signal != null))) throw error
