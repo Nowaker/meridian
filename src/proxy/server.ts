@@ -2822,7 +2822,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
-  /** A Claude account answered work: the pool has capacity again, so an open incident closes. */
+  /** A Claude account answered work: the pool has capacity again, so an open incident closes. A debug capture answers nothing. */
   function noteClaudeServed(profileId: string, requestId: string, routing: RoutingMode | undefined): void {
     claudeAnsweredAt.set(profileId, Date.now())
     const spent = spentProfiles.get(profileId)
@@ -8112,7 +8112,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             isResume,
             passthrough
           )
-          if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+          if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
           recordRequestMetric({
             ...attribution,
             requestId: requestMeta.requestId,
@@ -10545,7 +10545,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   isResume,
                   passthrough
                 )
-                if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+                if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
                 recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
@@ -11106,7 +11106,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 if (lastUsage) logUsage(requestMeta.requestId, lastUsage)
                 const recoverTotalMs = Date.now() - requestStartAt
                 const recoverQueueWaitMs = totalQueueWaitMs(requestMeta)
-                if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+                if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
                 recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
@@ -11262,7 +11262,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 if (lastUsage) logUsage(requestMeta.requestId, lastUsage)
                 const cappedTotalMs = Date.now() - requestStartAt
                 const cappedQueueWaitMs = totalQueueWaitMs(requestMeta)
-                if (!warmProfileId) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+                if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
                 recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,

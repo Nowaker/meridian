@@ -84,6 +84,14 @@ describe("exact Claude Opus return availability", () => {
     expect(claudeReturnUsage(claude.model, snapshot, [warned])).toBeUndefined()
   })
 
+  it("does not offer an account whose model runs on Extra Usage since its reading", () => {
+    const paid = (rateLimitType: "seven_day_opus" | "seven_day_sonnet") => claudeReturnUsage(claude.model, snapshot,
+      [{ status: "allowed" as const, rateLimitType, resetsAt: NOW + 86_400_000, isUsingOverage: true, observedAt: NOW - 10 }])
+
+    expect(paid("seven_day_opus")).toBeUndefined()
+    expect(paid("seven_day_sonnet")).toBeDefined()
+  })
+
   describe("an account that has just answered", () => {
     const reading = { ...snapshot, fetchedAt: NOW - 4 * 60_000 }
     const answered = (input: Partial<Parameters<typeof claudeReturnEvidence>[1]>) =>
@@ -103,6 +111,8 @@ describe("exact Claude Opus return availability", () => {
       ["no answer", { answeredAt: undefined }],
       ["a reading older than five minutes", { reading: { ...reading, fetchedAt: NOW - 5 * 60_000 - 1 } }],
       ["a refusal since the reading", { refusedAt: reading.fetchedAt + 1 }],
+      ["a refusal since a clean, fresh reading", { reading: { ...reading, fetchedAt: NOW - 20_000 }, readingFailed: false,
+        answeredAt: undefined, refusedAt: NOW - 10_000 }],
       ["a rejected SDK event since the reading", { sdk: [{ status: "rejected" as const, rateLimitType: "seven_day" as const,
         resetsAt: NOW + 86_400_000, observedAt: reading.fetchedAt + 1 }] }],
       ["a spent window", { reading: { ...reading, windows: [plan[0]!, { ...plan[1]!, utilization: 1 }] } }],
