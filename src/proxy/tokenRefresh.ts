@@ -15,7 +15,7 @@
  */
 
 import { createHash } from "node:crypto"
-import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync } from "node:fs"
 import { homedir, platform, userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { z } from "zod"
@@ -26,6 +26,7 @@ import { ClaudeCredentialPublicationError, claudeFilePublicationLockTarget, with
 import { notifyClaudeRenewal } from "./claudeRenewalNotice"
 import { heldClaudeRenewal, holdClaudeRenewal, resetClaudeRenewals, saveClaudeRenewal, withHeldClaudeRenewal, type TokenPair } from "./claudeRenewalCustody"
 import { isCredentialsReadOnly, refuseCredentialWrite } from "./credentialsMode"
+import { overwriteFile } from "./lockedFile"
 import { createMacosCredentialCache } from "./macosCredentialCache"
 import { macosCredentialValueFits, readMacosCredential, writeMacosCredential } from "./macosCredentialCommand"
 import type { MacosCredentialFailure } from "./macosCredentialCommand"
@@ -348,25 +349,7 @@ function buildFileStore(filePath: string): CredentialStore {
       try {
         // Ensure parent dir exists for non-default paths.
         mkdirSync(dirname(absPath), { recursive: true })
-        const contents = Buffer.from(serializeCredentials(credentials))
-        // Over the old contents, not after emptying the file: a write that
-        // fails part way (a full disk) can then put the stored login back into
-        // the space the file still has. Not a rename, which would replace a
-        // symlink or a bind-mounted file.
-        const previous = existsSync(absPath) ? readFileSync(absPath) : undefined
-        const fd = openSync(absPath, previous ? "r+" : "w")
-        const overwrite = (bytes: Buffer) => {
-          for (let at = 0; at < bytes.length;) at += writeSync(fd, bytes, at, bytes.length - at, at)
-          ftruncateSync(fd, bytes.length)
-        }
-        try {
-          overwrite(contents)
-        } catch (error) {
-          if (previous) overwrite(previous)
-          throw error
-        } finally {
-          closeSync(fd)
-        }
+        overwriteFile(absPath, serializeCredentials(credentials))
         return true
       } catch {
         claudeLog("token_refresh.file_write_failed", { reason: "write-failed" })

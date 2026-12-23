@@ -17140,8 +17140,9 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   })
   const stopClaudeRenewalLog = onClaudeRenewalNotice(notice => {
     const ids = notice.key ? profileIdsForCredentialKey(finalConfig, notice.key, "macos-access") : []
-    const who = ids.length > 0 ? ids.map(id => JSON.stringify(id)).join(", ") : notice.key
-    const message = `Profile ${who} ${describeClaudeRenewalNotice(notice)}`
+    // The Claude Design token is held the same way and belongs to no profile.
+    const who = ids.length > 0 ? `Profile ${ids.map(id => JSON.stringify(id)).join(", ")}` : `Credential ${notice.key}`
+    const message = `${who} ${describeClaudeRenewalNotice(notice)}`
     plog(`[PROXY] ${message}`)
     diagnosticLog.log({ level: notice.state === "saved" ? "info" : "warn", category: "auth", message })
   })

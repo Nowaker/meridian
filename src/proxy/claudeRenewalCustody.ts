@@ -332,8 +332,8 @@ export function describeClaudeRenewalNotice(change: ClaudeRenewalNotice): string
         ? "dropped its unsaved renewed login: the credential store holds a different sign-in"
         : "dropped its unsaved renewed login: the stored credential was signed out"
     case "unsaved-at-exit":
-      return "is losing its renewed login: Meridian is exiting and could not save it; sign this profile in again"
+      return "is losing its renewed login: Meridian is exiting and could not save it; sign in again"
     case "unanswered-at-exit":
-      return "may be losing its login: Meridian is exiting before Anthropic answered its renewal; sign this profile in again if it stops working"
+      return "may be losing its login: Meridian is exiting before Anthropic answered its renewal; sign in again if it stops working"
   }
 }

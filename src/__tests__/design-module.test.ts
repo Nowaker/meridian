@@ -7,7 +7,12 @@
  * quirk, and the /design-login OAuth session lifecycle. From #543 by
  * @sittitep.
  */
-import { describe, it, expect } from "bun:test"
+import { afterEach, describe, it, expect } from "bun:test"
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { settleClaudeRenewals } from "../proxy/claudeRenewalCustody"
+import { resetInflightRefresh } from "../proxy/tokenRefresh"
 import {
   DESIGN_SCOPES,
   type DesignTokenData,
@@ -19,6 +24,7 @@ import {
   filterUpstreamResponseHeaders,
   isDesignAuthFailure,
   createDesignLogin,
+  createFileDesignTokenStore,
 } from "../proxy/design"
 
 function memoryStore(initial: DesignTokenData | null = null): DesignTokenStore & { data: DesignTokenData | null } {
@@ -91,6 +97,81 @@ describe("getDesignAccessToken", () => {
     const fetchFn = (async () => new Response("nope", { status: 400 }))
     const token = await getDesignAccessToken({ store, now: NOW, fetchFn })
     expect(token).toBeNull()
+  })
+})
+
+describe("getDesignAccessToken when the renewed token cannot be saved", () => {
+  afterEach(() => resetInflightRefresh())
+
+  /** Retires each refresh token it is sent, as Anthropic does. */
+  function endpoint() {
+    const sent: string[] = []
+    return { sent, fetchFn: async (_url: unknown, init?: RequestInit) => {
+      const { refresh_token: token } = JSON.parse(String(init?.body)) as { refresh_token: string }
+      sent.push(token)
+      if (token !== `refresh-${sent.length - 1}`) return new Response(null, { status: 400 })
+      return Response.json({ access_token: `access-${sent.length}`, refresh_token: `refresh-${sent.length}`, expires_in: 28_800 })
+    } }
+  }
+
+  it("serves it from memory, never resends the retired one, and saves it once the store takes it", async () => {
+    const store = memoryStore({ accessToken: "access-0", refreshToken: "refresh-0", expiresAt: NOW - 1000, scopes: DESIGN_SCOPES })
+    const { write } = store
+    store.write = async () => { throw new Error("no space left on device") }
+    const { sent, fetchFn } = endpoint()
+
+    expect(await getDesignAccessToken({ store, now: NOW, fetchFn })).toBe("access-1")
+    expect(await getDesignAccessToken({ store, now: NOW, fetchFn })).toBe("access-1")
+    expect(sent).toEqual(["refresh-0"])
+
+    store.write = write
+    expect(await settleClaudeRenewals({ budgetMs: 20_000 })).toBe(0)
+    expect(store.data).toEqual({ accessToken: "access-1", refreshToken: "refresh-1", expiresAt: NOW + 28_800_000, scopes: DESIGN_SCOPES })
+  })
+
+  it("renews once for concurrent requests", async () => {
+    const store = memoryStore({ accessToken: "access-0", refreshToken: "refresh-0", expiresAt: NOW - 1000 })
+    const { sent, fetchFn } = endpoint()
+
+    expect(await Promise.all([1, 2].map(() => getDesignAccessToken({ store, now: NOW, fetchFn })))).toEqual(["access-1", "access-1"])
+
+    expect(sent).toEqual(["refresh-0"])
+  })
+
+  it("gives way to a new design login", async () => {
+    const store = memoryStore({ accessToken: "access-0", refreshToken: "refresh-0", expiresAt: NOW - 1000 })
+    const { write } = store
+    store.write = async () => { throw new Error("no space left on device") }
+    await getDesignAccessToken({ store, now: NOW, fetchFn: endpoint().fetchFn })
+    const login = { accessToken: "login", refreshToken: "login-refresh", expiresAt: NOW + 3_600_000 }
+    store.data = login
+    store.write = write
+
+    expect(await getDesignAccessToken({ store, now: NOW })).toBe("login")
+    expect(await settleClaudeRenewals({ budgetMs: 20_000 })).toBe(0)
+    expect(store.data).toEqual(login)
+  })
+
+  it("leaves the stored token in place when its file refuses the write", async () => {
+    if (process.getuid?.() === 0) return
+    const dir = mkdtempSync(join(tmpdir(), "meridian-design-token-"))
+    const file = join(dir, "design-token.json")
+    const before = JSON.stringify({ accessToken: "access-0", refreshToken: "refresh-0", expiresAt: NOW - 1000 })
+    writeFileSync(file, before, { mode: 0o444 })
+    try {
+      const { sent, fetchFn } = endpoint()
+      expect(await getDesignAccessToken({ store: createFileDesignTokenStore(file), now: NOW, fetchFn })).toBe("access-1")
+      expect(readFileSync(file, "utf8")).toBe(before)
+
+      chmodSync(file, 0o600)
+      // Another store object on the same file, as the CLI or a second route would open it.
+      expect(await getDesignAccessToken({ store: createFileDesignTokenStore(file), now: NOW, fetchFn })).toBe("access-1")
+      expect(await settleClaudeRenewals({ budgetMs: 20_000 })).toBe(0)
+      expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ accessToken: "access-1", refreshToken: "refresh-1" })
+      expect(sent).toEqual(["refresh-0"])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

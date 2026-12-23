@@ -4,7 +4,7 @@
  * (session/processIncarnation.ts), and stays in place while that is unknown.
  */
 import { randomUUID } from "node:crypto"
-import { accessSync, constants, closeSync, existsSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { accessSync, constants, closeSync, existsSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { withWriterRecoveryClaim } from "./chatgpt/recovery"
 import { captureProcessIncarnation, parseProcessIncarnation, predatesBoot, processIncarnationIsDead } from "./session/processIncarnation"
@@ -152,6 +152,29 @@ export async function withFileLock<T>(file: string, busy: string, operation: () 
       finally { release(lock) }
     }
     await new Promise<void>(resolve => setTimeout(resolve, 10))
+  }
+}
+
+/**
+ * Replace a credential file's contents where it is: a rename would replace a
+ * symlink or a bind-mounted file. It writes over the old contents instead of
+ * emptying the file first, so a write that fails part way (a full disk) can
+ * put them back into the space the file still has. `mode` is for a new file.
+ */
+export function overwriteFile(file: string, contents: string, mode?: number): void {
+  const previous = existsSync(file) ? readFileSync(file) : undefined
+  const fd = openSync(file, previous ? "r+" : "w", mode)
+  const overwrite = (bytes: Buffer) => {
+    for (let at = 0; at < bytes.length;) at += writeSync(fd, bytes, at, bytes.length - at, at)
+    ftruncateSync(fd, bytes.length)
+  }
+  try {
+    overwrite(Buffer.from(contents))
+  } catch (error) {
+    if (previous) overwrite(previous)
+    throw error
+  } finally {
+    closeSync(fd)
   }
 }
 

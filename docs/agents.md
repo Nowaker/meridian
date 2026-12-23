@@ -930,7 +930,7 @@ curl -X POST http://127.0.0.1:3456/design-login \
   -d '{"code": "<code-from-browser>"}'           # paste the code you were shown
 ```
 
-The design token is stored at `~/.config/meridian/design-token.json` (mode `0600`, global across profiles) and refreshed automatically when it expires.
+The design token is stored at `~/.config/meridian/design-token.json` (mode `0600`, global across profiles) and refreshed automatically when it expires. A refreshed token that cannot be written is served from memory and saved in the background, like a profile's renewed login.
 
 > Contributed by [@sittitep](https://github.com/sittitep) (#543).
 
