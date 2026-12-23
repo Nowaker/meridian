@@ -643,6 +643,27 @@ export function auxiliaryLineage(
 }
 
 /**
+ * Whether the new messages of a resumed turn hold an assistant step the
+ * session never produced. A resume sends only their user side, because the
+ * session holds the assistant side: its last reply, which the client returns
+ * right after the stored history, as one message or split into several. An
+ * assistant message after the next user or system message is not that reply
+ * (another provider's turn after an automatic switch, an unclaimed partial
+ * answer), and a resume would drop it without a word.
+ */
+export function hasForeignSteps(
+  result: LineageResult,
+  messages: ReadonlyArray<{ role: string; content: unknown }>,
+): boolean {
+  if (result.type !== "continuation" && result.type !== "compaction") return false
+  // A delta opening inside the stored history's last user message carries the
+  // rest of it first; the reply follows that message.
+  let next = result.type === "continuation" && result.resumeContentFrom !== undefined ? result.resumeFrom + 1 : result.resumeFrom
+  while (next < messages.length && messages[next]!.role === "assistant") next++
+  return messages.slice(next).some(message => message.role === "assistant")
+}
+
+/**
  * The `diverged=` field for the request log line.
  *
  * The line renders `lineage=new` for every divergence without a cached

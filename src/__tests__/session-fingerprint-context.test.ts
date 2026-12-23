@@ -310,14 +310,10 @@ describe("Fingerprint resume: multi-turn with tool_use blocks", () => {
   it("resumes correctly when history contains tool_use and tool_result", async () => {
     const app = createTestApp()
 
-    // Turn 1
-    await postNoSession(app, [
-      { role: "user", content: "create a file" },
-    ], "sdk-tools", "System prompt v1")
-
-    // Turn 2 — history has tool_use/tool_result (this is what OpenCode sends)
-    capturedQueryParams = null
-    await postNoSession(app, [
+    // Turn 1 — history has tool_use/tool_result (this is what OpenCode
+    // sends). It is the client's own loop, so it is in the session's first
+    // turn: a session without passthrough never shows the client its calls.
+    const history = [
       { role: "user", content: "create a file" },
       { role: "assistant", content: [
         { type: "text", text: "I'll create that file." },
@@ -328,6 +324,15 @@ describe("Fingerprint resume: multi-turn with tool_use blocks", () => {
       ] as any },
       { role: "assistant", content: "Done! File created." },
       { role: "user", content: "now read it back" },
+    ]
+    await postNoSession(app, history, "sdk-tools", "System prompt v1")
+
+    // Turn 2 — the session's reply and a new question, under a changed system prompt
+    capturedQueryParams = null
+    await postNoSession(app, [
+      ...history,
+      { role: "assistant", content: "It says hello." },
+      { role: "user", content: "now delete it" },
     ], "sdk-tools", "System prompt v2 with updated file tree")
 
     // MUST resume even though system changed and history has tool blocks

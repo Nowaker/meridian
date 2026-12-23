@@ -100,6 +100,42 @@ Management*, *Lineage Verification*, *SQLite bookkeeping boundary*, *Transcript
 publication lifetime*, *Session store write cost*, *Lineage hash encoding* and
 *Appended content and transient hooks*.
 
+## Steps the session never produced
+
+A resume sends the SDK only the user side of the new messages: the session
+already holds the assistant side, which is its own last reply, returned by the
+client right after the stored history as one message or split into several.
+Any assistant message after the next user or system message is a step this
+session never produced, and a resume would drop it without a word.
+`hasForeignSteps` (`lineage.ts`) finds it, and the turn replays as an
+execution replay (`replay=foreign-steps`), which keeps the session's tools for
+a client that omits them and is not a lost commit race. The lineage itself is
+unchanged, so side calls and the copy-elsewhere check read it as before; a
+side call (its fork of the conversation) and a durable checkpoint advanced by
+interleaved calls and results are not checked.
+
+It covers:
+
+- another Meridian's turns, with its own store, after a proxy in front moved
+  the conversation there and back;
+- another provider's turns after an automatic switch (OpenCode moving between
+  ChatGPT and Claude) and another Claude account's turns after a move and back
+  whose newer copy is gone;
+- an unclaimed partial answer: a turn that broke off without an
+  interrupted-turn claim, whose partial the client kept, so the session never
+  received it. It replays, after settled tool results too. A replay near the
+  model's window drops the oldest history with a note (`trimReplayHistory`).
+  A turn with an interrupted-turn claim is still decided by
+  `classifyInterruptedContinuation` below and resumes when it may;
+- rarely, a note or queued message the client places before the session's
+  reply, which makes that reply look like a step after it: it replays.
+
+Not detected yet: a step that takes the reply's own place, such as another
+provider's tool call right after the stored history, after the session's own
+text reply was undone. It needs positive evidence of which calls the session
+showed the client in its last reply; missing pending tool ids do not prove
+that, since a session published without an early stop stores none.
+
 ## Packed chat identity
 
 The trusted internal Chat Completions hop in unkeyed, packed-history mode
@@ -206,10 +242,10 @@ a terminal path added later cannot release the lease before the marking lands.
 A headerless (fingerprint-keyed) conversation takes no turn lease, so a
 request that arrives during the stopped turn's cleanup can read the mapping
 before the marking, as it can read it before the eviction main performs
-there. It is then answered from the unmarked source as an ordinary
-continuation, so a client that kept the partial is answered without it. If
-the marking lands first, that request's publication fails the store's
-generation check (its answer is still delivered), and since the marked
+there. It then reads the unmarked source, where the kept partial follows the
+stopped user message, so the request replays (*Steps the session never
+produced*). If the marking lands first, that request's publication fails
+the store's generation check (its answer is still delivered), and since the marked
 session lacks that answer, the check replays the next request. If its
 publication lands first, the marking fails and the publication stands. Both
 outcomes are main's, with the eviction in place of the marking.
@@ -502,9 +538,10 @@ This fork keeps the lifecycle journal in `sessions.db` and never installs upstre
   (OpenCode's V2 plugin, Pi's extension) has a durable route, and its turns
   are priority publications, which the interrupted-turn rule skips. A stopped
   turn there leaves the routed mapping resumable with its proof, as main
-  does, so a client that kept the partial (OpenCode) has its next turn
-  resumed without it. Applying the check to priority publications is a
-  follow-up.
+  does. A client that kept the partial (OpenCode) still has its next turn
+  replayed with it: the partial follows the stopped user message, a step the
+  session never produced (*Steps the session never produced*). Applying the
+  check to priority publications, so that turn could resume, is a follow-up.
 - **Mixed proxy versions replay.** v1 lineage digests cannot prove a v2 prefix,
   so alternating old and new proxies repeats a full-history replay until every
   participating proxy is upgraded.

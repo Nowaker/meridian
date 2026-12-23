@@ -1046,10 +1046,15 @@ describe("Integration: passthrough early stop", () => {
     expect(capturedQueryParams.prompt).toContain("keep this queued")
   })
 
-  it("non-stream: resumes when complete results are followed by an interrupted assistant turn", async () => {
+  it("non-stream: replays an unclaimed partial answer after settled results, trimmed to the model's window", async () => {
     // A dropped connection ends a turn after its first streamed block, so the
     // client keeps a partial assistant message after the settled tool results.
-    // Replaying the whole history for that would re-read the entire session.
+    // No interrupted-turn claim covers it, so the resumed session lacks it and
+    // a resume would drop it: the history replays. A turn with a claim still
+    // resumes (interrupted-turn.test.ts). Replaying a session near its window
+    // drops the oldest history with a note rather than overflowing.
+    const head = { role: "user", content: "OLDEST_HEAD start here" }
+    const bulk = { role: "assistant", content: `BULK_HISTORY ${"x".repeat(700_000)}` }
     const toolTurn = assistantMessage([
       { type: "tool_use", id: "settled-1", name: "read", input: { file_path: "a" } },
     ])
@@ -1059,16 +1064,17 @@ describe("Integration: passthrough early stop", () => {
       max_tokens: 400,
       stream: false,
       tools: [READ_TOOL],
-      messages: [{ role: "user", content: "first instruction only" }],
+      messages: [head, bulk, { role: "user", content: "first instruction only" }],
     }, "es-settled-then-interrupted")).status).toBe(200)
 
-    mockMessages = [assistantMessage([{ type: "text", text: "resumed" }])]
+    mockMessages = [assistantMessage([{ type: "text", text: "replayed" }])]
     expect((await post(app, {
       model: "claude-sonnet-4-5",
       max_tokens: 400,
       stream: false,
       tools: [READ_TOOL],
       messages: [
+        head, bulk,
         { role: "user", content: "first instruction only" },
         { role: "assistant", content: toolTurn.message.content },
         { role: "user", content: [{ type: "tool_result", tool_use_id: "settled-1", content: "A" }] },
@@ -1076,10 +1082,14 @@ describe("Integration: passthrough early stop", () => {
         { role: "user", content: "are you still there?" },
       ],
     }, "es-settled-then-interrupted")).status).toBe(200)
-    expect(capturedQueryParams.options.resume).toBeDefined()
-    expect(capturedQueryParams.options.resumeSessionAt).toBeUndefined()
-    expect(JSON.stringify(capturedQueryParams.prompt)).toContain("are you still there?")
-    expect(JSON.stringify(capturedQueryParams.prompt)).not.toContain("first instruction only")
+    expect(capturedQueryParams.options.resume).toBeUndefined()
+    const prompt = JSON.stringify(capturedQueryParams.prompt)
+    expect(prompt).toContain("partial answer cut by the network")
+    expect(prompt).toContain("are you still there?")
+    expect(prompt).toContain("OLDEST_HEAD")
+    expect(prompt).toContain("1 earlier messages")
+    expect(prompt).toContain("omitted from this replay to fit the model's context window")
+    expect(prompt).not.toContain("BULK_HISTORY")
   })
 
   it("non-stream: replays when a later turn adds an unknown tool result", async () => {

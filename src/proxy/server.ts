@@ -370,6 +370,7 @@ import {
   inheritSdkUuids,
   independentRequestCause,
   auxiliaryLineage,
+  hasForeignSteps,
   formatDivergence,
   type LineageResult,
   type TokenUsageIteration,
@@ -5804,13 +5805,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // fresh session renders the client's current one.
         const systemPromptReset = Boolean(cachedSession) && (systemPromptResetArmed
           || requestsSystemPromptReset(c.req.header(SYSTEM_PROMPT_RESET_HEADER)))
+        // The new messages hold an assistant step the session never produced:
+        // a resume would send only their user side and drop it. A side call's
+        // fork reads the source's raw lineage, and a durable checkpoint
+        // advanced by interleaved calls and results resumes as before.
+        const foreignSteps = isResume && requestMeta.auxiliaryRequest !== true && !advancesDurableCheckpoint
+          && hasForeignSteps(lineageResult, lineageMessages)
         const executionReplay = executionHistory.changed || Boolean(cachedSession && !cachedSession.lineageHash)
-          || agentContextReplay || systemPromptReset
+          || agentContextReplay || systemPromptReset || foreignSteps
         const executionReplayToolSessionId = executionReplay && isResume ? resumeSessionId : undefined
         const executionReplayReason = !executionReplay ? undefined
           : executionHistory.changed ? "transformed_history"
             : agentContextReplay ? "changed_or_unproved_primary_agent"
-              : systemPromptReset ? "system_prompt_reset" : "unproved_sdk_prefix"
+              : systemPromptReset ? "system_prompt_reset"
+                : foreignSteps ? "foreign_steps" : "unproved_sdk_prefix"
         if (executionReplay) {
           claudeLog("session.execution_replay", { reason: executionReplayReason })
           isResume = false
