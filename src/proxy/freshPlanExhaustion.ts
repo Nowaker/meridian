@@ -19,7 +19,8 @@ export function freshPlanExhaustion(input: {
     const observed = sdk.find(event => event.rateLimitType === type)
     const sampled = oauth?.windows.find(window => window.type === type)
     const window = observed && (!sampled || !oauth || observed.observedAt > oauth.fetchedAt)
-      ? { at: observed.observedAt, utilization: observed.utilization, resetsAt: observed.resetsAt }
+      // Claude Code reports a refusal (429) with no utilization: a refused window is spent.
+      ? { at: observed.observedAt, utilization: observed.status === "rejected" ? 1 : observed.utilization, resetsAt: observed.resetsAt }
       : sampled && oauth && !oauth.stale
         ? { at: oauth.fetchedAt, utilization: sampled.utilization, resetsAt: sampled.resetsAt }
         : undefined

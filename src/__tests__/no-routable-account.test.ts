@@ -293,6 +293,22 @@ describe("early refusal for fresh, spent plan windows", () => {
   })
 })
 
+it("attests quota_exhausted from the refusals Claude Code records, which state no utilization", async () => {
+  process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = "never"
+  const resetsAt = Math.floor((Date.now() + 3_600_000) / 1000)
+  for (const id of ["work", "personal", "spare"]) {
+    rateLimitStore.record(id, { status: "rejected", resetsAt, rateLimitType: "five_hour",
+      overageStatus: "rejected", overageDisabledReason: "org_level_disabled", isUsingOverage: false })
+  }
+  const app = createTestApp()
+
+  const res = await post(app, { stream: true, requestId: "aba6ca87-82f1-49ed-8905-329ff6b25931", attest: true })
+
+  expect(res.status).toBe(429)
+  expect((await errorOf(res)).route_refusal).toMatchObject({ sent: false, reason: "quota_exhausted" })
+  expect(sdkCalls).toBe(0)
+})
+
 describe("restricted work", () => {
   it("attests quota_exhausted over the restricted accounts alone while a CVP holder is still open", async () => {
     process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = "never"
