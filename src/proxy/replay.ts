@@ -283,3 +283,24 @@ export function normalizeStructuredUserContent(
     return [metadata, { type: "text", text: typeof block.content === "string" ? block.content : JSON.stringify(block.content ?? "") }]
   })
 }
+
+/**
+ * A reply the resumed SDK session never received, and the client's results for
+ * its calls, as user input. A resume delta cannot carry assistant messages, and
+ * a tool result for a call the session does not hold is rejected; dropping
+ * them instead would leave the model unaware of a message the client shows.
+ */
+export function renderUnheldReply(
+  messages: readonly ReplayMessage[],
+  toolIndex: Map<string, ToolCallInfo>,
+  renderToolName?: (name: string) => string,
+): ReplayMessage[] {
+  return messages.flatMap(message => {
+    if (message.role !== "assistant") {
+      return [{ ...message, content: normalizeStructuredUserContent(message.content, false, toolIndex, renderToolName) }]
+    }
+    const text = flattenAssistantContent(message.content, renderToolName)
+    return text ? [{ role: "user", content: [{ type: "text", text:
+      `[Assistant: ${text}]\n(You had written this much of your reply when this branch of the conversation was made. It is context only.)` }] }] : []
+  })
+}

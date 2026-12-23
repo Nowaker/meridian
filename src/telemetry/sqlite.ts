@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS metrics (
   purpose              TEXT,
   stages               TEXT,
   upstream_ttft_ms     REAL,
-  client_address       TEXT
+  client_address       TEXT,
+  branch               TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_ts    ON metrics(timestamp);
 CREATE INDEX IF NOT EXISTS idx_metrics_model ON metrics(model);
@@ -100,6 +101,7 @@ const METRICS_MIGRATIONS = [
   "ALTER TABLE metrics ADD COLUMN stages TEXT",
   "ALTER TABLE metrics ADD COLUMN upstream_ttft_ms REAL",
   "ALTER TABLE metrics ADD COLUMN client_address TEXT",
+  "ALTER TABLE metrics ADD COLUMN branch TEXT",
 ]
 
 const LOGS_SCHEMA = `
@@ -180,7 +182,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         reasoning_output_tokens, fallback_from_model, routing_require,
         cybersec_preservation, cybersec_preservation_source,
         client_name, client_version, client_installation, client_device, purpose,
-        stages, upstream_ttft_ms, client_address
+        stages, upstream_ttft_ms, client_address, branch
       ) VALUES (
         @requestId, @timestamp, @adapter, @requestSource, @model, @requestModel, @resolvedModel, @mode,
         @isResume, @isPassthrough, @lineageType,
@@ -194,7 +196,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         @reasoningOutputTokens, @fallbackFromModel, @routingRequire,
         @cybersecPreservation, @cybersecPreservationSource,
         @clientName, @clientVersion, @clientInstallation, @clientDevice, @purpose,
-        @stages, @upstreamTtftMs, @clientAddress
+        @stages, @upstreamTtftMs, @clientAddress, @branch
       )
     `)
 
@@ -264,6 +266,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         stages: metric.stages && metric.stages.length > 0 ? JSON.stringify(metric.stages) : null,
         upstreamTtftMs: metric.upstreamTtftMs ?? null,
         clientAddress: metric.clientAddress ?? null,
+        branch: metric.branch ?? null,
       })
     } catch (err) {
       this.coverage.lastLossAt = Date.now()
@@ -538,6 +541,7 @@ function rowToMetric(r: Record<string, unknown>): RequestMetric {
     ...parseStages(r.stages),
     ...(typeof r.upstream_ttft_ms === "number" ? { upstreamTtftMs: r.upstream_ttft_ms } : {}),
     ...(typeof r.client_address === "string" ? { clientAddress: r.client_address } : {}),
+    ...(typeof r.branch === "string" ? { branch: r.branch } : {}),
   }
 }
 

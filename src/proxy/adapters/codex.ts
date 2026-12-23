@@ -24,6 +24,7 @@ import { openCodeAdapter } from "./opencode"
 export const codexAdapter: AgentAdapter = {
   ...openCodeAdapter,
   name: "codex",
+  getBranchRequest: undefined,
   usesPassthrough() {
     return true
   },

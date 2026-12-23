@@ -17,6 +17,17 @@ export type RoutingTurnIdentity = Readonly<{
   readonly generation: "opencode-v1" | "opencode-v2-beta-18314" | "opencode-v2-2.0.16" | "pi-1"
 }>
 
+/** Which conversation a subsession branches from, and what becomes of the branch. */
+export interface BranchRequest {
+  /** `once`: one answer, nothing published. `continue`: the first turn of the
+   *  child's own conversation. */
+  readonly kind: "once" | "continue"
+  /** The parent's session key, as `getSessionId` produces it for the parent. */
+  readonly parentKey: string
+  /** The parent's declared agent mode, which decides its model tier. */
+  readonly parentAgentMode: string
+}
+
 /**
  * Core identity of an agent — detection, session tracking, CWD extraction.
  * This is the minimal interface for agent recognition. Behavioral customization
@@ -125,6 +136,14 @@ export interface AgentIdentity {
    * adapter that sets it must keep that output index-aligned with the body.
    */
   readonly forksAuxiliaryRequests?: boolean
+
+  /**
+   * A subsession's request to start from its parent conversation's SDK session
+   * instead of replaying a copy of the parent's history. "invalid" when the
+   * client asked for one but did not say enough to serve it. The server forks
+   * only when the request's own history is the parent's (`branchLineage`).
+   */
+  getBranchRequest?(c: Context): BranchRequest | "invalid" | undefined
 
   /**
    * Optional trusted identity for a visible human turn.

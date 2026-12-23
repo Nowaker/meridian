@@ -219,7 +219,7 @@ import { extractZedSessionId, isZedUserAgent, ZED_SESSION_HEADER } from "./adapt
 import { isClaudeCodeClient } from "./adapters/claudecode"
 import { openAiAdapter, deriveToolLoopSessionId, SYNTHESIZED_SESSION_HEADER } from "./adapters/openai"
 import { translateResponsesToAnthropic, translateAnthropicToResponses, createResponsesSseTranslator, reasoningRequested, buildResponsesToolAliases, resolveCodexThreadIdentity, type ResponsesRequest, type AnthropicSseEvent as ResponsesAnthropicSseEvent } from "./openaiResponses"
-import { flattenAssistantContent, normalizeStructuredUserContent, replayToolResultHeader, frameStructuredReplay, coalesceStructuredUserMessages, coalesceTrailingSystemReminders, withTrailingText, layoutReplayBlocks, type ReplayPart } from "./replay"
+import { flattenAssistantContent, normalizeStructuredUserContent, replayToolResultHeader, frameStructuredReplay, coalesceStructuredUserMessages, coalesceTrailingSystemReminders, withTrailingText, layoutReplayBlocks, renderUnheldReply, type ReplayPart } from "./replay"
 import { unstreamedAssistantBlockFrames } from "./unstreamedAssistant"
 import { extractAdvisorModel, extractSystemText, getLastUserMessage, stripAdvisorTools, stripNonStandardStreamFields, MULTIMODAL_TYPES, buildToolUseIndex, frameReplayTurns } from "./messages"
 import {
@@ -236,7 +236,7 @@ import {
 } from "./auth"
 import { setCookie, deleteCookie } from "hono/cookie"
 import { detectAdapter } from "./adapters/detect"
-import { rootSessionIdOf } from "./adapter"
+import { rootSessionIdOf, type AgentAdapter, type BranchRequest } from "./adapter"
 import { buildQueryOptions, isCliThinkingDisplay, promptCachingDisabled, passthroughThinking, resolveQueryConfigDir, singleTurnCapLiftRaisesBudget, type QueryContext } from "./query"
 import { resolveTranscriptRetention } from "./transcriptRetention"
 import { conversationRetentionSettings, measureTranscripts, type TranscriptMeasurement } from "./conversationRetention"
@@ -369,7 +369,9 @@ import {
   inheritSdkUuids,
   independentRequestCause,
   auxiliaryLineage,
+  branchLineage,
   formatDivergence,
+  type BranchOrigin,
   type LineageResult,
   type TokenUsageIteration,
   type TokenUsage,
@@ -420,6 +422,7 @@ import {
   readSessionStoreSnapshot,
   readSessionStoreGenerationSnapshot,
   sessionStoreWritesSettled,
+  type StoredSession,
   type StoredSessionGeneration,
   DEFAULT_PROFILE_COPY_GRACE_MS,
   listExpiredConversations,
@@ -520,6 +523,10 @@ const DENY_HOLD_TIMEOUT_MS = envInt("DENY_HOLD_TIMEOUT_MS", UPSTREAM_IDLE_MS + 3
 // and restores the pre-ceiling behaviour exactly.
 const UPSTREAM_IDLE_MAX_CONSECUTIVE = envInt("UPSTREAM_IDLE_MAX_CONSECUTIVE", 3)
 
+/** Says whether a subsession's first request was served from its parent's
+ *  session: `forked`, or `replayed;reason=<word>`. */
+const BRANCH_HEADER = "x-meridian-branch"
+
 // Bounds how long ProxyInstance.close() waits for in-flight /v1/messages
 // requests to finish (after beginDrain() stops admitting new ones) before it
 // closes the HTTP server anyway. Plugins that already call close() for
@@ -597,6 +604,10 @@ interface RequestMeta {
    * lease, so skipping the lease and skipping session lookup cannot disagree.
    */
   auxiliaryRequest?: boolean
+  /** A subsession's first request, to be answered from a fork of its parent's
+   *  session (`AgentIdentity.getBranchRequest`). Unset once the child has a
+   *  conversation of its own. */
+  branch?: BranchRequest | "invalid"
   /** Set on a real turn of a session prompt-cache keepalive may track. */
   cacheKeepalive?: CacheKeepaliveRegistration
   claudeSdkCredentialStore?: CredentialStore
@@ -1201,6 +1212,39 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** A conversation's copy on an account is kept under the client's key scoped to that account. */
   const mappingKeyOn = (profileId: string, sessionId: string): string =>
     profileId !== "default" ? `${profileId}:${sessionId}` : sessionId
+  /** The most recently used copy of a conversation on any account. */
+  const latestCopyOf = (sessionId: string): { profileId: string; session: StoredSession } | undefined => {
+    const profiles = getEffectiveProfiles(finalConfig.profiles).map(profile => profile.id)
+    let latest: { profileId: string; session: StoredSession } | undefined
+    for (const profileId of profiles.length > 0 ? profiles : ["default"]) {
+      const found = lookupSharedSessionResult(mappingKeyOn(profileId, sessionId))
+      if (found.status === "found" && (!latest || found.session.lastUsedAt > latest.session.lastUsedAt)) {
+        latest = { profileId, session: found.session }
+      }
+    }
+    return latest
+  }
+  /**
+   * Whether a session key holds a conversation this request is a later turn
+   * of. A mapping of exactly these messages is not one: the client is sending
+   * its first request again, because the answer never reached it.
+   */
+  const hasOwnConversation = (adapter: AgentAdapter, sessionId: string, messages: Array<{ role: string; content: unknown }>): boolean => {
+    const own = latestCopyOf(sessionId)?.session
+    if (!own) return false
+    return own.messageCount !== messages.length
+      || computeLineageHash(adapter.canonicalizeMessagesForLineage?.(messages) ?? messages) !== (own.lineageHash || own.clientLineageHash)
+  }
+  // The origin of a branched conversation is kept with its mapping. This copy
+  // stands in when the mapping was evicted, by a stopped turn for instance:
+  // the next turn then replays a history that only fits the parent's tier.
+  const branchOrigins = new LRUMap<string, BranchOrigin>(getMaxSessionsLimit())
+  /** Where the conversation under this key, or the branch it asks for, comes from. */
+  const branchOriginOf = (sessionId: string, branch?: RequestMeta["branch"]): BranchOrigin | undefined => {
+    const own = latestCopyOf(sessionId)?.session.branchOrigin ?? branchOrigins.get(sessionId)
+    if (own || !branch || branch === "invalid") return own
+    return branchOriginOf(branch.parentKey) ?? { rootKey: branch.parentKey, agentMode: branch.parentAgentMode }
+  }
 
   // Hard ceiling on how long one turn may hold its session lease. The lease is
   // released when the request finishes, which for a stream means when the body
@@ -3272,11 +3316,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       requestAbort.abort(reason)
       options.requestMeta.cascadeSubtreeCancel?.("stream_cancel")
     })
+    const branch = start.inner.headers.get(BRANCH_HEADER)
     const response = new Response(stream, {
       headers: {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
+        // Decided by the attempt handed in; a later candidate cannot change it.
+        ...(branch ? { [BRANCH_HEADER]: branch } : {}),
       },
     })
     responseCompletions.set(response, outerCompletion)
@@ -3539,7 +3586,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const routingRequire = routingRequireOf(c.req.header(ROUTING_REQUIRE_HEADER))
     const cybersecPreservation = cybersecPreservationTelemetry(c.req.raw.headers)
-    const attribution = isMeridianWarm(c.req.raw.headers) ? meridianWarmAttribution : readClientAttribution(c.req.raw.headers)
+    // Spread into every telemetry row of this attempt; `branch` is filled in
+    // once decided, and again if the SDK refuses the fork.
+    const attribution: Partial<RequestMetric> = {
+      ...(isMeridianWarm(c.req.raw.headers) ? meridianWarmAttribution : readClientAttribution(c.req.raw.headers)),
+    }
+    const branchHeaders = (): Record<string, string> => attribution.branch ? { [BRANCH_HEADER]: attribution.branch } : {}
     const requestSignal = options.turnWatchdogSignal
       ? AbortSignal.any([c.req.raw.signal, options.turnWatchdogSignal])
       : c.req.raw.signal
@@ -3678,6 +3730,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
       let managedForkTarget: TranscriptLocator | undefined
       let managedForkSource: TranscriptLocator | undefined
+      // The fork copies a session this request does not own: a side call's
+      // conversation, or a branch's parent. Its mapping, writer lease and
+      // journal record belong to that conversation's own turns, so the fork
+      // only reads the transcript, under this process's GC pin.
+      let borrowsForkSource = requestMeta.auxiliaryRequest === true
       let managedForkCommitted = false
       let managedForkPublished = false
       let injectedReplayBarrier: "sdk_output" | "stream_output" | "publication" | undefined
@@ -3866,6 +3923,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           claudeLog("profile.pin_unknown", { requestId: requestMeta.requestId, profile: unknownPin })
           return unknownProfileResponse(unknownPin)
         }
+        const branch = requestMeta.branch === "invalid" ? undefined : requestMeta.branch
+        const branchKey = adapter.getBranchRequest ? adapter.getSessionId(c, options.body) : undefined
+        const branchOrigin = branchKey ? branchOriginOf(branchKey, branch) : undefined
+        if (branchKey && branchOrigin) branchOrigins.set(branchKey, branchOrigin)
+        // The SDK finds a transcript by its working directory. A one-shot agent
+        // sends no <env> block to read one from, so a branch that names none
+        // runs where its parent, and then its own session, ran.
+        const branchDirectory = branchKey && branchOrigin
+          ? (latestCopyOf(branchKey) ?? (branch ? latestCopyOf(branch.parentKey) : undefined))?.session.currentTranscript?.projectDir
+          : undefined
         const cacheTtl = cacheTtlFromHeader(c.req.header(CACHE_TTL_HEADER))
         if (!cacheTtl.ok) {
           claudeLog("cache_ttl.invalid", { requestId: requestMeta.requestId })
@@ -4369,6 +4436,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               } else if (sessionKey) {
                 assignment = priorityAssignments.get(sessionKey)
               }
+              // A branch starts on the account whose session it forks, unless
+              // that account may not serve it: every exclusion, hold, reserve
+              // and bench below applies to it as to any assignment. Only a
+              // durable route the child's own signed turn made outranks it.
+              const parentProfile = branch && !(assignment && durableRoute) ? latestCopyOf(branch.parentKey)?.profileId : undefined
+              if (parentProfile !== undefined && configuredOrder.includes(parentProfile)) {
+                assignment = { profileId: parentProfile, requestId: undefined }
+              }
 
               const shouldPromote = assignment !== undefined
                 && durableRoute !== undefined
@@ -4464,7 +4539,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 candidates = retainOnlyProfile
                   ? [retainOnlyProfile]
                   : [
-                      ...chooseActivePriorityCandidates(activeId, order, passedOver, assignedProfile)
+                      // The pointer moves running conversations, but a branch
+                      // has nothing to move yet: only its parent's account
+                      // holds the prompt cache its first request reads.
+                      ...chooseActivePriorityCandidates(parentProfile !== undefined && assignmentIsHealthy ? parentProfile : activeId, order, passedOver, assignedProfile)
                         .filter(id => !weeklyHolds.has(id) && !extraUsage.lastResort.has(id)),
                       ...order.filter(id => extraUsage.lastResort.has(id) && !unavailable(id)),
                     ]
@@ -4529,7 +4607,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
 
         const stickyOptions = routingMode === "sticky"
-          ? { routingMode, stickySessionKey: rootSessionIdOf(adapter, c, body) }
+          ? { routingMode, stickySessionKey: branchOrigin?.rootKey ?? rootSessionIdOf(adapter, c, body) }
           : undefined
         let profile = resolveProfile(
           finalConfig.profiles,
@@ -4694,8 +4772,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // with no session identity — those fall back to the profile-wide bench,
         // exactly as before.
         const benchSessionKey = adapter.getSessionId(c, body) || undefined
-        const benchParentSessionKey = adapter.getExtendedContextBenchParentSessionId?.(c, body) || undefined
-        let model = mapModelToClaudeModel(requestedModel, authStatus?.subscriptionType, agentMode, profile.id, benchSessionKey, benchParentSessionKey)
+        const benchParentSessionKey = adapter.getExtendedContextBenchParentSessionId?.(c, body) || branch?.parentKey
+        // A branch continues its parent's prompt cache, which another model
+        // cannot read, and holds a history sized for the parent's window. So
+        // it stays on the parent's tier, whatever mode its own agent declares.
+        let model = mapModelToClaudeModel(requestedModel, authStatus?.subscriptionType, branchOrigin?.agentMode ?? agentMode, profile.id, benchSessionKey, benchParentSessionKey)
         // Error telemetry names the initially resolved model for this account
         // attempt. Later context fallbacks do not rewrite that identity.
         attemptedModel = model
@@ -4753,7 +4834,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // while reporting success (#744). Adopting the client's path when it
           // exists removes the contradiction at the source rather than relying
           // on the cwd note to argue the model out of it.
-          adapterCwd: adapter.extractWorkingDirectory(body) ?? extractedClientWorkingDirectory,
+          adapterCwd: adapter.extractWorkingDirectory(body) ?? extractedClientWorkingDirectory ?? branchDirectory,
           fallback: process.cwd(),
         })
         const workingDirectory = cwdResolution.workingDirectory
@@ -4971,12 +5052,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           projectDir: workingDirectory,
         })
         const managedSdkAttemptLocators = (): TranscriptLocator[] => {
-          // An auxiliary fork runs beside the conversation's own turn, which
-          // holds the writer lease on the same source. The fork only reads the
+          // A fork of a borrowed source runs beside that conversation's own
+          // turn, which holds the writer lease on it. The fork only reads the
           // source (the SDK copies it into the target), so it leases its target
           // alone; this process's GC pin (prepareManagedFork) keeps the source.
           const locators = [
-            requestMeta.auxiliaryRequest ? undefined : managedForkSource,
+            borrowsForkSource ? undefined : managedForkSource,
             managedForkTarget,
           ].filter((locator): locator is TranscriptLocator => locator !== undefined)
           return [...new Map(
@@ -4989,6 +5070,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           if (managedForkSource?.sessionId === sessionId) return managedForkSource
           return transcriptLocator(sessionId)
         }
+        /** The transcript the published session replaces in this conversation's mapping. */
+        const replacedTranscript = (sessionId: string): TranscriptLocator | undefined =>
+          !borrowsForkSource && managedForkTarget?.sessionId === sessionId ? managedForkSource : undefined
 
       const validateManagedForkResult = (returnedSessionId: string | undefined): void => {
         if ((!managedForkTarget || managedForkSuperseded) && resumeSessionId) {
@@ -5282,10 +5366,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           return refreshed.generation
         }
         // A resumed turn that must replay fresh first evicts the mapping it
-        // could not continue. An auxiliary fork never owned that mapping, so it
-        // replays without touching it.
-        const evictBeforeFreshFallback = async (fallback: string): Promise<void> => {
-          if (independentCause === "auxiliary-request") return
+        // could not continue. A fork of a borrowed source never owned that
+        // mapping, so it replays without touching it.
+        const evictBeforeFreshFallback = async (fallback: "resume" | "model"): Promise<void> => {
+          if (attribution.branch) attribution.branch = `replayed;reason=${fallback === "resume" ? "source-unavailable" : "extra-usage"}`
+          if (borrowsForkSource) return
           if (!(await evictSession(
             profileSessionId,
             profileScopedCwd,
@@ -5353,17 +5438,40 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // the turn in flight and a side prompt (auxiliaryLineage). A legacy
         // mapping without a transcript locator would need a durable write to
         // attach one first, so it replays fresh instead.
-        const auxiliaryFork = independentCause === "auxiliary-request" && adapter.forksAuxiliaryRequests === true
-          ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages)
-          : undefined
-        const forkLineage = auxiliaryFork?.lineage
+        //
+        // A subsession branching off its parent reads the parent's lineage the
+        // same way (branchLineage). `once` is an auxiliary request of the
+        // child; `continue` publishes under the child's own key, which has no
+        // mapping yet, so nothing of the parent's is written by either.
+        const branchParentKey = branch ? mappingKeyOn(profile.id, branch.parentKey) : undefined
+        const borrowedFork = branchParentKey
+          ? branchLineage(lookupSession(branchParentKey, lineageMessages, profileScopedCwd), lineageMessages)
+          : independentCause === "auxiliary-request" && adapter.forksAuxiliaryRequests === true
+            ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages)
+            : undefined
+        const forkLineage = borrowedFork?.lineage
         // The fork's SDK delta: what follows the stored session, without the
         // reply still streaming when the side call started. The indices come
         // from lineageMessages; a forking adapter keeps them aligned with the
-        // body (see forksAuxiliaryRequests).
+        // body (see forksAuxiliaryRequests). A branch keeps that reply, as text:
+        // its client shows it, and `continue` publishes a mapping that claims it.
+        const forkInFlight = borrowedFork?.inFlight
         const forkDelta = forkLineage?.type === "continuation"
-          ? (auxiliaryFork?.inFlight
-            ? [...(body.messages || []).slice(forkLineage.resumeFrom, auxiliaryFork.inFlight.from), ...(body.messages || []).slice(auxiliaryFork.inFlight.to)]
+          ? (forkInFlight
+            ? [
+                ...(body.messages || []).slice(forkLineage.resumeFrom, forkInFlight.from),
+                ...(branch ? renderUnheldReply(
+                  (body.messages || []).slice(forkInFlight.from, forkInFlight.to),
+                  buildToolUseIndex(body.messages || []),
+                  passthrough && Array.isArray(body.tools)
+                    ? createPassthroughReplayToolNameRenderer(
+                      body.tools.flatMap((tool: { name?: unknown }) => typeof tool?.name === "string" ? [tool.name] : []),
+                      adapter.getPassthroughMcpName?.() ?? PASSTHROUGH_MCP_NAME,
+                    )
+                    : undefined,
+                ) : []),
+                ...(body.messages || []).slice(forkInFlight.to),
+              ]
             : (body.messages || []).slice(forkLineage.resumeFrom))
           : undefined
         // Over a pending tool checkpoint the fork resumes at the tool call, as
@@ -5383,7 +5491,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const forkRefusal = forkHasCheckpoint && !forkCheckpointDelta ? "checkpoint-delta"
           : forkLosesNote ? "structured-system-note"
           : undefined
-        const auxiliaryResume = forkLineage?.type === "continuation" && !forkRefusal
+        const borrowedResume = forkLineage?.type === "continuation" && !forkRefusal
           && forkLineage.session.currentTranscript?.sessionId === forkLineage.session.claudeSessionId
           ? forkLineage
           : undefined
@@ -5391,24 +5499,31 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // (durable lastUsedAt: its last published turn; a fork never moves it)
         // drops the 5-minute pin once it is certain to resume; see proxy-core
         // SPEC, Per-request cache lifetime.
-        const forkMapping = auxiliaryResume && durableMappingAtTurn.status === "found"
-          && durableMappingAtTurn.session.claudeSessionId === auxiliaryResume.session.claudeSessionId
-          ? durableMappingAtTurn.session
+        const forkSourceMapping = branchParentKey ? lookupSharedSessionResult(branchParentKey) : durableMappingAtTurn
+        const forkMapping = borrowedResume && forkSourceMapping.status === "found"
+          && forkSourceMapping.session.claudeSessionId === borrowedResume.session.claudeSessionId
+          ? forkSourceMapping.session
           : undefined
         const forkCold = forkMapping !== undefined && Date.now() - forkMapping.lastUsedAt > PROMPT_CACHE_TTL_MS
-        // Why a forking adapter's side call replays fresh, for the request log.
-        let auxiliaryRefusal: string | undefined = auxiliaryFork && !auxiliaryResume
-          ? auxiliaryFork.refusal ?? forkRefusal ?? "no-transcript-locator"
+        // Why the request replays fresh instead, for the request log and, for
+        // a branch, its response header.
+        let forkRefused: string | undefined = borrowedFork && !borrowedResume
+          ? borrowedFork.refusal ?? forkRefusal ?? "no-transcript-locator"
           : undefined
-        // What a fork had to bridge, for the request log: a pending tool
-        // checkpoint and the reply still in flight.
-        const auxiliaryForkShape = auxiliaryResume
-          ? [forkPending?.length ? "checkpoint" : "", auxiliaryFork?.inFlight ? "in-flight" : "", forkCold ? "cold" : ""].filter(Boolean).join("+")
+        // The parent's session is on another account, which is not serving this.
+        if (branch && forkRefused === "no-parent-session" && latestCopyOf(branch.parentKey)) forkRefused = "other-account"
+        // What a fork had to bridge, for the request log: an older reply, a
+        // pending tool checkpoint and the reply still in flight.
+        const forkRewinds = Boolean(branch) && forkMapping !== undefined && borrowedResume !== undefined
+          && borrowedResume.session.messageCount < forkMapping.messageCount
+        const forkShape = borrowedResume
+          ? [forkRewinds ? "rewind" : "", forkPending?.length ? "checkpoint" : "", forkInFlight ? "in-flight" : "", forkCold ? "cold" : ""].filter(Boolean).join("+")
           : ""
-        let lineageResult: LineageResult = auxiliaryResume
-          ?? (isIndependentSession
-            ? { type: "diverged", reason: "independent-request" }
-            : lookupSession(profileSessionId, lineageMessages, profileScopedCwd))
+        const ownLineage = (): LineageResult => isIndependentSession
+          ? { type: "diverged", reason: "independent-request" }
+          : lookupSession(profileSessionId, lineageMessages, profileScopedCwd)
+        let lineageResult: LineageResult = borrowedResume ?? ownLineage()
+        if (branch && borrowedResume) borrowsForkSource = true
         // The stored mapping withholds its resume proof while it is
         // interrupted. Restore it only when this request adds nothing but user
         // content to what the session holds; otherwise the client kept output
@@ -5454,7 +5569,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const keyOn = (profileId: string): string | undefined => agentSessionId
           ? mappingKeyOn(profileId, agentSessionId)
           : getConversationFingerprint(lineageMessages, profileId !== "default" ? `${clientWorkingDirectory}::profile=${profileId}` : clientWorkingDirectory)
-        const elsewhere = durableMappingKey && !isIndependentSession
+        const elsewhere = durableMappingKey && !isIndependentSession && !borrowsForkSource
           && lineageResult.type !== "diverged" && ownCopy
           ? copyElsewhereHoldingMore(
               getEffectiveProfiles(finalConfig.profiles)
@@ -5564,6 +5679,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           agentSessionId &&
           profileSessionId &&
           !isIndependentSession &&
+          !borrowsForkSource &&
           !advancesDurableCheckpoint &&
           (requestMeta.sessionTurnLease?.advancedWhileWaiting(profileSessionId) || advancedAcrossProcesses) &&
           lineageResult.type !== "continuation" &&
@@ -5729,7 +5845,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           : undefined
         let undoRollbackUuid = lineageResult.type === "undo"
           ? lineageResult.rollbackUuid ?? toolUndo?.rollbackUuid
-          : undefined
+          : borrowedResume && lineageResult === borrowedResume ? borrowedFork?.rewindUuid : undefined
         let sdkUndo = isUndo && Boolean(undoRollbackUuid)
         if (isUndo && !undoRollbackUuid) {
           // Forks remap copied-history UUIDs. Without a valid boundary in the
@@ -5775,7 +5891,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           c.req.header("x-opencode-agent-name"),
           sdkFeatures.clientSystemPrompt !== false,
         ) : undefined
-        const agentContextReplay = Boolean(cachedSession && requiresOpenCodeAgentReplay(
+        // A branch keeps the parent's system prompt on purpose: it is part of
+        // the shared context, and of the cached prefix.
+        const agentContextReplay = Boolean(cachedSession && !(branch && borrowsForkSource) && requiresOpenCodeAgentReplay(
           cachedSession.resumeContextHash,
           resumeContextHash,
         ))
@@ -5798,11 +5916,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           undoRollbackUuid = undefined
           resumeSessionId = undefined
         }
-        // A side call whose fork was cancelled above replays fresh like any
-        // other auxiliary request, and says so on its log line.
-        if (independentCause === "auxiliary-request" && !isResume && lineageResult.type === "continuation") {
-          lineageResult = { type: "diverged", reason: "independent-request" }
-          auxiliaryRefusal = executionReplayReason ? `replay-${executionReplayReason.replaceAll("_", "-")}` : "transcript-locator-changed"
+        // A fork that was cancelled above replays fresh as if it had never
+        // been considered, and says so on its log line.
+        if (borrowedResume && lineageResult === borrowedResume && !isResume) {
+          lineageResult = ownLineage()
+          forkRefused = executionReplayReason ? `replay-${executionReplayReason.replaceAll("_", "-")}` : "transcript-locator-changed"
+        }
+        if (requestMeta.branch) {
+          // Without a refusal of its own, a fork is dropped only for a priority
+          // publication that moves to another account and must replay there.
+          attribution.branch = borrowedResume && lineageResult === borrowedResume
+            ? "forked"
+            : `replayed;reason=${branch ? forkRefused ?? "other-account" : "invalid-headers"}`
         }
         // Early-stopped sessions resume at the assistant tool-use turn, before synthetic denials.
         let passthroughToolCallAssistantUuid = passthrough && isResume ? cachedSession?.passthroughToolCallAssistantUuid : undefined
@@ -5826,7 +5951,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const msgCount = Array.isArray(body.messages) ? body.messages.length : 0
         const toolCount = body.tools?.length ?? 0
         const sdkSnapshot = sdkSemaphore.snapshot
-        const requestLogLine = `${requestMeta.requestId} adapter=${adapter.name}${requestSource ? ` source=${requestSource}` : ""}${profile.id !== "default" ? ` profile=${profile.id}${routingMode === "sticky" ? "(sticky)" : options.forcedProfileId ? "(priority)" : ""}` : ""} model=${model} stream=${stream} tools=${toolCount} lineage=${lineageType} session=${resumeSessionId?.slice(0, 8) || "new"}${isUndo && undoRollbackUuid ? ` rollback=${undoRollbackUuid.slice(0, 8)}` : ""}${divergedReason ? ` diverged=${divergedReason}` : ""}${auxiliaryFork ? (isResume ? ` auxiliary=fork${auxiliaryForkShape ? `:${auxiliaryForkShape}` : ""}` : ` auxiliary=replay:${auxiliaryRefusal}`) : ""}${executionReplayReason ? ` replay=${executionReplayReason.replaceAll("_", "-")}` : ""}${agentMode ? ` agent=${agentMode}` : ""} sdkActive=${sdkSnapshot.active}/${sdkSnapshot.limit} sdkQueued=${sdkSnapshot.queued} sessionWait=${requestMeta.sessionQueueWaitMs}ms msgCount=${msgCount}`
+        const requestLogLine = `${requestMeta.requestId} adapter=${adapter.name}${requestSource ? ` source=${requestSource}` : ""}${profile.id !== "default" ? ` profile=${profile.id}${routingMode === "sticky" ? "(sticky)" : options.forcedProfileId ? "(priority)" : ""}` : ""} model=${model} stream=${stream} tools=${toolCount} lineage=${lineageType} session=${resumeSessionId?.slice(0, 8) || "new"}${isUndo && undoRollbackUuid ? ` rollback=${undoRollbackUuid.slice(0, 8)}` : ""}${divergedReason ? ` diverged=${divergedReason}` : ""}${attribution.branch ? ` branch=${attribution.branch}${isResume && forkShape ? ` over=${forkShape}` : ""}` : borrowedFork ? (isResume ? ` auxiliary=fork${forkShape ? `:${forkShape}` : ""}` : ` auxiliary=replay:${forkRefused}`) : ""}${executionReplayReason ? ` replay=${executionReplayReason.replaceAll("_", "-")}` : ""}${agentMode ? ` agent=${agentMode}` : ""} sdkActive=${sdkSnapshot.active}/${sdkSnapshot.limit} sdkQueued=${sdkSnapshot.queued} sessionWait=${requestMeta.sessionQueueWaitMs}ms msgCount=${msgCount}`
         plog(`[PROXY] ${requestLogLine} msgs=${msgSummary}`)
         diagnosticLog.session(`${requestLogLine}`, requestMeta.requestId)
 
@@ -5924,7 +6049,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             ]
           } else if (resumeFrom !== undefined && resumeFrom < allMessages.length) {
             priorTurnPrefix = priorSameTurnPrefix(allMessages, resumeFrom)
-            messagesToConvert = auxiliaryResume && lineageResult === auxiliaryResume && forkDelta
+            messagesToConvert = borrowedResume && lineageResult === borrowedResume && forkDelta
               ? forkDelta
               : allMessages.slice(resumeFrom)
           } else {
@@ -5942,8 +6067,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Rewinding to a tool-use checkpoint is valid only when the immediate
         // delta settles that exact batch. Coalesce any subsequent queued user
         // turns so multimodal tool results remain on the final SDK input.
-        // An auxiliary fork already settled its delta before it was logged.
-        const checkpointContinuation = auxiliaryResume && lineageResult === auxiliaryResume && forkCheckpointDelta
+        // A borrowed fork already settled its delta before it was logged.
+        const checkpointContinuation = borrowedResume && lineageResult === borrowedResume && forkCheckpointDelta
           ? forkCheckpointDelta
           : coalesceCompleteToolResultContinuation(
             messagesToConvert,
@@ -5959,7 +6084,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           trailingSystemReminderOptions,
         )
         if (checkpointContinuation) {
-          const checkpointIds = auxiliaryResume && lineageResult === auxiliaryResume && forkCheckpointDelta
+          const checkpointIds = borrowedResume && lineageResult === borrowedResume && forkCheckpointDelta
             ? (forkPending ?? [])
             : (passthroughToolCallIds ?? [])
           coalesceCappedDelta = (capped) =>
@@ -6015,7 +6140,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // session it read qualifies; side requests and priority publications
       // keep their existing abort handling.
       const interruptCandidate = interruptCandidateOf({
-        sideRequest: isIndependentSession || requestMeta.auxiliaryRequest === true,
+        sideRequest: isIndependentSession || borrowsForkSource,
         priorityPublication: Boolean(options.priorityPublication),
         lineage: lineageResult,
         isResume,
@@ -6071,6 +6196,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const instructionPlan = instructionSections
         ? planInstructionSections(cachedSession?.instructionSections, instructionSections, !freshReplay)
         : undefined
+      // The child's own prompt decides what later turns compare against, but
+      // a file only the parent's prompt names was not withdrawn: the child
+      // agent simply does not send it.
+      if (instructionPlan && instructionSections && branch && borrowsForkSource && !freshReplay) {
+        instructionPlan.change.removed = 0
+        instructionPlan.state = instructionSectionState(instructionSections)
+      }
       // A fallback that replays into a fresh session renders the current prompt.
       let instructionSectionPublication = instructionPlan?.state
       const publishFreshInstructionSections = () => {
@@ -6135,14 +6267,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // crash before target publication could leave the still-current source
         // unpinned and eligible for deletion.
         //
-        // An auxiliary fork neither attaches nor registers its source: it
-        // resumes only a source the mapping already names (see the
-        // auxiliaryResume lineage) and holds no turn lease, so the
-        // conversation's own turn may publish and retire that source
-        // meanwhile. Registering it would revive a retired transcript; a
-        // source that is gone is refused by the SDK, and the side call then
-        // replays fresh.
-        if (independentCause !== "auxiliary-request") {
+        // A borrowed source is neither attached nor registered: the fork
+        // resumes only a source its mapping already names (see borrowedResume)
+        // and holds no turn lease on that conversation, whose own turn may
+        // publish and retire the source meanwhile. Registering it would revive
+        // a retired transcript; a source that is gone is refused by the SDK,
+        // and the request then replays fresh.
+        if (!borrowsForkSource) {
           const attachedGeneration = lifecycleMappingKey
             ? await inDurableOrder(() => attachPinnedTranscript(
               managedForkSource!,
@@ -6273,6 +6404,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           && requestTools.length === 0 && cached && cached.sdkSessionId === toolInheritanceSessionId && cached.tools.length > 0) {
           requestTools = cached.tools
           plog(`[PROXY] ${requestMeta.requestId} tools_restored: client sent 0 tools but continued branch had ${cached.tools.length} — reusing cached tools to preserve prompt cache`)
+        }
+      }
+      // Tool definitions open the cached prefix, so a branch that sends none
+      // takes the ones its parent's session was served with.
+      const parentTools = branchParentKey && resumeSessionId ? sessionToolCache.get(branchParentKey) : undefined
+      if (passthrough && parentTools?.sdkSessionId === resumeSessionId && parentTools?.tools.length) {
+        if (requestTools.length === 0) {
+          requestTools = parentTools.tools
+          plog(`[PROXY] ${requestMeta.requestId} tools_restored: branch sent 0 tools — reusing the parent's ${requestTools.length} to preserve prompt cache`)
+        } else if (computeToolSetKey(requestTools) !== computeToolSetKey(parentTools.tools)) {
+          plog(`[PROXY] ${requestMeta.requestId} branch_tools_differ: branch sent ${requestTools.length} tools, its parent ${parentTools.tools.length} — the parent's prompt cache cannot be read`)
         }
       }
       // Fold mid-conversation tool_addition/tool_removal blocks after cache
@@ -6626,7 +6768,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // issue asked for regardless of which fix landed.
         const pinnedDefer = clientToolSearch
           ? undefined
-          : profileSessionId ? sessionDeferPin.get(profileSessionId) : undefined
+          : profileSessionId ? sessionDeferPin.get(branchParentKey ?? profileSessionId) : undefined
         const liveDefer = resolveAutoDeferDecision(registrationTools, coreNamesForDefer, undefined)
         const buildDefer = resolveAutoDeferDecision(registrationTools, coreNamesForDefer, pinnedDefer)
         if (buildDefer !== liveDefer) {
@@ -7120,7 +7262,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // happens to report 1 look like the proxy's own cap.
                 let attemptMaxTurns: number | undefined
                 try {
-                  if (resumeSessionId) resumedMappingMayBeAdvanced = true
+                  if (resumeSessionId && !borrowsForkSource) resumedMappingMayBeAdvanced = true
                   const attemptQuery = buildQueryOptions({
                     prompt: makePrompt(), model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                     passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse, liftSingleTurnCap: singleTurnCapLifted,
@@ -7221,7 +7363,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       rollbackUuid: undoRollbackUuid,
                       resumeSessionId,
                     })
-                    plog(`[PROXY] ${requestMeta.requestId} session unusable (${refusal}), ${independentCause === "auxiliary-request" ? "replaying" : "evicting and replaying"} as fresh session`)
+                    plog(`[PROXY] ${requestMeta.requestId} session unusable (${refusal}), ${borrowsForkSource ? "replaying" : "evicting and replaying"} as fresh session`)
                     managedForkSuperseded = true
                     await abandonManagedFork("resume_replay")
                     await evictBeforeFreshFallback("resume")
@@ -8201,13 +8343,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                           earlyStopFired ? nextPassthroughToolCallAssistantUuid : null,
                           earlyStopFired ? nextPassthroughToolCallIds : null,
                           publicationTranscriptLocator(currentSessionId!),
-                          managedForkTarget?.sessionId === currentSessionId ? managedForkSource : undefined,
+                          replacedTranscript(currentSessionId!),
                           mappingExpectedGeneration,
                           options.priorityPublication,
                           !executionHistory.changed,
                           resumeContextHash,
                           instructionSectionPublication,
                           assertDurableWritesAllowed,
+                          branchOrigin,
                         ), stored => {
                           // JSON cancellation shares this request queue; SQL flags wait for COMMIT below.
                           if (stored && !bookkeepingHandle) {
@@ -8292,6 +8435,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               "Content-Type": "application/json",
               "X-Claude-Session-ID": responseSessionId,
               ...withheldHeaders,
+              ...branchHeaders(),
               ...formatCompactionHeaders(compactions),
             }
           })
@@ -8881,7 +9025,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // than from the SDK's termination wording.
                   let attemptMaxTurns: number | undefined
                   try {
-                    if (resumeSessionId) resumedMappingMayBeAdvanced = true
+                    if (resumeSessionId && !borrowsForkSource) resumedMappingMayBeAdvanced = true
                     const attemptQuery = buildQueryOptions({
                       prompt: makePrompt(), model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse, liftSingleTurnCap: singleTurnCapLifted,
@@ -8961,7 +9105,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         rollbackUuid: undoRollbackUuid,
                         resumeSessionId,
                       })
-                      plog(`[PROXY] ${requestMeta.requestId} session unusable (${refusal}), ${independentCause === "auxiliary-request" ? "replaying" : "evicting and replaying"} as fresh session`)
+                      plog(`[PROXY] ${requestMeta.requestId} session unusable (${refusal}), ${borrowsForkSource ? "replaying" : "evicting and replaying"} as fresh session`)
                       managedForkSuperseded = true
                       await abandonManagedFork("resume_replay")
                       await evictBeforeFreshFallback("resume")
@@ -9834,13 +9978,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         earlyStopFired ? nextPassthroughToolCallAssistantUuid : null,
                         earlyStopFired ? nextPassthroughToolCallIds : null,
                         publicationTranscriptLocator(currentSessionId!),
-                        managedForkTarget?.sessionId === currentSessionId ? managedForkSource : undefined,
+                        replacedTranscript(currentSessionId!),
                         mappingExpectedGeneration,
                         options.priorityPublication,
                         !executionHistory.changed,
                         resumeContextHash,
                         instructionSectionPublication,
                         assertDurableWritesAllowed,
+                        branchOrigin,
                       ), stored => {
                         // JSON cancellation shares this request queue; SQL flags wait for COMMIT below.
                         if (stored && !bookkeepingHandle) {
@@ -10194,6 +10339,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         resumeContextHash,
                         instructionSectionPublication,
                         assertDurableWritesAllowed,
+                        branchOrigin,
                       ), stored => {
                         // JSON cancellation shares this request queue; SQL flags wait for COMMIT below.
                         if (stored && !bookkeepingHandle) {
@@ -10980,13 +11126,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                         nextPassthroughToolCallAssistantUuid!,
                         nextPassthroughToolCallIds!,
                         publicationTranscriptLocator(currentSessionId!),
-                        managedForkTarget?.sessionId === currentSessionId ? managedForkSource : undefined,
+                        replacedTranscript(currentSessionId!),
                         mappingExpectedGeneration,
                         options.priorityPublication,
                         !executionHistory.changed,
                         resumeContextHash,
                         instructionSectionPublication,
                         assertDurableWritesAllowed,
+                        branchOrigin,
                       ), stored => {
                         // JSON cancellation shares this request queue; SQL flags wait for COMMIT below.
                         if (stored && !bookkeepingHandle) {
@@ -11525,6 +11672,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             "Cache-Control": "no-cache",
             Connection: "keep-alive",
             ...withheldHeaders,
+            ...branchHeaders(),
           }
         })
         responseCompletions.set(streamResponse, streamCompletion)
@@ -11794,6 +11942,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     let body: any
     let sharedSessionRevisionsAtArrival: Record<string, string | null> | undefined
     let auxiliaryRequest = false
+    let branch: RequestMeta["branch"]
     let routingTurnIdentity: RequestMeta["routingTurnIdentity"]
     try {
       try {
@@ -11834,6 +11983,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if (Array.isArray(body?.messages)) {
         routingTurnIdentity = adapter.getRoutingTurnIdentity?.(c, body)
         auxiliaryRequest = agentSessionId !== undefined && adapter.isAuxiliaryRequest?.(c, body) === true
+        branch = adapter.getBranchRequest?.(c)
+        if (branch && branch !== "invalid" && branch.kind === "once" && agentSessionId) {
+          // One answer that nothing resumes is a side request of the child.
+          if (hasOwnConversation(adapter, agentSessionId, body.messages)) branch = undefined
+          else auxiliaryRequest = true
+        }
         if (agentSessionId) {
           // Registered BEFORE the turn lease is acquired: a child queued behind
           // its own session's running turn is exactly the request a parent abort
@@ -11988,6 +12143,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
       }
 
+      // Decided under the turn lease: an earlier copy of this request may have
+      // been answered, and published, while this one waited.
+      if (branch && !auxiliaryRequest && agentSessionId && hasOwnConversation(adapter, agentSessionId, body.messages)) branch = undefined
+
       const requestMeta: RequestMeta = {
         requestId,
         clientSessionId,
@@ -12001,6 +12160,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         routingTurnIdentity,
         admissionAdapter: owner.reservation ? adapter : undefined,
         auxiliaryRequest,
+        branch,
         retainSessionTurnFence: () => { retainSessionTurnFence = true },
         cascadeSubtreeCancel,
         inflight: inflightEntry,

@@ -6,7 +6,7 @@
  */
 
 import type { Context } from "hono"
-import type { AgentAdapter, RoutingTurnIdentity } from "../adapter"
+import type { AgentAdapter, BranchRequest, RoutingTurnIdentity } from "../adapter"
 import { type FileChange, extractFileChangesFromBash } from "../fileChanges"
 import { PRIORITY_ATTESTATION_HEADER, verifyPriorityAttestation } from "../priorityAttestation"
 import { normalizeContent } from "../messages"
@@ -18,6 +18,12 @@ import { resolvePassthrough } from "../../env"
 
 function openCodeConversationId(c: Context): string | undefined {
   return (c.req.header("x-opencode-session") ?? c.req.header("x-session-affinity")) || undefined
+}
+
+/** A conversation's key from the headers that name it (see `getSessionId`). */
+function openCodeSessionKey(session: string, mode: string | undefined, agent: string | undefined): string {
+  const name = agent?.trim()
+  return mode === "subagent" && name ? `${session}#${name}` : session
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -149,9 +155,28 @@ export const openCodeAdapter: AgentAdapter = {
     // the first turn of an ordinary tool-less chat, so scoping on it broke
     // resume for those on turn 2 (5 suites red, incl. session-lineage's strict
     // continuation). A plugin too old to send the name gets today's behavior.
-    if (c.req.header("x-opencode-agent-mode") !== "subagent") return base
-    const agent = c.req.header("x-opencode-agent-name")?.trim()
-    return agent ? `${base}#${agent}` : base
+    return openCodeSessionKey(base, c.req.header("x-opencode-agent-mode"), c.req.header("x-opencode-agent-name"))
+  },
+
+  /**
+   * NOTE: OpenCode-specific. OpenCode makes a subsession that shares its
+   * parent's history up to a message, under a session id of its own. It names
+   * the parent with the parent's own identity headers: the raw session id, and
+   * `<agent name>;<mode>`, which together give the parent's key.
+   */
+  getBranchRequest(c: Context): BranchRequest | "invalid" | undefined {
+    const parent = c.req.header("x-meridian-branch-from")?.trim()
+    if (!parent) return undefined
+    const kind = c.req.header("x-meridian-branch-kind")?.trim()
+    const agent = c.req.header("x-meridian-branch-agent") ?? ""
+    const separator = agent.lastIndexOf(";")
+    const parentAgentMode = agent.slice(separator + 1).trim()
+    if ((kind !== "once" && kind !== "continue") || separator < 0 || !parentAgentMode) return "invalid"
+    const parentKey = openCodeSessionKey(parent, parentAgentMode, agent.slice(0, separator))
+    // A conversation cannot branch off itself, and one without a key has no
+    // conversation to give the branch.
+    const own = this.getSessionId(c)
+    return own === undefined || own === parentKey ? "invalid" : { kind, parentKey, parentAgentMode }
   },
 
   getClientSessionId: openCodeConversationId,

@@ -164,6 +164,12 @@ export interface RequestMetric extends RequestAttribution {
    *  - new:          first request, no stored session to compare */
   lineageType?: "continuation" | "compaction" | "undo" | "diverged" | "new"
 
+  /** How an OpenCode subsession's first request was served, as its
+   *  `x-meridian-branch` response header says: `forked` from the parent's
+   *  session, or `replayed;reason=<word>`. Updated when the SDK refused the
+   *  fork after a stream's headers were sent. Absent on every other request. */
+  branch?: string
+
   /** Whether deferred tool loading was active (auto-defer or client defer_loading) */
   hasDeferredTools?: boolean
 

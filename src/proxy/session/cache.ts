@@ -35,6 +35,7 @@ import {
   computeMessageBlockHashes,
   computeMessageHashes,
   verifyLineage,
+  type BranchOrigin,
   type SessionState,
   type TokenUsage,
   type LineageResult,
@@ -655,6 +656,7 @@ export function storeSession(
   resumeContextHash?: string,
   instructionSections?: InstructionSectionState,
   beforePublish?: () => void,
+  branchOrigin?: BranchOrigin,
 ): StoredSessionGeneration | false | Promise<StoredSessionGeneration | false> {
   if (!claudeSessionId) return false
   const epoch = cacheEpoch
@@ -708,6 +710,7 @@ export function storeSession(
       clientLineageHash,
       resumeContextHash,
       instructionSections,
+      branchOrigin,
       messageHashes,
       sdkMessageUuids: publishedUuids,
       contextUsage,
@@ -760,6 +763,7 @@ export function storeSession(
       resumeContextHash ?? null,
       instructionSections ?? null,
       beforePublish,
+      branchOrigin,
     )
   }
   return mapStoreMutation(storedGeneration, generation => {

@@ -27,6 +27,7 @@ import { openCodeAdapter } from "./opencode"
 export const openAiAdapter: AgentAdapter = {
   ...openCodeAdapter,
   name: "openai",
+  getBranchRequest: undefined,
 
   /**
    * NOTE: agent-specific (OpenAI). Generic OpenAI clients have no

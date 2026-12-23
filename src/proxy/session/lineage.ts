@@ -37,6 +37,14 @@ export function normalizeContextUsage(usage: TokenUsage): TokenUsageIteration {
  *  required to classify a mutation as compaction rather than a branch. */
 export const MIN_SUFFIX_FOR_COMPACTION = 2
 
+/** Where a branched conversation came from, kept with its mapping. */
+export interface BranchOrigin {
+  /** Session key of the conversation the first branch was made from. */
+  readonly rootKey: string
+  /** Agent mode that decides the model tier, inherited down the branches. */
+  readonly agentMode: string
+}
+
 export interface SessionState {
   claudeSessionId: string
   lastAccess: number
@@ -547,15 +555,51 @@ export type AuxiliaryForkRefusal =
    *  flight and a side prompt of user text and system notes. */
   | "not-side-prompt"
 
-/** An auxiliary request the conversation's session can answer as a fork. */
-export type AuxiliaryFork = {
+/** Why a branch was answered from a fresh replay (branchLineage). Fixed words,
+ *  sent to the client in the `x-meridian-branch` header. */
+export type BranchRefusal =
+  /** No mapping under the parent's key. */
+  | "no-parent-session"
+  /** The two histories part before the point the child branches from. */
+  | "history-mismatch"
+  /** The parent's mapping withholds or lacks its proof (a stopped turn, a legacy entry). */
+  | "unproved-history"
+  /** Nothing new follows the shared history. */
+  | "no-new-prompt"
+  /** The histories share no assistant message, so there is nothing to fork at. */
+  | "no-shared-reply"
+  /** The reply to fork at has no SDK UUID (the parent replayed since). */
+  | "no-rollback-point"
+  /** The child does not settle the tool calls of the reply it forks at. */
+  | "pending-tool"
+  /** The child holds more than one reply the parent's session lacks. */
+  | "beyond-parent"
+
+/** A request another conversation's session can answer as a fork. */
+export type SessionFork<Refusal extends string> = {
   lineage: LineageResult
-  refusal?: AuxiliaryForkRefusal
-  /** Messages `[from, to)` hold the reply still streaming when the side call
-   *  started, with any results the client filled in for its tool calls. The
-   *  session never received them; the fork omits them. */
+  refusal?: Refusal
+  /** Messages `[from, to)` hold a reply the session never received, with any
+   *  results the client filled in for its tool calls. A side call's fork omits
+   *  them; a branch hands them to the model as text. */
   inFlight?: { from: number; to: number }
+  /** The SDK assistant UUID to fork at, when the fork point is an older reply
+   *  without tool calls. An older tool call is the lineage's own checkpoint. */
+  rewindUuid?: string
 }
+
+/** An auxiliary request the conversation's session can answer as a fork. */
+export type AuxiliaryFork = SessionFork<AuxiliaryForkRefusal>
+/** A subsession's first request its parent's session can answer as a fork. */
+export type BranchFork = SessionFork<BranchRefusal>
+
+type ContentBlock = { type?: unknown; id?: unknown; tool_use_id?: unknown } | null
+const contentBlocks = (content: unknown): ContentBlock[] => Array.isArray(content) ? content : []
+const toolCallIds = (content: unknown): unknown[] =>
+  contentBlocks(content).filter(block => block?.type === "tool_use").map(block => block!.id)
+const toolResultIds = (content: unknown): unknown[] =>
+  contentBlocks(content).filter(block => block?.type === "tool_result").map(block => block!.tool_use_id)
+const isUserOrNote = (role: string): boolean => role === "user" || role === "system"
 
 /**
  * The lineage an auxiliary request is served from, given the conversation's
@@ -593,28 +637,23 @@ export function auxiliaryLineage(
   if (result.type !== "continuation") return replay(`lineage-${result.type}`)
   if (result.resumeContentFrom !== undefined) return replay("partial-message")
   const pending = new Set(result.session.passthroughToolCallIds ?? [])
-  const blocks = (content: unknown): Array<{ type?: unknown; id?: unknown; tool_use_id?: unknown } | null> =>
-    Array.isArray(content) ? content : []
-  const textOnly = (content: unknown): boolean => typeof content === "string" || blocks(content).every(block => block?.type === "text")
-  const callIds = (content: unknown) => blocks(content).filter(block => block?.type === "tool_use").map(block => block!.id)
-  const resultIds = (content: unknown) => blocks(content).filter(block => block?.type === "tool_result").map(block => block!.tool_use_id)
-  const isNote = (role: string) => role === "user" || role === "system"
+  const textOnly = (content: unknown): boolean => typeof content === "string" || contentBlocks(content).every(block => block?.type === "text")
 
   let side = messages.length
-  while (side > result.resumeFrom && isNote(messages[side - 1]!.role) && textOnly(messages[side - 1]!.content)) side--
+  while (side > result.resumeFrom && isUserOrNote(messages[side - 1]!.role) && textOnly(messages[side - 1]!.content)) side--
   if (!messages.slice(side).some(message => message.role === "user")) return replay("not-side-prompt")
 
   let next = result.resumeFrom
   // Over a pending checkpoint the echo is the reply calling those tools; a
   // reply without calls only echoes a completed turn.
   const echoes = (content: unknown): boolean => {
-    const calls = callIds(content)
+    const calls = toolCallIds(content)
     return calls.every(id => pending.has(id as string)) && (pending.size === 0 || calls.length > 0)
   }
   while (next < side && messages[next]!.role === "assistant" && echoes(messages[next]!.content)) next++
   const settled = new Set<unknown>()
-  for (; next < side && isNote(messages[next]!.role); next++) {
-    for (const id of resultIds(messages[next]!.content)) {
+  for (; next < side && isUserOrNote(messages[next]!.role); next++) {
+    for (const id of toolResultIds(messages[next]!.content)) {
       if (!pending.has(id as string) || settled.has(id)) return replay("not-side-prompt")
       settled.add(id)
     }
@@ -624,15 +663,15 @@ export function auxiliaryLineage(
   let inFlight: AuxiliaryFork["inFlight"]
   if (next < side && messages[next]!.role === "assistant") {
     const from = next++
-    const calls = callIds(messages[from]!.content)
+    const calls = toolCallIds(messages[from]!.content)
     if (calls.some(id => pending.has(id as string))) return replay("not-side-prompt")
     const filled = next < side && messages[next]!.role === "user" ? messages[next]!.content : undefined
-    const filledIds = resultIds(filled)
+    const filledIds = toolResultIds(filled)
     if (calls.length > 0) {
       // The client fills in a result for every call it made; without one the
       // request is not a turn in flight but a history the session never had.
       const filledSet = new Set(filledIds)
-      if (filledIds.length !== blocks(filled).length || filledSet.size !== filledIds.length || filledSet.size !== calls.length
+      if (filledIds.length !== contentBlocks(filled).length || filledSet.size !== filledIds.length || filledSet.size !== calls.length
         || !calls.every(id => typeof id === "string" && filledSet.has(id))) return replay("not-side-prompt")
       next++
     }
@@ -640,6 +679,94 @@ export function auxiliaryLineage(
   }
   if (next !== side) return replay("not-side-prompt")
   return inFlight ? { lineage: result, inFlight } : { lineage: result }
+}
+
+/**
+ * The lineage a subsession's first request is served from, given its parent
+ * conversation's own lineage for the child's body.
+ *
+ * The child's history is the parent's up to some message, plus a new prompt.
+ * It is resumed as a fork of the parent's SDK session at the last reply the
+ * two histories share:
+ *
+ * - the session's own last reply, or its pending tool call: the session's end
+ *   or checkpoint, as the parent's next turn would resume it;
+ * - an older reply, when the child branches from an earlier point or its
+ *   history stops before the session's last reply: that reply's SDK UUID, as
+ *   an undo forks. An older tool call is returned as the checkpoint the
+ *   session had then, so the results settle it natively.
+ *
+ * What follows is user input: the results settling exactly the calls of that
+ * reply, then the prompt, which OpenCode sends in the same user message as the
+ * results. One reply the session never received may stand in between, the one
+ * the parent is still streaming (`inFlight`). The caller must hand it to the
+ * model: unlike a side call's fork, a branch may be published, and a session
+ * that silently lacked a message the client shows would diverge from it.
+ */
+export function branchLineage(
+  result: LineageResult,
+  messages: ReadonlyArray<{ role: string; content: unknown }>,
+): BranchFork {
+  const replay = (refusal: BranchRefusal): BranchFork =>
+    ({ lineage: { type: "diverged", reason: "independent-request" }, refusal })
+  if (result.type === "diverged") {
+    switch (result.reason) {
+      case "not-found": return replay("no-parent-session")
+      case "unverifiable": return replay("unproved-history")
+      case "replayed-request": return replay("no-new-prompt")
+      default: return replay("history-mismatch")
+    }
+  }
+  if (result.type === "compaction") return replay("history-mismatch")
+  const stored = result.session
+  if (!stored.lineageHash) return replay("unproved-history")
+
+  // Leading messages both histories hold, and whether they are all the parent's.
+  const shared = result.type === "undo" ? result.prefixOverlap : result.resumeFrom
+  const holdsAll = result.type === "continuation" && result.resumeContentFrom === undefined
+  const echo = holdsAll ? messages[shared] : undefined
+  const pending = stored.passthroughToolCallIds ?? []
+  const echoed = echo?.role === "assistant" ? toolCallIds(echo.content) : undefined
+  let session = stored
+  let reply = shared
+  let rewindUuid: string | undefined
+  if (!echoed || echoed.length !== pending.length || !pending.every(id => echoed.includes(id))) {
+    do reply-- ; while (reply >= 0 && messages[reply]!.role !== "assistant")
+    if (reply < 0) return replay("no-shared-reply")
+    const uuid = stored.sdkMessageUuids?.[reply]
+    if (!uuid) return replay("no-rollback-point")
+    const calls = toolCallIds(messages[reply]!.content).filter((id): id is string => typeof id === "string")
+    if (calls.length === 0) rewindUuid = uuid
+    session = {
+      ...stored,
+      messageCount: reply,
+      lineageHash: computeLineageHash(messages.slice(0, reply)),
+      messageHashes: stored.messageHashes?.slice(0, reply),
+      messageBlockHashes: stored.messageBlockHashes?.slice(0, reply),
+      sdkMessageUuids: stored.sdkMessageUuids?.slice(0, reply + 1),
+      passthroughToolCallAssistantUuid: calls.length > 0 ? uuid : undefined,
+      passthroughToolCallIds: calls.length > 0 ? calls : undefined,
+    }
+  }
+
+  const unsettled = new Set<unknown>(session.passthroughToolCallIds ?? [])
+  let next = reply + 1
+  for (; next < messages.length && isUserOrNote(messages[next]!.role); next++) {
+    for (const id of toolResultIds(messages[next]!.content)) {
+      if (!unsettled.delete(id)) return replay("pending-tool")
+    }
+  }
+  if (unsettled.size > 0) return replay("pending-tool")
+  const inFlight = next < messages.length ? { from: next, to: messages.length } : undefined
+  const prompt = messages.slice(inFlight ? inFlight.from + 1 : reply + 1)
+  if (prompt.some(message => message.role === "assistant")) return replay("beyond-parent")
+  if (!prompt.some(message => message.role === "user" && (typeof message.content === "string"
+    || contentBlocks(message.content).some(block => block?.type !== "tool_result")))) return replay("no-new-prompt")
+  return {
+    lineage: { type: "continuation", session, resumeFrom: reply, ...(result.regrouped ? { regrouped: result.regrouped } : {}) },
+    ...(inFlight ? { inFlight } : {}),
+    ...(rewindUuid ? { rewindUuid } : {}),
+  }
 }
 
 /**

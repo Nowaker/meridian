@@ -16,7 +16,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, isAbsolute, join } from "node:path"
-import type { TokenUsage } from "./session/lineage"
+import type { BranchOrigin, TokenUsage } from "./session/lineage"
 import { isInstructionSectionState, type InstructionSectionState } from "./session/instructionSections"
 import {
   fileDigest,
@@ -74,6 +74,8 @@ export interface StoredSession {
   currentTranscript?: TranscriptLocator
   /** Transcript location retained when the session mapping is replaced. */
   previousTranscript?: TranscriptLocator
+  /** Set on a conversation that began as a branch of another one, for its lifetime. */
+  branchOrigin?: BranchOrigin
 }
 
 export type StoredSessionGeneration = string
@@ -306,6 +308,12 @@ function isTranscriptLocator(value: unknown, expectedSessionId: string): value i
       || (typeof locator.lifecycleGeneration === "string" && locator.lifecycleGeneration.length > 0))
 }
 
+function isBranchOrigin(value: unknown): value is BranchOrigin {
+  if (!value || typeof value !== "object") return false
+  const { rootKey, agentMode } = value as Record<string, unknown>
+  return typeof rootKey === "string" && rootKey.length > 0 && typeof agentMode === "string"
+}
+
 function validateStoredSession(key: string, value: unknown): asserts value is StoredSession {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(`session store entry ${JSON.stringify(key)} must be an object`)
@@ -336,6 +344,9 @@ function validateStoredSession(key: string, value: unknown): asserts value is St
   )) throw new Error(`session store entry ${JSON.stringify(key)} has invalid resumeContextHash`)
   if (entry.instructionSections !== undefined && !isInstructionSectionState(entry.instructionSections)) {
     throw new Error(`session store entry ${JSON.stringify(key)} has invalid instructionSections`)
+  }
+  if (entry.branchOrigin !== undefined && !isBranchOrigin(entry.branchOrigin)) {
+    throw new Error(`session store entry ${JSON.stringify(key)} has invalid branchOrigin`)
   }
   const stringArrays = ["messageHashes", "passthroughToolCallIds"] as const
   for (const field of stringArrays) {
@@ -1321,6 +1332,9 @@ function isPriorityRollbackMapping(meta: SessionStoreMeta, key: string): boolean
     && Object.values(meta.priorityRollbackMappings).some((rollback) => rollback.mappingKey === key)
 }
 
+const branchOriginField = (origin: BranchOrigin | undefined): Pick<StoredSession, "branchOrigin"> =>
+  origin ? { branchOrigin: { rootKey: origin.rootKey, agentMode: origin.agentMode } } : {}
+
 export async function storeSharedSession(
   key: string,
   claudeSessionId: string,
@@ -1339,6 +1353,7 @@ export async function storeSharedSession(
   resumeContextHash?: string | null,
   instructionSections?: InstructionSectionState | null,
   beforePublish?: () => void,
+  branchOrigin?: BranchOrigin,
 ): Promise<StoredSessionGeneration | false> {
   // Capture caller-owned history before the queue or disk yields. Validation
   // and publication must refer to the same values even if the caller reuses
@@ -1425,6 +1440,7 @@ export async function storeSharedSession(
       ...(resolvedCurrentTranscript ? { currentTranscript: { ...resolvedCurrentTranscript } } : {}),
       ...(previousTranscript ? { previousTranscript: { ...previousTranscript } } : {}),
       ...(previousClaudeSessionId ? { previousClaudeSessionId } : {}),
+      ...branchOriginField(branchOrigin ?? existing?.branchOrigin),
     }
 
     // Prune only mappings that are not exact route authorities. If the
@@ -1623,6 +1639,7 @@ export interface SharedSessionAndPriorityAssignmentOptions {
   clientLineageHash?: string
   resumeContextHash?: string
   instructionSections?: InstructionSectionState
+  branchOrigin?: BranchOrigin
   messageHashes: string[]
   sdkMessageUuids?: Array<string | null>
   contextUsage?: TokenUsage
@@ -1759,6 +1776,7 @@ export async function storeSharedSessionAndPriorityAssignment(
       ...(resolvedCurrentTranscript ? { currentTranscript: { ...resolvedCurrentTranscript } } : {}),
       ...(previousTranscript ? { previousTranscript: { ...previousTranscript } } : {}),
       ...(previousClaudeSessionId ? { previousClaudeSessionId } : {}),
+      ...branchOriginField(options.branchOrigin ?? existing?.branchOrigin),
     }
     document.sessions[options.key] = stored
     const mappingGeneration = getStoredSessionGeneration(stored, options.key)

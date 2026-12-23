@@ -233,6 +233,14 @@ describe("SqliteTelemetryStore", () => {
     expect(summary.upstreamTtft.p50).toBe(2000)
   })
 
+  it("keeps how a branch was served", () => {
+    store.record(makeMetric({ requestId: "branch", branch: "replayed;reason=other-account" }))
+    store.record(makeMetric({ requestId: "plain" }))
+    const rows = Object.fromEntries(store.getRecent({ limit: 2 }).map(row => [row.requestId, row]))
+    expect(rows.branch!.branch).toBe("replayed;reason=other-account")
+    expect(rows.plain!).not.toHaveProperty("branch")
+  })
+
   it("returns the latest successful metric for an SDK session", () => {
     store.record(makeMetric({ requestId: "older-ok", sdkSessionId: "sdk-1", inputTokens: 100 }))
     store.record(makeMetric({ requestId: "latest-error", sdkSessionId: "sdk-1", error: "api_error", inputTokens: 200 }))
