@@ -12,7 +12,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { platform } from "node:os"
 import { dirname, join } from "node:path"
 import { defaultConfigDir } from "../configDir"
-import { liveDefault } from "../liveState"
+import { chosenDirectory, liveDefault } from "../liveState"
 
 export const PRIORITY_ATTESTATION_HEADER = "x-meridian-opencode-turn"
 export const PRIORITY_ATTESTATION_KEY_ENV = "MERIDIAN_OPENCODE_ATTESTATION_KEY"
@@ -46,7 +46,9 @@ export class InvalidPriorityAttestationKeyError extends Error {
 }
 
 function configDirectory(): string {
-  return process.env.MERIDIAN_CONFIG_DIR ?? liveDefault(defaultConfigDir(), "set MERIDIAN_CONFIG_DIR to a scratch directory")
+  const isolation = "set MERIDIAN_CONFIG_DIR to a scratch directory"
+  const chosen = process.env.MERIDIAN_CONFIG_DIR
+  return chosen === undefined ? liveDefault(defaultConfigDir(), isolation) : chosenDirectory(chosen, defaultConfigDir(), isolation)
 }
 
 export function priorityAttestationKeyPath(): string {

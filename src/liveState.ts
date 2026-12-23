@@ -56,6 +56,12 @@ export function liveDefault(path: string, isolation: string): string {
   return path
 }
 
+/** `path`, chosen explicitly. A test process may not name the live default (`standard`), or a place inside it, either. */
+export function chosenDirectory(path: string, standard: string, isolation: string): string {
+  if (inTestProcess() && (inside(resolve(path), resolve(standard)) || inside(real(path), real(standard)))) liveDefault(standard, isolation)
+  return path
+}
+
 /** Before a `claude auth` command: only a fake one, in the temporary directory, may run in a test process. */
 export function refuseInstalledClaude(executable: string): void {
   if (inTestProcess() && !inTemporaryDirectory(executable)) {
@@ -63,8 +69,14 @@ export function refuseInstalledClaude(executable: string): void {
   }
 }
 
-/** Before a turn: the installed Claude may run in a test process whose login and transcripts are all scratch (`directories`). */
-export function refuseClaudeOnLiveLogin(executable: string | undefined, directories: readonly string[]): void {
-  if (!inTestProcess() || (executable !== undefined && directories.every(inTemporaryDirectory))) return
-  refuseInstalledClaude(executable ?? "the SDK's default path")
+/**
+ * Before a turn: the installed Claude may run in a test process whose login and
+ * transcripts are all scratch. A scratch home is not enough: without
+ * CLAUDE_CONFIG_DIR, Claude Code on macOS uses the default Keychain item.
+ */
+export function refuseClaudeOnLiveLogin(executable: string | undefined, configDir: string | undefined, secureStorageDir: string | undefined): void {
+  if (!inTestProcess()) return
+  const scratch = configDir !== undefined && inTemporaryDirectory(configDir)
+    && (secureStorageDir === undefined || inTemporaryDirectory(secureStorageDir))
+  if (executable === undefined || !scratch) refuseInstalledClaude(executable ?? "the SDK's default path")
 }

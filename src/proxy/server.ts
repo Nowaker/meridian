@@ -2059,9 +2059,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       try {
         const env = params.options?.env ?? process.env
-        const secureStorage = env.CLAUDE_SECURESTORAGE_CONFIG_DIR
         refuseClaudeOnLiveLogin(params.options?.pathToClaudeCodeExecutable,
-          [resolveQueryConfigDir(env, false, params.options?.cwd), ...(secureStorage ? [secureStorage] : [])])
+          env.CLAUDE_CONFIG_DIR ? resolveQueryConfigDir(env, false, params.options?.cwd) : undefined,
+          env.CLAUDE_SECURESTORAGE_CONFIG_DIR || undefined)
       } catch (refusal) {
         if (process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE !== "1") throw refusal
         // Most tests install an SDK double, which starts no process and never calls this.

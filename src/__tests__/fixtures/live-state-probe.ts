@@ -71,6 +71,22 @@ test.each(uses)("%s is refused and names its isolation", async (_what, use, isol
   expect(String((error as Error).message)).toContain(isolation)
 })
 
+const named: ReadonlyArray<readonly [name: string, live: string, use: () => unknown]> = [
+  ["MERIDIAN_SESSION_DIR", join(homedir(), ".cache", "meridian"), () => clearSessionCache()],
+  ["MERIDIAN_CONFIG_DIR", join(homedir(), ".config", "meridian"), () => setSetting("telemetryPersist", true)],
+  ["MERIDIAN_CONFIG_DIR", join(homedir(), ".config", "meridian"), () => ensurePriorityAttestationKey()],
+]
+
+test.each(named)("naming the live directory in %s is refused as well", async (name, live, use) => {
+  process.env[name] = live
+  try {
+    const error = await Promise.resolve().then(use).then(() => undefined, (thrown: unknown) => thrown)
+    expect(String((error as Error | undefined)?.message)).toMatch(REFUSED)
+  } finally {
+    delete process.env[name]
+  }
+})
+
 test("the default login file is neither read nor written", async () => {
   setCredentialStorePlatformForTests("linux")
   const store = createPlatformCredentialStore()
@@ -102,12 +118,16 @@ async function withInstalledClaude(use: () => unknown, env: Record<string, strin
   const set: Record<string, string> = { MERIDIAN_CONFIG_DIR: isolated, MERIDIAN_SESSION_DIR: isolated, MERIDIAN_CLAUDE_PATH: installed,
     MERIDIAN_DESIGN_TOKEN_PATH: join(isolated, "design-token.json"), MERIDIAN_CODEX_POOL_PATH: join(isolated, "codex-pool.json"),
     MERIDIAN_UPDATE_CHECK_PATH: join(isolated, "update-check.json"), MERIDIAN_PLUGIN_UPDATE_CHECK_PATH: join(isolated, "plugin-update-check.json"), ...env }
+  const before = { ...process.env }
   Object.assign(process.env, set)
   try {
     const said = await Promise.resolve().then(use).then(String, String)
     return { ran: existsSync(ran) ? readFileSync(ran, "utf8") : "", said }
   } finally {
-    for (const key of Object.keys(set)) delete process.env[key]
+    for (const key of Object.keys(set)) {
+      if (before[key] === undefined) delete process.env[key]
+      else process.env[key] = before[key]
+    }
     for (const path of [installed, ran]) rmSync(path, { force: true })
   }
 }
@@ -128,6 +148,8 @@ const launches: ReadonlyArray<readonly [what: string, use: () => unknown, env: R
   ["`meridian profile login`", () => profileLogin("live"), {}],
   ["a turn", claudeTurn, {}],
   ["a turn without the process gate", claudeTurn, { MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE: "1" }],
+  // Its .claude would be scratch, but the login could still be the default Keychain item.
+  ["a turn in a scratch home without CLAUDE_CONFIG_DIR", claudeTurn, { HOME: isolated }],
 ]
 
 test.each(launches)("%s does not start the installed Claude on a live login", async (what, use, env) => {
