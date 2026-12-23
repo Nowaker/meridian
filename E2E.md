@@ -9934,6 +9934,18 @@ session at its checkpoint and return the nonce. `--expect-digest` inverts the
 deferred count for a build without the fix. Unchanged `main` before #1370 made
 three model requests per deferred hand-off. Costs a few cents of real tokens.
 
+## OpenCode branch off a parent
+
+`ANTHROPIC_API_KEY=... bun scripts/e2e-opencode-branch-live.mjs [--aged]` starts
+a scratch Meridian on an API-key account and sends a three-turn parent, `continue`
+branches at each of its replies, a `once` branch, the same history without the
+branch headers, and the next turns of a branch and of the parent. It prints the
+uncached, cache-read and cache-write tokens of each and asserts that every branch
+forked and that the branch at the end and the parent's next turn read at least
+95% of the parent's cached history. Ten model requests. It sends the headers
+itself, so it does not prove that the OpenCode plugin does. Recorded run:
+`docs/maintenance/evidence/opencode-branch-20261223/README.md`.
+
 ## ToolSearch under the client prefix
 
 `bun scripts/e2e-prefixed-toolsearch.mjs [--stream]` drives the real SDK and
