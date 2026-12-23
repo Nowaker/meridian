@@ -528,6 +528,8 @@ describe("Pi extension requests on the wire", () => {
     savedKey = process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY
     process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY = KEY.toString("base64url")
     server = Bun.serve({
+      // On the wildcard address, another service listening on this port of 127.0.0.1 would answer instead.
+      hostname: "127.0.0.1",
       port: 0,
       fetch(request) {
         received.push(request.headers)
