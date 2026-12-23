@@ -710,8 +710,8 @@ describe("buildQueryOptions", () => {
     expect(sp.type).toBe("preset")
     expect(sp.preset).toBe("claude_code")
     expect(sp.append).toStartWith("Be helpful")
-    // Every preset request also carries the gitStatus provenance note (#694).
-    expect(sp.append).toContain(GIT_STATUS_PROVENANCE_NOTE)
+    // Passthrough runs without the CLI's gitStatus block, so without its note.
+    expect(sp.append).not.toContain(GIT_STATUS_PROVENANCE_NOTE)
   })
 
   it("appends only Meridian's own note when settingSources set but no systemContext", () => {
@@ -949,8 +949,8 @@ describe("buildQueryOptions", () => {
     expect(sp.type).toBe("preset")
     expect(sp.preset).toBe("claude_code")
     expect(sp.append).toStartWith("Agent instructions")
-    // Every preset request also carries the gitStatus provenance note (#694).
-    expect(sp.append).toContain(GIT_STATUS_PROVENANCE_NOTE)
+    // Passthrough runs without the CLI's gitStatus block, so without its note.
+    expect(sp.append).not.toContain(GIT_STATUS_PROVENANCE_NOTE)
   })
 
   it("skips preset when codeSystemPrompt is false in normal mode", () => {
@@ -1040,8 +1040,8 @@ describe("buildQueryOptions", () => {
     const sp = (result.options as any).systemPrompt
     expect(sp.type).toBe("preset")
     expect(sp.append).toStartWith("Agent instructions")
-    // Every preset request also carries the gitStatus provenance note (#694).
-    expect(sp.append).toContain(GIT_STATUS_PROVENANCE_NOTE)
+    // Passthrough runs without the CLI's gitStatus block, so without its note.
+    expect(sp.append).not.toContain(GIT_STATUS_PROVENANCE_NOTE)
     const opts = result.options as any
     expect(opts.settingSources).toEqual([])
   })

@@ -121,12 +121,31 @@ describe("buildQueryOptions — gitStatus note placement", () => {
     expect(options.systemPrompt).toBe(REPLAY_PROVENANCE_NOTE)
   })
 
-  it("applies to passthrough requests, where the bug was reported", () => {
-    // #694 came from OpenCode, which defaults to passthrough. Passthrough turns
-    // are exactly the ones that re-query most often (once per tool round-trip),
-    // so they refresh the block most often.
-    const append = presetAppend({ codeSystemPrompt: true, passthrough: true })
-    expect(append).toContain(GIT_STATUS_PROVENANCE_NOTE.trim())
+  // A passthrough child's gitStatus describes the proxy's own checkout, not the
+  // client's project, and computing it ran about five git processes per start.
+  it("turns the CLI's git context off for passthrough and drops the note with it", () => {
+    const { options } = buildQueryOptions(ctx({ codeSystemPrompt: true, passthrough: true }))
+    expect(options.env?.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS).toBe("1")
+    const sp = options.systemPrompt as { append?: string }
+    expect(sp.append ?? "").not.toContain("gitStatus")
+  })
+
+  it("keeps the CLI's git context for non-passthrough requests, whose Bash tool uses git", () => {
+    const { options } = buildQueryOptions(ctx({ codeSystemPrompt: true }))
+    expect(options.env?.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS).toBeUndefined()
+  })
+
+  it("keeps the git context and its note for passthrough with MERIDIAN_SUPPRESS_GIT_CONTEXT=0", () => {
+    const saved = process.env.MERIDIAN_SUPPRESS_GIT_CONTEXT
+    process.env.MERIDIAN_SUPPRESS_GIT_CONTEXT = "0"
+    try {
+      const { options } = buildQueryOptions(ctx({ codeSystemPrompt: true, passthrough: true }))
+      expect(options.env?.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS).toBeUndefined()
+      expect((options.systemPrompt as { append?: string }).append).toContain(GIT_STATUS_PROVENANCE_NOTE.trim())
+    } finally {
+      if (saved === undefined) delete process.env.MERIDIAN_SUPPRESS_GIT_CONTEXT
+      else process.env.MERIDIAN_SUPPRESS_GIT_CONTEXT = saved
+    }
   })
 
   it("applies on resume, not just on fresh sessions", () => {

@@ -523,6 +523,24 @@ export const GIT_STATUS_PROVENANCE_NOTE =
   `the current tree.\n` +
   `</meridian-note>`
 
+/**
+ * Whether a passthrough child runs without Claude Code's git context.
+ *
+ * At start the CLI runs `git rev-parse`, `config`, `status`, `log` and more
+ * (5-7 processes) to fill a `gitStatus` block (branch, status, last five
+ * commits) and its commit and pull-request guidance. In passthrough the client
+ * runs every tool and can ask git itself. The child runs in the client's
+ * directory when that exists on the proxy host, where the block is a true but
+ * one-time snapshot; otherwise in the proxy's directory, where it describes the
+ * wrong repository. `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS` (the env form of the
+ * CLI's `includeGitInstructions: false`) drops the block, the commit-attribution
+ * reminder and the git commands. Non-passthrough children keep it: their Bash
+ * tool works in that checkout.
+ */
+export function suppressesGitContext(passthrough: boolean): boolean {
+  return passthrough && process.env.MERIDIAN_SUPPRESS_GIT_CONTEXT !== "0"
+}
+
 /** Models must understand the client-history transport used by Meridian.
  * Keep this constant across turns so normal resumes retain their system cache. */
 export const REPLAY_PROVENANCE_NOTE =
@@ -642,9 +660,10 @@ function resolveSystemPrompt(
   const tailNotes = REPLAY_PROVENANCE_NOTE + scratchpadNote + deferredToolsNote
 
   if (usePreset) {
-    // Always non-empty: the gitStatus correction applies to every preset
-    // request, whether or not the client sent a system prompt.
-    const append = [clientContext, cwdNote, GIT_STATUS_PROVENANCE_NOTE, REPLAY_PROVENANCE_NOTE, scratchpadNote, deferredToolsNote].filter(Boolean).join("")
+    // Always non-empty: the replay note goes on every preset request. The
+    // gitStatus correction goes on every one whose child gets the block.
+    const gitStatusNote = suppressesGitContext(passthrough) ? "" : GIT_STATUS_PROVENANCE_NOTE
+    const append = [clientContext, cwdNote, gitStatusNote, REPLAY_PROVENANCE_NOTE, scratchpadNote, deferredToolsNote].filter(Boolean).join("")
     return { systemPrompt: { type: "preset" as const, preset: "claude_code" as const, append } }
   }
   const append = [clientContext, cwdNote].filter(Boolean).join("") || undefined
@@ -825,6 +844,7 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
         ...(passthrough && process.env.MERIDIAN_SUPPRESS_IMPLICIT_ATTACHMENTS !== "0"
           ? { CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" }
           : {}),
+        ...(suppressesGitContext(passthrough) ? { CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1" } : {}),
         // Passthrough clients own the history; see SPEC.md "No proxy-side compaction".
         ...(passthrough ? { DISABLE_AUTO_COMPACT: "1" } : {}),
         // sharedMemory: the user wants the SDK to use Claude Code's default
