@@ -5493,7 +5493,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const borrowedFork = branchParentKey
           ? branchForkOf(branchParentKey, lineageMessages)
           : independentCause === "auxiliary-request" && adapter.forksAuxiliaryRequests === true
-            ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages)
+            ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages,
+              processSessionTurns.isActive(`session:${agentSessionId}`))
             : undefined
         const forkLineage = borrowedFork?.lineage
         // The fork's SDK delta: what follows the stored session, without the
