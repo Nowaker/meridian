@@ -5376,7 +5376,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // mapping without a transcript locator would need a durable write to
         // attach one first, so it replays fresh instead.
         const auxiliaryFork = independentCause === "auxiliary-request" && adapter.forksAuxiliaryRequests === true
-          ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages)
+          ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages,
+            processSessionTurns.isActive(`session:${agentSessionId}`))
           : undefined
         const forkLineage = auxiliaryFork?.lineage
         // The fork's SDK delta: what follows the stored session, without the

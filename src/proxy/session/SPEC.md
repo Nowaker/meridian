@@ -110,7 +110,13 @@ session never produced, and a resume would drop it without a word.
 `ownTurnLineage` (`lineage.ts`) therefore turns the conversation's own
 continuation or compaction into `diverged=foreign-steps`, a full replay, when
 its new messages carry such a step. Side calls, branches and the copy-elsewhere
-check read the unwrapped lineage.
+check read the unwrapped lineage. A side call fork (`auxiliaryLineage`) leaves
+out one assistant message as the reply in flight only while a turn of the
+conversation runs in this process (`processSessionTurns.isActive`); otherwise
+it replays (`no-turn-in-flight`). It does not read the cross-process lock,
+because a lock a dead process left behind would omit a reply that is not in
+flight; a turn held by another process costs the side call its cache, never a
+step.
 
 It covers:
 
