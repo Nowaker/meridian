@@ -1290,7 +1290,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // How many messages the turn holding each session's lease sent: its reply,
   // still streaming, goes right after them. A side call leaves a reply out of
   // its fork only at that position (auxiliaryLineage).
-  const runningTurnReplies = new Map<string, { requestId: string; at: number }>()
+  const runningTurnReplies = new Map<string, { requestId: string; at: number; readonly lastMessageHash: string }>()
   const SESSION_GC_CONTINUATION_MS = 5 * 60_000
   const SESSION_GC_SATURATION_LOG_INTERVAL_MS = 10 * 60_000
   // The backlog follows the grace, so a longer turn hold cannot throttle
@@ -5498,7 +5498,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           ? branchForkOf(branchParentKey, lineageMessages)
           : independentCause === "auxiliary-request" && adapter.forksAuxiliaryRequests === true
             ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages,
-              runningTurnReplies.get(`session:${agentSessionId}`)?.at)
+              runningTurnReplies.get(`session:${agentSessionId}`))
             : undefined
         const forkLineage = borrowedFork?.lineage
         // The fork's SDK delta: what follows the stored session, without the
@@ -12142,7 +12142,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           try {
             sessionTurnLease = await timeStage("meridian.queue", () => processSessionTurns.acquire(turnKey, acquireSignal), "session")
             heldTurnKey = turnKey
-            runningTurnReplies.set(turnKey, { requestId, at: body.messages.length })
+            // Hashed only when a side call asks: most turns never need it.
+            let lastMessageHash: string | undefined
+            const turnMessages = body.messages
+            runningTurnReplies.set(turnKey, { requestId, at: turnMessages.length, get lastMessageHash() {
+              return lastMessageHash ??= hashMessage((adapter.canonicalizeMessagesForLineage?.(turnMessages) ?? turnMessages).at(-1))
+            } })
             crossProcessTurnLease = await timeStage("meridian.lock.session-xproc", () => crossProcessSessionTurns.acquire(turnKey, acquireSignal))
           } finally {
             leaveTurnQueue()

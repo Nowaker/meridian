@@ -689,9 +689,10 @@ export function asksForLastReply(session: SessionState, messages: Array<{ role: 
  *   client filled in for the calls it made. The session never received them,
  *   so the fork leaves them out (`inFlight`), as a resume leaves out every
  *   assistant message of its delta. Only where the turn of the conversation
- *   running in this process answers (`runningTurnReplyAt`, the count of
- *   messages it sent): anything else is a step the session never produced
- *   (another provider's reply), and the request replays;
+ *   running in this process answers (`runningTurn`): right after the last
+ *   message it sent, at the count of messages it sent unless the request was
+ *   regrouped. Anything else is a step the session never produced (another
+ *   provider's reply), and the request replays;
  * - the side prompt: user text and system notes, at least one user message.
  *
  * Any other shape is answered from a fresh replay, as every auxiliary request
@@ -701,7 +702,7 @@ export function asksForLastReply(session: SessionState, messages: Array<{ role: 
 export function auxiliaryLineage(
   result: LineageResult,
   messages: ReadonlyArray<{ role: string; content: unknown }>,
-  runningTurnReplyAt: number | undefined,
+  runningTurn: { readonly at: number; readonly lastMessageHash: string } | undefined,
 ): AuxiliaryFork {
   const independent: LineageResult = { type: "diverged", reason: "independent-request" }
   const replay = (refusal: AuxiliaryForkRefusal): AuxiliaryFork => ({ lineage: independent, refusal })
@@ -734,9 +735,9 @@ export function auxiliaryLineage(
 
   let inFlight: AuxiliaryFork["inFlight"]
   if (next < side && messages[next]!.role === "assistant") {
-    // Positions in a regrouped request are shifted by the realignment.
-    const shift = result.regrouped ? result.regrouped.incomingMessages - result.regrouped.storedMessages : 0
-    if (runningTurnReplyAt === undefined || next !== runningTurnReplyAt + shift) return replay("no-turn-in-flight")
+    // Regrouping moves positions, so there only the message before decides.
+    if (!runningTurn || hashMessage(messages[next - 1] as { role: string; content: any }) !== runningTurn.lastMessageHash
+      || (!result.regrouped && next !== runningTurn.at)) return replay("no-turn-in-flight")
     const from = next++
     const calls = toolCallIds(messages[from]!.content)
     if (calls.some(id => pending.has(id as string))) return replay("not-side-prompt")

@@ -121,8 +121,9 @@ interleaved calls and results are not checked.
 
 A side call fork (`auxiliaryLineage`) leaves out one assistant message as the
 reply in flight only at the position where the turn holding the conversation's
-lease in this process answers: right after the messages that turn sent,
-shifted by the realignment of regrouped user messages. Anything else replays
+lease in this process answers: directly after that turn's last message, and
+at the count of messages it sent unless the side call's history was regrouped
+(then the message before decides alone). Anything else replays
 (`no-turn-in-flight`): no turn running, or one that answers later, such as the
 turn after a return from another provider, which replays and has produced
 nothing yet while the side call carries that provider's reply. It does not read
