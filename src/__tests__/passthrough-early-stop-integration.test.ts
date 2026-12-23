@@ -70,6 +70,10 @@ installSdkMock(() => ({
           }
           continue
         }
+        if (msg?.type === "test_run") {
+          await msg.run()
+          continue
+        }
         if (msg?.type === "test_pre_tool_hook") {
           explicitlyHookedIds.add(msg.tool_use_id)
           if (preHook) {
@@ -475,6 +479,57 @@ describe("Integration: passthrough early stop", () => {
       expect(capturedQueryParams.options.resume).toBe(published?.claudeSessionId)
       expect(capturedQueryParams.options.resumeSessionAt).toBe(toolTurn.uuid)
     })
+  }
+
+  for (const [mode, stream, capped] of [["non-stream", false, false], ["stream", true, false], ["capped stream", true, true]] as const) {
+    it(`${mode}: a resumed tool turn whose mapping was cleared meanwhile keeps its call, and the results replay everything`, async () => {
+      const header = `es-cleared-${stream}-${capped}`
+      const request = { model: "claude-sonnet-4-5", max_tokens: 400, stream, tools: [READ_TOOL] }
+      const toolRound = (id: string, file: string, result: string) => [
+        { role: "assistant", content: [{ type: "tool_use", id, name: "read", input: { file_path: file } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: result }] },
+      ]
+      const toolTurn = (id: string, file: string) => {
+        const input = JSON.stringify({ file_path: file })
+        return [
+          ...(stream ? [messageStart(), toolUseBlockStart(0, "read", id), inputJsonDelta(0, input), blockStop(0), messageDelta("tool_use"), messageStop()] : []),
+          assistantMessage([{ type: "tool_use", id, name: "read", input: { file_path: file } }]),
+          userDenyMessage(id),
+        ]
+      }
+      const history: Array<{ role: string; content: unknown }> = [{ role: "user", content: "read x then y" }]
+      mockMessages = toolTurn("tu1", "x")
+      await (await post(app, { ...request, messages: history }, header)).text()
+
+      // The store is emptied once the second call has been sent, before its checkpoint is published.
+      history.push(...toolRound("tu1", "x", "FIRST-RESULT"))
+      mockMessages = [...toolTurn("tu2", "y"), { type: "test_run", run: () => clearSessionCache() }]
+      if (capped) {
+        mockMessages.push({ type: "result", subtype: "error_max_turns", is_error: true })
+        mockTerminalError = new Error("Claude Code returned an error result: Reached maximum number of turns (1)")
+      }
+      const second = await post(app, { ...request, messages: history }, header)
+      const wire = await second.text()
+      expect(capturedQueryParams.options.resume).toBe(initialManagedSessionId())
+      expect(second.status).toBe(200)
+      expect(wire).toContain('"tu2"')
+      expect(wire).toContain('"stop_reason":"tool_use"')
+      expect(wire).not.toContain('"type":"error"')
+      expect(lookupSharedSession(`${header}-${TEST_RUN_ID}`)).toBeUndefined()
+
+      history.push(...toolRound("tu2", "y", "SECOND-RESULT"))
+      mockTerminalError = undefined
+      mockMessages = [assistantMessage([{ type: "text", text: "done" }])]
+      const third = await post(app, { ...request, messages: history }, header)
+      await third.text()
+      expect(third.status).toBe(200)
+      expect(capturedQueryParams.options.resume).toBeUndefined()
+      const prompt = capturedQueryParams.prompt
+      const replayed: unknown[] = []
+      if (typeof prompt === "string") replayed.push(prompt)
+      else for await (const message of prompt) replayed.push(message)
+      for (const text of ["read x then y", "FIRST-RESULT", "SECOND-RESULT"]) expect(JSON.stringify(replayed)).toContain(text)
+    }, 20_000)
   }
 
   it("non-stream: replays changed earlier history even when pending tool IDs match", async () => {

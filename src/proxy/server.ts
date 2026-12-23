@@ -5281,6 +5281,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           }
           return refreshed.generation
         }
+        // For a turn whose publication lost: its mapping was cleared or evicted
+        // meanwhile, not replaced. Nobody else advanced the conversation and
+        // nothing is left to resume, so the answer stands and the next turn
+        // replays the client's history (session spec, *Lost publications*). A
+        // priority turn still needs its atomic publication.
+        const mappingIsGone = (): boolean => !options.priorityPublication && durableMappingKey !== undefined
+          && lookupSharedSessionResult(durableMappingKey).status === "missing"
         // A resumed turn that must replay fresh first evicts the mapping it
         // could not continue. An auxiliary fork never owned that mapping, so it
         // replays without touching it.
@@ -8242,9 +8249,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     throw new Error("Request canceled after non-stream publication")
                   }
                   if (!mappingStored && !publicationDeferred) {
-                    // A resumed keyed turn answered from durable state that
-                    // changed under it, so its answer is not authoritative.
-                    if (profileSessionId && resumeSessionId) {
+                    // Another writer advanced the conversation this resumed
+                    // keyed turn answered from: its answer is not authoritative.
+                    if (profileSessionId && resumeSessionId && !mappingIsGone()) {
                       throw new Error("Shared session mapping changed before publication")
                     }
                     // A fresh turn answered from the client's own history, so
@@ -9866,9 +9873,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     throw new Error("Request canceled after stream publication")
                   }
                   if (!mappingStored && !publicationDeferred) {
-                    // A resumed keyed turn answered from durable state that
-                    // changed under it, so its answer is not authoritative.
-                    if (profileSessionId && resumeSessionId) {
+                    // Another writer advanced the conversation this resumed
+                    // keyed turn answered from: its answer is not authoritative.
+                    if (profileSessionId && resumeSessionId && !mappingIsGone()) {
                       throw new Error("Shared session mapping changed before publication")
                     }
                     // A fresh turn answered from the client's own history, so
@@ -11013,9 +11020,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   }
                   if (!mappingStored) {
                     // Recovered tool calls remain incomplete on the wire unless
-                    // their exact fork wins publication. A fingerprint CAS loss
-                    // is not authority to expose a terminal checkpoint either.
-                    throw new Error("Shared session mapping changed before recovery publication")
+                    // their exact fork wins publication or no mapping is left,
+                    // as after the eviction above. A fingerprint CAS loss is not
+                    // authority to expose a terminal checkpoint either.
+                    if (!mappingIsGone()) {
+                      throw new Error("Shared session mapping changed before recovery publication")
+                    }
+                    claudeLog(profileSessionId
+                      ? "session.keyed_publication_lost"
+                      : "session.fingerprint_publication_lost", { mode: "recovery" })
+                    void sweepSessionGc()
                   } else {
                     mappingExpectedGeneration = mappingStored
                     if (managedForkTarget?.sessionId === currentSessionId) {

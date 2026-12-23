@@ -8,6 +8,9 @@
  * a busy conversation in the same slot failed the fresh turn with "Shared
  * session mapping changed before publication" after the model had answered,
  * and the next turn, fresh again, failed the same way.
+ *
+ * A resumed turn whose mapping is gone by then is no different: the client has
+ * the answer, and nothing is left that a later turn could wrongly resume.
  */
 import { installModelsMock } from "./modelsMock"
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test"
@@ -18,6 +21,7 @@ import { join } from "node:path"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
+import { readSessionGcSnapshot } from "../proxy/sessionLifecycle"
 import {
   evictSharedSession,
   lookupSharedSession,
@@ -40,6 +44,7 @@ let releaseTurn: () => void = () => {}
 let turnStarted: Promise<void> = Promise.resolve()
 let markTurnStarted: () => void = () => {}
 let queryCalls = 0
+let lastQuery: { prompt?: unknown; options?: { resume?: string; sessionId?: string } } = {}
 const logged: string[] = []
 
 function armTurn(): void {
@@ -47,8 +52,9 @@ function armTurn(): void {
 }
 
 installSdkMock(() => ({
-  query: (params: { options?: { sessionId?: string } }) => {
+  query: (params: { prompt?: unknown; options?: { resume?: string; sessionId?: string } }) => {
     queryCalls++
+    lastQuery = params
     const sessionId = resolveMockSdkSessionId(params?.options, `sdk-keyed-cas-${queryCalls}`)
     const held = new Promise<void>(resolve => { releaseTurn = resolve })
     const generator = (async function* () {
@@ -126,6 +132,15 @@ function turn(sessionId: string, messages = FIRST_TURN, stream = false): Request
 }
 
 type ProxyApp = ReturnType<typeof createProxyServer>["app"]
+
+/** Everything the last SDK query was given to read, whether as text or as messages. */
+async function promptText(): Promise<string> {
+  const { prompt } = lastQuery
+  if (typeof prompt === "string") return prompt
+  const messages: unknown[] = []
+  for await (const message of prompt as AsyncIterable<unknown>) messages.push(message)
+  return JSON.stringify(messages)
+}
 
 /** Run one turn, doing `whileHeld` after the model started and before it answers. */
 async function turnWith(app: ProxyApp, request: Request, whileHeld: () => Promise<void> = async () => {}) {
@@ -211,6 +226,63 @@ describe("keyed turn publication", () => {
       expect(first.text).not.toContain("Shared session mapping changed")
       expect(first.status).toBe(200)
       expect(lookupSharedSession(`personal:${id}`)?.messageCount).toBe(FIRST_TURN.length)
+    }, 20_000)
+  }
+
+  const key = (id: string) => `personal:${id}`
+  const losses = {
+    cleared: () => clearSessionCache(),
+    evicted: async (id: string) => { expect(await evictSharedSession(key(id))).toBe(true) },
+  }
+
+  for (const stream of [false, true]) for (const loss of ["cleared", "evicted"] as const) {
+    const mode = stream ? "stream" : "non-stream"
+
+    it(`delivers a resumed ${mode} turn whose mapping was ${loss} meanwhile, and the next one replays everything`, async () => {
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles })
+      const id = `${loss}-${mode}`
+      await turnWith(app, turn(id, FIRST_TURN, stream))
+      const source = lookupSharedSession(key(id))?.claudeSessionId
+      expect(source).toBeString()
+
+      const second = await turnWith(app, turn(id, SECOND_TURN, stream), () => losses[loss](id))
+      expect(lastQuery.options?.resume).toBe(source)
+      expect(second.status).toBe(200)
+      expect(second.text).toContain("ok")
+      expect(second.text).not.toContain('"type":"error"')
+      if (stream) expect(second.text).toContain("event: message_stop")
+      expect(logged).toContain("session.keyed_publication_lost")
+      expect(lookupSharedSessionResult(key(id)).status).toBe("missing")
+
+      const fork = lastQuery.options?.sessionId
+      expect(fork).toBeString()
+
+      const third = await turnWith(app, turn(id, [...SECOND_TURN,
+        { role: "assistant", content: "the lost answer" }, { role: "user", content: "and now" }], stream))
+      expect(third.status).toBe(200)
+      expect(lastQuery.options?.resume).toBeUndefined()
+      const replayed = await promptText()
+      for (const text of ["hi", "again", "the lost answer", "and now"]) expect(replayed).toContain(text)
+      expect(lookupSharedSession(key(id))?.messageCount).toBe(5)
+
+      // The lost turn's fork is retired, not left live without a mapping. The
+      // third turn waited for the second to finish, cleanup included.
+      const resource = Object.values(readSessionGcSnapshot(sessionDir).resources as Record<string, { locator: { sessionId: string }; state: string }>)
+        .find(candidate => candidate.locator.sessionId === fork)
+      expect(resource?.state).not.toBe("live")
+    }, 20_000)
+  }
+
+  for (const stream of [false, true]) {
+    it(`still fails a resumed ${stream ? "stream" : "non-stream"} turn whose mapping another writer replaced`, async () => {
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles })
+      const id = `replaced-${stream}`
+      await turnWith(app, turn(id, FIRST_TURN, stream))
+      const second = await turnWith(app, turn(id, SECOND_TURN, stream), async () => {
+        expect(await storeSharedSession(key(id), "sdk-winner", 3)).toBeTruthy()
+      })
+      expect(second.text).toContain("Shared session mapping changed before publication")
+      expect(lookupSharedSession(key(id))?.claudeSessionId).toBe("sdk-winner")
     }, 20_000)
   }
 })

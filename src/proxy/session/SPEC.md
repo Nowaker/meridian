@@ -217,6 +217,33 @@ outcomes are main's, with the eviction in place of the marking.
 A prompt-cache keepalive stops tracking the session at the client abort, as
 before; a later turn that writes the one-hour tier tracks it again.
 
+## Lost publications
+
+A keyed turn publishes its mapping only against the generation it read at the
+start. By the time that check fails, the model has answered, a streaming client
+has the text, and its tools may have run, so the model call is never repeated.
+What happens to the answer depends on why the check failed:
+
+- **The turn started fresh.** It answered from the client's own history, so the
+  answer stands.
+- **It resumed, and the mapping is absent** (the store was cleared, or the
+  mapping evicted or pruned). Nobody else advanced the conversation and nothing
+  is left to resume, so the answer stands. The next request finds no mapping and
+  replays the client's history, this answer and its tool results included. The
+  same holds for a tool turn recovered at the SDK turn cap, which already grants
+  its terminal after evicting the mapping itself.
+- **It resumed, and another writer replaced the mapping.** The turn fails and
+  the winner stays. If the winner answered the same client messages, the next
+  request (those messages, the loser's answer, a new user message) verifies as a
+  continuation of the winner's session. A resume sends only the user's side, so
+  the model would go on without the answer the client shows and nothing would
+  notice.
+- **It is a priority publication.** It fails in either case, because its
+  terminal needs the route and the mapping committed together.
+
+An answer that stands is logged as `session.keyed_publication_lost`, writes no
+mapping, and has its fork retired.
+
 ## Abandoned turn locks
 
 A cross-process turn lock (`crossProcessTurnCoordinator.ts`) is recovered from
