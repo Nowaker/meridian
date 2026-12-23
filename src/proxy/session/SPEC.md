@@ -151,7 +151,8 @@ In passthrough under the client's own key, a call there that the session does
 not hold pending replays: a passthrough session publishes a reply that showed
 the client calls only with exactly those calls pending, and every other such
 turn drops its mapping (a tool turn without a completed early stop is
-invalidated or evicted, `MERIDIAN_PASSTHROUGH_EARLY_STOP=0` included). Still
+invalidated or evicted, `MERIDIAN_PASSTHROUGH_EARLY_STOP=0` included, and so
+is a streamed turn whose calls were captured but sent only after the stream). Still
 open: a text reply in that place, which cannot be told from the session's own.
 
 ## Packed chat identity

@@ -9983,7 +9983,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // yielded before their durable transcript records are committed, so a tool turn
               // also requires both a valid assistant checkpoint and SDK result.
               if (currentSessionId && !isIndependentSession && !sawDuplicateToolUse) {
-                const checkpointTurn = passthrough && streamedToolUseIds.size > 0
+                // Calls captured but never streamed reach the client after the
+                // stream (unseenToolUses), so they make a tool turn as well.
+                const checkpointTurn = passthrough && (streamedToolUseIds.size > 0 || capturedToolUses.length > 0)
                 if (
                   exitedBeforeCanonicalTerminal ||
                   (checkpointTurn && (!earlyStopFired || !sawCanonicalResult))
