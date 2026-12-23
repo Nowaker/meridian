@@ -94,9 +94,9 @@ const later = (history: Message[], from: number, to: number): Message[] =>
 
 let root = ""
 const app = () => createProxyServer({ port: 0, host: "127.0.0.1", profiles: [{ id: "only", claudeConfigDir: root }], defaultProfile: "only" }).app
-const post = async (target: ReturnType<typeof app>, messages: Message[], stream = false, session = "ses_overflow", model = "claude-sonnet-4-6") => {
+const post = async (target: ReturnType<typeof app>, messages: Message[], stream = false, session = "ses_overflow", model = "claude-sonnet-4-6", headers: Record<string, string> = { "x-opencode-session": session }) => {
   const response = await target.fetch(new Request("http://localhost/v1/messages", {
-    method: "POST", headers: { "content-type": "application/json", "x-opencode-session": session },
+    method: "POST", headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify({ model, max_tokens: 64, stream, system: SYSTEM, messages }),
   }))
   const text = await response.text()
@@ -170,10 +170,10 @@ describe("a replay the model refuses as too long", () => {
 
   describe("once it has seen how the conversation counts", () => {
     /** Replay again: the client went on, and the session it had is gone. */
-    const again = async (target: ReturnType<typeof app>, history: Message[], session?: string, model?: string) => {
+    const again = async (target: ReturnType<typeof app>, history: Message[], session?: string, model?: string, headers?: Record<string, string>) => {
       await clearSessionCache()
       prompts = []
-      expect((await post(target, history, false, session, model)).status).toBe(200)
+      expect((await post(target, history, false, session, model, headers)).status).toBe(200)
       return prompts
     }
 
@@ -218,6 +218,26 @@ describe("a replay the model refuses as too long", () => {
         expect(tries).toHaveLength(1)
         expect(tries[0]).not.toContain("were omitted")
       })
+
+      it("forgets it when only the message that held it was rewritten", async () => {
+        const target = app()
+        const first = withDocument(58)
+        expect((await post(target, first)).status).toBe(200)
+        const rewritten = first.map((message, index) => index === 1 ? { role: "user", content: "never mind the document" } : message)
+        const tries = await again(target, later(rewritten, 58, 110))
+        expect(tries).toHaveLength(1)
+        expect(tries[0]).not.toContain("were omitted")
+      })
+    })
+
+    it("is not misled by a side call that replays under the conversation's key", async () => {
+      const main = { "x-meridian-agent": "pi", "x-session-affinity": "omp-main" }
+      const target = app()
+      const first = historyOf(110)
+      expect((await post(target, first, false, undefined, undefined, main)).status).toBe(200)
+      const side = [...first, { role: "assistant", content: "the answer" }, { role: "user", content: "a side question" }]
+      expect(await again(target, side, undefined, undefined, { ...main, "x-claude-code-session-id": "omp-main:side:1" })).toHaveLength(1)
+      expect(await again(target, later(first, 110, 450), undefined, undefined, main)).toHaveLength(1)
     })
 
     it("measures the results a refused resume replays as they are sent, not as the client sent them", async () => {
@@ -245,9 +265,10 @@ describe("a replay the model refuses as too long", () => {
     })
 
     it.each([
-      ["another model with the same window", "claude-opus-4-6", "opus[1m]", "claude-sonnet-4-6"],
-      ["another version of the same model", "claude-sonnet-5-6", "sonnet[1m]", "claude-sonnet-4-6"],
-    ] as const)("does not apply it to %s", async (_name, first, alias, second) => {
+      ["another model with the same window", "claude-opus-4-6", "opus[1m]", "claude-sonnet-4-6", "sonnet[1m]"],
+      ["another version of the same model", "claude-sonnet-5-6", "sonnet[1m]", "claude-sonnet-4-6", "sonnet[1m]"],
+      ["another version of Fable", "claude-fable-5-1", "fable[1m]", "claude-fable-5-2", "fable[1m]"],
+    ] as const)("does not apply it to %s", async (_name, first, alias, second, secondAlias) => {
       let served: models.ClaudeModel = alias
       const mapped = spyOn(models, "mapModelToClaudeModel").mockImplementation(() => served)
       try {
@@ -255,7 +276,7 @@ describe("a replay the model refuses as too long", () => {
         const target = app()
         expect((await post(target, historyOf(780), false, undefined, first)).status).toBe(200)
         expect(prompts).toHaveLength(2)
-        served = "sonnet[1m]"
+        served = secondAlias
         charsPerToken = 3.5
         const tries = await again(target, historyOf(780), undefined, second)
         expect(tries).toHaveLength(1)
@@ -273,13 +294,6 @@ describe("a replay the model refuses as too long", () => {
     })
   })
 
-  it.each([["there are no counts", false], ["the transcript was cut off", "cut-off"]] as const)("halves the budget when %s", async (_name, written) => {
-    writesCounts = written
-    expect((await post(app(), historyOf(400))).status).toBe(200)
-    expect(prompts).toHaveLength(2)
-    expect(prompts[1]!.length / prompts[0]!.length).toBeCloseTo(0.5, 1)
-  })
-})
   it("answers on the third try when what is long is a recent document", async () => {
     // Cutting by the counts alone removes older text, which is not what is dense.
     const recent = [{ role: "user", content: [{ type: "document", source: { type: "text", media_type: "text/plain", data: "d".repeat(300_000) } }, { type: "text", text: "read this" }] }, { role: "assistant", content: "read" }]
@@ -289,3 +303,10 @@ describe("a replay the model refuses as too long", () => {
     expect(prompts[2]).toContain("d".repeat(300_000))
   })
 
+  it.each([["there are no counts", false], ["the transcript was cut off", "cut-off"]] as const)("halves the budget when %s", async (_name, written) => {
+    writesCounts = written
+    expect((await post(app(), historyOf(400))).status).toBe(200)
+    expect(prompts).toHaveLength(2)
+    expect(prompts[1]!.length / prompts[0]!.length).toBeCloseTo(0.5, 1)
+  })
+})
