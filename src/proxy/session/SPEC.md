@@ -118,12 +118,17 @@ a client that omits them and is not a lost commit race. The lineage itself is
 unchanged, so forks, branches, side calls and the copy-elsewhere check read it
 as before; a fork of the conversation and a durable checkpoint advanced by
 interleaved calls and results are not checked.
+
 A side call fork (`auxiliaryLineage`) leaves out one assistant message as the
-reply in flight only while a turn of the conversation runs in this process
-(`processSessionTurns.isActive`); otherwise it replays (`no-turn-in-flight`).
-It does not read the cross-process lock, because a lock a dead process left
-behind would omit a reply that is not in flight; a turn held by another
-process costs the side call its cache, never a step.
+reply in flight only at the position where the turn holding the conversation's
+lease in this process answers: right after the messages that turn sent,
+shifted by the realignment of regrouped user messages. Anything else replays
+(`no-turn-in-flight`): no turn running, or one that answers later, such as the
+turn after a return from another provider, which replays and has produced
+nothing yet while the side call carries that provider's reply. It does not read
+the cross-process lock, because a lock a dead process left behind would omit a
+reply that is not in flight; a turn held by another process costs the side call
+its cache, never a step.
 
 It covers:
 

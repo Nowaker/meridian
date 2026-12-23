@@ -1287,6 +1287,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       retryDelayMs: Math.max(1, envInt("SESSION_TURN_RETRY_MS", 25)),
     },
   )
+  // How many messages the turn holding each session's lease sent: its reply,
+  // still streaming, goes right after them. A side call leaves a reply out of
+  // its fork only at that position (auxiliaryLineage).
+  const runningTurnReplies = new Map<string, { requestId: string; at: number }>()
   const SESSION_GC_CONTINUATION_MS = 5 * 60_000
   const SESSION_GC_SATURATION_LOG_INTERVAL_MS = 10 * 60_000
   // The backlog follows the grace, so a longer turn hold cannot throttle
@@ -5494,7 +5498,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           ? branchForkOf(branchParentKey, lineageMessages)
           : independentCause === "auxiliary-request" && adapter.forksAuxiliaryRequests === true
             ? auxiliaryLineage(lookupSession(profileSessionId, lineageMessages, profileScopedCwd), lineageMessages,
-              processSessionTurns.isActive(`session:${agentSessionId}`))
+              runningTurnReplies.get(`session:${agentSessionId}`)?.at)
             : undefined
         const forkLineage = borrowedFork?.lineage
         // The fork's SDK delta: what follows the stored session, without the
@@ -11897,6 +11901,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     let queueEnteredAt = owner.entryStartedAt ?? owner.enteredAt
     claudeLog("request.enter", { requestId, endpoint })
     let sessionTurnLease: SessionTurnLease | undefined
+    let heldTurnKey: string | undefined
     let crossProcessTurnLease: CrossProcessTurnLease | undefined
     let sessionTreeRegistration: SessionTreeRegistration | undefined
     let detachSubtreeAbortWatch: (() => void) | undefined
@@ -11965,6 +11970,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         plog(`[PROXY] ${requestId} session turn lease force-released after ${SESSION_TURN_MAX_HOLD_MS}ms`)
       }
       sessionTurnLease?.release()
+      if (heldTurnKey && runningTurnReplies.get(heldTurnKey)?.requestId === requestId) runningTurnReplies.delete(heldTurnKey)
       if (crossProcessTurnLease) {
         void crossProcessTurnLease.release().catch((error) => {
           const message = error instanceof Error ? error.message : String(error)
@@ -12130,6 +12136,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           const leaveTurnQueue = inflightEntry.enterQueue()
           try {
             sessionTurnLease = await timeStage("meridian.queue", () => processSessionTurns.acquire(turnKey, acquireSignal), "session")
+            heldTurnKey = turnKey
+            runningTurnReplies.set(turnKey, { requestId, at: body.messages.length })
             crossProcessTurnLease = await timeStage("meridian.lock.session-xproc", () => crossProcessSessionTurns.acquire(turnKey, acquireSignal))
           } finally {
             leaveTurnQueue()

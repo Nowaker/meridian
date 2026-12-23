@@ -406,6 +406,23 @@ describe("Oh My Pi side calls", () => {
     expect(sent).not.toContain("t9")
   })
 
+  it("replay a side call whose reply sits before the running turn's own, keeping that reply", async () => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    await post(app, turn(FIRST), mainHeaders)
+    // Back from another provider: the main turn replays and has produced
+    // nothing yet, and the side call carries that provider's reply.
+    const next = { role: "user", content: "and the tests?" }
+    const elsewhere = { role: "assistant", content: [{ type: "text", text: "ANSWERED_ELSEWHERE" }] }
+    const after = { role: "user", content: "now the docs" }
+    await whileTurnRuns(1, () => post(app, turn(FIRST, ANSWER, next, elsewhere, after), mainHeaders),
+      () => post(app, turn(FIRST, ANSWER, next, elsewhere, after, RECAP), sideHeaders))
+
+    const lines = requestLines()
+    expect(lines[2]).toContain("auxiliary=replay:no-turn-in-flight")
+    expect(queries[2]?.resume).toBeUndefined()
+    expect(await promptText(queries[2]?.prompt)).toContain("ANSWERED_ELSEWHERE")
+  })
+
   it("replay a side call whose reply no running turn accounts for, keeping that reply", async () => {
     const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
     await post(app, turn(FIRST), mainHeaders)

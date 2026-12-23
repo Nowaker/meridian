@@ -727,11 +727,12 @@ doing, and still forks:
   results;
 - while the next turn streams, the fork gets that turn's prompt and leaves out
   the reply streamed so far and any results omp filled in for its calls, since
-  the session never received them (`auxiliary=fork:in-flight`). Only while
-  that turn runs in this Meridian process: the same shape with no turn
-  running holds a reply the session never produced, such as another
-  provider's, so it replays (`auxiliary=replay:no-turn-in-flight`). A turn
-  held by another process sharing the store also replays.
+  the session never received them (`auxiliary=fork:in-flight`). Only where
+  that turn, running in this Meridian process, answers: right after the
+  messages it sent. The same shape with no turn running there holds a reply
+  the session never produced, such as another provider's, so it replays
+  (`auxiliary=replay:no-turn-in-flight`). A turn held by another process
+  sharing the store also replays.
 
 Any other shape is answered from a fresh replay
 (`diverged=independent-request:auxiliary-request`, with the reason in
