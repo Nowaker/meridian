@@ -129,7 +129,9 @@ export function firstReplayBudget(input: {
   const accepted = measured.estimate - fixed
   if (measured.tokens + (history - accepted) * OPTIMISTIC_SCALE <= window) return cap
   const growth = Math.max(0, Math.floor(replayRoom(window) - measured.tokens)) / OPTIMISTIC_SCALE
-  return Math.min(cap, Math.max(accepted, Math.min(unmeasured, Math.floor(accepted + growth))))
+  // The fixed part is an estimate too, and tools added since can seem to leave
+  // no room at all, so a quarter is always tried. A refusal can still cut lower.
+  return Math.min(cap, Math.max(accepted, Math.min(unmeasured, Math.floor(accepted + growth)), Math.floor(cap / 4)))
 }
 
 /** Test-only override. Proving the trim against a real model otherwise needs a

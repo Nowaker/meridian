@@ -221,6 +221,10 @@ describe("the first try's budget", () => {
     expect(firstReplayBudget({ ...million, history: 900_000, measured: { tokens: 990_000, estimate: 620_000 } })).toBe(530_000)
     expect(firstReplayBudget({ ...million, history: 530_000, measured })).toBe(836_000)
   })
+  it("always tries a quarter of the budget, whatever was added beside the history", () => {
+    // 940k measured for 100k estimated, then 70k more estimated tokens of tools.
+    expect(firstReplayBudget({ ...million, fixed: 110_000, history: 400_000, measured: { tokens: 940_000, estimate: 100_000 } })).toBe(209_000)
+  })
   it("ignores a measurement that would not fit this window", () => {
     expect(firstReplayBudget({ cap: 160_000, window: 200_000, fixed: 90_000, history: 900_000, measured: { tokens: 940_000, estimate: 620_000 } })).toBe(160_000)
   })
