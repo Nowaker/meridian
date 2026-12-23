@@ -548,6 +548,10 @@ export type AuxiliaryForkRefusal =
   /** After the stored session the request carries more than the turn in
    *  flight and a side prompt of user text and system notes. */
   | "not-side-prompt"
+  /** An assistant message sits where a reply in flight would, but no turn of
+   *  the conversation is running in this process: it is a step the session
+   *  never produced, which the fork would drop. */
+  | "no-turn-in-flight"
 
 /** An auxiliary request the conversation's session can answer as a fork. */
 export type AuxiliaryFork = {
@@ -578,7 +582,9 @@ export type AuxiliaryFork = {
  * - one assistant message still streaming, and a message of results the
  *   client filled in for the calls it made. The session never received them,
  *   so the fork leaves them out (`inFlight`), as a resume leaves out every
- *   assistant message of its delta;
+ *   assistant message of its delta. Only while a turn of the conversation is
+ *   running (`turnInFlight`): otherwise that message is a step the session
+ *   never produced (another provider's reply), and the request replays;
  * - the side prompt: user text and system notes, at least one user message.
  *
  * Any other shape is answered from a fresh replay, as every auxiliary request
@@ -588,6 +594,7 @@ export type AuxiliaryFork = {
 export function auxiliaryLineage(
   result: LineageResult,
   messages: ReadonlyArray<{ role: string; content: unknown }>,
+  turnInFlight: boolean,
 ): AuxiliaryFork {
   const independent: LineageResult = { type: "diverged", reason: "independent-request" }
   const replay = (refusal: AuxiliaryForkRefusal): AuxiliaryFork => ({ lineage: independent, refusal })
@@ -625,6 +632,7 @@ export function auxiliaryLineage(
 
   let inFlight: AuxiliaryFork["inFlight"]
   if (next < side && messages[next]!.role === "assistant") {
+    if (!turnInFlight) return replay("no-turn-in-flight")
     const from = next++
     const calls = callIds(messages[from]!.content)
     if (calls.some(id => pending.has(id as string))) return replay("not-side-prompt")

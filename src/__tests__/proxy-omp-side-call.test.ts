@@ -308,10 +308,11 @@ describe("Oh My Pi side calls", () => {
     const next = { role: "user", content: "next prompt" }
     const streaming = { role: "assistant", content: [{ type: "tool_use", id: "t9", name: "read", input: {} }] }
     const placeholder = { role: "user", content: [{ type: "tool_result", tool_use_id: "t9", content: "temporary side-call placeholder" }] }
-    await post(app, turn(...split, ANSWER, next, streaming, placeholder, RECAP), sideHeaders)
-    expect(requestLines()[2]).toContain("auxiliary=fork:in-flight")
-    expect(queries[2]?.resume).toBe(queries[1]?.resume)
-    const inFlight = await promptText(queries[2]?.prompt)
+    await whileTurnRuns(2, () => post(app, turn(whole, ANSWER, next), mainHeaders),
+      () => post(app, turn(...split, ANSWER, next, streaming, placeholder, RECAP), sideHeaders))
+    expect(requestLines()[3]).toContain("auxiliary=fork:in-flight")
+    expect(queries[3]?.resume).toBe(queries[1]?.resume)
+    const inFlight = await promptText(queries[3]?.prompt)
     expect(inFlight).toContain("next prompt")
     expect(inFlight).toContain("Summarise where this session stands.")
     expect(inFlight).not.toContain("lockfile")
@@ -348,6 +349,23 @@ describe("Oh My Pi side calls", () => {
     }
   })
 
+  /** Runs `side` while the conversation's turn, query `index`, is held mid-answer. */
+  const whileTurnRuns = async (index: number, runTurn: () => Promise<void>, side: () => Promise<void>): Promise<void> => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    hold = { index, started: started.resolve, release: release.promise }
+    try {
+      const running = runTurn()
+      await started.promise
+      await side()
+      release.resolve()
+      await running
+    } finally {
+      release.resolve()
+      hold = undefined
+    }
+  }
+
   const promptText = async (prompt: unknown): Promise<string> => {
     if (typeof prompt === "string") return prompt
     const messages: unknown[] = []
@@ -364,27 +382,43 @@ describe("Oh My Pi side calls", () => {
     const next = { role: "user", content: "and the tests?" }
     const streaming = { role: "assistant", content: [{ type: "text", text: "running them" }, { type: "tool_use", id: "t9", name: "bash", input: {} }] }
     const filled = { role: "user", content: [{ type: "tool_result", tool_use_id: "t9", content: "No result provided", is_error: true }] }
-    await post(app, turn(FIRST, ANSWER, next, streaming, filled, RECAP), sideHeaders)
-    await post(app, turn(FIRST, ANSWER, next), mainHeaders)
+    await whileTurnRuns(1, () => post(app, turn(FIRST, ANSWER, next), mainHeaders),
+      () => post(app, turn(FIRST, ANSWER, next, streaming, filled, RECAP), sideHeaders))
 
     const lines = requestLines()
     expect(lines).toHaveLength(3)
     expect(lines[1]).toContain("lineage=continuation")
-    expect(lines[1]).toContain("auxiliary=fork:in-flight")
+    expect(lines[2]).toContain("lineage=continuation")
+    expect(lines[2]).toContain("auxiliary=fork:in-flight")
     const source = queries[1]?.resume
     expect(typeof source).toBe("string")
-    expect(queries[1]?.fork).toBe(true)
+    // The fork reads the session the running turn resumed, and its cache.
+    expect(queries[2]?.resume).toBe(source)
+    expect(queries[2]?.fork).toBe(true)
     // An in-flight fork resumes the stored session's end, not a checkpoint.
-    expect(queries[1]?.resumeAt).toBeUndefined()
+    expect(queries[2]?.resumeAt).toBeUndefined()
     // The fork gets the turn's prompt and the side prompt; the partial reply
     // never reached the session, so it is not handed to the model as history.
-    const sent = await promptText(queries[1]?.prompt)
+    const sent = await promptText(queries[2]?.prompt)
     expect(sent).toContain("and the tests?")
     expect(sent).toContain("Summarise where this session stands.")
     expect(sent).not.toContain("running them")
     expect(sent).not.toContain("t9")
-    expect(lines[2]).toContain("lineage=continuation")
-    expect(queries[2]?.resume).toBe(source)
+  })
+
+  it("replay a side call whose reply no running turn accounts for, keeping that reply", async () => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    await post(app, turn(FIRST), mainHeaders)
+    // The same shape with no turn running: the reply came from elsewhere
+    // (another provider), and a fork would drop it.
+    const next = { role: "user", content: "and the tests?" }
+    const elsewhere = { role: "assistant", content: [{ type: "text", text: "ANSWERED_ELSEWHERE" }] }
+    await post(app, turn(FIRST, ANSWER, next, elsewhere, RECAP), sideHeaders)
+
+    const lines = requestLines()
+    expect(lines[1]).toContain("auxiliary=replay:no-turn-in-flight")
+    expect(queries[1]?.resume).toBeUndefined()
+    expect(await promptText(queries[1]?.prompt)).toContain("ANSWERED_ELSEWHERE")
   })
 
   it.each([true, false])("handles an auxiliary checkpoint when side-call passthrough is %s", async (sidePassthrough) => {
@@ -448,12 +482,13 @@ describe("Oh My Pi side calls", () => {
     // side prompt would be lost.
     const next = { role: "user", content: [{ type: "text", text: "what is this?" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } }] }
     const note = { role: "system", content: "The user switched to plan mode." }
-    await post(app, turn(FIRST, ANSWER, next, { role: "assistant", content: "It is" }, note, RECAP), sideHeaders)
+    await whileTurnRuns(1, () => post(app, turn(FIRST, ANSWER, next), mainHeaders),
+      () => post(app, turn(FIRST, ANSWER, next, { role: "assistant", content: "It is" }, note, RECAP), sideHeaders))
 
     const lines = requestLines()
-    expect(lines).toHaveLength(2)
-    expect(lines[1]).toContain("auxiliary=replay:structured-system-note")
-    expect(queries[1]?.resume).toBeUndefined()
+    expect(lines).toHaveLength(3)
+    expect(lines[2]).toContain("auxiliary=replay:structured-system-note")
+    expect(queries[2]?.resume).toBeUndefined()
   })
 
   it("replay fresh when the conversation has no stored session", async () => {
