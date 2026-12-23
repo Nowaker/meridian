@@ -43,7 +43,7 @@ installMcpToolsMock(() => ({ createOpencodeMcpServer: () => ({ type: "sdk", name
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const { storeSession } = await import("../proxy/session/cache")
-const { setSessionStoreDir } = await import("../proxy/sessionStore")
+const { lookupSharedSession, setSessionStoreDir } = await import("../proxy/sessionStore")
 const { computeLineageHash, computeMessageHashes, computeMessageBlockHashes, hasForeignSteps, verifyLineage } = await import("../proxy/session/lineage")
 type LineageResult = import("../proxy/session/lineage").LineageResult
 type SessionState = import("../proxy/session/lineage").SessionState
@@ -196,6 +196,19 @@ describe("a conversation returning to Claude over HTTP (opencode adapter)", () =
       expect(turn.prompt).not.toContain("HEAD_MARKER")
     })
   }
+
+  it("does not publish a streamed turn whose calls reached the client only after the stream, with nothing pending", async () => {
+    // Calls captured but never streamed are sent to the client at the end of
+    // the stream. Without an early stop the session holds none pending, so
+    // its mapping must go, as for any tool turn without one.
+    const key = `captured-only-${crypto.randomUUID()}`
+    scripts = [forwardedToolTurn("s1", "read", { path: "s1" })]
+    const response = await request(key, [user("HEAD_MARKER start")], { stream: true, tools: [READ_TOOL] })
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toContain('"tool_use"')
+    expect(lookupSharedSession(key)).toBeUndefined()
+  })
 
   it("resumes the turn after a foreign-steps replay", async () => {
     const key = await storeKey("after-replay")
