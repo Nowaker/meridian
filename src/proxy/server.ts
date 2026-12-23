@@ -1040,6 +1040,8 @@ type PriorityDispatchOptions = {
   }
 }
 
+const REQUEST_CANCELLED = { status: 499, type: "request_cancelled", message: "The request was cancelled" } as const
+
 function classifyBookkeepingFailure(error: unknown, message: string, model?: string) {
   if (error instanceof ManagedClaudeSdkUnavailable) {
     return { status: 503, type: "overloaded_error", message: error.message }
@@ -10430,6 +10432,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 }
               }
             } catch (error) {
+              // Read before any await: a client leaving during the cleanup of
+              // a real failure did not cause it.
+              const clientStopped = isClientStop(requestAbort.abortSnapshot().cause)
               // Forced shutdown revokes publication, but cleanup must remain
               // destructive: a client-visible interrupted turn cannot leave its
               // previously published source mapping resumable.
@@ -10491,7 +10496,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 ...(stderrOutput ? { stderr: stderrOutput } : {})
               }
               let streamErr: { status: number; type: string; message: string }
-              if (error instanceof UpstreamIdleError) {
+              if (clientStopped) {
+                // What the stopped child said on the way out is not evidence
+                // against the account or the session's stall streak.
+                streamErr = REQUEST_CANCELLED
+              } else if (error instanceof UpstreamIdleError) {
                 // Stop advertising retries when this request reaches the ceiling.
                 // Subsequent identical requests also fail before opening SSE.
                 const verdict = idleStalls.record(
@@ -11352,7 +11361,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
         // Detect specific error types and return helpful messages
         const classified = requestAbort.controller.signal.aborted
-          ? { status: 499, type: "request_cancelled", message: "The request was cancelled" }
+          ? REQUEST_CANCELLED
           : error instanceof IdleStallCeilingError
             ? error.verdict
             : classifyBookkeepingFailure(error, errMsg)
