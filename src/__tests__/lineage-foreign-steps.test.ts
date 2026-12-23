@@ -117,6 +117,15 @@ describe("hasForeignSteps", () => {
     expect(hasForeignSteps(appended, [...stored, assistant(text("done")), user("more"), assistant(text("GPT"))], false)).toBe(true)
   })
 
+  it("does not take a later copy of the stored tail for a compaction", () => {
+    // An early message changed, and the last two stored messages come again
+    // later: anchoring on that copy would skip every step before it.
+    const history = [user("u1"), assistant(text("a1")), user("u2"), assistant(text("a2")), user("again"), assistant(text("same"))]
+    const incoming = [user("u1 EDITED"), ...history.slice(1), user("u3"), assistant(text("GPT_STEP")), user("again"), assistant(text("same")), user("NEXT")]
+
+    expect(verifyLineage(sessionFor(history), incoming as any)).toMatchObject({ type: "diverged", reason: "modified-history" })
+  })
+
   it("finds none for undo or divergence", () => {
     const messages = [...stored, assistant(text("a")), user("b"), assistant(text("c"))]
     const undo: LineageResult = { type: "undo", session: sessionFor(stored), prefixOverlap: 2, rollbackUuid: "u" }
