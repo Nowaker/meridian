@@ -4,6 +4,7 @@ import { createAntigravityServer } from "../proxy/backends/antigravity"
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { AntigravityError, parseAgRequest } from "../proxy/backends/antigravityProtocol"
 import { DEFAULT_PROXY_CONFIG, type AntigravityOptions } from "../proxy/types"
+import { gatherToolCalls } from "./antigravityToolCalls"
 const executable = fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url))
 const closing: Array<() => Promise<void>> = []
 afterEach(async () => { for (const close of closing.splice(0)) await close() })
@@ -153,6 +154,7 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
 
   it("waits for join and claims even the removed IDs of the old delivered batch", async () => {
     const { send, runtime } = fixture()
+    closing.push(gatherToolCalls(2))
     const initial = { model: "fixture-model", messages: [{ role: "user", content: "PARALLEL2" }], tools: [tool] }
     const first = await (await send(initial)).json() as { content: Array<{ id: string }> }
     expect(first.content).toHaveLength(2)
@@ -213,6 +215,7 @@ describe.skipIf(process.platform === "win32")("Antigravity completed-history rec
       { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0]!.id, content: "receipt" }] },
     ] }
     const run = [...runtime.runs.values()][0]!
+    closing.push(gatherToolCalls(2))
     const response = await send(body)
     // Let a two-call batch fill the bounded SSE queue without draining it.
     await run.settled

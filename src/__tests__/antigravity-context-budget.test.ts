@@ -10,6 +10,7 @@ import { agTextTokenWeight, estimateAgTextTokens, estimateAgTokens } from "../pr
 import { AG_PART_END, AG_REQUEST_PREFIX, planAgSplit } from "../proxy/backends/antigravityHistory"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { agNativeTools } from "../proxy/backends/antigravityNative"
+import { gatherToolCalls } from "./antigravityToolCalls"
 
 const executable = fileURLToPath(new URL("./fixtures/agy-cli.cjs", import.meta.url))
 const cleanup: (() => Promise<void>)[] = []
@@ -388,6 +389,7 @@ describe("Antigravity context budgeting", () => {
     cleanup.push(() => rm(mcpPath, { force: true }))
     runtime.childEnv.AGY_FIXTURE_MCP_LOG = mcpPath
     runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
+    cleanup.push(gatherToolCalls(10))
     const messages = [text("PARALLEL10")]
     const first = await send(messages)
     expect(first.status).toBe(200)
@@ -473,6 +475,7 @@ describe("Antigravity context budgeting", () => {
     const call = first.content.find(block => block.type === "tool_use")!
     // About 10,000 tokens: above the inline MCP limit, so agy receives a file pointer, but the full text is charged.
     messages.push({ role: "assistant", content: first.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "x".repeat(40000) }] })
+    cleanup.push(gatherToolCalls(2))
     const second = await reply(await send(messages))
     const batch = second.content.filter(block => block.type === "tool_use")
     expect(batch).toHaveLength(2)

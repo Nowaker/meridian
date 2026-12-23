@@ -8,6 +8,7 @@ import { agStreamHoldMs, createAntigravityServer } from "../proxy/backends/antig
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { parseAgRequest, renderAgPrompt, historyKey, contractKey } from "../proxy/backends/antigravityProtocol"
+import { gatherToolCalls, holdToolCalls } from "./antigravityToolCalls"
 
 interface TestReply {
   id: string
@@ -426,10 +427,26 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const answer = await decode(await send({ ...request, messages }))
     expect(answer.content[0]!.text).toBe("value0|value1")
   })
+  it("delivers a parallel call that arrives after its batch in the next response", async () => {
+    const { send } = fixture()
+    const late = Promise.withResolvers<void>()
+    closing.push(holdToolCalls(input => input.key === "probe1" ? late.promise : undefined))
+    const request = initial("PARALLEL2")
+    let messages: unknown[] = request.messages
+    for (const key of ["probe0", "probe1"]) {
+      const response = await decode(await send({ ...request, messages }))
+      expect(response.content.map(block => block.input?.key)).toEqual([key])
+      late.resolve()
+      messages = [...messages, { role: "assistant", content: response.content }, { role: "user", content: [{ type: "tool_result", tool_use_id: response.content[0]!.id, content: `result-${key}` }] }]
+    }
+    const answer = await decode(await send({ ...request, messages }))
+    expect(answer.content[0]!.text).toBe("result-probe0|result-probe1")
+  })
   it("delivers parallel calls together and accepts reverse-order results atomically", async () => {
     const { send, runtime } = fixture()
     runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
     const steps = await stepLog(runtime)
+    closing.push(gatherToolCalls(10))
     const request = initial("PARALLEL10 FOLLOWUP_FILE")
     const first = await decode(await send(request))
     const calls = first.content.filter(block => block.type === "tool_use")
@@ -452,6 +469,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
   })
   for (const mode of ['MCP_BATCH', 'MCP_SESSIONS']) it(`${mode}: atomically validates and independently correlates two actions`, async () => {
     const { send } = fixture()
+    if (mode === 'MCP_SESSIONS') closing.push(gatherToolCalls(2))
     const request = initial(mode)
     const first = await decode(await send(request))
     const calls = first.content.filter(block => block.type === 'tool_use')
@@ -486,6 +504,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     runtime.maxAttachmentBytes = 120_000
     runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
     const mcp = await mcpLog(runtime)
+    if (mode.startsWith("PARALLEL10")) closing.push(gatherToolCalls(10))
     const request = initial(mode)
     const first = await decode(await send(request))
     const calls = first.content.filter(block => block.type === "tool_use")
@@ -505,6 +524,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const warm = fixture({ reuseConversations: true })
     warm.runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
     const warmSteps = await stepLog(warm.runtime)
+    closing.push(gatherToolCalls(10))
     const request = initial("PARALLEL10")
     const first = await decode(await warm.send(request))
     const calls = first.content.filter(block => block.type === "tool_use")
@@ -1109,6 +1129,7 @@ describe("Antigravity interrupted tool-result continuations", () => {
 describe.skipIf(process.platform === "win32")("Antigravity identified tool delivery", () => {
   it("replays the same tool batch without generation, then rejects replay after its results arrive", async () => {
     const { send, runtime } = fixture()
+    closing.push(gatherToolCalls(2))
     const request = { ...initial("PARALLEL2"), meridian_request_id: "tool-delivery" }
     const first = await decode(await send(request))
     const metrics = runtime.requests.length
@@ -1273,10 +1294,10 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
     expect(structuredStop.status).toBe(422)
     expect(structuredStop.headers.get("content-type")).toContain("application/json")
 
+    // Both concurrent MCP calls are queued before tool_choice narrows on continuation.
+    closing.push(gatherToolCalls(2))
     const req1 = { ...initial("PARALLEL2"), tool_choice: { type: "auto", disable_parallel_tool_use: true } }
     const first = await decode(await send(req1))
-    // Let the second concurrent MCP call enqueue before narrowing tool_choice on continuation.
-    await new Promise(resolve => setTimeout(resolve, 100))
     const excludedTool = await send({
       ...req1,
       tool_choice: { type: "none" },
@@ -1293,7 +1314,6 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
 
     const req2 = { ...initial("PARALLEL2"), tools: [tool, { ...tool, name: "other" }], tool_choice: { type: "auto", disable_parallel_tool_use: true } }
     const firstNamed = await decode(await send(req2))
-    await new Promise(resolve => setTimeout(resolve, 100))
     const mismatchedTool = await send({
       ...req2,
       tool_choice: { type: "tool", name: "other" },
