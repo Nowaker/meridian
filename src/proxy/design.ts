@@ -15,8 +15,13 @@
  */
 import { homedir } from "node:os"
 import { join, dirname } from "node:path"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
-import type { CredentialStore } from "./tokenRefresh"
+import { mkdir, readFile } from "node:fs/promises"
+import { claudeLog } from "../logger"
+import { claudeFilePublicationLockTarget, withClaudeCredentialPublication } from "./claudeCredentialPublication"
+import { awaitingClaudeRenewal, heldClaudeRenewal, holdClaudeRenewal, saveClaudeRenewal, withHeldClaudeRenewal, type HeldClaudeRenewal } from "./claudeRenewalCustody"
+import { overwriteFile } from "./lockedFile"
+import { runCredentialMaintenance } from "./planRecheck"
+import type { CredentialsFile, CredentialStore } from "./tokenRefresh"
 import { isCredentialsReadOnly, refuseCredentialWrite } from "./credentialsMode"
 import {
   createManualOAuthSession,
@@ -43,6 +48,8 @@ export interface DesignTokenData {
 }
 
 export interface DesignTokenStore {
+  /** The file behind the store; two stores on one file share a renewal. */
+  readonly path?: string
   read(): Promise<DesignTokenData | null>
   write(data: DesignTokenData): Promise<void>
 }
@@ -53,6 +60,7 @@ export function defaultDesignTokenPath(): string {
 
 export function createFileDesignTokenStore(path: string = defaultDesignTokenPath()): DesignTokenStore {
   return {
+    path,
     async read() {
       try {
         const raw = await readFile(path, "utf-8")
@@ -77,13 +85,46 @@ export function createFileDesignTokenStore(path: string = defaultDesignTokenPath
         return
       }
       await mkdir(dirname(path), { recursive: true })
-      await writeFile(path, JSON.stringify(data), { mode: 0o600 })
+      overwriteFile(path, JSON.stringify(data), 0o600)
     },
   }
 }
 
 export function isDesignTokenFresh(data: DesignTokenData, now: number = Date.now()): boolean {
   return data.expiresAt > now + EXPIRY_SKEW_MS
+}
+
+const credentialStores = new WeakMap<DesignTokenStore, CredentialStore>()
+
+/**
+ * The design token as a Claude credential, so a renewed one gets the custody a
+ * profile's login has (claudeRenewalCustody.ts): held until it is saved,
+ * retried, joined at shutdown, and yielding to a new login.
+ */
+function asCredentialStore(store: DesignTokenStore): CredentialStore {
+  const known = credentialStores.get(store)
+  if (known) return known
+  const { path } = store
+  const readStored = async (): Promise<CredentialsFile | null> => {
+    const data = await store.read()
+    return data && { claudeAiOauth: { ...data, refreshToken: data.refreshToken ?? "" } }
+  }
+  const credentials: CredentialStore = {
+    ...(path ? { refreshKey: `design-token:${path}`, publicationLockTarget: () => claudeFilePublicationLockTarget(path) } : {}),
+    readStored,
+    async read() { return withHeldClaudeRenewal(credentials, await readStored()) },
+    async write({ claudeAiOauth: { refreshToken, ...data } }) {
+      try {
+        await store.write({ ...data, ...(refreshToken ? { refreshToken } : {}) })
+        return true
+      } catch (error) {
+        claudeLog("design.token_write_failed", { error: error instanceof Error ? error.name : typeof error })
+        return false
+      }
+    },
+  }
+  credentialStores.set(store, credentials)
+  return credentials
 }
 
 /**
@@ -99,10 +140,12 @@ export async function getDesignAccessToken(opts: {
 }): Promise<string | null> {
   const now = opts.now ?? Date.now()
   const fetchFn = opts.fetchFn ?? fetch
-  const data = await opts.store.read()
-  if (!data) return null
-  if (isDesignTokenFresh(data, now)) return data.accessToken
-  if (!data.refreshToken) return null
+  const store = asCredentialStore(opts.store)
+  const usable = async () => (await store.read())?.claudeAiOauth
+  const token = await usable()
+  if (!token) return null
+  if (isDesignTokenFresh(token, now)) return token.accessToken
+  if (!token.refreshToken) return null
 
   // Same hazard as the OAuth refresh: the grant below rotates the token
   // server-side, so making the call at all can invalidate the copy the other
@@ -112,7 +155,25 @@ export async function getDesignAccessToken(opts: {
     refuseCredentialWrite("design-token-refresh", "design-token")
     return null
   }
+  const renewed = await runCredentialMaintenance(store, { kind: "token", run: () => renewDesignToken(store, fetchFn, now) })
+  return renewed ? (await usable())?.accessToken ?? null : null
+}
 
+async function renewDesignToken(store: CredentialStore, fetchFn: FetchLike, now: number): Promise<boolean> {
+  const held = heldClaudeRenewal(store)
+  const unsaved = held && (await saveClaudeRenewal(held)).outcome === "unsaved" ? held : undefined
+  const credentials = await store.read()
+  if (!credentials) return false
+  const token = credentials.claudeAiOauth
+  // Renewed, or signed in again, since the caller looked.
+  if (isDesignTokenFresh(token, now)) return true
+  return awaitingClaudeRenewal(store, () => sendDesignRefreshToken(store, credentials, unsaved, fetchFn, now))
+}
+
+async function sendDesignRefreshToken(
+  store: CredentialStore, credentials: CredentialsFile, unsaved: HeldClaudeRenewal | undefined, fetchFn: FetchLike, now: number,
+): Promise<boolean> {
+  const token = credentials.claudeAiOauth
   let response: Response
   try {
     response = await fetchFn(OAUTH_TOKEN_URL, {
@@ -121,31 +182,37 @@ export async function getDesignAccessToken(opts: {
       body: JSON.stringify({
         grant_type: "refresh_token",
         client_id: OAUTH_CLIENT_ID,
-        refresh_token: data.refreshToken,
+        refresh_token: token.refreshToken,
       }),
       signal: AbortSignal.timeout(30_000),
     })
   } catch {
-    return null
+    return false
   }
-  if (!response.ok) return null
+  if (!response.ok) return false
 
   let tokenData: { access_token?: string; refresh_token?: string; expires_in?: number; expires_at?: number; scope?: string }
   try {
     tokenData = await response.json() as typeof tokenData
   } catch {
-    return null
+    return false
   }
-  if (!tokenData.access_token) return null
+  if (!tokenData.access_token) return false
 
-  const refreshed: DesignTokenData = {
-    accessToken: tokenData.access_token,
-    refreshToken: tokenData.refresh_token ?? data.refreshToken,
+  const pair = { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token ?? token.refreshToken }
+  const refreshed = {
+    ...pair,
     expiresAt: tokenData.expires_at ?? now + (tokenData.expires_in ?? 8 * 60 * 60) * 1000,
-    scopes: tokenData.scope?.split(" ").filter(Boolean) ?? data.scopes,
+    scopes: tokenData.scope?.split(" ").filter(Boolean) ?? token.scopes,
   }
-  await opts.store.write(refreshed)
-  return refreshed.accessToken
+  await saveClaudeRenewal(holdClaudeRenewal(store, {
+    pair,
+    replaced: unsaved ? [...unsaved.replaced, unsaved.pair] : [{ accessToken: token.accessToken, refreshToken: token.refreshToken }],
+    base: credentials,
+    over: stored => ({ ...stored, claudeAiOauth: { ...stored.claudeAiOauth, ...refreshed } }),
+    onSettled: () => {},
+  }))
+  return true
 }
 
 /**
@@ -325,7 +392,9 @@ export function createDesignLogin(deps: {
       const scopes = tokenData.scope?.split(" ").filter(Boolean) ?? DESIGN_SCOPES
 
       try {
-        await deps.store.write({ accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token, expiresAt, scopes })
+        const token = { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token, expiresAt, scopes }
+        // A renewed token being saved compares and writes under this lock, so it cannot land on top of the login.
+        await withClaudeCredentialPublication(asCredentialStore(deps.store), () => deps.store.write(token))
       } catch (err) {
         return { status: 500, body: { type: "error", error: { type: "storage_error", message: `Failed to store design token: ${err instanceof Error ? err.message : String(err)}` } } }
       }

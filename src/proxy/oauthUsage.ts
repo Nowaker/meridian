@@ -29,6 +29,7 @@ import { claudeLog } from "../logger"
 import { envIntValue } from "../env"
 import { isCredentialsReadOnly } from "./credentialsMode"
 import { parseRetryAfterMs } from "./retryAfter"
+import { noteClaudeTokenRejected } from "./claudeRenewalCustody"
 import { createPlatformCredentialStore, refreshOAuthToken, type CredentialStore } from "./tokenRefresh"
 import { followedUsageSnapshot } from "./followUsage"
 import { bundledClaudeCodeVersion } from "./models"
@@ -908,6 +909,7 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
       if ("__status" in result && result.__status === 401) {
         claudeLog("oauth_usage.token_refresh_attempt", { profile: cacheKey })
+        noteClaudeTokenRejected(store, token)
         const renewed = await refreshAndRead(store, refresh, cacheKey, "unauthorized")
         if (inflightByProfile.get(cacheKey) !== promise) return fetchOAuthUsageImpl({ ...opts, force: false })
         if (renewed.token === null) return staleOr("refresh_failed", renewed.error)

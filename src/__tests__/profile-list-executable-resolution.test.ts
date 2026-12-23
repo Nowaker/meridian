@@ -8,7 +8,7 @@ import type { ProfileConfig } from "../proxy/profiles"
 
 describe("profile list executable resolution", () => {
   for (const resolved of [{ path: "/owned/claude", source: "path-lookup" as const }, null]) {
-    it(`resolves once for multiple browser profiles, including ${resolved ? "success" : "a miss"}`, () => {
+    it(`resolves once for multiple browser profiles, including ${resolved ? "success" : "a miss"}`, async () => {
       let resolves = 0
       const checked: Array<{ directory: string; path: string | null | undefined }> = []
       const profiles: ProfileConfig[] = Array.from({ length: 14 }, (_, index) => ({
@@ -16,7 +16,7 @@ describe("profile list executable resolution", () => {
       }))
       const log = spyOn(console, "log").mockImplementation(() => {})
       try {
-        profileList({
+        await profileList({
           loadProfiles: () => profiles,
           resolveExecutable: () => { resolves++; return resolved },
           authStatus: (directory, executable) => {
@@ -32,12 +32,12 @@ describe("profile list executable resolution", () => {
     })
   }
 
-  it("does not probe an executable for token-only profiles", () => {
+  it("does not probe an executable for token-only profiles", async () => {
     let resolves = 0
     let checks = 0
     const log = spyOn(console, "log").mockImplementation(() => {})
     try {
-      profileList({
+      await profileList({
         loadProfiles: () => [{ id: "token", type: "oauth-token", oauthToken: "owned-fixture" }],
         resolveExecutable: () => { resolves++; return null },
         authStatus: () => { checks++; return { kind: "unverifiable", reason: "fixture does not run auth" } },

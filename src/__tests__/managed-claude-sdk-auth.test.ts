@@ -10,6 +10,7 @@ import { installLoggerMock } from "./loggerMock"
 import { installSdkMock } from "./sdkMock"
 import { createOwnedCredentialStore } from "./modelsMock"
 import type { ProfileConfig } from "../proxy/profiles"
+import type { CredentialStore } from "../proxy/tokenRefresh"
 import { managedClaudeSdkChild } from "./managedClaudeSdkChild"
 import { updateAdapterFeatures } from "../proxy/sdkFeatures"
 import { ensureTokenRouteSecret, TOKEN_ROUTE_SECRET_HEADER } from "../proxy/tokenRouteSecret"
@@ -167,6 +168,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   observeClaudeLog = undefined
+  tokens.resetInflightRefresh()
   await proxy.closeBackend?.()
   await settleAuthLifecycleWrites()
   setSystemTime()
@@ -680,6 +682,59 @@ test("an unreadable managed credential never launches and returns a retryable no
   expect(response.text.includes("overloaded_error")).toBe(true)
   expect(launches).toEqual([])
   expect(requests).toBe(0)
+})
+
+/** Renews the fixture's login while its file refuses the write, so only memory holds the replacement. */
+async function holdRenewal(): Promise<{ allowWrites(): void }> {
+  const store: CredentialStore = { ...tokens.createPlatformCredentialStore({ claudeConfigDir: profile }), write: async () => false }
+  expect(await tokens.refreshOAuthToken(store)).toBe(true)
+  requests = 0
+  return { allowWrites() { store.write = tokens.createPlatformCredentialStore({ claudeConfigDir: profile }).write } }
+}
+
+test("a child that would read the retired login itself waits until the renewed one is saved", async () => {
+  setUpProfile(false)
+  const { allowWrites } = await holdRenewal()
+
+  for (const stream of [false, true]) {
+    const refused = await request(stream)
+    expect(refused.text).toContain("overloaded_error")
+    if (!stream) expect(refused.status).toBe(503)
+  }
+  expect(launches).toEqual([])
+
+  allowWrites()
+  expect((await request()).status).toBe(200)
+  expect(launches).toEqual(["native"])
+  expect(requests).toBe(0)
+})
+
+test("a native cache keepalive does not launch while the renewed login is unsaved", async () => {
+  setUpProfile(false)
+  await registerKeepalive()
+  await holdRenewal()
+
+  expect(await (await requestBeat()).json()).toMatchObject({ outcome: "retry" })
+  expect(launches).toEqual(["native"])
+})
+
+test("access-only custody serves a held login without waiting for its save", async () => {
+  setUpProfile(true)
+  await holdRenewal()
+
+  expect((await request()).status).toBe(200)
+  expect(launches).toEqual(["renewed"])
+})
+
+test("a 401 on a held login renews it although the store still refuses the save", async () => {
+  setUpProfile(true)
+  await holdRenewal()
+  rejectRenewed = true
+  beforeRefusal = async () => { rejectRenewed = false }
+
+  expect((await request()).status).toBe(200)
+  expect(launches).toEqual(["renewed", "renewed"])
+  expect(requests).toBe(1)
 })
 
 async function registerKeepalive(): Promise<void> {

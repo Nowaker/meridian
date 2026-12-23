@@ -194,6 +194,7 @@ its login:
 | `daysUntilRenewal` | `Math.ceil((refreshTokenExpiresAt - now) / 86400000)`, or `null`; zero includes a deadline less than one day past |
 | `renewalRequiredSoon` | Rounded days are at or below `MERIDIAN_AUTH_RENEWAL_WARN_DAYS` (default 3), matching `/health`; false with a null deadline means unknown/not applicable |
 | `accessTokenExpiresAt` | Current stored access-token expiry in epoch milliseconds, or `null`; advisory and possibly estimated |
+| `renewalUnsaved` | `true` while Meridian serves a renewed login that its credential store has not taken yet: the fields above describe that login, and the store still has the one it replaced |
 | `loginState` | `authenticated`, `needs_login`, `unverified` or `provider_unreachable`. A failed check can retain last-known login metadata without confirming the current login. |
 | `authObtainedAt`, `authObtainedVia` | When the login happened: `login` when Meridian performed it, `observed` when a new login was found on disk, `token` when it is the sign-in a ChatGPT seat's access token states |
 | `lastRefreshAt` | Last token refresh Meridian performed (one done by a Claude Code process is not seen) |

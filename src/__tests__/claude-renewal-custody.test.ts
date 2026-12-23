@@ -11,12 +11,15 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { settleAuthLifecycleWrites } from "../proxy/authLifecycle"
-import { onClaudeRenewalNotice, settleClaudeRenewals, type ClaudeRenewalNotice } from "../proxy/claudeRenewalCustody"
+import { noteClaudeTokenRejected, onClaudeRenewalNotice, settleClaudeRenewals, type ClaudeRenewalNotice } from "../proxy/claudeRenewalCustody"
+import * as fs from "node:fs"
 import * as keychain from "../proxy/macosCredentialCommand"
+import { fetchOAuthUsageResult } from "../proxy/oauthUsage"
 import { deadClaudeLogin, liveOwnClaudeCredential } from "../proxy/profileLoginState"
+import { createFileDesignTokenStore, getDesignAccessToken } from "../proxy/design"
 import { applyProfileRemove } from "../proxy/profileRemove"
 import { applyProfileRename } from "../proxy/profileRename"
-import { startProxyServer } from "../proxy/server"
+import { createProxyServer, startProxyServer } from "../proxy/server"
 import { diagnosticLog } from "../telemetry"
 import {
   configDirToCredentialsFile,
@@ -35,7 +38,7 @@ const PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
 const HOUR = 3_600_000
 const RETRY_DELAYS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000]
 const PLAN_WAIT = 2_500
-const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_SESSION_DIR", "MERIDIAN_NO_UPDATE_CHECK"] as const
+const environment = ["MERIDIAN_CONFIG_DIR", "MERIDIAN_CREDENTIALS_READONLY", "MERIDIAN_SESSION_DIR", "MERIDIAN_NO_UPDATE_CHECK", "MERIDIAN_CLAUDE_PATH"] as const
 const originalFetch = globalThis.fetch
 
 let root: string
@@ -319,6 +322,45 @@ test("a held login that is itself due renews with its own refresh token, and rep
   expect(inKeychain()).toMatchObject({ accessToken: "access-2", refreshToken: "refresh-2" })
 })
 
+test("a 401 renews the held login with its own token only when the held access token drew it", async () => {
+  await holdRenewal()
+  const usage = (rejected: string) => fetchOAuthUsageResult({ store: platformStore(), force: true, profileId: `held-${rejected}`,
+    fetchImpl: async (_url, init) => new Headers(init?.headers).get("authorization") === `Bearer ${rejected}`
+      ? new Response(null, { status: 401 }) : Response.json({}) })
+
+  await usage("access-0")
+  expect(await refreshOAuthToken(platformStore())).toBe(true)
+  expect(endpoint.sent).toEqual(["refresh-0"])
+
+  await usage("access-1")
+  expect(endpoint.sent).toEqual(["refresh-0", "refresh-1"])
+  expect((await platformStore().read())?.claudeAiOauth.accessToken).toBe("access-2")
+  expect(inKeychain()).toMatchObject({ refreshToken: "refresh-0" })
+})
+
+test("a file write that fails part way puts the stored login back", async () => {
+  setCredentialStorePlatformForTests("linux")
+  const file = configDirToCredentialsFile(profileDir())
+  const before = JSON.stringify(login(0))
+  writeFileSync(file, before)
+  const real = fs.writeSync
+  const write = spyOn(fs, "writeSync")
+  write.mockImplementationOnce(((fd: number, contents: Buffer, offset: number, length: number, position: number) =>
+    real(fd, contents, offset, Math.floor(length / 2), position)) as typeof fs.writeSync)
+  write.mockImplementationOnce(() => { throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" }) })
+  try {
+    expect(await platformStore().write(login("longer-than-the-first"))).toBe(false)
+    expect(readFileSync(file, "utf8")).toBe(before)
+
+    write.mockImplementationOnce(((fd: number, contents: Buffer, offset: number, length: number, position: number) =>
+      real(fd, contents, offset, Math.floor(length / 2), position)) as typeof fs.writeSync)
+    expect(await platformStore().write(login(7))).toBe(true)
+    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ claudeAiOauth: { refreshToken: "refresh-7" } })
+  } finally {
+    write.mockRestore()
+  }
+})
+
 test("a second renewal recognises the first one's write that landed unseen", async () => {
   endpoint.lifetimeMs = 60_000
   keychainWrites = "lands-but-reports-failure"
@@ -404,6 +446,70 @@ test("exiting with a store that stays unusable ends with its budget and reports 
   expect(notices.at(-1)).toMatchObject({ state: "unsaved-at-exit", key: platformStore().refreshKey! })
 })
 
+test("exiting reports a renewal the endpoint has not answered", async () => {
+  const asked = Promise.withResolvers<void>()
+  globalThis.fetch = Object.assign(async () => {
+    asked.resolve()
+    return new Promise<Response>(() => {})
+  }, { preconnect: originalFetch.preconnect })
+  void refreshOAuthToken(platformStore())
+  await asked.promise
+
+  expect(await settleClaudeRenewals({ budgetMs: 1 })).toBe(1)
+
+  expect(notices).toEqual([{ state: "unanswered-at-exit", key: platformStore().refreshKey! }])
+})
+
+test("exiting does not report a renewal that has sent nothing yet", async () => {
+  const reading = Promise.withResolvers<void>()
+  spyOn(keychain, "readMacosCredential").mockImplementation(async () => {
+    reading.resolve()
+    return new Promise<never>(() => {})
+  })
+  void refreshOAuthToken(platformStore())
+  await reading.promise
+
+  expect(await settleClaudeRenewals({ budgetMs: 1 })).toBe(0)
+
+  expect(notices).toEqual([])
+  expect(endpoint.sent).toEqual([])
+})
+
+test("exiting reports a design token whose renewal is unanswered", async () => {
+  const asked = Promise.withResolvers<void>()
+  const path = join(root, "design-token.json")
+  writeFileSync(path, JSON.stringify({ accessToken: "design-0", refreshToken: "design-refresh-0", expiresAt: 1 }))
+  void getDesignAccessToken({ store: createFileDesignTokenStore(path), fetchFn: async () => { asked.resolve(); return new Promise<Response>(() => {}) } })
+  await asked.promise
+
+  expect(await settleClaudeRenewals({ budgetMs: 1 })).toBe(1)
+  expect(notices).toEqual([{ state: "unanswered-at-exit", key: `design-token:${path}` }])
+})
+
+test.each(["GET /v1/models", "POST /profiles/work/refresh"])("a 401 on %s marks the held token as refused", async route => {
+  await holdRenewal()
+  const exchange = globalThis.fetch
+  const used: string[] = []
+  globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
+    if (String(args[0]) === TOKEN_URL) return exchange(...args)
+    if (!String(args[0]).includes("/v1/models")) return new Response(null, { status: 503 })
+    const bearer = new Headers(args[1]?.headers).get("authorization") ?? ""
+    used.push(bearer)
+    return bearer === "Bearer access-2" ? Response.json({ data: [], has_more: false }) : new Response(null, { status: 401 })
+  }, { preconnect: originalFetch.preconnect })
+  process.env.MERIDIAN_CLAUDE_PATH = "/usr/bin/false"
+  const { app, closeBackend } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles: [{ id: "work", claudeConfigDir: profileDir() }] })
+  const [method, path] = route.split(" ") as [string, string]
+  try {
+    await (await app.fetch(new Request(`http://localhost${path}`, { method, headers: { "x-meridian-profile": "work", origin: "http://localhost", host: "localhost", "sec-fetch-site": "same-origin" } }))).text()
+  } finally {
+    await closeBackend?.()
+  }
+
+  expect(used).toEqual(["Bearer access-1", "Bearer access-2"])
+  expect(endpoint.sent).toEqual(["refresh-0", "refresh-1"])
+})
+
 test("closing the proxy saves a held login, and the diagnostic log follows it by profile name", async () => {
   // Started read-only so the instance arms no credential timers of its own.
   process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
@@ -461,6 +567,64 @@ test("closing the proxy joins the renewal its sweep has at the endpoint and star
   expect(saved.claudeAiOauth.refreshToken).toBe("refresh-1")
 })
 
+test("/profiles/list says when the login it describes is not in the store yet", async () => {
+  process.env.MERIDIAN_CLAUDE_PATH = "/usr/bin/false"
+  const { app, closeBackend } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles: [{ id: "work", claudeConfigDir: profileDir() }] })
+  const listed = async () => {
+    const body = await (await app.fetch(new Request("http://localhost/profiles/list"))).json() as { profiles: Array<Record<string, unknown>> }
+    return body.profiles.find(entry => entry.id === "work")
+  }
+  try {
+    await holdRenewal()
+    const held = await listed()
+    expect(held).toMatchObject({ renewalUnsaved: true })
+    expect(Number(held?.accessTokenExpiresAt)).toBeGreaterThan(Date.now() + HOUR)
+
+    keychainWrites = "ok"
+    await retry()
+    expect(await listed()).toMatchObject({ renewalUnsaved: false })
+  } finally {
+    await closeBackend?.()
+  }
+})
+
+test("/health counts a login renewed by this process as logged in while it is unsaved, until upstream refuses it", async () => {
+  process.env.MERIDIAN_CLAUDE_PATH = "/usr/bin/false"
+  const { app, closeBackend } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles: [{ id: "work", claudeConfigDir: profileDir() }] })
+  const health = async () => await (await app.fetch(new Request("http://localhost/health"))).json()
+  try {
+    await holdRenewal()
+    for (const reads of ["ok", "failing"] as const) {
+      keychainReads = reads
+      expect(await health()).toMatchObject({ status: "healthy", auth: { loggedIn: true, loginState: "authenticated", credentialSource: "own" } })
+    }
+    noteClaudeTokenRejected(platformStore(), "access-1")
+    expect(await health()).toMatchObject({ status: "degraded", auth: { loggedIn: null, loginState: "unverified" } })
+  } finally {
+    await closeBackend?.()
+  }
+})
+
+test("/health does not vouch for a held login that has run out, or for another login in the store", async () => {
+  process.env.MERIDIAN_CLAUDE_PATH = "/usr/bin/false"
+  const { app, closeBackend } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles: [{ id: "work", claudeConfigDir: profileDir() }] })
+  const loggedIn = async () => (await (await app.fetch(new Request("http://localhost/health"))).json() as { auth: { loggedIn: unknown } }).auth.loggedIn
+  try {
+    endpoint.lifetimeMs = -1_000
+    await holdRenewal()
+    expect(await loggedIn()).toBeNull()
+
+    endpoint.lifetimeMs = 8 * HOUR
+    expect(await ensureFreshToken(platformStore())).toBe(true)
+    expect(await loggedIn()).toBe(true)
+    setKeychain(login("other", Date.now() + HOUR))
+    await platformStore().readStored!()
+    expect(await loggedIn()).toBeNull()
+  } finally {
+    await closeBackend?.()
+  }
+})
+
 test("a read-only instance neither renews nor holds anything", async () => {
   process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
   const refused = spyOn(console, "error").mockImplementation(() => {})
@@ -497,4 +661,47 @@ test("a held login follows its profile's rename, and goes with its removal", asy
   expect(await renamed.read()).toBeNull()
   expect(timers.armed()).toEqual([])
   expect(existsSync(join(profilesDir, "employer"))).toBe(false)
+})
+
+test.each(["rename", "remove"] as const)("a profile whose renewal is at the endpoint refuses to %s until it is done", async change => {
+  setCredentialStorePlatformForTests("linux")
+  // Where the routes look: the profiles beside this instance's settings.
+  const profilesDir = join(root, "config", "profiles")
+  const configFile = join(root, "config", "profiles.json")
+  const dir = join(profilesDir, "work")
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(configDirToCredentialsFile(dir), JSON.stringify(login(0)))
+  writeFileSync(configFile, JSON.stringify([{ id: "work", claudeConfigDir: dir }]))
+  const exchange = globalThis.fetch
+  const asked = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<void>()
+  globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
+    asked.resolve()
+    await answer.promise
+    return exchange(...args)
+  }, { preconnect: originalFetch.preconnect })
+  const { app, closeBackend } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true })
+  const request = () => app.fetch(new Request(`http://localhost/profiles/${change === "rename" ? "rename" : "claude/remove"}`, {
+    method: "POST", headers: { "content-type": "application/json", origin: "http://localhost", host: "localhost", "sec-fetch-site": "same-origin" },
+    body: JSON.stringify(change === "rename" ? { from: "work", to: "employer" } : { profile: "work" }),
+  }))
+  const before = readFileSync(configFile, "utf8")
+  const renewing = refreshOAuthToken(createPlatformCredentialStore({ claudeConfigDir: dir }))
+  await asked.promise
+
+  try {
+    const refused = await request()
+    expect(refused.status).toBe(409)
+    expect(refused.headers.get("retry-after")).toBe("5")
+    expect(await refused.json()).toMatchObject({ code: "renewal_in_progress" })
+    expect(readFileSync(configFile, "utf8")).toBe(before)
+
+    answer.resolve()
+    expect(await renewing).toBe(true)
+    expect(JSON.parse(readFileSync(configDirToCredentialsFile(dir), "utf8")).claudeAiOauth.refreshToken).toBe("refresh-1")
+    expect((await request()).status).toBe(200)
+    expect(existsSync(dir)).toBe(false)
+  } finally {
+    await closeBackend?.()
+  }
 })

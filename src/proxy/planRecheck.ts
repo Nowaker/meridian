@@ -45,9 +45,9 @@ export async function runCredentialMaintenance(store: StoreIdentity, operation: 
   return promise
 }
 
-/** Token rotations and plan writes under way in stores that have an identity. */
-export function pendingCredentialMaintenance(): Promise<boolean>[] {
-  return [...pendingByKey.values()].map(pending => pending.promise)
+/** Token rotations and plan writes under way, by the `refreshKey` of their store. */
+export function pendingCredentialMaintenance(): ReadonlyMap<string, PendingMaintenance> {
+  return pendingByKey
 }
 
 /** Whether a stored plan reading is missing, undated or expired, and no lookup was tried in the retry window. */

@@ -15,7 +15,7 @@
  */
 
 import { createHash } from "node:crypto"
-import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync } from "node:fs"
 import { homedir, platform, userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { z } from "zod"
@@ -24,8 +24,9 @@ import { claudeLog } from "../logger"
 import { authLifecycleFor, noteRefreshRejected, noteRefreshSucceeded, recordInBackground, refreshTokenId } from "./authLifecycle"
 import { ClaudeCredentialPublicationError, claudeFilePublicationLockTarget, withClaudeCredentialPublication } from "./claudeCredentialPublication"
 import { notifyClaudeRenewal } from "./claudeRenewalNotice"
-import { heldClaudeRenewal, holdClaudeRenewal, resetClaudeRenewals, saveClaudeRenewal, withHeldClaudeRenewal, type TokenPair } from "./claudeRenewalCustody"
+import { awaitingClaudeRenewal, heldClaudeRenewal, holdClaudeRenewal, resetClaudeRenewals, saveClaudeRenewal, withHeldClaudeRenewal, type TokenPair } from "./claudeRenewalCustody"
 import { isCredentialsReadOnly, refuseCredentialWrite } from "./credentialsMode"
+import { overwriteFile } from "./lockedFile"
 import { createMacosCredentialCache } from "./macosCredentialCache"
 import { macosCredentialValueFits, readMacosCredential, writeMacosCredential } from "./macosCredentialCommand"
 import type { MacosCredentialFailure } from "./macosCredentialCommand"
@@ -108,6 +109,11 @@ export interface CredentialStore {
    * to be saved laid over it. Only the renewal's own save needs the difference.
    */
   readStored?(): Promise<CredentialsFile | null>
+  /**
+   * After a null read: whether something may be stored all the same. False
+   * when nothing is, or when the item belongs to another tool.
+   */
+  unreadable?(): Promise<boolean>
   fitsWrite?(credentials: CredentialsFile): boolean
   write(credentials: CredentialsFile): Promise<boolean>
 }
@@ -304,6 +310,10 @@ function macosStoreFor(service: string): CredentialStore {
     read: () => readCached(false),
     readAuthoritative: (purpose) => readCached(true, purpose),
     readStored: () => readCached(true, "custody"),
+    async unreadable() {
+      const found = await inspectMacosCredential(item)
+      return found === "apple-tool" || found === "unavailable"
+    },
     fitsWrite,
     async write(credentials) {
       const encoding = encodingFor(credentials)
@@ -343,22 +353,13 @@ function buildFileStore(filePath: string): CredentialStore {
         return null
       }
     },
+    async unreadable() { return existsSync(absPath) },
 
     async write(credentials) {
       try {
         // Ensure parent dir exists for non-default paths.
         mkdirSync(dirname(absPath), { recursive: true })
-        const contents = Buffer.from(serializeCredentials(credentials))
-        // Over the old contents, not after emptying the file: a write that
-        // fails (a full disk) must leave the stored login as it was. Not a
-        // rename either, which would replace a symlink or a bind-mounted file.
-        const fd = openSync(absPath, existsSync(absPath) ? "r+" : "w")
-        try {
-          if (writeSync(fd, contents, 0, contents.length, 0) !== contents.length) throw new Error("short write")
-          ftruncateSync(fd, contents.length)
-        } finally {
-          closeSync(fd)
-        }
+        overwriteFile(absPath, serializeCredentials(credentials))
         return true
       } catch {
         claudeLog("token_refresh.file_write_failed", { reason: "write-failed" })
@@ -467,8 +468,9 @@ export async function readStoredCredentialPresence(store: CredentialStore): Prom
  * Returns true when readers of the store in this process now get a renewed
  * token, false on any failure. That includes a renewal the store could not
  * take yet: it is held and saved in the background (claudeRenewalCustody.ts),
- * and asking again saves it rather than renewing a second time, unless it is
- * itself within `dueWithinMs` of expiry. Concurrent calls share one in-flight
+ * and asking again saves it rather than renewing a second time, unless its
+ * access token is within `dueWithinMs` of expiry or was refused upstream
+ * (`noteClaudeTokenRejected`). Concurrent calls share one in-flight
  * request so only one network round-trip is made.
  *
  * @param store  Override the credential store (for testing).
@@ -549,7 +551,7 @@ async function doRefresh(store: CredentialStore, dueWithinMs: number): Promise<b
     const { outcome } = await saveClaudeRenewal(held)
     if (outcome !== "superseded") {
       const renewed = held.over(held.base)
-      if (renewed.claudeAiOauth.expiresAt - Date.now() > dueWithinMs) return true
+      if (!held.rejected && renewed.claudeAiOauth.expiresAt - Date.now() > dueWithinMs) return true
       // The store still has a retired refresh token, so the held one is the only one that can renew.
       if (outcome === "unsaved") return exchangeRefreshToken(store, renewed, [...held.replaced, held.pair])
     }
@@ -570,7 +572,12 @@ async function exchangeRefreshToken(store: CredentialStore, credentials: Credent
     claudeLog("token_refresh.no_refresh_token", {})
     return false
   }
+  return awaitingClaudeRenewal(store, () => sendRefreshToken(store, credentials, replaced ?? [tokenPair(priorOauth)]))
+}
 
+async function sendRefreshToken(store: CredentialStore, credentials: CredentialsFile, replaced: readonly TokenPair[]): Promise<boolean> {
+  const priorOauth = credentials.claudeAiOauth
+  const { refreshToken } = priorOauth
   const previousAccessToken = priorOauth.accessToken
   const sentRefreshTokenId = refreshTokenId(refreshToken)
   let response: Response
@@ -654,7 +661,7 @@ async function exchangeRefreshToken(store: CredentialStore, credentials: Credent
   // the only copy of the login: hold it before anything can fail or wait.
   const held = holdClaudeRenewal(store, {
     pair: { accessToken, refreshToken: renewedToken },
-    replaced: replaced ?? [tokenPair(priorOauth)],
+    replaced,
     base: credentials,
     over(stored) {
       const rotated = { ...stored, claudeAiOauth: { ...stored.claudeAiOauth, ...rotation } }

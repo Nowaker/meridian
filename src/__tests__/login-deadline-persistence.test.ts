@@ -42,6 +42,9 @@ if (process.argv[2] !== "worker") {
   Object.assign(process.env, { MERIDIAN_CONFIG_DIR: join(root, "config"), MERIDIAN_NO_UPDATE_CHECK: "1" })
   mock.module("node:os", () => ({ ...os, platform: () => "linux" }))
   let nativeCalls = 0
+  // A file lock names its owner by OS identity, read once per process with
+  // native commands on macOS. Not what this gate is about: read it first.
+  ;(await import("../proxy/session/processIncarnation")).captureProcessIncarnation()
   const refuseNative = () => { nativeCalls++; throw new Error("Unexpected native command in synthetic exchange gate") }
   mock.module("node:child_process", () => ({
     ...childProcess,

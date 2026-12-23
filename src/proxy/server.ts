@@ -9,7 +9,7 @@ import { chatGptVerdict, combineBackendVerdicts, type BackendStatus } from './ch
 import { createChatGptBackend, type ChatGptSeatCreditState, type ChatGptSeatRefusal, type ChatGptTurnEvent, type ObservedSeatLimits } from './backends/chatgpt'
 import { internalClientAttributionHeaders, meridianWarmAttribution, readClientAttribution, readClientSessionId } from "./clientIdentity"
 import { sanitizeClaudeEgressEnv } from "./claudeEgress"
-import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess } from "./managedClaudeSdkAuth"
+import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess, requireSavedClaudeLogin } from "./managedClaudeSdkAuth"
 import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
 import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAccessRefusal } from "./injectedClaudeRefresh"
 import { ClaudeSdkOAuthRefusal, ClaudeSdkOAuthRejections } from "./claudeSdkOAuthRefusal"
@@ -93,7 +93,7 @@ import { CLAUDE_SIGN_IN_RELAY, claudeSignInRelayUrl, handleClaudeSignInRelay, is
 import { claudeLoopbackProbeMarker, createClaudeCallbackRelay } from "./claudeCallbackRelay"
 import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
-import { describeClaudeRenewalNotice, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
+import { describeClaudeRenewalNotice, heldClaudeRenewal, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
@@ -600,6 +600,8 @@ interface RequestMeta {
   /** Set on a real turn of a session prompt-cache keepalive may track. */
   cacheKeepalive?: CacheKeepaliveRegistration
   claudeSdkCredentialStore?: CredentialStore
+  /** The store the SDK child reads by itself, with access-only custody off. */
+  claudeSdkNativeStore?: CredentialStore
   injectedClaude?: Injected<ClaudeAccess>
   injectedClaudeRetryRefusal?: InjectedClaudeAccessRefused | ClaudeSdkOAuthRefusal
   /** Set for an `x-meridian-debug: capture` request: the SDK runs against a recorder. */
@@ -679,6 +681,23 @@ function credentialStoreForProfile(profile: ResolvedProfile): CredentialStore | 
   return createPlatformCredentialStore(
     profile.env.CLAUDE_CONFIG_DIR ? { claudeConfigDir: profile.env.CLAUDE_CONFIG_DIR } : undefined
   )
+}
+
+/** How a model-list read signs in as `profile`, and what it does about a 401. */
+function accountModelsAuth(profile: ResolvedProfile) {
+  const store = credentialStoreForProfile(profile)
+  let sent: string | undefined
+  return {
+    async auth() {
+      const headers = await resolveDesignAuthHeaders({ designToken: null, profile, credentialStore: store, ensureFresh: ensureFreshToken })
+      sent = headers.Authorization?.replace(/^Bearer /, "")
+      return headers
+    },
+    ...(store ? { refresh: () => {
+      if (sent) noteClaudeTokenRejected(store, sent)
+      return refreshOAuthToken(store)
+    } } : {}),
+  }
 }
 
 function usesDefaultCredentialFallback(profile: ResolvedProfile): boolean {
@@ -1953,7 +1972,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // A debug capture never hands the child a real credential.
     const custody = requestMeta.debugCapture ? { debugCapture: requestMeta.debugCapture, stageClock }
       : injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined }, stageClock }
-      : store ? { managedAccess: { store }, stageClock } : { stageClock }
+      : store ? { managedAccess: { store }, stageClock } : { nativeStore: requestMeta.claudeSdkNativeStore, stageClock }
     if (!keepalive) {
       try {
         yield* runGatedSdkQuery(params, signal, lease, mode, activeLocators, custody)
@@ -2015,7 +2034,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly nativeStore?: CredentialStore; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock } = {},
   ) {
     // Explicit, not read from AsyncLocalStorage: a keepalive beat's timer
     // inherits the context of the turn that scheduled it.
@@ -2089,6 +2108,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         ;(params.options ??= {}).env = capture.env
         claudeLog("debug_capture.started", { mode, profileId: custody.debugCapture.profileId })
       }
+      if (custody.nativeStore) {
+        await requireSavedClaudeLogin(custody.nativeStore)
+        signal.throwIfAborted()
+      }
       stages.begin()
       sdkQuery = query(params)
       if (custody.observeUpstream === false) {
@@ -2124,6 +2147,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         yield message
       }
     } catch (error) {
+      if (sdkQuery && managedAccess && custody.managedAccess?.store && error instanceof Error && isExpiredTokenError(error.message)) {
+        noteClaudeTokenRejected(custody.managedAccess.store, managedAccess.accessToken)
+      }
       if (sdkQuery && !signal.aborted) {
         const oauthRefusal = ClaudeSdkOAuthRefusal.fromTerminalError(error, () => injection
           ? { kind: "injected", id: injection.generation }
@@ -2196,13 +2222,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           lease.release()
           throw new ManagedClaudeSdkUnavailable("credential")
         }
-        let custody: { managedAccess: { store?: CredentialStore } } | undefined
-        if (recipe.profileType === "claude-max" && managedClaudeSdkAccessOnly()) {
+        let custody: Parameters<typeof runGatedSdkQuery>[5]
+        if (recipe.profileType === "claude-max") {
           const profiles = getEffectiveProfiles(finalConfig.profiles)
           const available = recipe.implicitDefaultProfile ? profiles.length === 0 : profiles.some(entry => entry.id === recipe.profileId)
           const profile = available ? resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, recipe.profileId) : undefined
           if (profile?.type !== "claude-max" || !params.options.env?.CLAUDE_CODE_OAUTH_TOKEN) {
-            custody = { managedAccess: { store: profile && credentialStoreForProfile(profile) } }
+            const store = profile && credentialStoreForProfile(profile)
+            custody = managedClaudeSdkAccessOnly() ? { managedAccess: { store } } : { nativeStore: store }
           }
         }
         return runGatedSdkQuery(params, signal, lease, "cache_keepalive", [], custody)
@@ -4805,6 +4832,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const profileCredentialStore = injected.injection || (accessOnlyEnabled && profileEnv.CLAUDE_CODE_OAUTH_TOKEN)
           ? undefined : credentialStoreForProfile(profile)
         requestMeta.claudeSdkCredentialStore = accessOnlyEnabled ? profileCredentialStore : undefined
+        requestMeta.claudeSdkNativeStore = accessOnlyEnabled || profileEnv.CLAUDE_CODE_OAUTH_TOKEN ? undefined : profileCredentialStore
         const refusalForAttempt = async (): Promise<ClaudeRefusalEvidence | undefined> => {
           const borrowed = requestMeta.injectedClaude
           if (borrowed) return { attemptStartedAt: Date.now(), credential: { kind: "injected", id: borrowed.generation } }
@@ -14178,6 +14206,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         daysUntilRenewal: renewal.daysUntilRenewal ?? null,
         renewalRequiredSoon: renewal.renewalRequiredSoon,
         accessTokenExpiresAt: stored?.accessTokenExpiresAt ?? null,
+        // The credential store still has the login this one replaced, so
+        // nothing outside this process may use what is stored there.
+        renewalUnsaved: profileStore ? heldClaudeRenewal(profileStore) !== undefined : false,
         // Meridian's own login history for this credential (authLifecycle.ts),
         // null when nothing is on record or the profile has no stored login.
         authObtainedAt: lifecycle?.authObtainedAt ?? null,
@@ -14674,11 +14705,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
 
   async function relistClaudeModels(account: ResolvedProfile): Promise<RefreshPart> {
-    const store = credentialStoreForProfile(account)
     const models = await fetchAccountModels({
       cacheKey: account.id,
-      auth: () => resolveDesignAuthHeaders({ designToken: null, profile: account, credentialStore: store, ensureFresh: ensureFreshToken }),
-      ...(store ? { refresh: () => refreshOAuthToken(store) } : {}),
+      ...accountModelsAuth(account),
       force: true,
     })
     const state = accountModelsState(account.id)
@@ -15146,6 +15175,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const { applyProfileRename } = await import("./profileRename")
     const result = applyProfileRename(body.from, body.to)
     if (!result.ok) {
+      if (result.code === "renewal_in_progress") {
+        return c.json({ error: `${result.error} ${result.hint}`, code: result.code }, 409, { "Retry-After": "5" })
+      }
       return c.json({ error: result.hint ? `${result.error} ${result.hint}` : result.error }, 400)
     }
     // The renamed profile is on disk now; drop the TTL cache so this caller's
@@ -15318,6 +15350,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const result = applyProfileRemove(removedId)
     if (!result.ok) {
       if (result.code === "store_write_failed") return c.json({ error: result.error, code: result.code, provider: "claude" }, 503)
+      if (result.code === "renewal_in_progress") {
+        return c.json({ error: `${result.error} ${result.hint}`, code: result.code, provider: "claude" }, 409, { "Retry-After": "5" })
+      }
       if (finalConfig.profiles?.some(p => p.id === removedId)) {
         return c.json({ error: `Profile "${removedId}" is defined in this instance's startup configuration, not in profiles.json. Remove it there.`, code: "owned_elsewhere", provider: "claude" }, 409)
       }
@@ -16349,11 +16384,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const now = Math.floor(Date.now() / 1000)
     const staticModels = buildModelList(extendedContext, now, disable1mContext)
     const accountModelList = async (account: ResolvedProfile) => {
-      const store = credentialStoreForProfile(account)
       const accountModels = await fetchAccountModels({
         cacheKey: account.id,
-        auth: () => resolveDesignAuthHeaders({ designToken: null, profile: account, credentialStore: store, ensureFresh: ensureFreshToken }),
-        ...(store ? { refresh: () => refreshOAuthToken(store) } : {}),
+        ...accountModelsAuth(account),
       })
       const data: AccountModel[] = accountModels ? toAccountModelList(accountModels, staticModels, { disable1mContext, now }) : staticModels
       return { source: accountModels ? "account" : "static", data }
@@ -17266,8 +17299,9 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   })
   const stopClaudeRenewalLog = onClaudeRenewalNotice(notice => {
     const ids = notice.key ? profileIdsForCredentialKey(finalConfig, notice.key, "macos-access") : []
-    const who = ids.length > 0 ? ids.map(id => JSON.stringify(id)).join(", ") : notice.key
-    const message = `Profile ${who} ${describeClaudeRenewalNotice(notice)}`
+    // The Claude Design token is held the same way and belongs to no profile.
+    const who = ids.length > 0 ? `Profile ${ids.map(id => JSON.stringify(id)).join(", ")}` : `Credential ${notice.key}`
+    const message = `${who} ${describeClaudeRenewalNotice(notice)}`
     plog(`[PROXY] ${message}`)
     diagnosticLog.log({ level: notice.state === "saved" ? "info" : "warn", category: "auth", message })
   })
@@ -17294,7 +17328,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     const sweep = () => {
       profileTokenSweeps = Promise.all([profileTokenSweeps,
         ensureFreshTokenForProfiles(finalConfig, injections, () => closePromise !== undefined)
-          .catch((error: unknown) => console.error("[PROXY] Profile token sweep failed:", error))])
+          .catch((error: unknown) => console.error("[PROXY] Profile token sweep failed:", error))]).then(() => undefined)
     }
     sweep()
     profileTokenRefreshInterval = setInterval(sweep, PROFILE_TOKEN_REFRESH_MS)

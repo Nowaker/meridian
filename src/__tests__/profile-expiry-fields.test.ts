@@ -131,6 +131,9 @@ if (!isScenario(arg)) {
       MERIDIAN_NO_UPDATE_CHECK: "1",
       MERIDIAN_CREDENTIALS_READONLY: "1",
     })
+    // A file lock names its owner by OS identity, read once per process with
+    // native commands on macOS. Not what this gate is about: read it first.
+    ;(await import("../proxy/session/processIncarnation")).captureProcessIncarnation()
     const refuseNative = () => { nativeCalls++; throw new Error("Unexpected native command in mock-store HTTP gate") }
     mock.module("node:child_process", () => ({
       ...childProcess,
@@ -202,7 +205,7 @@ if (!isScenario(arg)) {
     const baseFields = [
       "id", "type", "isActive", "email", "subscriptionType", "organizationName", "cvpAccess", "rateLimitTier",
       "seatTier", "allowance", "allowanceWeight", "planLabel", "accountType", "planName", "loggedIn", "loginState",
-      "lastCheckedAt", "lastSuccessAt", "authProvenance", "credentialDir",
+      "lastCheckedAt", "lastSuccessAt", "authProvenance", "credentialDir", "renewalUnsaved",
     ]
     const credential = (
       deadline: unknown = clock + 2 * DAY,

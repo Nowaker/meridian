@@ -10,6 +10,7 @@ import { env } from "../env"
 import { isCredentialsReadOnly } from "./credentialsMode"
 import { credentialsFilePathForProfile } from "./tokenRefresh"
 import { claudeLog } from "../logger"
+import { planAuthStatus } from "./authStatusGuard"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery"
 import { readClaudeAuthStatus, type ClaudeAuthProbe } from "./claudeAuthProbe"
 import { startAuthStatusProcess, startOwnedClaudeProcess, AuthStatusProcessFailure, type AuthStatusProcess } from "./authStatusProcess"
@@ -627,6 +628,15 @@ interface AuthCache {
 }
 const profileAuthCaches = new Map<string, AuthCache>()
 
+/**
+ * Accounts whose last due check was not run (authStatusGuard.ts), until when
+ * that verdict stands: the answer served is a remembered one. "" is the
+ * default account.
+ */
+const uncheckedUntil = new Map<string, number>()
+/** A store that cannot be read costs a process per look, and pollers ask every few seconds. */
+const UNCHECKED_RECHECK_MS = 30_000
+
 interface CachedAuthRefresh extends AuthRefresh {
   promise: Promise<ClaudeAuthStatus | null>
   resultPending: boolean
@@ -646,7 +656,7 @@ function attachAuthOwner(refresh: AuthRefresh, owner?: AuthStatusOwnerState): vo
  * @param profileId - Profile ID to look up (uses default cache when omitted) */
 export function getAuthCacheInfo(profileId?: string): { lastCheckedAt: number; lastSuccessAt: number; isFailure: boolean; providerUnreachable: boolean; readonly revalidating?: true } {
   const refresh = authRefreshes.get(profileId ?? "")
-  const pending = refresh?.resultPending && !refresh.cancelled
+  const pending = (refresh?.resultPending && !refresh.cancelled) || uncheckedUntil.has(profileId ?? "")
   if (!profileId) {
     return { lastCheckedAt: cachedAuthStatusAt, lastSuccessAt: cachedAuthStatusLastSuccessAt, isFailure: cachedAuthStatusIsFailure, providerUnreachable: cachedAuthStatusProviderUnreachable, ...(pending && lastKnownGoodAuthStatus ? { revalidating: true } : {}) }
   }
@@ -715,11 +725,39 @@ async function getOwnedClaudeAuthStatusAsync(profileId?: string, envOverrides?: 
   // for AUTH_STATUS_WAIT_MS: the check outlives that wait and answers whoever
   // asks after it lands. One refresh at a time: concurrent callers share the
   // in-flight one.
-  const key = profileId ?? ""
-  const refresh = authRefreshes.get(key)
-    ?? startAuthStatusRefresh(cache, profileId, envOverrides, credMtime)
-  attachAuthOwner(refresh, owner)
+  const refresh = await dueAuthStatusRefresh(cache, profileId, envOverrides, credMtime, owner)
+  // Not checked: an old "logged out" says nothing about the login stored now.
+  if (!refresh) return previous?.loggedIn ? previous : null
   return previous ?? waitForFirstAnswer(refresh.promise)
+}
+
+/** The check in flight, or a new one; null when the stored login must not be put before the CLI now. */
+async function dueAuthStatusRefresh(
+  cache: AuthCache | null,
+  profileId: string | undefined,
+  envOverrides: Record<string, string> | undefined,
+  credMtime: number,
+  owner: AuthStatusOwnerState | undefined,
+): Promise<CachedAuthRefresh | null> {
+  const key = profileId ?? ""
+  let refresh = authRefreshes.get(key)
+  if (!refresh) {
+    if ((uncheckedUntil.get(key) ?? 0) > Date.now()) return null
+    const plan = await planAuthStatus({ ...process.env, ...envOverrides })
+    if (owner?.closed) return null
+    refresh = authRefreshes.get(key)
+    if (!refresh) {
+      if (!plan.run) {
+        claudeLog("auth.status_not_checked", { profile: profileId ?? "default", reason: plan.unchecked.reason })
+        uncheckedUntil.set(key, Date.now() + UNCHECKED_RECHECK_MS)
+        return null
+      }
+      refresh = startAuthStatusRefresh(cache, profileId, { ...envOverrides, ...plan.env }, credMtime)
+    }
+    uncheckedUntil.delete(key)
+  }
+  attachAuthOwner(refresh, owner)
+  return refresh
 }
 
 /** The check in flight, or null - "could not verify" - once the caller's wait runs out. */
@@ -793,7 +831,7 @@ function startAuthStatusRefresh(
     promise: Promise.resolve(null),
     joined: new Promise<void>(resolve => { resolveJoined = resolve }),
   }
-  // Register before the first await, so a sibling adopts the same refresh.
+  // Registered synchronously, so a sibling adopts the same refresh.
   authRefreshes.set(profileId ?? "", state)
   const refresh = (async (): Promise<ClaudeAuthStatus | null> => {
     let probe: ClaudeAuthProbe
@@ -908,16 +946,15 @@ function startAuthStatusRefresh(
  * served while the check runs. Other profiles' answers keep their TTL. A
  * check already running is joined rather than doubled.
  */
-export function recheckClaudeAuthStatus(profileId?: string, envOverrides?: Record<string, string>): Promise<ClaudeAuthStatus | null> {
-  if (profileId) {
-    const cache = profileAuthCaches.get(profileId)
-    if (cache) cache.at = 0
-  } else {
-    cachedAuthStatusAt = 0
-  }
-  const answered = getClaudeAuthStatusAsync(profileId, envOverrides)
-  // Registered synchronously by the read above (startAuthStatusRefresh).
-  return authRefreshes.get(profileId ?? "")?.promise ?? answered
+export async function recheckClaudeAuthStatus(profileId?: string, envOverrides?: Record<string, string>): Promise<ClaudeAuthStatus | null> {
+  const owner = authStatusOwnerContext.getStore()
+  if (owner?.closed) return null
+  invalidateClaudeAuthStatus(profileId)
+  const cache = profileId ? getAuthCache(profileId) : null
+  const refresh = await dueAuthStatusRefresh(cache, profileId, envOverrides, credentialFileMtimeMs(envOverrides), owner)
+  if (refresh) return refresh.promise
+  const last = cache ? cache.lastKnownGood : lastKnownGoodAuthStatus
+  return last?.loggedIn ? last : null
 }
 
 /**
@@ -928,6 +965,7 @@ export function recheckClaudeAuthStatus(profileId?: string, envOverrides?: Recor
  * name the default account, as in `peekClaudeAuthStatus`.
  */
 export function invalidateClaudeAuthStatus(profileId?: string): void {
+  uncheckedUntil.delete(profileId && profileId !== "default" ? profileId : "")
   if (!profileId || profileId === "default") cachedAuthStatusAt = 0
   if (profileId) {
     const cache = profileAuthCaches.get(profileId)
@@ -1674,6 +1712,7 @@ export function resetCachedClaudeAuthStatus(): void {
   cachedAuthStatusPromise = null
   cachedAuthStatusCredMtimeMs = 0
   profileAuthCaches.clear()
+  uncheckedUntil.clear()
   warnedAuthStatusFailures.clear()
 }
 

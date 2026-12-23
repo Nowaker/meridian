@@ -134,6 +134,9 @@ describe("proxy async ops", () => {
     const executable = join(configDir, "fixture-claude")
     writeFileSync(executable, `#!/bin/sh\nprintf '%s\\n' '${stdout}'\nprintf '%s\\n' "${stderr}" >&2\nexit ${code}\n`, { mode: 0o700 })
     const resolver = spyOn(models, "resolveClaudeExecutableAsync").mockResolvedValue(executable)
+    const originalClaudeDir = process.env.CLAUDE_CONFIG_DIR
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    setCredentialStorePlatformForTests("linux")
     const warn = spyOn(console, "error").mockImplementation(() => {})
     const stopped = new Error("CLI chose to exit")
     const exit = spyOn(process, "exit").mockImplementation(() => { throw stopped })
@@ -147,6 +150,9 @@ describe("proxy async ops", () => {
       expect(exit).not.toHaveBeenCalled()
       expect(started).toBe(true)
     } finally {
+      setCredentialStorePlatformForTests(null)
+      if (originalClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = originalClaudeDir
       exit.mockRestore()
       warn.mockRestore()
       resolver.mockRestore()

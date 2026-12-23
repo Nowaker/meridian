@@ -349,10 +349,11 @@ src/
 │   ├── profiles.ts            ← Multi-profile support: resolve, list, switch auth contexts (leaf)
 │   ├── profileCli.ts          ← CLI commands for profile management (leaf, I/O)
 │   ├── authLifecycle.ts       ← Credential-keyed login, renewal, refusal and recovery records (leaf, I/O)
+│   ├── authStatusGuard.ts     ← Whether `claude auth status`, which renews logins by itself, may run on a stored login
 │   ├── claudeRenewalCustody.ts ← Holds a renewed Claude login until its credential store has it: retry, reader overlay, shutdown save
 │   ├── profileLoginState.ts   ← Shared effective login decision and Claude metadata reconciliation (leaf)
 │   ├── profileConfigStore.ts  ← cross-process profile writer lock and atomic snapshots (leaf, I/O)
-│   ├── lockedFile.ts          ← Cross-process writer lock and atomic snapshot publication for Meridian's own files (leaf, I/O)
+│   ├── lockedFile.ts          ← Cross-process writer lock and atomic snapshot publication for Meridian's own files; takes over a lock only when its owner is proven dead (I/O)
 │   ├── authLifecycle.ts       ← Per-credential login history: logins, renewals, logouts (leaf, I/O)
 │   ├── profileLogin.ts        ← Browser re-authentication state, redirect/paste completion and status
 │   ├── profileAdd.ts          ← Browser profile creation and isolated credential persistence
