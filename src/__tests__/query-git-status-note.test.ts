@@ -9,6 +9,12 @@
  * reports having destroyed the user's uncommitted changes (#694).
  */
 import { describe, it, expect } from "bun:test"
+import { installSdkMock } from "./sdkMock"
+installSdkMock(() => ({
+  query: () => { throw new Error("Options builder must not query a model") },
+  createSdkMcpServer: () => ({ type: "sdk", name: "passthrough", instance: {} }),
+  tool: () => ({}),
+}), "query-git-status-note.test.ts")
 import { buildQueryOptions, GIT_STATUS_PROVENANCE_NOTE, REPLAY_PROVENANCE_NOTE, type QueryContext } from "../proxy/query"
 import { BLOCKED_BUILTIN_TOOLS, CLAUDE_CODE_ONLY_TOOLS, MCP_SERVER_NAME, ALLOWED_MCP_TOOLS } from "../proxy/tools"
 
