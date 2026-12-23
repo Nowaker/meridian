@@ -17,7 +17,7 @@ import { homedir } from "node:os"
 import { join, dirname } from "node:path"
 import { mkdir, readFile } from "node:fs/promises"
 import { claudeLog } from "../logger"
-import { claudeFilePublicationLockTarget } from "./claudeCredentialPublication"
+import { claudeFilePublicationLockTarget, withClaudeCredentialPublication } from "./claudeCredentialPublication"
 import { heldClaudeRenewal, holdClaudeRenewal, saveClaudeRenewal, withHeldClaudeRenewal } from "./claudeRenewalCustody"
 import { overwriteFile } from "./lockedFile"
 import { runCredentialMaintenance } from "./planRecheck"
@@ -386,7 +386,9 @@ export function createDesignLogin(deps: {
       const scopes = tokenData.scope?.split(" ").filter(Boolean) ?? DESIGN_SCOPES
 
       try {
-        await deps.store.write({ accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token, expiresAt, scopes })
+        const token = { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token, expiresAt, scopes }
+        // A renewed token being saved compares and writes under this lock, so it cannot land on top of the login.
+        await withClaudeCredentialPublication(asCredentialStore(deps.store), () => deps.store.write(token))
       } catch (err) {
         return { status: 500, body: { type: "error", error: { type: "storage_error", message: `Failed to store design token: ${err instanceof Error ? err.message : String(err)}` } } }
       }

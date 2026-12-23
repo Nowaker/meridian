@@ -152,6 +152,30 @@ describe("getDesignAccessToken when the renewed token cannot be saved", () => {
     expect(store.data).toEqual(login)
   })
 
+  it("does not let a save under way overwrite a new design login", async () => {
+    const store = memoryStore({ accessToken: "access-0", refreshToken: "refresh-0", expiresAt: NOW - 1000 })
+    const { write } = store
+    const saving = Promise.withResolvers<void>()
+    const goOn = Promise.withResolvers<void>()
+    store.write = async data => {
+      if (data.accessToken === "access-1") { saving.resolve(); await goOn.promise }
+      await write(data)
+    }
+    const renewing = getDesignAccessToken({ store, now: NOW, fetchFn: endpoint().fetchFn })
+    await saving.promise
+
+    const login = createDesignLogin({ store, now: () => NOW, fetchFn: async () => Response.json({ access_token: "login", refresh_token: "login-refresh", expires_in: 3600 }) })
+    const { state } = login.startRaw()
+    const exchanging = login.exchange({ code: "synthetic-code", state })
+    // Enough turns for an exchange that does not wait to have written.
+    for (let i = 0; i < 20; i++) await Promise.resolve()
+    goOn.resolve()
+
+    await renewing
+    expect((await exchanging).status).toBe(200)
+    expect(store.data).toMatchObject({ accessToken: "login", refreshToken: "login-refresh" })
+  })
+
   it("leaves the stored token in place when its file refuses the write", async () => {
     if (process.getuid?.() === 0) return
     const dir = mkdtempSync(join(tmpdir(), "meridian-design-token-"))
