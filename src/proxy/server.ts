@@ -8503,9 +8503,23 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       let toolNoticePublication: ToolNoticeState | undefined
       let freshToolNotice: ToolNoticeState | undefined
       let toolNoticeReminder: string | undefined
-      const resumeStatePublication = (): InstructionSectionState | undefined => toolNoticePublication
-        ? { seen: (instructionSectionPublication ?? cachedSession?.instructionSections)?.seen ?? {}, tools: toolNoticePublication }
-        : instructionSectionPublication
+      // The gitStatus note of the transcript this request runs on (query.ts):
+      // a resume renders the one its session started with, and every fresh
+      // query takes the current one, which is then the transcript's.
+      let transcriptGitNote = freshReplay ? undefined : cachedSession?.instructionSections?.gitStatusNote
+      const queryOptions = (ctx: QueryContext, abortController?: AbortController) => {
+        const built = buildQueryOptions(ctx.resumeSessionId ? { ...ctx, gitStatusNote: transcriptGitNote } : ctx, abortController)
+        if (!ctx.resumeSessionId) transcriptGitNote = built.gitStatusNote
+        return built
+      }
+      const resumeStatePublication = (): InstructionSectionState | undefined => {
+        if (!toolNoticePublication && !transcriptGitNote) return instructionSectionPublication
+        return {
+          seen: (instructionSectionPublication ?? cachedSession?.instructionSections)?.seen ?? {},
+          ...(toolNoticePublication ? { tools: toolNoticePublication } : {}),
+          ...(transcriptGitNote ? { gitStatusNote: transcriptGitNote } : {}),
+        }
+      }
       const publishFreshInstructionSections = () => {
         if (instructionSections) instructionSectionPublication = instructionSectionState(instructionSections)
         if (freshToolNotice) toolNoticePublication = freshToolNotice
@@ -9704,7 +9718,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 let attemptMaxTurns: number | undefined
                 try {
                   if (resumeSessionId) resumedMappingMayBeAdvanced = true
-                  const attemptQuery = buildQueryOptions({
+                  const attemptQuery = queryOptions({
                     prompt: makePrompt(), model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                     passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse, liftSingleTurnCap: singleTurnCapLifted,
                     resumeSessionId, isUndo: sdkUndo, resumeSessionAtUuid: undoRollbackUuid ?? passthroughToolCallAssistantUuid, forkSession: busySessionFork || undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
@@ -9815,7 +9829,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                     yield* runFallbackReplay("non_stream_resume_replay", "non_stream_fresh", (prompt) => {
-                      const attemptQuery = buildQueryOptions({
+                      const attemptQuery = queryOptions({
                         prompt,
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                         passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -9875,7 +9889,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sdkUuidMap.length = 0
                     for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                     yield* runFallbackReplay("non_stream_model_fallback", "non_stream_fresh", (prompt) => {
-                      const attemptQuery = buildQueryOptions({
+                      const attemptQuery = queryOptions({
                         prompt,
                         model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                         passthrough, stream: false, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -11521,7 +11535,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   let attemptMaxTurns: number | undefined
                   try {
                     if (resumeSessionId) resumedMappingMayBeAdvanced = true
-                    const attemptQuery = buildQueryOptions({
+                    const attemptQuery = queryOptions({
                       prompt: makePrompt(), model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                       passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse, liftSingleTurnCap: singleTurnCapLifted,
                       resumeSessionId, isUndo: sdkUndo, resumeSessionAtUuid: undoRollbackUuid ?? passthroughToolCallAssistantUuid, forkSession: busySessionFork || undefined, forkSessionId: managedForkTarget?.sessionId, sdkHooks, blockedTools: pipelineCtx.blockedTools, incompatibleTools: pipelineCtx.incompatibleTools, mcpServerName: adapter.getMcpServerName(), allowedMcpTools: pipelineCtx.allowedMcpTools, onStderr,
@@ -11611,7 +11625,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                       yield* runFallbackReplay("stream_resume_replay", "stream_fresh", (prompt) => {
-                        const attemptQuery = buildQueryOptions({
+                        const attemptQuery = queryOptions({
                           prompt,
                           model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                           passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -11667,7 +11681,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       sdkUuidMap.length = 0
                       for (let i = 0; i < replyPosition; i++) sdkUuidMap.push(null)
                       yield* runFallbackReplay("stream_model_fallback", "stream_fresh", (prompt) => {
-                        const attemptQuery = buildQueryOptions({
+                        const attemptQuery = queryOptions({
                           prompt,
                           model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                           passthrough, stream: true, sdkAgents, passthroughMcp, cleanEnv: profileEnv, envOverrides: requestEnvOverrides, hasDeferredTools, earlyStop: earlyStopEnabled, isForwardedToolUse,
@@ -12713,7 +12727,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // an open SSE response and its concurrency slot with nothing
                   // to time it out — the client waits forever on a request that
                   // had already produced a deliverable turn.
-                  for await (const event of runSdkQueryAttempt(buildQueryOptions({
+                  for await (const event of runSdkQueryAttempt(queryOptions({
                     prompt: SILENT_TURN_NUDGE,
                     model, workingDirectory, clientWorkingDirectory: promptClientWorkingDirectory, clientEnvironmentMayDifferFromProxy, systemContext, claudeExecutable,
                     // The nudge asks for prose, but a tool call is an equally

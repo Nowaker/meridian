@@ -18,7 +18,7 @@ import { homedir } from "node:os"
 import { chosenDirectory, liveDefault } from "../liveState"
 import { basename, isAbsolute, join } from "node:path"
 import type { TokenUsage } from "./session/lineage"
-import { isInstructionSectionState, isToolNoticeState, joinedResumeState, storedResumeState, type InstructionSectionState, type ToolNoticeState } from "./session/instructionSections"
+import { isGitStatusNote, isInstructionSectionState, isToolNoticeState, joinedResumeState, storedResumeState, type GitStatusNote, type InstructionSectionState, type ToolNoticeState } from "./session/instructionSections"
 import {
   fileDigest,
   getStoreLockWaitMs,
@@ -66,6 +66,8 @@ export interface StoredSession {
   /** The passthrough tools the transcript's model has been told about. Its own
    *  field, not inside instructionSections, so older builds still read the row. */
   toolNotice?: ToolNoticeState
+  /** The gitStatus note the session's system prompt carries (query.ts); absent: the legacy note. */
+  gitStatusNote?: GitStatusNote
   /** Per-message content hashes for precise diff-based compaction detection */
   messageHashes?: string[]
   /** Per-message hashes of individual content blocks for append-only tool results */
@@ -360,6 +362,9 @@ function validateStoredSession(key: string, value: unknown): asserts value is St
   }
   if (entry.toolNotice !== undefined && !isToolNoticeState(entry.toolNotice)) {
     throw new Error(`session store entry ${JSON.stringify(key)} has invalid toolNotice`)
+  }
+  if (entry.gitStatusNote !== undefined && !isGitStatusNote(entry.gitStatusNote)) {
+    throw new Error(`session store entry ${JSON.stringify(key)} has invalid gitStatusNote`)
   }
   const stringArrays = ["messageHashes", "passthroughToolCallIds"] as const
   for (const field of stringArrays) {

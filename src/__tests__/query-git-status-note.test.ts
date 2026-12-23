@@ -9,7 +9,7 @@
  * reports having destroyed the user's uncommitted changes (#694).
  */
 import { describe, it, expect } from "bun:test"
-import { buildQueryOptions, GIT_STATUS_PROVENANCE_NOTE, REPLAY_PROVENANCE_NOTE, type QueryContext } from "../proxy/query"
+import { buildQueryOptions, GIT_STATUS_PROVENANCE_NOTE, LEGACY_GIT_STATUS_PROVENANCE_NOTE, REPLAY_PROVENANCE_NOTE, suppressesGitInstructions, type QueryContext } from "../proxy/query"
 import { BLOCKED_BUILTIN_TOOLS, CLAUDE_CODE_ONLY_TOOLS, MCP_SERVER_NAME, ALLOWED_MCP_TOOLS } from "../proxy/tools"
 
 /** Mirrors the shared context helper in query.test.ts. */
@@ -50,9 +50,11 @@ describe("GIT_STATUS_PROVENANCE_NOTE", () => {
   it("contradicts the preset's 'start of the conversation' claim", () => {
     // The note is useful only if it names the preset's false temporal claim;
     // a vague "git status may be stale" would not explain that the snapshot is
-    // current for this request rather than fixed at conversation start.
+    // taken when the SDK session starts, which a replay moves past the
+    // conversation's start.
     expect(GIT_STATUS_PROVENANCE_NOTE).toContain("start of the conversation")
-    expect(GIT_STATUS_PROVENANCE_NOTE).toContain("recomputed at the start of every turn")
+    expect(GIT_STATUS_PROVENANCE_NOTE).toContain("does not update afterwards")
+    expect(GIT_STATUS_PROVENANCE_NOTE).toContain("replays an earlier conversation into a fresh session")
   })
 
   it("tells the model the block is not evidence of provenance", () => {
@@ -131,7 +133,41 @@ describe("buildQueryOptions — gitStatus note placement", () => {
 
   it("applies on resume, not just on fresh sessions", () => {
     // A resumed turn is where the claim is provably false.
-    const append = presetAppend({ codeSystemPrompt: true, resumeSessionId: "abc-123" })
+    const append = presetAppend({ codeSystemPrompt: true, resumeSessionId: "abc-123", gitStatusNote: "taken-at-start" })
     expect(append).toContain(GIT_STATUS_PROVENANCE_NOTE.trim())
+  })
+})
+
+describe("which gitStatus note a session carries for its life", () => {
+  // Main's text before the variants, byte for byte: every running conversation carries it.
+  const LEGACY = "\n\n<meridian-note>\nYou are reached through a proxy that issues a separate request per turn, so the `gitStatus` block in your system prompt is recomputed at the start of every turn — despite its claim to describe \"the start of the conversation\". Read it as the working tree as of this turn and nothing more. It is not evidence that a file predates the conversation: files you yourself created or edited in earlier turns appear in it exactly like pre-existing changes. To judge whether something predates the conversation, rely on the conversation history and your own prior tool calls, and run `git status` when you need the current tree.\n</meridian-note>"
+
+  it("keeps the legacy note, byte for byte, on a resume of a session published without a variant", () => {
+    expect(LEGACY_GIT_STATUS_PROVENANCE_NOTE).toBe(LEGACY)
+    const append = presetAppend({ codeSystemPrompt: true, resumeSessionId: "sdk-old" })
+    expect(append).toContain(LEGACY)
+    expect(append).not.toContain(GIT_STATUS_PROVENANCE_NOTE)
+    expect(buildQueryOptions(ctx({ resumeSessionId: "sdk-old" })).gitStatusNote).toBeUndefined()
+  })
+
+  it("gives a fresh session the current note and names it for publication", () => {
+    const built = buildQueryOptions(ctx())
+    expect(built.gitStatusNote).toBe("taken-at-start")
+    expect(presetAppend({ codeSystemPrompt: true })).toContain(GIT_STATUS_PROVENANCE_NOTE)
+    expect(presetAppend({ codeSystemPrompt: true })).not.toContain(LEGACY)
+  })
+
+  it("renders the variant a resumed session started with", () => {
+    expect(presetAppend({ codeSystemPrompt: true, resumeSessionId: "sdk-new", gitStatusNote: "taken-at-start" })).toContain(GIT_STATUS_PROVENANCE_NOTE)
+    const none = presetAppend({ codeSystemPrompt: true, resumeSessionId: "sdk-new", gitStatusNote: "none" })
+    expect(none).not.toContain("gitStatus")
+    expect(none).toContain(REPLAY_PROVENANCE_NOTE)
+    // A fresh query ignores a stored variant: it starts a session of its own.
+    expect(buildQueryOptions(ctx({ gitStatusNote: "none" })).gitStatusNote).toBe("taken-at-start")
+  })
+
+  it("turns Git instructions off only for a passthrough child of the resolved packaged 2.1.354", () => {
+    expect(suppressesGitInstructions(false, "/usr/bin/claude")).toBe(false)
+    expect(suppressesGitInstructions(true, "/usr/bin/claude")).toBe(false)
   })
 })

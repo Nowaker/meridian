@@ -18,6 +18,19 @@ export interface InstructionSectionState {
   /** The passthrough tools it has been told about (planToolNotice). Held here
    *  in memory, stored as the mapping's own `toolNotice` (storedResumeState). */
   tools?: ToolNoticeState
+  /** The gitStatus note its system prompt carries (query.ts), stored as `gitStatusNote`. */
+  gitStatusNote?: GitStatusNote
+}
+
+/**
+ * Which gitStatus note a session's system prompt carries: the current note, or
+ * none for one that started without the block. Absent on a mapping published
+ * before the variants: that one carries the legacy note (query.ts).
+ */
+export type GitStatusNote = "taken-at-start" | "none"
+
+export function isGitStatusNote(value: unknown): value is GitStatusNote {
+  return value === "taken-at-start" || value === "none"
 }
 
 /**
@@ -81,19 +94,25 @@ export function isInstructionSectionState(value: unknown): value is InstructionS
 export function storedResumeState(state: InstructionSectionState | undefined): {
   instructionSections?: InstructionSectionState
   toolNotice?: ToolNoticeState
+  gitStatusNote?: GitStatusNote
 } {
   if (!state) return { instructionSections: undefined }
-  const { tools, ...sections } = state
-  return { instructionSections: sections, ...(tools ? { toolNotice: tools } : {}) }
+  const { tools, gitStatusNote, ...sections } = state
+  return { instructionSections: sections, ...(tools ? { toolNotice: tools } : {}), ...(gitStatusNote ? { gitStatusNote } : {}) }
 }
 
 /** The in-memory state of a stored mapping (storedResumeState, reversed). */
 export function joinedResumeState(entry: {
   readonly instructionSections?: InstructionSectionState
   readonly toolNotice?: ToolNoticeState
+  readonly gitStatusNote?: GitStatusNote
 }): InstructionSectionState | undefined {
-  if (!entry.toolNotice) return entry.instructionSections
-  return { seen: entry.instructionSections?.seen ?? {}, tools: entry.toolNotice }
+  if (!entry.toolNotice && !entry.gitStatusNote) return entry.instructionSections
+  return {
+    seen: entry.instructionSections?.seen ?? {},
+    ...(entry.toolNotice ? { tools: entry.toolNotice } : {}),
+    ...(entry.gitStatusNote ? { gitStatusNote: entry.gitStatusNote } : {}),
+  }
 }
 
 export interface InstructionSectionChange {

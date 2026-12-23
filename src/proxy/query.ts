@@ -6,6 +6,7 @@
  */
 
 import { homedir } from "node:os"
+import type { GitStatusNote } from "./session/instructionSections"
 import { isAbsolute, join, posix, resolve, win32 } from "node:path"
 import type { Options, OutputFormat, SdkBeta, SettingSource, ThinkingConfig } from "@anthropic-ai/claude-agent-sdk"
 import { createOpencodeMcpServer } from "../mcpTools"
@@ -191,6 +192,8 @@ export interface QueryContext {
   isForwardedToolUse?: (toolUseId: string) => boolean
   /** SDK session ID for resume (if continuing a session) */
   resumeSessionId?: string
+  /** On a resume, the gitStatus note its session started with (GitStatusNote); undefined for the legacy note. */
+  gitStatusNote?: GitStatusNote
   /** Whether this is an undo operation */
   isUndo: boolean
   /** Resume at this SDK assistant-message UUID (undo rollback point or
@@ -279,6 +282,8 @@ export interface QueryContext {
 export interface BuildQueryResult {
   prompt: QueryContext["prompt"]
   options: Options
+  /** The gitStatus note this query's system prompt carries (GitStatusNote), to publish with a fresh session. */
+  gitStatusNote: GitStatusNote | undefined
 }
 
 /**
@@ -498,22 +503,47 @@ export function buildCwdNote(
  * long-lived process serves the whole conversation, so the snapshot really is
  * from its start.
  *
- * Meridian breaks that invariant. Every turn is a separate HTTP request and a
- * separate `query()`, so the SDK recomputes the block each time while it keeps
- * asserting it is the conversation's starting state. Files the model created in
- * earlier turns therefore reappear as apparently pre-existing work, and the
- * model concludes it overwrote the user's uncommitted changes — #694, where it
- * reported destroying two work-in-progress files it had written itself.
+ * Meridian breaks that invariant whenever it starts a fresh SDK session for a
+ * conversation already under way: a replay of the client's history (after a
+ * lost mapping or a compaction, for example) gets a block computed at that
+ * moment, still labelled the conversation's starting state. Files the
+ * model created in earlier turns then appear as apparently pre-existing work,
+ * and the model concludes it overwrote the user's uncommitted changes — #694,
+ * where it reported destroying two work-in-progress files it had written
+ * itself.
  *
- * Verified live: a file created by a third party after session start appears in
- * the block under the "start of the conversation" caveat, on a session whose
- * lineage is an unbroken continuation chain. This is not a history-loss bug, so
- * the resume fixes (#705, #719) do not address it.
+ * #694 was verified live as a block recomputed on every turn of an unbroken
+ * continuation chain. Claude Code 2.1.354 no longer does that: on `--resume`,
+ * fork or not, it resends the first turn's block from the transcript, so the
+ * block is frozen when the SDK session starts and only a replay recomputes it.
  *
  * Only meaningful alongside the preset — it is the preset that injects the block
- * being corrected — so it is appended in that branch only.
+ * being corrected — so it is appended in that branch only, and not for a
+ * session that started without the block (suppressesGitInstructions).
+ *
+ * The note is part of the system prompt, which a resume must send byte for
+ * byte or the conversation's whole prompt cache is written again. So a
+ * session gets the note it started with for its whole life: the variant is
+ * chosen when an SDK session starts fresh and published with its mapping
+ * (`gitStatusNote`); a resume renders the stored one, and a session published
+ * before the variants existed keeps LEGACY_GIT_STATUS_PROVENANCE_NOTE.
  */
 export const GIT_STATUS_PROVENANCE_NOTE =
+  `\n\n<meridian-note>\n` +
+  `You are reached through a proxy. The \`gitStatus\` block in your context was ` +
+  `taken when this SDK session started and does not update afterwards. That can ` +
+  `be later than the start of the conversation, despite the block's claim to ` +
+  `describe "the start of the conversation": when the proxy replays an earlier ` +
+  `conversation into a fresh session, the block is taken at that replay. It is ` +
+  `not evidence that a file predates the conversation: files you yourself ` +
+  `created or edited in earlier turns can appear in it exactly like ` +
+  `pre-existing changes. To judge whether something predates the conversation, ` +
+  `rely on the conversation history and your own prior tool calls, and run ` +
+  `\`git status\` when you need the current tree.\n` +
+  `</meridian-note>`
+
+/** The note every session published before `gitStatusNote` carries, byte for byte. */
+export const LEGACY_GIT_STATUS_PROVENANCE_NOTE =
   `\n\n<meridian-note>\n` +
   `You are reached through a proxy that issues a separate request per turn, so ` +
   `the \`gitStatus\` block in your system prompt is recomputed at the start of ` +
@@ -525,6 +555,24 @@ export const GIT_STATUS_PROVENANCE_NOTE =
   `history and your own prior tool calls, and run \`git status\` when you need ` +
   `the current tree.\n` +
   `</meridian-note>`
+
+function gitStatusNoteText(note: GitStatusNote | undefined): string {
+  return note === undefined ? LEGACY_GIT_STATUS_PROVENANCE_NOTE : note === "none" ? "" : GIT_STATUS_PROVENANCE_NOTE
+}
+
+/**
+ * Whether a passthrough child runs with Claude Code's Git instructions, and
+ * with them its gitStatus block, turned off: only the resolved packaged
+ * 2.1.354, whose effect was measured (fa87f1fc). Other versions and
+ * executables an operator chose keep them.
+ */
+export function suppressesGitInstructions(passthrough: boolean, claudeExecutable: string): boolean {
+  if (!passthrough) return false
+  const resolved = getResolvedClaudeExecutableInfo()
+  return resolved?.path === claudeExecutable
+    && (resolved.source === "bundled" || resolved.source === "platform-package")
+    && packagedVersion(claudeExecutable) === "2.1.354"
+}
 
 /** Models must understand the client-history transport used by Meridian.
  * Keep this constant across turns so normal resumes retain their system cache. */
@@ -678,6 +726,7 @@ function resolveSystemPrompt(
   clientSystemPrompt: boolean | undefined,
   cwdNote: string,
   deferredToolsNote: string = "",
+  gitStatusNote: string = GIT_STATUS_PROVENANCE_NOTE,
 ): { systemPrompt?: string | { type: "preset"; preset: "claude_code"; append?: string } } {
   const hasSettings = settingSources != null && settingSources.length > 0
   const usePreset = codeSystemPrompt ?? (hasSettings || (!passthrough && !!systemContext))
@@ -690,7 +739,7 @@ function resolveSystemPrompt(
   if (usePreset) {
     // Always non-empty: the gitStatus correction applies to every preset
     // request, whether or not the client sent a system prompt.
-    const append = [clientContext, cwdNote, GIT_STATUS_PROVENANCE_NOTE, REPLAY_PROVENANCE_NOTE, scratchpadNote, deferredToolsNote].filter(Boolean).join("")
+    const append = [clientContext, cwdNote, gitStatusNote, REPLAY_PROVENANCE_NOTE, scratchpadNote, deferredToolsNote].filter(Boolean).join("")
     return { systemPrompt: { type: "preset" as const, preset: "claude_code" as const, append } }
   }
   const append = [clientContext, cwdNote].filter(Boolean).join("") || undefined
@@ -718,10 +767,11 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
   // does not disable installed plugins, and their names are not client tools.
   // Keep client-provided instructions and explicit SDK settings/hooks instead.
   const sdkSettingSources = passthrough ? [] : (settingSources ?? [])
-  const resolvedExecutable = passthrough ? getResolvedClaudeExecutableInfo() : null
-  const suppressGitInstructions = resolvedExecutable?.path === claudeExecutable &&
-    (resolvedExecutable.source === "bundled" || resolvedExecutable.source === "platform-package") &&
-    packagedVersion(claudeExecutable) === "2.1.354"
+  const suppressGitInstructions = suppressesGitInstructions(passthrough, claudeExecutable)
+  // A fresh session takes the current variant; a resume keeps the one its session started with.
+  const gitStatusNote: GitStatusNote | undefined = resumeSessionId
+    ? ctx.gitStatusNote
+    : suppressGitInstructions ? "none" : "taken-at-start"
   const resolvedModel = servedClaudeModel(model, ctx.envOverrides, cleanEnv)
   const thinkingError = thinkingCompatibilityError(resolvedModel, thinking)
   if (thinkingError) throw new Error(thinkingError)
@@ -761,6 +811,7 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
 
   return {
     prompt,
+    gitStatusNote,
     options: {
       // Force Node as the executable. The claude-agent-sdk auto-detects Bun
       // via process.versions.bun and defaults to spawning `bun cli.js`.
@@ -795,6 +846,7 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
                 catalogCoversDeferredTools(systemContext, passthroughMcp) ? passthroughMcp.prefix : undefined,
             )
           : "",
+        gitStatusNoteText(gitStatusNote),
       ),
       ...(passthrough
         ? {
