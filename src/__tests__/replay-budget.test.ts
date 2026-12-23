@@ -207,13 +207,21 @@ describe("the first try's budget", () => {
     expect(firstReplayBudget({ ...million, history: 5_000_000 })).toBe(716_000)
     expect(firstReplayBudget({ cap: 160_000, window: 200_000, fixed: 90_000, history: 5_000_000 })).toBe(160_000)
   })
-  it("follows the measured size, and does not cut what it says fits", () => {
-    const budget = firstReplayBudget({ ...million, scale: 1.5, history: 700_000 })
-    expect((budget + million.fixed) * 1.5).toBeCloseTo(950_000, -1)
-    expect(firstReplayBudget({ ...million, scale: 1.5, history: 570_000 })).toBe(836_000)
-    expect(firstReplayBudget({ ...million, scale: 1, history: 830_000 })).toBe(836_000)
+  it("does not project one document's size onto the history that follows it", () => {
+    // 60k estimated, 290k real: a PDF counts as 1,600 tokens whatever it holds.
+    const measured = { tokens: 290_000, estimate: 60_000 }
+    expect(firstReplayBudget({ ...million, fixed: 0, history: 300_000, measured })).toBe(836_000)
+    // Too long even at the optimistic size: the growth that may fit is kept.
+    const budget = firstReplayBudget({ ...million, fixed: 0, history: 2_000_000, measured })
+    expect(290_000 + (budget - 60_000) * 3.5 / 3).toBeCloseTo(950_000, -1)
   })
-  it("never drops the history on a guess about the fixed part", () => {
-    expect(firstReplayBudget({ cap: 160_000, window: 200_000, scale: 2, fixed: 100_000, history: 500_000 })).toBe(40_000)
+  it("tries again what was accepted once, and no less", () => {
+    const measured = { tokens: 940_000, estimate: 620_000 }
+    expect(firstReplayBudget({ ...million, history: 900_000, measured })).toBeGreaterThanOrEqual(530_000)
+    expect(firstReplayBudget({ ...million, history: 900_000, measured: { tokens: 990_000, estimate: 620_000 } })).toBe(530_000)
+    expect(firstReplayBudget({ ...million, history: 530_000, measured })).toBe(836_000)
+  })
+  it("ignores a measurement that would not fit this window", () => {
+    expect(firstReplayBudget({ cap: 160_000, window: 200_000, fixed: 90_000, history: 900_000, measured: { tokens: 940_000, estimate: 620_000 } })).toBe(160_000)
   })
 })

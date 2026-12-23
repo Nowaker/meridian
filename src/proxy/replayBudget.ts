@@ -66,17 +66,19 @@ export function replayBudgetFor(
   return Math.floor(contextWindowFor(model, resolvedModel, disable1mContext) * 0.9) - replayReserveFor(model, resolvedModel, disable1mContext)
 }
 
+/** What a cut replay may fill of the window: the rest is for the answer and for
+ *  what the estimate of a different cut gets wrong. */
+const replayRoom = (window: number): number => window - Math.max(20_000, window * 0.05)
+
 /**
  * The history budget, in estimateTokens' units, for a prompt whose real size is
  * known to be `scale` tokens per estimated one. `fixed` is the estimate of what
  * goes along with every replay: the system prompt and the tools. The model
  * counts them too, and with some hundred tools they are 150k tokens of the
- * window. A twentieth of the window stays free, at least 20k tokens, for the
- * answer and for what the estimate of a different cut gets wrong.
+ * window.
  */
 export function replayBudgetWithin(limit: number, scale: number, fixed: number): number {
-  const room = limit - Math.max(20_000, limit * 0.05)
-  return Math.max(0, Math.floor(room / scale - fixed))
+  return Math.max(0, Math.floor(replayRoom(limit) / scale - fixed))
 }
 
 /**
@@ -91,23 +93,43 @@ export function replayBudgetWithin(limit: number, scale: number, fixed: number):
  */
 export const UNMEASURED_REPLAY_BUDGET = 716_000
 
-/** The history budget of a request's first replay, in estimateTokens' units. */
+/** What the model counted when it last accepted a replay of a conversation. */
+export interface MeasuredReplay {
+  readonly tokens: number
+  /** The estimate of the same input: the history it kept and the fixed part. */
+  readonly estimate: number
+}
+
+/** Tokens per estimated one at 3.0 characters per token (UNMEASURED_REPLAY_BUDGET). */
+const OPTIMISTIC_SCALE = 3.5 / 3
+
+/**
+ * The history budget of a request's first replay, in estimateTokens' units.
+ *
+ * A measurement speaks for what it measured only: one long document, which the
+ * estimate counts as 1,600 tokens, says nothing about the text after it. So what
+ * was added since counts at the optimistic size, and history is cut before the
+ * first try only when even that cannot fit. Cutting too much loses it for good;
+ * trying too much costs one refused request.
+ */
 export function firstReplayBudget(input: {
   /** The model's own budget (replayBudgetFor): never exceeded. */
   readonly cap: number
   readonly window: number
-  /** Tokens the model counted per estimated one in this conversation, if seen. */
-  readonly scale?: number
   readonly fixed: number
   /** The estimate of the whole history. */
   readonly history: number
+  /** Of a replay this history still holds. */
+  readonly measured?: MeasuredReplay
 }): number {
-  const { cap, window, scale, fixed, history } = input
-  if (scale === undefined) return Math.min(cap, UNMEASURED_REPLAY_BUDGET)
-  if (scale * (history + fixed) <= window) return cap
-  // The fixed part is an estimate as well. In a much smaller window than the one
-  // measured it can seem to fill it, so a quarter is always tried.
-  return Math.min(cap, Math.max(replayBudgetWithin(window, scale, fixed), Math.floor(cap / 4)))
+  const { cap, window, fixed, history, measured } = input
+  const unmeasured = Math.min(cap, UNMEASURED_REPLAY_BUDGET)
+  // Taken in a larger window, it does not say what fits this one.
+  if (!measured || measured.tokens > window) return unmeasured
+  const accepted = measured.estimate - fixed
+  if (measured.tokens + (history - accepted) * OPTIMISTIC_SCALE <= window) return cap
+  const growth = Math.max(0, Math.floor(replayRoom(window) - measured.tokens)) / OPTIMISTIC_SCALE
+  return Math.min(cap, Math.max(accepted, Math.min(unmeasured, Math.floor(accepted + growth))))
 }
 
 /** Test-only override. Proving the trim against a real model otherwise needs a

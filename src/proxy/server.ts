@@ -129,7 +129,7 @@ export type {
 // transforms through the same runner meridian uses internally.
 export { runTransformHook, runObserveHook, buildPipeline, createRequestContext } from "./transform"
 import { claudeLog } from "../logger"
-import { contextWindowFor, estimateTokens, firstReplayBudget, replayBudgetFor, replayBudgetWithin, trimReplayHistory, type ReplayTrim } from "./replayBudget"
+import { contextWindowFor, estimateTokens, firstReplayBudget, replayBudgetFor, replayBudgetWithin, trimReplayHistory, type MeasuredReplay, type ReplayTrim } from "./replayBudget"
 import { parseOverflowCounts, recordedOverflowCounts } from "./overflowRefusal"
 import { HISTORY_OMITTED_HEADER, historyOmissionComment, historyOmissionHeaders, type HistoryOmission } from "./historyOmission"
 import {
@@ -1253,10 +1253,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // stands in when the mapping was evicted, by a stopped turn for instance:
   // the next turn then replays a history that only fits the parent's tier.
   const branchOrigins = new LRUMap<string, BranchOrigin>(getMaxSessionsLimit())
-  // How many tokens the model counted per estimated one when it last read a
-  // replay of this conversation (firstReplayBudget). Losing it, to a restart or
-  // the bound, costs one refused request.
-  const replayScales = new LRUMap<string, { model: string; scale: number }>(getMaxSessionsLimit())
+  // The last replay of each conversation the model accepted (firstReplayBudget),
+  // with where it ended in the client's history: a compaction or an undo may
+  // since have taken out what was measured. Losing one, to a restart or the
+  // bound, costs one refused request.
+  const measuredReplays = new LRUMap<string, MeasuredReplay & { model: string; messages: number; lastHash: string }>(getMaxSessionsLimit())
   /** Where the conversation under this key, or the branch it asks for, comes from. */
   const branchOriginOf = (sessionId: string, branch?: RequestMeta["branch"]): BranchOrigin | undefined => {
     const own = latestCopyOf(sessionId)?.session.branchOrigin ?? branchOrigins.get(sessionId)
@@ -6303,6 +6304,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       // What the last replay built for this request held, in the budget's units.
       let replayKeptTokens = 0
+      /** The whole history that replay was cut from; unset on a resume. */
+      let replaySent: Array<{ role: string; content: any }> | undefined
       // Sent along with every replay, so counted by the model but not by the
       // budget. A deferred tool's schema is not sent.
       const replayFixedTokens = (): number => estimateTokens(extractSystemText(body.system) ?? "")
@@ -6310,30 +6313,36 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           sum + (tool?.defer_loading === true ? 0 : estimateTokens(JSON.stringify(tool))), 0)
       // Only a replay is measured: it is one prompt of known content. A resumed
       // session also holds thinking, and history from before it was cut.
-      const learnReplayScale = (tokens: number): void => {
-        // The fixed part outweighs a short history.
-        if (!agentSessionId || replayKeptTokens < 50_000) return
-        replayScales.set(agentSessionId, { model: resolvedBudgetModel() ?? model, scale: tokens / (replayKeptTokens + replayFixedTokens()) })
-      }
       let replayMeasured = false
       const measureReplay = (event: any): void => {
-        if (replayMeasured || replayKeptTokens === 0) return
+        if (replayMeasured || !replaySent) return
         const usage: TokenUsage | undefined = event.type === "assistant" && !event.error ? event.message?.usage
           : event.type === "stream_event" && event.event?.type === "message_start" ? event.event.message?.usage : undefined
         if (!usage) return
         replayMeasured = true
         const tokens = (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0)
-        if (tokens > 0) learnReplayScale(tokens)
+        if (!agentSessionId || tokens === 0) return
+        measuredReplays.set(agentSessionId, {
+          tokens, estimate: replayKeptTokens + replayFixedTokens(),
+          model: replayModelId(), messages: replaySent.length, lastHash: hashMessage(replaySent.at(-1)!),
+        })
       }
-      const firstTryBudget = (messages: ReadonlyArray<{ content: unknown }>): number => {
-        const known = agentSessionId ? replayScales.get(agentSessionId) : undefined
-        const scale = known && known.model === (resolvedBudgetModel() ?? model) ? known.scale : undefined
+      /** The concrete model behind the alias, whose tokenizer did the counting. */
+      const replayModelId = (): string => {
+        const tier = stripExtendedContext(model)
+        return (tier === "sonnet" ? resolvedSonnetModel : tier === "opus" ? resolvedOpusModel : resolvedHaikuModel()) ?? tier
+      }
+      const firstTryBudget = (messages: Array<{ role: string; content: any }>): number => {
+        replaySent = messages
+        const last = agentSessionId ? measuredReplays.get(agentSessionId) : undefined
+        const end = last && messages[last.messages - 1]
+        const measured = last && end && last.model === replayModelId() && last.lastHash === hashMessage(end) ? last : undefined
         return firstReplayBudget({
           cap: modelReplayBudget(),
           window: contextWindowFor(model, resolvedBudgetModel(), disable1mContext || extendedContextDowngraded),
-          scale,
-          fixed: scale === undefined ? 0 : replayFixedTokens(),
-          history: scale === undefined ? 0 : messages.reduce((sum, message) => sum + estimateTokens(message.content), 0),
+          measured,
+          fixed: measured ? replayFixedTokens() : 0,
+          history: measured ? messages.reduce((sum, message) => sum + estimateTokens(message.content), 0) : 0,
         })
       }
       /** After a refused replay: a budget its counts say will fit, or half the last one. */
@@ -6341,7 +6350,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (replayTrimRetries >= 2 || extractSdkTermination(errMsg).reason !== "context_overflow") return false
         const counts = parseOverflowCounts(errMsg)
           ?? (managedForkTarget ? await recordedOverflowCounts(managedForkTarget) : undefined)
-        if (counts) learnReplayScale(counts.tokens)
         const fixed = replayFixedTokens()
         const counted = counts && replayBudgetWithin(counts.limit, counts.tokens / (replayKeptTokens + fixed), fixed)
         currentReplayBudget = Math.min(modelReplayBudget(),
