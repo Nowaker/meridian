@@ -123,7 +123,10 @@ describe("hasForeignSteps", () => {
     const history = [user("u1"), assistant(text("a1")), user("u2"), assistant(text("a2")), user("again"), assistant(text("same"))]
     const incoming = [user("u1 EDITED"), ...history.slice(1), user("u3"), assistant(text("GPT_STEP")), user("again"), assistant(text("same")), user("NEXT")]
 
-    expect(verifyLineage(sessionFor(history), incoming as any)).toMatchObject({ type: "diverged", reason: "modified-history" })
+    // Logs and the onSession hook report how much of the history still matched.
+    expect(verifyLineage(sessionFor(history), incoming as any)).toMatchObject({ type: "diverged", reason: "modified-history", prefixOverlap: 0 })
+    const laterEdit = [...history.slice(0, 2), user("u2 EDITED"), ...history.slice(3), user("u3"), assistant(text("GPT_STEP")), user("again"), assistant(text("same")), user("NEXT")]
+    expect(verifyLineage(sessionFor(history), laterEdit as any)).toMatchObject({ type: "diverged", reason: "modified-history", prefixOverlap: 2 })
   })
 
   it("finds none for undo or divergence", () => {
