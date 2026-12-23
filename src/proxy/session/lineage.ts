@@ -1119,7 +1119,7 @@ function classifyHistory(
     // its last messages, and what stands between them was never resumed.
     if (suffixStartInIncoming > storedHeadLength) {
       return {
-        type: "diverged", reason: "modified-history",
+        type: "diverged", reason: "modified-history", prefixOverlap,
         mismatch: describeLineageMismatch(cached, messages, incomingHashes),
       }
     }
