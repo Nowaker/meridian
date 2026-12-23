@@ -93,7 +93,7 @@ import { CLAUDE_SIGN_IN_RELAY, claudeSignInRelayUrl, handleClaudeSignInRelay, is
 import { claudeLoopbackProbeMarker, createClaudeCallbackRelay } from "./claudeCallbackRelay"
 import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
-import { describeClaudeRenewalNotice, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
+import { describeClaudeRenewalNotice, heldClaudeRenewal, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
@@ -14045,6 +14045,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         daysUntilRenewal: renewal.daysUntilRenewal ?? null,
         renewalRequiredSoon: renewal.renewalRequiredSoon,
         accessTokenExpiresAt: stored?.accessTokenExpiresAt ?? null,
+        // The credential store still has the login this one replaced, so
+        // nothing outside this process may use what is stored there.
+        renewalUnsaved: profileStore ? heldClaudeRenewal(profileStore) !== undefined : false,
         // Meridian's own login history for this credential (authLifecycle.ts),
         // null when nothing is on record or the profile has no stored login.
         authObtainedAt: lifecycle?.authObtainedAt ?? null,

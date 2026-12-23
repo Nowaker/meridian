@@ -567,6 +567,27 @@ test("closing the proxy joins the renewal its sweep has at the endpoint and star
   expect(saved.claudeAiOauth.refreshToken).toBe("refresh-1")
 })
 
+test("/profiles/list says when the login it describes is not in the store yet", async () => {
+  process.env.MERIDIAN_CLAUDE_PATH = "/usr/bin/false"
+  const { app, closeBackend } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles: [{ id: "work", claudeConfigDir: profileDir() }] })
+  const listed = async () => {
+    const body = await (await app.fetch(new Request("http://localhost/profiles/list"))).json() as { profiles: Array<Record<string, unknown>> }
+    return body.profiles.find(entry => entry.id === "work")
+  }
+  try {
+    await holdRenewal()
+    const held = await listed()
+    expect(held).toMatchObject({ renewalUnsaved: true })
+    expect(Number(held?.accessTokenExpiresAt)).toBeGreaterThan(Date.now() + HOUR)
+
+    keychainWrites = "ok"
+    await retry()
+    expect(await listed()).toMatchObject({ renewalUnsaved: false })
+  } finally {
+    await closeBackend?.()
+  }
+})
+
 test("a read-only instance neither renews nor holds anything", async () => {
   process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
   const refused = spyOn(console, "error").mockImplementation(() => {})

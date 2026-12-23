@@ -202,7 +202,7 @@ if (!isScenario(arg)) {
     const baseFields = [
       "id", "type", "isActive", "email", "subscriptionType", "organizationName", "cvpAccess", "rateLimitTier",
       "seatTier", "allowance", "allowanceWeight", "planLabel", "accountType", "planName", "loggedIn", "loginState",
-      "lastCheckedAt", "lastSuccessAt", "authProvenance", "credentialDir",
+      "lastCheckedAt", "lastSuccessAt", "authProvenance", "credentialDir", "renewalUnsaved",
     ]
     const credential = (
       deadline: unknown = clock + 2 * DAY,
