@@ -24,6 +24,7 @@ import { installMcpToolsMock } from "./mcpToolsMock"
 import { readSessionGcSnapshot } from "../proxy/sessionLifecycle"
 import {
   evictSharedSession,
+  lookupPriorityAssignmentResult,
   lookupSharedSession,
   lookupSharedSessionResult,
   setSessionStoreDir,
@@ -97,6 +98,8 @@ installModelsMock(() => ({
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const { resetActiveProfile } = await import("../proxy/profiles")
+const { __setFetchOAuthUsageOverride } = await import("../proxy/oauthUsage")
+const { telemetryStore } = await import("../telemetry")
 
 // Profile config dirs live under a private temporary root, never the host's
 // real home: the proxy resolves them on disk.
@@ -285,4 +288,57 @@ describe("keyed turn publication", () => {
       expect(lookupSharedSession(key(id))?.claudeSessionId).toBe("sdk-winner")
     }, 20_000)
   }
+
+  it("delivers a resumed stream turn routed active+priority without a signed turn when the store was cleared meanwhile", async () => {
+    // How the turns lost on 2026-12-23 were routed. Without a signed turn
+    // identity a pool hop makes no priority publication, so its answer stands.
+    const savedRouting = process.env.MERIDIAN_ROUTING
+    const savedOrder = process.env.MERIDIAN_PROFILE_ORDER
+    process.env.MERIDIAN_ROUTING = "active+priority"
+    process.env.MERIDIAN_PROFILE_ORDER = "personal,spare"
+    __setFetchOAuthUsageOverride(async () => null)
+    try {
+      const { app } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, defaultProfile: "personal",
+        profiles: [...profiles, { id: "spare", claudeConfigDir: join(profileRoot, "spare") }] })
+      const id = "pool-hop"
+      const hop = async (requestId: string, messages: typeof FIRST_TURN, whileHeld?: () => Promise<void>) => {
+        const request = turn(id, messages, true)
+        request.headers.set("x-request-id", requestId)
+        const result = await turnWith(app, request, whileHeld)
+        const row = telemetryStore.getRecent({ limit: 50 }).find(candidate => candidate.requestId === requestId)
+        return { ...result, row }
+      }
+      const noDurableRoute = () => expect(lookupPriorityAssignmentResult(`opencode:${id}`))
+        .toMatchObject({ status: "missing", attempt: undefined })
+
+      expect((await hop("pool-hop-1", FIRST_TURN)).status).toBe(200)
+      const source = lookupSharedSession(key(id))?.claudeSessionId
+      expect(source).toBeString()
+      noDurableRoute()
+
+      const second = await hop("pool-hop-2", SECOND_TURN, () => clearSessionCache())
+      expect(lastQuery.options?.resume).toBe(source)
+      expect(second.text).not.toContain('"type":"error"')
+      expect(second.text).toContain("ok")
+      expect(second.text).toContain("event: message_stop")
+      expect(second.row).toMatchObject({ routeKind: "active+priority-hop", profileId: "personal", status: 200, isResume: true, error: null })
+      expect(logged).toContain("session.keyed_publication_lost")
+      noDurableRoute()
+
+      const third = await hop("pool-hop-3", [...SECOND_TURN,
+        { role: "assistant", content: "the lost answer" }, { role: "user", content: "and now" }])
+      expect(third.text).not.toContain('"type":"error"')
+      expect(third.row).toMatchObject({ routeKind: "active+priority-hop", status: 200 })
+      expect(lastQuery.options?.resume).toBeUndefined()
+      const replayed = await promptText()
+      for (const text of ["hi", "again", "the lost answer", "and now"]) expect(replayed).toContain(text)
+      expect(lookupSharedSession(key(id))?.messageCount).toBe(5)
+    } finally {
+      __setFetchOAuthUsageOverride(null)
+      if (savedRouting === undefined) delete process.env.MERIDIAN_ROUTING
+      else process.env.MERIDIAN_ROUTING = savedRouting
+      if (savedOrder === undefined) delete process.env.MERIDIAN_PROFILE_ORDER
+      else process.env.MERIDIAN_PROFILE_ORDER = savedOrder
+    }
+  }, 20_000)
 })
