@@ -120,7 +120,8 @@ function copyRow(row: unknown): Record<string, unknown> {
   return { ...row }
 }
 
-class NativeStatement {
+/** One SQL text, prepared and finalized at each use, so its connection can close. */
+export class NativeStatement {
   constructor(private readonly driver: DatabaseSync | BunDatabase, private readonly sql: string) {}
 
   private use<T>(operation: (statement: Statement) => T): T {
