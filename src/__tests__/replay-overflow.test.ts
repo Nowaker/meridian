@@ -160,6 +160,38 @@ describe("a replay the model refuses as too long", () => {
     })
   })
 
+  describe("once it has seen how the conversation counts", () => {
+    /** Replay again: the client went on, and the session it had is gone. */
+    const again = async (target: ReturnType<typeof app>, history: Message[], session?: string) => {
+      await clearSessionCache()
+      prompts = []
+      expect((await post(target, history, false, session)).status).toBe(200)
+      return prompts
+    }
+
+    it.each([["a refusal", 400], ["a replay that fitted", 110]])("cuts the next replay right the first time, learned from %s", async (_name, turns) => {
+      const target = app()
+      expect((await post(target, historyOf(turns))).status).toBe(200)
+      const tries = await again(target, historyOf(450))
+      expect(tries).toHaveLength(1)
+      expectNearlyFull(tries[0]!, 0.85)
+      // Learned from a replay that was cut itself, and still right.
+      const third = await again(target, historyOf(500))
+      expect(third).toHaveLength(1)
+      expectNearlyFull(third[0]!, 0.85)
+      const fits = await again(target, historyOf(110))
+      expect(fits).toHaveLength(1)
+      expect(fits[0]).not.toContain("were omitted")
+    })
+
+    it("does not apply it to another conversation, or after a restart", async () => {
+      const target = app()
+      await post(target, historyOf(400))
+      expect(await again(target, historyOf(400), "ses_other")).toHaveLength(2)
+      expect(await again(app(), historyOf(400))).toHaveLength(2)
+    })
+  })
+
   it("halves the budget when no counts are known", async () => {
     writesCounts = false
     expect((await post(app(), historyOf(400))).status).toBe(200)
