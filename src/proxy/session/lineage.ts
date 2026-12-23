@@ -589,7 +589,8 @@ export type SessionFork<Refusal extends string> = {
    *  without tool calls. An older tool call is the lineage's own checkpoint. */
   rewindUuid?: string
   /** A refused branch whose history still opens or ends like the parent's: the
-   *  parent's was edited or compacted since its last turn. */
+   *  parent's was edited or compacted since its last turn. One shared message is
+   *  no sign of that: every history OpenCode compacted opens with the same one. */
   relatedHistory?: true
 }
 
@@ -751,7 +752,7 @@ export function branchLineage(
       case "replayed-request": return replay("no-new-prompt")
       default: return {
         ...replay("history-mismatch"),
-        ...(result.prefixOverlap || result.reason === "compaction" ? { relatedHistory: true as const } : {}),
+        ...((result.prefixOverlap ?? 0) >= 2 || result.reason === "compaction" ? { relatedHistory: true as const } : {}),
       }
     }
   }

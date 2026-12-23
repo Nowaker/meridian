@@ -64,6 +64,17 @@ describe("branchLineage", () => {
     expect(branch(pending, [user("one"), calls("a"), results(["a"], "branch")]).lineage).toMatchObject({ type: "continuation", resumeFrom: 1 })
   })
 
+  it("takes a history for the parent's own only when more than one message is shared", () => {
+    // Every history OpenCode compacted opens with the same question.
+    const compacted = (summary: string, ...rest: Message[]) => [user("What did we do so far?"), says(summary), ...rest]
+    const parent = stored(compacted("built the parser", user("two"), says("second"), user("three")), [])
+    const foreign = branch(parent, [...compacted("wrote a poem", user("rhyme it"), says("done"), user("again"), says("ok")), user("branch")])
+    expect(foreign).toMatchObject({ refusal: "history-mismatch" })
+    expect(foreign.relatedHistory).toBeUndefined()
+    const edited = branch(parent, [...compacted("built the parser", user("two, edited"), says("other"), user("four"), says("ok")), user("branch")])
+    expect(edited).toMatchObject({ refusal: "history-mismatch", relatedHistory: true })
+  })
+
   it("settles the tool calls of the reply it forks at, pending or older", () => {
     const history = [user("one"), calls("a", "b"), results(["a", "b"]), calls("c")]
     const pending = stored(history.slice(0, 3), [null, "u1", null, "u3"], ["c"])

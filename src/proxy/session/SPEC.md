@@ -265,7 +265,7 @@ where the parent's SDK session can be forked:
   history forks the parent, else where any such request does. A `continue` child
   that replayed therefore stays in Meridian's own directory, even when its
   history is the parent's and only the rollback point is missing. A child whose
-  history shares neither its opening nor its recent part with the parent's gets
+  history shares neither its opening (two messages or more) nor its recent part with the parent's gets
   no `branchOrigin` either; one the parent edited or compacted since its last
   turn keeps it.
 - The fork point is the last reply both histories hold. That is the end of the
