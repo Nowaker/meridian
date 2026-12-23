@@ -23,6 +23,9 @@ import {
   messageDelta,
   messageStop,
   resolveMockSdkSessionId,
+  BASH_TOOL,
+  forwardedToolTurn,
+  forwardThroughHook,
 } from "./helpers"
 
 // --- Capture SDK calls ---
@@ -42,6 +45,7 @@ installSdkMock(() => ({
       for (const msg of mockMessages) {
         // The real SDK honors the caller-selected ID for a fresh session.
         yield { ...msg, session_id: sessionId }
+        forwardThroughHook(msg, params.options)
       }
     })()
   },
@@ -252,11 +256,14 @@ describe("Session resume: session ID tracking", () => {
     }
     const headers = { "user-agent": "claude-cli/2.1.207" }
 
+    // Claude Code declares its tools, and the session forwards its call.
+    mockMessages = forwardedToolTurn("toolu_1", "Bash", { command: "npm test" })
     await (await post(app, {
       model: "claude-sonnet-4-6",
       max_tokens: 1024,
       stream: false,
       metadata,
+      tools: [BASH_TOOL],
       messages: [{ role: "user", content: "Run the tests" }],
     }, headers)).json()
 
@@ -266,6 +273,7 @@ describe("Session resume: session ID tracking", () => {
       max_tokens: 1024,
       stream: false,
       metadata,
+      tools: [BASH_TOOL],
       messages: [
         { role: "user", content: "Run the tests" },
         {
@@ -332,10 +340,12 @@ describe("Session resume: fingerprint fallback", () => {
     const app = createTestApp()
     const headers = { "user-agent": "claude-cli/2.1.207" }
 
+    mockMessages = forwardedToolTurn("toolu_2", "Bash", { command: "npm run build" })
     await (await post(app, {
       model: "claude-sonnet-4-6",
       max_tokens: 1024,
       stream: false,
+      tools: [BASH_TOOL],
       messages: [{ role: "user", content: "Check the build" }],
     }, headers)).json()
 
@@ -343,6 +353,7 @@ describe("Session resume: fingerprint fallback", () => {
       model: "claude-sonnet-4-6",
       max_tokens: 1024,
       stream: false,
+      tools: [BASH_TOOL],
       messages: [
         { role: "user", content: "Check the build" },
         {

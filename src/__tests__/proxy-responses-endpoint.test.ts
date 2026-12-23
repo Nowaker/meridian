@@ -20,9 +20,13 @@ import {
   messageDelta,
   messageStop,
   resolveMockSdkSessionId,
+  forwardedToolTurn,
+  forwardThroughHook,
 } from "./helpers"
 
 let capturedOptions: any[] = []
+/** Per-query SDK scripts, consumed one per query; empty answers "Hello from Codex". */
+let scripts: any[][] = []
 
 installSdkMock(() => ({
   query: (opts: any) => {
@@ -32,7 +36,15 @@ installSdkMock(() => ({
     const withReturnedSessionId = (message: any) => sessionId
       ? { ...message, session_id: sessionId }
       : message
+    const script = scripts.shift()
     return (async function* () {
+      if (script) {
+        for (const message of script) {
+          yield withReturnedSessionId(message)
+          forwardThroughHook(message, opts.options)
+        }
+        return
+      }
       // Fire the PreToolUse deny hook if present (passthrough capture path)
       const preHook = opts?.options?.hooks?.PreToolUse?.[0]?.hooks?.[0]
       if (isStreaming) {
@@ -99,6 +111,7 @@ function postResponses(app: any, body: any, headers: Record<string, string> = {}
 
 describe("/v1/responses (#475)", () => {
   beforeEach(async () => {
+    scripts = []
     await clearSessionCache()
     capturedOptions = []
   })
@@ -254,6 +267,7 @@ describe("/v1/responses (#475)", () => {
 
 describe("/v1/responses session continuity via prompt_cache_key (#655)", () => {
   beforeEach(async () => {
+    scripts = []
     await clearSessionCache()
     capturedOptions = []
   })
@@ -271,13 +285,19 @@ describe("/v1/responses session continuity via prompt_cache_key (#655)", () => {
     { type: "function_call", name: "exec_command", arguments: '{"cmd":"wc -l data.txt"}', call_id: "toolu_test_1" },
     { type: "function_call_output", call_id: "toolu_test_1", output: "3 data.txt" },
   ]
+  // Codex declares exec_command, and the conversation's first turn forwards
+  // the call its next turn returns (a session that answered with text never
+  // showed it one).
+  const tools = [{ type: "function", name: "exec_command", parameters: { type: "object", properties: { cmd: { type: "string" } } } }]
+  const forwardsExec = () => { scripts = [forwardedToolTurn("toolu_test_1", "exec_command", { cmd: "wc -l data.txt" })] }
 
   it("resumes the prior SDK session when prompt_cache_key is stable", async () => {
     const app = createTestApp()
     const key = "019f7945-b6ff-77a2-85a7-8875ef953a68"
-    const r1 = await postResponses(app, { model: "claude-sonnet-5", input: [userItem], stream: false, prompt_cache_key: key })
+    forwardsExec()
+    const r1 = await postResponses(app, { model: "claude-sonnet-5", input: [userItem], stream: false, prompt_cache_key: key, tools })
     expect(r1.status).toBe(200)
-    const r2 = await postResponses(app, { model: "claude-sonnet-5", input: loopTurnInput, stream: false, prompt_cache_key: key })
+    const r2 = await postResponses(app, { model: "claude-sonnet-5", input: loopTurnInput, stream: false, prompt_cache_key: key, tools })
     expect(r2.status).toBe(200)
     expect(capturedOptions).toHaveLength(2)
     expect(capturedOptions[0].resume).toBeUndefined()
@@ -302,6 +322,7 @@ describe("/v1/responses session continuity via prompt_cache_key (#655)", () => {
 
 describe("/v1/responses keeps a spawned Codex thread out of its parent's session", () => {
   beforeEach(async () => {
+    scripts = []
     await clearSessionCache()
     capturedOptions = []
   })
@@ -319,6 +340,11 @@ describe("/v1/responses keeps a spawned Codex thread out of its parent's session
     { type: "function_call", name: "exec_command", arguments: '{"cmd":"wc -l data.txt"}', call_id: "toolu_test_1" },
     { type: "function_call_output", call_id: "toolu_test_1", output: "3 data.txt" },
   ]
+  // Codex declares exec_command, and the conversation's first turn forwards
+  // the call its next turn returns (a session that answered with text never
+  // showed it one).
+  const tools = [{ type: "function", name: "exec_command", parameters: { type: "object", properties: { cmd: { type: "string" } } } }]
+  const forwardsExec = () => { scripts = [forwardedToolTurn("toolu_test_1", "exec_command", { cmd: "wc -l data.txt" })] }
 
   // Codex Desktop hands a spawned subagent the parent's prompt_cache_key, so
   // the key alone cannot tell two live conversations apart. Its turn metadata
@@ -341,8 +367,10 @@ describe("/v1/responses keeps a spawned Codex thread out of its parent's session
       stream: false,
       prompt_cache_key: parentKey,
       client_metadata: clientMetadata(parentKey, "user"),
+      tools,
     })
 
+    forwardsExec()
     expect((await parentTurn([userItem])).status).toBe(200)
     const subagent = await postResponses(app, {
       model: "claude-sonnet-5",
@@ -370,7 +398,9 @@ describe("/v1/responses keeps a spawned Codex thread out of its parent's session
       stream: false,
       prompt_cache_key: parentKey,
       client_metadata: clientMetadata(parentKey, "user"),
+      tools,
     })
+    forwardsExec()
     await postResponses(app, body([userItem]))
     await postResponses(app, body(loopTurnInput))
     expect(capturedOptions[1].resume).toBe(capturedOptions[0].sessionId)
@@ -379,6 +409,7 @@ describe("/v1/responses keeps a spawned Codex thread out of its parent's session
 
 describe("/v1/responses cost estimate for GPT model ids", () => {
   beforeEach(async () => {
+    scripts = []
     await clearSessionCache()
     telemetryStore.clear()
   })

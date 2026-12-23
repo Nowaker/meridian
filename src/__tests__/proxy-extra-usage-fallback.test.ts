@@ -365,18 +365,15 @@ describe("Extra usage required fallback", () => {
         messages: [{ role: "user", content: "hello" }],
       }, { "x-opencode-session": "sess-1" })
 
+      // The session answered the first turn with text, so its continuation is
+      // a plain follow-up: it never showed the client a call to return.
       const response = await post(app, {
         model: "sonnet",
         stream: true,
         messages: [
           { role: "user", content: "hello" },
-          { role: "assistant", content: [
-            { type: "text", text: "Running task." },
-            { type: "tool_use", id: "toolu_1", name: "write", input: { path: "a.txt" } },
-          ] },
-          { role: "user", content: [
-            { type: "tool_result", tool_use_id: "toolu_1", content: "done" },
-          ] },
+          { role: "assistant", content: [{ type: "text", text: "Running task." }] },
+          { role: "user", content: "go on" },
         ],
       }, { "x-opencode-session": "sess-1" })
 

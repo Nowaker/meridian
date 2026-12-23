@@ -1092,6 +1092,33 @@ describe("Integration: passthrough early stop", () => {
     expect(prompt).not.toContain("BULK_HISTORY")
   })
 
+  for (const stream of [false, true]) {
+    it(`${stream ? "stream" : "non-stream"}: replays a call the session never showed, in its reply's place`, async () => {
+      // The session's text reply was undone; another provider answered with a
+      // call, and Claude takes over after its result.
+      mockMessages = [assistantMessage([{ type: "text", text: "a text reply, no calls" }])]
+      expect((await post(app, {
+        model: "claude-sonnet-4-5", max_tokens: 400, stream, tools: [READ_TOOL],
+        messages: [{ role: "user", content: "FIRST_MARKER read it" }],
+      }, `es-foreign-call-${stream}`)).status).toBe(200)
+
+      mockMessages = [assistantMessage([{ type: "text", text: "replayed" }])]
+      const next = await post(app, {
+        model: "claude-sonnet-4-5", max_tokens: 400, stream, tools: [READ_TOOL],
+        messages: [
+          { role: "user", content: "FIRST_MARKER read it" },
+          { role: "assistant", content: [{ type: "tool_use", id: "elsewhere-1", name: "read", input: { file_path: "ELSEWHERE_PATH" } }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "elsewhere-1", content: "ELSEWHERE_RESULT" }] },
+        ],
+      }, `es-foreign-call-${stream}`)
+      expect(next.status).toBe(200)
+      await next.text()
+      expect(capturedQueryParams.options.resume).toBeUndefined()
+      expect(JSON.stringify(capturedQueryParams.prompt)).toContain("FIRST_MARKER")
+      expect(JSON.stringify(capturedQueryParams.prompt)).toContain("ELSEWHERE_RESULT")
+    })
+  }
+
   it("non-stream: replays when a later turn adds an unknown tool result", async () => {
     const toolTurn = assistantMessage([
       { type: "tool_use", id: "settled-before-mismatch", name: "read", input: { file_path: "a" } },
