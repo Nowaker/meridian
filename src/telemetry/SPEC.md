@@ -66,8 +66,9 @@ Record what Meridian did and show it to the operator:
   line. The page remembers a sign-in it finished, so an answer requested
   before it cannot clear the updating state; `/profiles` polls every 1.5s
   while a card updates, drops an answer older than one already drawn, and
-  exempts an updating card from the search and the login-state chips (not
-  from the provider chips), because a sign-in changes both under it. An
+  exempts an updating card from the search, the login-state chips and the
+  full-reset chip (not from the provider chips), because a sign-in changes
+  them under it. An
   updating card dims only its figures; its name row and active border never
   dim.
 - **Login-state chips follow the server's `loginState`** (`profileLoginStates.ts`).
@@ -82,6 +83,11 @@ Record what Meridian did and show it to the operator:
   exactly as `?provider=` does (`profileFilterUrl.ts`): an absent or
   unknown-only parameter keeps the remembered choice, an empty one turns
   every chip off, and opening a link never saves a preference.
+- **The "With full resets" chip narrows; it is not a login state** (`profileFullResets.ts`). An account in any login state can hold a full reset, so the chip has its own group after the login-state chips, starts off, and when on leaves only accounts whose `full` group in `freeResetView` has any `available`, on top of the other chips. That is the count on the card, so resets the provider holds back count, and Fable, unrecognised, expired and redeemed ones and every ChatGPT seat do not. The chip's number is the listed accounts that have one, whatever the other chips hide.
+  - Until the page has had one usage answer the filter hides nothing and the count is a dash; a failed poll keeps the last answer. A remembered filter therefore never empties the page over a missing reading.
+  - Counting happens on each redraw, so an expired reset drops out at the next poll without a timer.
+  - An updating card and a followed `#profile` link treat it as they do the login-state chips, and at most one "nothing shown" line is on screen: the provider line, else the login-state line, else this one.
+  - `?resets=full` turns it on and an empty `?resets=` off, under the `?login=` rules.
 - **`/`, `/profiles` and `/providers` stop polling while their tab is
   hidden.** All three read `/v1/usage/quota/all` (`/providers` through
   `/providers/view`, whose Claude card re-reads it at most every 10 s), and

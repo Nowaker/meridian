@@ -9,6 +9,7 @@ import { profileFindJs } from "./profileFind"
 import { reorderClientJs, reorderCss, reorderLiveRegionHtml } from "./profileOrder"
 import { PROVIDERS_NONE_SHOWN_HTML, profileProvidersCss, profileProvidersJs } from "./profileProviders"
 import { LOGIN_STATES_NONE_SHOWN_HTML, profileLoginStatesCss, profileLoginStatesJs } from "./profileLoginStates"
+import { FULL_RESETS_NONE_SHOWN_HTML, profileFullResetsCss, profileFullResetsJs } from "./profileFullResets"
 import { freeResetOutcomeText, freeResetView } from "./freeResets"
 import { chatGptRedeemOutcomeText, chatGptResetCardView } from "./chatGptResets"
 import { isUnusableJs } from "./profileSpent"
@@ -118,6 +119,7 @@ export const profilePageHtml = `<!DOCTYPE html>
   ${reorderCss}
   ${profileProvidersCss}
   ${profileLoginStatesCss}
+  ${profileFullResetsCss}
   ${profileCardStatusCss}
   ${profileActionsCss}
   .profile-name { font-size: 16px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; color: inherit; text-decoration: none; }
@@ -418,7 +420,7 @@ export const profilePageHtml = `<!DOCTYPE html>
      on every poll: a box inside it would lose its text every ten seconds. -->
 <div class="section" id="profiles-section">
   <h2 class="section-title">Configured Profiles</h2>
-  <div class="chip-row"><div id="profiles-provider-chips"></div><div id="profiles-login-chips"></div></div>
+  <div class="chip-row"><div id="profiles-provider-chips"></div><div id="profiles-login-chips"></div><div id="profiles-reset-chips"></div></div>
   <div class="profile-search" id="profiles-filter-bar" hidden>
     <input type="search" id="profiles-filter" ${PROFILE_INPUT_ATTRS}
       aria-label="Filter profiles" aria-controls="content"
@@ -433,6 +435,7 @@ export const profilePageHtml = `<!DOCTYPE html>
   </div>
   <div class="provider-none" id="profiles-provider-none" hidden>${PROVIDERS_NONE_SHOWN_HTML}</div>
   <div class="provider-none login-none" id="profiles-login-none" hidden>${LOGIN_STATES_NONE_SHOWN_HTML}</div>
+  <div class="provider-none reset-none" id="profiles-reset-none" hidden>${FULL_RESETS_NONE_SHOWN_HTML}</div>
 </div>
 ${reorderLiveRegionHtml}
 
@@ -577,6 +580,7 @@ var chatGptRedeemOutcomeText = ${chatGptRedeemOutcomeText.toString()};
 ${reorderClientJs}
 ${profileProvidersJs}
 ${profileLoginStatesJs}
+${profileFullResetsJs}
 ${domPatchJs}
 ${profileCardStatusJs}
 ${profileActionsJs}
@@ -600,6 +604,14 @@ function renderLoginChips(states) {
     slot.innerHTML = meridianLoginStates.chipsHtml(counts, states.length);
   }
   meridianLoginStates.syncChips(slot);
+}
+var resetChipHtml = null;
+
+function renderResetChip() {
+  var html = meridianFullResets.chipsHtml();
+  if (html === resetChipHtml) return;
+  resetChipHtml = html;
+  meridianPatch.html(document.getElementById('profiles-reset-chips'), html);
 }
 // The chips sit outside #content, so a poll does not replace them; they are
 // redrawn only when the providers or their counts change.
@@ -1374,6 +1386,8 @@ function render(data, quotaData, viewOnly) {
   });
   loginTotal = loginStates.length;
   renderLoginChips(loginStates);
+  meridianFullResets.update(profiles, quotaData);
+  renderResetChip();
 
   if (profiles.length === 0) {
     document.getElementById('content').innerHTML = '<div class="empty-state">'
@@ -1565,9 +1579,9 @@ function writeProfilesUrl(hashId) {
 }
 
 // A card shows when its provider's chip is on AND its login state's chip is on
-// AND it matches the search. A card updating after a sign-in (see
-// profileCardStatus.ts) skips the search and the login-state chips: both can
-// change under it with the new sign-in. A provider's heading shows while any
+// AND, while the full-reset filter is on, it has a full reset AND it matches
+// the search. A card updating after a sign-in (see profileCardStatus.ts) skips
+// all but the provider chip: the rest can change under it with the new sign-in. A provider's heading shows while any
 // of its cards does. The count and the no-match message count only the cards
 // the chips leave on screen.
 function applyProfileFilter() {
@@ -1578,14 +1592,17 @@ function applyProfileFilter() {
   var cards = tableMode ? document.querySelectorAll('#content [data-profile-row]') : document.querySelectorAll('#content .profile-card[data-id]');
   var shown = 0;
   var inView = 0;
+  var loginShown = 0;
   var groupShown = Object.create(null);
   for (var c = 0; c < cards.length; c++) {
     var id = cards[c].getAttribute(tableMode ? 'data-profile-row' : 'data-id');
     var cardProfile = byId[id];
     var group = tableMode ? meridianProviders.providerOf(cardProfile) : cards[c].getAttribute('data-group');
     var updating = meridianCardStatus.isUpdating(cardProfile);
-    var chipsOn = meridianProviders.visible(group, providersPresent)
+    var loginOn = meridianProviders.visible(group, providersPresent)
       && (updating || meridianLoginStates.visible(tableMode ? loginStateById[id] : cards[c].getAttribute('data-login-state'), loginTotal));
+    var chipsOn = loginOn && (updating || meridianFullResets.visible(id));
+    if (loginOn) loginShown++;
     var match = chipsOn && (profileMatchesQuery(cardProfile, profileQuery) || updating);
     cards[c].hidden = !match;
     if (chipsOn) inView++;
@@ -1595,8 +1612,10 @@ function applyProfileFilter() {
   for (var h = 0; h < heads.length; h++) heads[h].hidden = !groupShown[heads[h].getAttribute('data-group')];
   meridianProviders.syncChips(document.getElementById('profiles-provider-chips'));
   meridianLoginStates.syncChips(document.getElementById('profiles-login-chips'));
+  meridianFullResets.syncChips(document.getElementById('profiles-reset-chips'));
   document.getElementById('profiles-provider-none').hidden = meridianProviders.anyShown(providersPresent);
-  document.getElementById('profiles-login-none').hidden = !(meridianProviders.anyShown(providersPresent) && cards.length > 0 && inView === 0);
+  document.getElementById('profiles-login-none').hidden = !(meridianProviders.anyShown(providersPresent) && cards.length > 0 && loginShown === 0);
+  document.getElementById('profiles-reset-none').hidden = !(loginShown > 0 && inView === 0);
   var filtering = profileQueryTerms(profileQuery).length > 0;
   document.getElementById('profiles-section').classList.toggle('filtering', filtering);
   document.getElementById('profiles-filter-bar').hidden = cards.length === 0 && !filtering;
@@ -1647,7 +1666,7 @@ function jumpToProfileAnchor() {
   var card = document.getElementById(profileAnchorElementId(id));
   if (!card) return;
   // Following a link to one profile outranks a filter that hides it, the
-  // provider and login-state chips included.
+  // provider, login-state and full-reset chips included.
   var tableId = card.getAttribute('data-profile-row');
   var group = tableId ? meridianProviders.providerOf(profilesForFind().find(p => p.id === tableId)) : card.getAttribute('data-group');
   if (group && !meridianProviders.visible(group, providersPresent)) {
@@ -1657,6 +1676,10 @@ function jumpToProfileAnchor() {
   var loginState = tableId ? loginStateById[tableId] : card.getAttribute('data-login-state');
   if (loginState && !meridianLoginStates.visible(loginState, loginTotal)) {
     meridianLoginStates.setHidden(loginState, false);
+    applyProfileFilter();
+  }
+  if (!meridianFullResets.visible(id)) {
+    meridianFullResets.setOn(false);
     applyProfileFilter();
   }
   if (card.hidden) setProfileQuery('');
@@ -1683,10 +1706,11 @@ function jumpToProfileAnchor() {
     if (lastProfiles) afterRender();
   });
   // A chip click rewrites only the current history entry, so going back to
-  // an earlier one can bring a different ?provider= or ?login= with it.
+  // an earlier one can bring a different ?provider=, ?login= or ?resets= with it.
   window.addEventListener('popstate', function () {
     meridianProviders.fromLocation();
     meridianLoginStates.fromLocation();
+    meridianFullResets.fromLocation();
     applyProfileFilter();
   });
   // The chips and "Show all" act on cards that are already drawn, so a toggle
@@ -1695,6 +1719,7 @@ function jumpToProfileAnchor() {
     var id = meridianProviders.onClick(e.target);
     var chipsSlot = '#profiles-provider-chips';
     if (!id) { id = meridianLoginStates.onClick(e.target); chipsSlot = '#profiles-login-chips'; }
+    if (!id) { id = meridianFullResets.onClick(e.target); chipsSlot = '#profiles-reset-chips'; }
     if (!id) return;
     applyProfileFilter();
     if (id === '*') {

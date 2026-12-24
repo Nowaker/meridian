@@ -14,6 +14,7 @@ import { profileFindJs } from "./profileFind"
 import { reorderClientJs, reorderCss, reorderLiveRegionHtml } from "./profileOrder"
 import { profileProvidersCss, profileProvidersJs } from "./profileProviders"
 import { profileLoginStatesCss, profileLoginStatesJs } from "./profileLoginStates"
+import { profileFullResetsCss, profileFullResetsJs } from "./profileFullResets"
 import { DEFAULT_PROFILE_SORT, PROFILE_SORT_MODES } from "./profileSort"
 import { FADE_FROM, GENERAL_WINDOW_TYPES, SPENT_AT, isUnusableJs } from "./profileSpent"
 import { freeResetView } from "./freeResets"
@@ -117,6 +118,7 @@ export const landingHtml = `<!DOCTYPE html>
   ${reorderCss}
   ${profileProvidersCss}
   ${profileLoginStatesCss}
+  ${profileFullResetsCss}
   ${profileCardStatusCss}
   ${profileActionsCss}
   ${profileTableCss}
@@ -448,6 +450,7 @@ function setViewSort(mode){
 ${reorderClientJs}
 ${profileProvidersJs}
 ${profileLoginStatesJs}
+${profileFullResetsJs}
 ${domPatchJs}
 ${profileCardStatusJs}
 ${profileActionsJs}
@@ -462,10 +465,14 @@ var lastRouting=null;
 var loginTotal=0;
 
 // A card shows when its provider's chip is on AND its login state's chip is
-// on. A card updating after a sign-in is about to change state, so the
-// login-state chips leave it on screen until the new state is known.
-function cardShown(group,state,updating){
+// on AND, while the full-reset filter is on, it has a full reset. A card
+// updating after a sign-in is about to change, so the login-state chips and
+// that filter leave it on screen until its new facts are known.
+function cardLoginShown(group,state,updating){
   return meridianProviders.visible(group,providersPresent)&&(updating||meridianLoginStates.visible(state,loginTotal));
+}
+function cardShown(id,group,state,updating){
+  return cardLoginShown(group,state,updating)&&(updating||meridianFullResets.visible(id));
 }
 
 // The chips hide or show cards where they stand. Hidden cards stay in the
@@ -475,10 +482,13 @@ function applyProviderFilter(){
   if(meridianProfileTable.isTable()&&lastData){render.apply(null,lastData);return}
   var root=document.getElementById('content');
   var cards=root.querySelectorAll('.profile-card[data-group]');
-  var groupShown={};var shown=0;
+  var groupShown={};var shown=0;var loginShown=0;
   for(var i=0;i<cards.length;i++){
     var group=cards[i].getAttribute('data-group');
-    var on=cardShown(group,cards[i].getAttribute('data-login-state'),cards[i].classList.contains('updating'));
+    var state=cards[i].getAttribute('data-login-state');
+    var updating=cards[i].classList.contains('updating');
+    var on=cardShown(cards[i].getAttribute('data-id'),group,state,updating);
+    if(cardLoginShown(group,state,updating))loginShown++;
     cards[i].hidden=!on;
     if(on){shown++;groupShown[group]=true}
   }
@@ -486,10 +496,13 @@ function applyProviderFilter(){
   for(var h=0;h<heads.length;h++)heads[h].hidden=!groupShown[heads[h].getAttribute('data-group')];
   meridianProviders.syncChips(root);
   meridianLoginStates.syncChips(root);
-  var none=root.querySelector('.provider-none:not(.login-none)');
+  meridianFullResets.syncChips(root);
+  var none=root.querySelector('.provider-none:not(.login-none):not(.reset-none)');
   if(none)none.hidden=meridianProviders.anyShown(providersPresent);
   var loginNone=root.querySelector('.login-none');
-  if(loginNone)loginNone.hidden=!(meridianProviders.anyShown(providersPresent)&&cards.length>0&&shown===0);
+  if(loginNone)loginNone.hidden=!(meridianProviders.anyShown(providersPresent)&&cards.length>0&&loginShown===0);
+  var resetNone=root.querySelector('.reset-none');
+  if(resetNone)resetNone.hidden=!(loginShown>0&&shown===0);
 }
 
 // Whether this instance serves Claude at all. An instance that serves ChatGPT
@@ -645,8 +658,12 @@ function profileSection(q,s,pl,h){
     return meridianLoginStates.stateOf({loginState:p.loginState,error:meridianLoginStates.quotaError(quotaByProfile[p.id]),renewalRequiredSoon:!!(p.entry&&p.entry.renewalRequiredSoon)});
   });
   loginTotal=slots.length;
-  var groupShown={};var anyCardShown=false;
-  for(var g=0;g<slots.length;g++)if(cardShown(slots[g].provider,loginStates[g],updatingOf(slots[g].item))){groupShown[slots[g].provider]=true;anyCardShown=true}
+  meridianFullResets.update(profs.map(function(p){return p.entry||p}),q);
+  var groupShown={};var anyCardShown=false;var anyLoginShown=false;
+  for(var g=0;g<slots.length;g++){
+    if(cardLoginShown(slots[g].provider,loginStates[g],updatingOf(slots[g].item)))anyLoginShown=true;
+    if(cardShown(slots[g].item.id,slots[g].provider,loginStates[g],updatingOf(slots[g].item))){groupShown[slots[g].provider]=true;anyCardShown=true}
+  }
   var reorderable=multi&&!meridianReorder.envPinned()&&viewSort==='configured';
   var cards='';
   var tableRows=[];
@@ -656,7 +673,7 @@ function profileSection(q,s,pl,h){
     var slot=slots[i];
     var update=updateOf(slot.item);
     var updating=!!(update&&update.state==='updating');
-    var cardHidden=!cardShown(slot.provider,loginStates[i],updating);
+    var cardHidden=!cardShown(slot.item.id,slot.provider,loginStates[i],updating);
     if(!tableMode&&grouped&&slot.place===0)cards+=meridianProviders.headingHtml(slot.group,!groupShown[slot.provider]);
     var p=slot.item;var cost=profileCost(byProfile,p);
     var chat=isChatGptProfile(p.entry);
@@ -824,10 +841,11 @@ function profileSection(q,s,pl,h){
   if(!cards&&!tableRows.length)return {html:'',shown:shown};
   return {shown:shown,html:'<div class="section" data-key="accounts"><div class="section-head"><div class="section-title">'+(profs.length===1?'Account':'Accounts')+'</div>'+(!tableMode?sortTabs(profs.length):'')+'</div>'
     +meridianProfileTable.toolbarHtml()
-    +'<div class="chip-row">'+meridianProviders.chipsHtml(groups)+meridianLoginStates.chipsHtml(meridianLoginStates.counts(loginStates),loginTotal)+'</div>'
+    +'<div class="chip-row">'+meridianProviders.chipsHtml(groups)+meridianLoginStates.chipsHtml(meridianLoginStates.counts(loginStates),loginTotal)+meridianFullResets.chipsHtml()+'</div>'
     +(multi&&!tableMode?meridianReorder.noteHtml(reorderable,configured.some(isChatGptProfile),grouped):'')
     +(grouped?meridianProviders.noneShownHtml(meridianProviders.anyShown(providersPresent)):'')
-    +(loginTotal>1?meridianLoginStates.noneShownHtml(!meridianProviders.anyShown(providersPresent)||anyCardShown):'')
+    +(loginTotal>1?meridianLoginStates.noneShownHtml(!meridianProviders.anyShown(providersPresent)||anyLoginShown)
+      +meridianFullResets.noneShownHtml(!anyLoginShown||anyCardShown):'')
     +(tableMode?(anyCardShown?meridianProfileTable.tableHtml(tableRows):''):'<div class="profile-grid">'+cards+'</div>')+'</div>'};
 }
 
@@ -864,6 +882,7 @@ function render(h,s,q,pl){
   var focused=document.activeElement;
   var refocusChip=focused&&focused.getAttribute?focused.getAttribute('data-provider-chip'):null;
   var refocusLoginChip=focused&&focused.getAttribute?focused.getAttribute('data-login-chip'):null;
+  var refocusResetChip=focused&&focused.getAttribute?focused.getAttribute('data-reset-chip'):null;
   let o='';
   o+=introSection(h,pl);
 
@@ -893,6 +912,7 @@ function render(h,s,q,pl){
   meridianReorder.restoreFocus(refocusId);
   if(refocusChip){var chip=document.querySelector('.provider-chip[data-provider-chip="'+refocusChip+'"]');if(chip)chip.focus()}
   if(refocusLoginChip){var loginChip=document.querySelector('.provider-chip[data-login-chip="'+refocusLoginChip+'"]');if(loginChip)loginChip.focus()}
+  if(refocusResetChip){var resetChip=document.querySelector('.provider-chip[data-reset-chip]');if(resetChip)resetChip.focus()}
 }
 
 // A refusal opens the shared dialog saying why and who (profileActions.ts).
@@ -911,8 +931,8 @@ function refreshProfile(id){
 // this every grab of the handle would also change the active account.
 function onHandle(e){return !!(e.target.closest&&e.target.closest('.drag-handle'))}
 // A chip click rewrites only the current history entry, so going back to an
-// earlier one can bring a different ?provider= or ?login= with it.
-window.addEventListener('popstate',function(){meridianProviders.fromLocation();meridianLoginStates.fromLocation();applyProviderFilter()});
+// earlier one can bring a different ?provider=, ?login= or ?resets= with it.
+window.addEventListener('popstate',function(){meridianProviders.fromLocation();meridianLoginStates.fromLocation();meridianFullResets.fromLocation();applyProviderFilter()});
 document.getElementById('content').addEventListener('click',function(e){
   // Before the selection check: pressing a button leaves a selection standing,
   // and a chip that does nothing while some text is selected looks broken.
@@ -926,6 +946,12 @@ document.getElementById('content').addEventListener('click',function(e){
   if(loginChip){
     applyProviderFilter();
     if(loginChip==='*'){var firstState=document.querySelector('.provider-chip[data-login-chip]');if(firstState)firstState.focus()}
+    return;
+  }
+  var resetChip=meridianFullResets.onClick(e.target);
+  if(resetChip){
+    applyProviderFilter();
+    if(resetChip==='*'){var filterChip=document.querySelector('.provider-chip[data-reset-chip]');if(filterChip)filterChip.focus()}
     return;
   }
   if(onHandle(e))return;

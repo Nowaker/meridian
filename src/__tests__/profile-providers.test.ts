@@ -25,6 +25,9 @@ import {
   profileLoginStatesJs,
 } from "../telemetry/profileLoginStates"
 import { isUnusableJs } from "../telemetry/profileSpent"
+import { FULL_RESETS_KEY, FULL_RESETS_NONE_SHOWN_HTML, profileFullResetsJs } from "../telemetry/profileFullResets"
+import { freeResetView } from "../telemetry/freeResets"
+import { profileFactsJs } from "../telemetry/profileFacts"
 
 interface Group { provider: string; items: unknown[] }
 interface Slot { item: unknown; provider: string; place: number; size: number }
@@ -388,7 +391,8 @@ interface Page {
   select(selector: string, elements: unknown[]): void
   /** Runs the page's window listeners for an event, as the browser would. */
   dispatch(type: string): void
-  clickChip(rootId: string, provider: string): void
+  /** Clicks a chip; `selector` names its group's attribute when it is not a provider's. */
+  clickChip(rootId: string, id: string, selector?: string): void
   at: Address
 }
 
@@ -447,8 +451,8 @@ function loadPage(html: string, storage: MemoryStorage, href = "http://127.0.0.1
     element,
     select: (selector, list) => { selections.set(selector, list) },
     dispatch: type => { for (const fn of listeners.get(type) ?? []) fn() },
-    clickChip: (rootId, provider) => {
-      const target = { closest: () => ({ getAttribute: () => provider }) }
+    clickChip: (rootId, id, selector = "[data-provider-chip]") => {
+      const target = { closest: (s: string) => (s === selector ? { getAttribute: () => id } : null) }
       for (const fn of clicks.get(rootId) ?? []) fn({ target })
     },
     at,
@@ -949,7 +953,7 @@ describe("the profiles page filters by login state", () => {
     expect(Object.fromEntries(cardsOf(html).map(c => [c.id, c.loginState]))).toEqual(STATE_OF)
     expect([...chips.matchAll(/data-login-chip="([\w-]+)" aria-pressed="(\w+)"[^>]*>.*?<span class="provider-chip-count">(\d+)</g)].map(m => [m[1], m[2], m[3]]))
       .toEqual([["authenticated", "true", "3"], ["expires-soon", "true", "1"], ["unverified", "true", "0"], ["provider-unreachable", "true", "0"], ["needs-auth", "true", "2"]])
-    expect(profilePageHtml).toContain('<div class="chip-row"><div id="profiles-provider-chips"></div><div id="profiles-login-chips"></div></div>')
+    expect(profilePageHtml).toContain('<div class="chip-row"><div id="profiles-provider-chips"></div><div id="profiles-login-chips"></div><div id="profiles-reset-chips"></div></div>')
   })
 
   test("each chip hides exactly its state's cards, AND the provider chips, AND the search", () => {
@@ -1461,5 +1465,345 @@ describe("a refused account explains itself in its out-of badge's tooltip, not a
   test("landing: hover or keyboard focus shows it, and neither switches the account", () => {
     expect(landingHtml).toContain(".spent-tip:hover .spent-pop, .spent-tip:focus-within .spent-pop { opacity: 1; visibility: visible; }")
     expect(landingHtml).toContain("e.target.closest('.prof-info, .spent-tip')")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The "With full resets" chip (profileFullResets.ts).
+// ---------------------------------------------------------------------------
+
+interface FullResets {
+  update(profiles: unknown[], quota: unknown): void
+  isOn(): boolean
+  visible(id: string): boolean
+  setOn(on: boolean): void
+  fromLocation(): void
+  chipsHtml(): string
+  syncChips(root: unknown): void
+  onClick(target: unknown): string | null
+}
+
+function loadFullResets(storage?: unknown, at?: Address): FullResets {
+  return new Function("localStorage", "location", "history",
+    `${profileFactsJs}\nvar freeResetView = ${freeResetView.toString()};\n${profileFullResetsJs}\nreturn meridianFullResets;`)(storage, at?.location, at?.history) as FullResets
+}
+
+const DAY_MS = 86_400_000
+const banked = (id: string, kind: string, over: Record<string, unknown> = {}) => ({
+  id, bankedResets: { eligible: true, nextGrantId: null, grants: [{ id: `${id}-${kind}`, kind, resetsLeft: 1, expiresAt: Date.now() + DAY_MS, usableNow: true, paused: false, ...over }] },
+  windows: [], error: null,
+})
+const resetFleet = () => [
+  claude("c-full", { isActive: true }), claude("c-held"), claude("c-out", signedOut), claude("c-fable"), claude("c-expired"),
+  claude("c-redeemed"), claude("c-odd"), claude("c-unread"), seat("g-seat", { isActive: true }),
+]
+const resetQuota = () => ({ profiles: [
+  banked("c-full", "full", { resetsLeft: 2 }), banked("c-held", "full", { usableNow: false }), banked("c-out", "full"),
+  banked("c-fable", "fable"), banked("c-expired", "full", { expiresAt: Date.now() - 1 }), banked("c-redeemed", "full", { resetsLeft: 0 }),
+  banked("c-odd", "unknown"), { id: "c-unread", bankedResets: null, windows: [], error: "rate_limited" },
+  { ...banked("g-seat", "full"), provider: "chatgpt" },
+] })
+const WITH_FULL = ["c-full", "c-held", "c-out"]
+const RESET_FLEET_IDS = resetFleet().map(p => p.id).sort()
+const rememberingFullResets = (on: boolean) => {
+  const storage = new WatchedStorage()
+  storage.setItem(FULL_RESETS_KEY, String(on))
+  storage.writes = 0
+  return storage
+}
+const resetChip = (html: string) => {
+  const m = html.match(/data-reset-chip="full" aria-pressed="(\w+)" title="([^"]*)">.*?With full resets<span class="provider-chip-count">([^<]*)</)
+  return m && { pressed: m[1], title: m[2], count: m[3] }
+}
+
+describe("the full-reset chip", () => {
+  const shownBy = (r: FullResets) => resetFleet().map(p => p.id).filter(id => r.visible(id)).sort()
+  const loaded = (storage?: unknown, at?: Address) => {
+    const r = loadFullResets(storage, at)
+    r.update(resetFleet(), resetQuota())
+    return r
+  }
+
+  test("starts off and hides nothing; on, it keeps only accounts with an unexpired, unused full reset", () => {
+    const r = loaded(new MemoryStorage())
+    expect(resetChip(r.chipsHtml())).toEqual({ pressed: "false", title: "Show only accounts with an unused full reset", count: "3" })
+    expect(shownBy(r)).toEqual(RESET_FLEET_IDS)
+    r.setOn(true)
+    // Not a Fable, expired, redeemed, unrecognised or unread one, nor a ChatGPT seat's.
+    expect(shownBy(r)).toEqual(WITH_FULL)
+    expect(resetChip(r.chipsHtml())).toEqual({ pressed: "true", title: "Show all accounts again", count: "3" })
+  })
+
+  test("the count stays at 0 rather than dropping the chip, and one account draws no chip and hides nothing", () => {
+    const r = loadFullResets(rememberingFullResets(true))
+    r.update([claude("a"), claude("b")], { profiles: [] })
+    expect(resetChip(r.chipsHtml())?.count).toBe("0")
+    expect(r.visible("a")).toBe(false)
+    r.update([claude("a")], { profiles: [] })
+    expect(r.chipsHtml()).toBe("")
+    expect(r.visible("a")).toBe(true)
+  })
+
+  test("before the first usage answer it hides nothing and claims no count; a failed poll keeps the last answer", () => {
+    const r = loadFullResets(rememberingFullResets(true))
+    for (const missing of [null, undefined, { error: "unavailable" }]) {
+      r.update(resetFleet(), missing)
+      expect(shownBy(r)).toEqual(RESET_FLEET_IDS)
+      expect(resetChip(r.chipsHtml())).toMatchObject({ pressed: "true", count: "\u2014" })
+    }
+    r.update(resetFleet(), resetQuota())
+    expect(shownBy(r)).toEqual(WITH_FULL)
+    for (const missing of [null, { error: "unavailable" }]) {
+      r.update(resetFleet(), missing)
+      expect(shownBy(r)).toEqual(WITH_FULL)
+      expect(resetChip(r.chipsHtml())?.count).toBe("3")
+    }
+  })
+
+  test("the choice is remembered, and storage that is garbage or blocked leaves it off", () => {
+    const storage = new MemoryStorage()
+    loadFullResets(storage).setOn(true)
+    expect(loadFullResets(storage).isOn()).toBe(true)
+    loadFullResets(storage).setOn(false)
+    expect(loadFullResets(storage).isOn()).toBe(false)
+    storage.setItem(FULL_RESETS_KEY, "{not json")
+    expect(loadFullResets(storage).isOn()).toBe(false)
+    const blocked = { getItem: () => { throw new Error("blocked") }, setItem: () => { throw new Error("blocked") } }
+    const r = loadFullResets(blocked)
+    r.setOn(true)
+    expect(r.isOn()).toBe(true)
+  })
+
+  test("?resets=full turns it on, an empty value off, anything else leaves the remembered choice; a link saves nothing", () => {
+    const at = (search: string, on: boolean) => {
+      const storage = rememberingFullResets(on)
+      const isOn = loadFullResets(storage, address(`http://127.0.0.1:3459/profiles${search}`)).isOn()
+      expect(storage.writes).toBe(0)
+      return isOn
+    }
+    expect([at("?resets=full", false), at("?resets=", true), at("?resets", true)]).toEqual([true, false, false])
+    for (const on of [true, false]) for (const search of ["", "?resets=fable", "?login=needs-auth"]) expect(at(search, on)).toBe(on)
+  })
+
+  test("a click under a link rewrites the address and not the remembered choice; without one it saves", () => {
+    const chip = (id: string) => ({ closest: () => ({ getAttribute: () => id }) })
+    const storage = rememberingFullResets(false)
+    const at = address("http://127.0.0.1:3459/profiles?resets=full&login=needs-auth#c1")
+    const r = loadFullResets(storage, at)
+    expect(r.onClick(chip("full"))).toBe("full")
+    expect(at.location.href).toBe("http://127.0.0.1:3459/profiles?resets=&login=needs-auth#c1")
+    r.onClick(chip("full"))
+    expect(at.location.href).toBe("http://127.0.0.1:3459/profiles?resets=full&login=needs-auth#c1")
+    expect(r.onClick(chip("*"))).toBe("*")
+    expect(r.isOn()).toBe(false)
+    expect(r.onClick({ closest: () => null })).toBeNull()
+    expect(storage.writes).toBe(0)
+    const plain = address("http://127.0.0.1:3459/profiles?login=needs-auth")
+    loadFullResets(storage, plain).onClick(chip("full"))
+    expect(plain.replaced).toEqual([])
+    expect(loadFullResets(storage).isOn()).toBe(true)
+  })
+
+  test("syncChips updates the chip in place", () => {
+    const attrs: Record<string, string> = {}
+    const r = loaded(new MemoryStorage())
+    r.setOn(true)
+    r.syncChips({ querySelectorAll: () => [{ setAttribute: (k: string, v: string) => { attrs[k] = v } }] })
+    expect(attrs).toEqual({ "aria-pressed": "true", title: "Show all accounts again" })
+  })
+
+  for (const [name, html] of [["landing", landingHtml], ["profiles", profilePageHtml]] as const) {
+    test(`${name}: embeds the full-reset module once`, () => {
+      expect(html.split("var meridianFullResets = (function () {").length - 1).toBe(1)
+    })
+  }
+})
+
+const inTableView = (storage: MemoryStorage, page: "home" | "profiles") => {
+  storage.setItem(`meridian.profileTable.${page}`, '{"view":"table"}')
+  return storage
+}
+/** Table rows by id, with whether each is hidden. */
+const rowsOf = (html: string) => [...html.matchAll(/data-profile-row="([^"]+)"( hidden)?>/g)].map(m => ({ id: m[1]!, hidden: !!m[2] }))
+
+describe("the landing page filters by full reset", () => {
+  const RESET_NONE = `<div class="provider-none reset-none">${FULL_RESETS_NONE_SHOWN_HTML}</div>`
+  const open = (storage: MemoryStorage, search = "", quota: unknown = resetQuota(), profiles: unknown[] = resetFleet()) => {
+    const page = loadPage(landingHtml, storage, `http://127.0.0.1:3459/${search}`)
+    const draw = (q: unknown) => page.run<{ html: string }>(
+      `profileSection(${JSON.stringify(q)}, {}, ${JSON.stringify({ profiles, routing: "active" })}, { auth: { loggedIn: true } })`,
+    ).html
+    return { page, draw, html: draw(quota) }
+  }
+  const visible = (html: string) => cardsOf(html).filter(c => !c.hidden).map(c => c.id).sort()
+  const noneLines = (html: string) => [...html.matchAll(/<div class="provider-none([^"]*)">/g)].map(m => m[1])
+
+  test("the chip follows the login-state chips; off shows every card, on only those with a full reset", () => {
+    const { html } = open(new MemoryStorage())
+    expect(html).toMatch(/<div class="provider-chips login-chips".*?<\/div><div class="provider-chips reset-chips"/)
+    expect(resetChip(html)).toMatchObject({ pressed: "false", count: "3" })
+    expect(visible(html)).toEqual(RESET_FLEET_IDS)
+    const on = open(rememberingFullResets(true)).html
+    expect(visible(on)).toEqual(WITH_FULL)
+    expect(headingsOf(on)).toEqual([["claude", false], ["chatgpt", true]])
+    expect(noneLines(on)).toEqual([])
+  })
+
+  test("table mode filters the same rows", () => {
+    const { html } = open(inTableView(rememberingFullResets(true), "home"))
+    expect(rowsOf(html).filter(r => !r.hidden).map(r => r.id).sort()).toEqual(WITH_FULL)
+  })
+
+  test("it narrows what the other chips leave, and says so once when nothing is left", () => {
+    const narrowed = open(rememberingFullResets(true), "?login=needs-auth").html
+    expect(visible(narrowed)).toEqual(["c-out"])
+    expect(resetChip(narrowed)?.count).toBe("3")
+    const none = open(rememberingFullResets(true), "?provider=chatgpt").html
+    expect(visible(none)).toEqual([])
+    expect(none).toContain(RESET_NONE)
+    expect(noneLines(none)).toEqual([" reset-none"])
+    // Whatever the other chips already emptied is explained by their own line.
+    expect(noneLines(open(rememberingFullResets(true), "?provider=").html)).toEqual([""])
+    expect(noneLines(open(rememberingFullResets(true), "?login=expires-soon").html)).toEqual([" login-none"])
+    const table = open(inTableView(rememberingFullResets(true), "home"), "?provider=chatgpt").html
+    expect(rowsOf(table)).toEqual([])
+    expect(noneLines(table)).toEqual([" reset-none"])
+  })
+
+  test("a remembered filter empties nothing before the first usage answer, and survives a failed poll", () => {
+    const { draw, html } = open(rememberingFullResets(true), "", null)
+    expect(visible(html)).toEqual(RESET_FLEET_IDS)
+    expect(noneLines(html)).toEqual([])
+    expect(visible(draw(resetQuota()))).toEqual(WITH_FULL)
+    expect(visible(draw(null))).toEqual(WITH_FULL)
+  })
+
+  test("a card updating after a sign-in stays on screen", () => {
+    const profiles = resetFleet().map(p => p.id === "c-fable" ? { ...p, factsRefresh: { state: "updating", since: 1 } } : p)
+    expect(visible(open(rememberingFullResets(true), "", resetQuota(), profiles).html)).toEqual(["c-fable", ...WITH_FULL].sort())
+  })
+
+  test("a click and going back apply to the cards already drawn, and move the empty line", () => {
+    const storage = rememberingFullResets(false)
+    const { page } = open(storage, "?provider=chatgpt,claude")
+    const cards = resetFleet().map(p => {
+      const el = stubElement()
+      el.attrs.set("data-id", p.id)
+      el.attrs.set("data-group", p.id.startsWith("g") ? "chatgpt" : "claude")
+      el.attrs.set("data-login-state", p.loginState === "needs_login" ? "needs-auth" : "authenticated")
+      return el
+    })
+    const line = stubElement()
+    const root = page.element("content")
+    root.querySelectorAll = (s: string) => s === ".profile-card[data-group]" ? cards : []
+    root.querySelector = (s: string) => s === ".reset-none" ? line : null
+    const shown = () => cards.filter(c => !c.hidden).map(c => c.attrs.get("data-id")).sort()
+    page.clickChip("content", "full", "[data-reset-chip]")
+    expect(shown()).toEqual(WITH_FULL)
+    expect(line.hidden).toBe(true)
+    page.at.location.href = "http://127.0.0.1:3459/?provider=chatgpt&resets=full"
+    page.dispatch("popstate")
+    expect(shown()).toEqual([])
+    expect(line.hidden).toBe(false)
+    page.at.location.href = "http://127.0.0.1:3459/?resets="
+    page.dispatch("popstate")
+    expect(shown()).toEqual(RESET_FLEET_IDS)
+    expect(line.hidden).toBe(true)
+  })
+})
+
+describe("the profiles page filters by full reset", () => {
+  for (const view of ["card", "table"] as const) {
+    const open = (storage: MemoryStorage, search = "", quota: unknown = resetQuota(), profiles: unknown[] = resetFleet()) => {
+      const page = loadPage(profilePageHtml, view === "table" ? inTableView(storage, "profiles") : storage, `http://127.0.0.1:3459/profiles${search}`)
+      if (storage instanceof WatchedStorage) storage.writes = 0
+      const cards = resetFleet().map(p => {
+        const el = stubElement()
+        el.attrs.set(view === "table" ? "data-profile-row" : "data-id", p.id)
+        if (view === "card") {
+          el.attrs.set("data-group", p.id.startsWith("g") ? "chatgpt" : "claude")
+          el.attrs.set("data-login-state", p.loginState === "needs_login" ? "needs-auth" : "authenticated")
+        }
+        return el
+      })
+      page.select(view === "table" ? "#content [data-profile-row]" : "#content .profile-card[data-id]", cards)
+      const draw = (q: unknown) => { page.run(`lastProfiles = ${JSON.stringify({ profiles })}; render(lastProfiles, ${JSON.stringify(q)})`) }
+      draw(quota)
+      return {
+        page, draw,
+        shown: () => cards.filter(c => !c.hidden).map(c => c.attrs.get(view === "table" ? "data-profile-row" : "data-id")).sort(),
+        lines: () => ["profiles-provider-none", "profiles-login-none", "profiles-reset-none", "profiles-no-match"].filter(id => !page.element(id).hidden),
+        chip: () => resetChip(page.element("profiles-reset-chips").innerHTML),
+      }
+    }
+
+    test(`${view} view: off shows all, on only accounts with a full reset, and the chip counts them`, () => {
+      const storage = rememberingFullResets(false)
+      const { page, shown, lines, chip } = open(storage)
+      expect(chip()).toMatchObject({ pressed: "false", count: "3" })
+      expect(shown()).toEqual(RESET_FLEET_IDS)
+      page.run("meridianFullResets.setOn(true); applyProfileFilter()")
+      expect(shown()).toEqual(WITH_FULL)
+      expect(lines()).toEqual([])
+      expect(open(storage).shown()).toEqual(WITH_FULL)
+    })
+
+    test(`${view} view: it narrows the other chips and the search, with one empty line at a time`, () => {
+      const storage = rememberingFullResets(false)
+      const { page, shown, lines } = open(storage, "?resets=full&login=needs-auth")
+      expect(shown()).toEqual(["c-out"])
+      page.run("setProfileQuery('c-full')")
+      expect([shown(), lines()]).toEqual([[], ["profiles-no-match"]])
+      page.run("setProfileQuery('')")
+      for (const [search, line] of [["?resets=full&provider=chatgpt", "profiles-reset-none"], ["?resets=full&provider=", "profiles-provider-none"], ["?resets=full&login=expires-soon", "profiles-login-none"]] as const) {
+        page.at.location.href = `http://127.0.0.1:3459/profiles${search}`
+        page.dispatch("popstate")
+        expect([shown(), lines()]).toEqual([[], [line]])
+      }
+      expect(storage.writes).toBe(0)
+    })
+
+    test(`${view} view: unread usage empties nothing, an updating card stays, and an expired reset drops at the next poll`, () => {
+      const updating = resetFleet().map(p => p.id === "c-fable" ? { ...p, factsRefresh: { state: "updating", since: 1 } } : p)
+      const { draw, shown, lines, chip } = open(rememberingFullResets(true), "", null, updating)
+      expect([shown(), lines(), chip()?.count]).toEqual([RESET_FLEET_IDS, [], "\u2014"])
+      draw(resetQuota())
+      expect(shown()).toEqual(["c-fable", ...WITH_FULL].sort())
+      const later = resetQuota()
+      later.profiles[0] = banked("c-full", "full", { expiresAt: Date.now() - 1 })
+      draw(later)
+      expect(shown()).toEqual(["c-fable", "c-held", "c-out"])
+      expect(chip()?.count).toBe("2")
+    })
+
+    test(`${view} view: a link to an account the filter hides turns it off, in the address when the address set it`, () => {
+      for (const [search, href, stored] of [["", "http://127.0.0.1:3459/profiles#c-fable", "false"], ["?resets=full", "http://127.0.0.1:3459/profiles?resets=#c-fable", "true"]] as const) {
+        const storage = rememberingFullResets(true)
+        const { page, shown } = open(storage, search)
+        const target = stubElement()
+        if (view === "table") target.attrs.set("data-profile-row", "c-fable")
+        else { target.attrs.set("data-group", "claude"); target.attrs.set("data-login-state", "authenticated") }
+        page.element("profile-c-fable").getAttribute = target.getAttribute
+        page.run("location.hash = '#c-fable'; jumpToProfileAnchor()")
+        expect(shown()).toEqual(RESET_FLEET_IDS)
+        expect(page.at.location.href).toBe(href)
+        expect(storage.getItem(FULL_RESETS_KEY)).toBe(stored)
+      }
+    })
+  }
+
+  test("a click on the chip and on the empty line's button filters the cards in place", () => {
+    const page = loadPage(profilePageHtml, new MemoryStorage(), "http://127.0.0.1:3459/profiles?provider=chatgpt")
+    page.run(`lastProfiles = ${JSON.stringify({ profiles: resetFleet() })}; render(lastProfiles, ${JSON.stringify(resetQuota())})`)
+    const card = stubElement()
+    card.attrs.set("data-id", "g-seat")
+    card.attrs.set("data-group", "chatgpt")
+    card.attrs.set("data-login-state", "authenticated")
+    page.select("#content .profile-card[data-id]", [card])
+    page.clickChip("profiles-section", "full", "[data-reset-chip]")
+    expect([card.hidden, page.element("profiles-reset-none").hidden]).toEqual([true, false])
+    expect(profilePageHtml).toContain(`id="profiles-reset-none" hidden>${FULL_RESETS_NONE_SHOWN_HTML}</div>`)
+    page.clickChip("profiles-section", "*", "[data-reset-chip]")
+    expect([card.hidden, page.element("profiles-reset-none").hidden]).toEqual([false, true])
   })
 })

@@ -349,6 +349,10 @@ A link can open either page on given states without changing that remembered cho
 
 An empty `?login=` turns every state chip off. A card that is updating after a sign-in stays on screen until its new state is known.
 
+### Show only accounts with a full reset
+
+**With full resets**, after the login-state chips, starts off. Turn it on to keep only the accounts that have an unused, unexpired full reset, including one Anthropic does not let you redeem right now. Fable resets and ChatGPT seats' resets do not count. It works on top of the other chips, and its number is how many accounts have one. The browser remembers it for both pages. `/profiles?resets=full` opens a page with it on, and `?resets=` with it off, without changing that remembered choice.
+
 ### Sticky session routing
 
 With multiple profiles (e.g. two Claude Max subscriptions), Meridian can distribute sessions across profiles automatically while preserving **session affinity** — Anthropic's prompt caching is per-account, so keeping a session on one account helps preserve its cache:

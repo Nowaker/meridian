@@ -126,7 +126,7 @@ function renderCards(profiles: Array<Record<string, unknown>>, quota: Array<Reco
     meridianPatch: { html: (target: { innerHTML: string }, markup: string) => { target.innerHTML = markup } },
     loginPanelOpen: () => false, lastProfilesRequestedAt: null, updatePollTimer: null,
     afterRender: none, loginSlot: () => null, activeLogin: null, activeChatGptRelogin: null, editingProfile: null, renameError: null,
-    removingProfile: null, removeError: null, renderProviderChips: none, renderLoginChips: none, providersPresent: [],
+    removingProfile: null, removeError: null, renderProviderChips: none, renderLoginChips: none, meridianFullResets: { update: none }, renderResetChip: none, providersPresent: [],
     chatGptOwnerInfo: null, renderAccessNote: none, commandRow: none, renderRenewalRow: none, PROFILE_INPUT_ATTRS: "",
     meridianProfileActions: { refreshing: () => false, outcomeHtml: none }, renderLoginWarning: none,
     meridianProfileTable: { isTable: () => false },

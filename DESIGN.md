@@ -507,6 +507,12 @@ the provider (`--yellow`) and Needs auth (`--red`), each with its count. They re
 remembered the same way, and appear while two or more accounts are listed. A
 card shows when its provider's chip and its state's chip are both on.
 
+After them, one chip filters instead of hiding: "With full resets" starts off,
+and on it leaves only accounts with an unused full reset. It keeps the chips'
+shape, sizing and count, with a filter glyph where they have a dot and
+`--accent` for its pressed tint, so a resting filter does not read as a state
+that someone hid. What it does is said in its tooltip, not on the page.
+
 The desktop menu bar separates account quota groups and labels combined activity.
 Provider selection belongs in managed-service settings, with tool permission as
 a separate opt-in. An attached service remains controlled by its owner.
