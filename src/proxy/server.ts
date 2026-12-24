@@ -4552,13 +4552,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // cvp work is led by the cvp pointer, never the general one, and
                 // only while it qualifies: chooseActivePriorityCandidates would
                 // put any head first, eligible or not.
-                // Restricted and preserving work keep the general pointer while
-                // it is in their set, else take the first in the general order.
+                // Other work keeps the general pointer while it may use it, else
+                // takes the first in the general order: a forced profile holds
+                // the pointer although the supervisor keeps it out of work.
                 const cvpPointer = getSetting("cvpActiveProfile")
                 const generalActive = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile).id
                 const activeId = requireCvp
                   ? (cvpPointer !== undefined && order.includes(cvpPointer) ? cvpPointer : order[0]!)
-                  : loanerTier || outsideRestricted?.(generalActive) || preservedOut(generalActive) ? order[0]! : generalActive
+                  : loanerTier || outsideRestricted?.(generalActive) || routingAccess.excludedProfileIds.includes(generalActive) ? order[0]! : generalActive
                 candidates = retainOnlyProfile
                   ? [retainOnlyProfile]
                   : [

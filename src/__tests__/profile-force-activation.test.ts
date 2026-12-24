@@ -358,7 +358,19 @@ describe("activating a forbidden profile", () => {
     expect(queryTokens).toEqual(["token-loaner"])
   })
 
-  it("ordinary work meets the forced profile's hold and reserve too", async () => {
+  it.each(["active", "active+priority"])("ordinary work goes to an allowed account while another is forced (%s)", async (mode) => {
+    setSetting("routing", mode)
+    setSetting("routingManagedExcludedProfiles", ["loaner-bob"])
+    setSetting("allowForcingForbiddenProfile", true)
+    const target = app()
+    expect((await activate(target, { profile: "loaner-bob", force: true })).status).toBe(200)
+    expect((await turn(target)).status).toBe(200)
+    expect(queryTokens).toEqual(["token-own"])
+    expect(getActiveProfileId()).toBe("loaner-bob")
+  })
+
+  it.each(["active", "active+priority"])("ordinary work meets the forced profile's hold too (%s)", async (mode) => {
+    setSetting("routing", mode)
     setSetting("routingHeldProfiles", ["loaner-bob"])
     setSetting("allowForcingForbiddenProfile", true)
     const target = app()
