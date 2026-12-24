@@ -80,8 +80,8 @@ type ActivationReply = {
   forced?: { profile: string; forcedAt: number; until: number } | null
 }
 
-function app() {
-  return createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "own" }).app
+function app(profiles: Array<(typeof PROFILES)[number]> = PROFILES) {
+  return createProxyServer({ port: 0, host: "127.0.0.1", profiles, defaultProfile: "own" }).app
 }
 
 async function activate(target: ReturnType<typeof app>, body: Record<string, unknown>, origin?: string): Promise<{ status: number; body: ActivationReply }> {
@@ -419,6 +419,36 @@ describe("activating a forbidden profile", () => {
     const res = await target.fetch(new Request("http://localhost/profiles/forced/release", { method: "POST" }))
     expect(res.status).toBe(200)
     expect(getActiveProfileId()).toBe("own")
+  })
+
+  // mini, 2026-12-24: a force ended and the pointer went to the first allowed account in config order, a small one,
+  // while another led the priority order. Under active+priority every running session followed it with a cold cache.
+  describe("where the pointer goes when it must leave a profile", () => {
+    const three = [...PROFILES, { id: "loaner-big", type: "oauth-token" as const, oauthToken: "token-big" }]
+
+    it("a force that ends hands it to the first allowed profile in the priority order", async () => {
+      setSetting("routing", "active+priority")
+      setSetting("profileOrder", ["loaner-big", "loaner-bob", "own"])
+      setSetting("routingManagedExcludedProfiles", ["own"])
+      setSetting("allowForcingForbiddenProfile", true)
+      const target = app(three)
+      expect((await activate(target, { profile: "own", force: true })).status).toBe(200)
+      expect(getActiveProfileId()).toBe("own")
+
+      const res = await target.fetch(new Request("http://localhost/profiles/forced/release", { method: "POST" }))
+      expect(res.status).toBe(200)
+      expect(getActiveProfileId()).toBe("loaner-big")
+      queryTokens = []
+      expect((await turn(target)).status).toBe(200)
+      expect(queryTokens).toEqual(["token-big"])
+    })
+
+    it("a supervisor's write that excludes the active profile uses the order from the same write", async () => {
+      const target = app(three)
+      expect(getActiveProfileId()).toBe("own")
+      expect(await putRouting(target, { routingManagedExcludedProfiles: ["own"], profileOrder: ["loaner-big", "loaner-bob", "own"] })).toBe(200)
+      expect(getActiveProfileId()).toBe("loaner-big")
+    })
   })
 
   it("an expired force no longer holds anything", async () => {

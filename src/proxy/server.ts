@@ -1702,13 +1702,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // An exclusion can be written while the excluded account is the active one —
   // by the settings UI, by a supervisor, or by a rename that moved an alias
   // onto it. Work would then default onto an account that is meant to be
-  // resting, so the pointer is moved to the first eligible profile instead.
+  // resting, so the pointer is moved to the first eligible profile in the
+  // priority order instead. Under active+priority the pointer outranks that
+  // order, so any other choice would drag running conversations to it.
   function reconcileActiveProfileWithExclusions(): void {
     const profiles = getEffectiveProfiles(finalConfig.profiles)
     const replacement = replacementForExcludedActive({
       profiles,
       defaultProfile: finalConfig.defaultProfile,
       activeProfile: getActiveProfileId(),
+      profileOrder: priorityProfileOrderSetting(),
       excludedProfileIds: pointerUnavailableProfileIdsFor(profiles),
     })
     if (!replacement.change) return

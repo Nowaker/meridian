@@ -1,5 +1,6 @@
 import type { ProfileConfig } from "./profiles"
 import { findProfileByIdOrAlias } from "./profiles"
+import { resolvePriorityOrder } from "./routing"
 import { filterEligibleProfileIds, resolveRoutingAccess, type RoutingAccess, type RoutingPurpose } from "./routingExclusions"
 import { decidedByNote, type RefusalOrigin } from "./refusalOrigin"
 
@@ -70,10 +71,13 @@ export function evaluateRoutingProfileAccess(input: {
   }
 }
 
+/** Where the active pointer goes when it rests on an excluded profile: the first eligible one in the priority order. */
 export function replacementForExcludedActive(input: {
   readonly profiles: readonly ProfileConfig[]
   readonly defaultProfile?: string
   readonly activeProfile?: string
+  /** The priority order (`profileOrder`); without one, config order decides. */
+  readonly profileOrder?: readonly string[]
   readonly excludedProfileIds: readonly string[]
 }): { readonly change: false } | { readonly change: true; readonly profileId: string | undefined } {
   const excludedProfileIds = canonicalRoutingExcludedProfileIds(input.profiles, input.excludedProfileIds)
@@ -81,7 +85,7 @@ export function replacementForExcludedActive(input: {
   const activeProfile = selectedProfile ? canonicalProfileId(input.profiles, selectedProfile) : undefined
   if (!activeProfile || !excludedProfileIds.includes(activeProfile)) return { change: false }
   const eligibleProfileIds = filterEligibleProfileIds(
-    input.profiles.map(profile => profile.id),
+    resolvePriorityOrder(input.profiles.map(profile => profile.id), input.profileOrder).order,
     excludedProfileIds,
   )
   return { change: true, profileId: eligibleProfileIds[0] }

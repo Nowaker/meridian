@@ -230,7 +230,8 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   the force to end; without it every force ends; the answer carries `released`,
   the first profile released or null, and `releasedProfiles`), and when the
   setting is turned off; each puts the ordinary rules back at once, so the
-  pointer moves off a profile the supervisor still keeps out. `GET
+  pointer moves off a profile the supervisor still keeps out, to the first
+  eligible one in the priority order. `GET
   /settings/api/routing` reports `allowForcingForbiddenProfile`,
   `routingManagedReasons`, `forcedActiveProfile` and
   `forcedActiveChatGptProfile` (each null unless live) and lists

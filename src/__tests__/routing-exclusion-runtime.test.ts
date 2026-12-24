@@ -95,6 +95,29 @@ describe("routing exclusion runtime", () => {
     })).toEqual({ change: true, profileId: "personal" })
   })
 
+  describe("with a priority order", () => {
+    const pool = [{ id: "a", env: {} }, { id: "b", env: {} }, { id: "c", env: {} }]
+    const replace = (profileOrder: string[] | undefined, excludedProfileIds: string[], activeProfile = "a") =>
+      replacementForExcludedActive({ profiles: pool, activeProfile, excludedProfileIds, ...(profileOrder ? { profileOrder } : {}) })
+
+    it("moves an excluded active profile to the first eligible one in that order", () => {
+      expect(replace(["c", "b", "a"], ["a"])).toEqual({ change: true, profileId: "c" })
+      expect(replace(["c", "b", "a"], ["a", "c"])).toEqual({ change: true, profileId: "b" })
+    })
+
+    it("skips ids that no longer exist and falls back to config order for unlisted ones", () => {
+      expect(replace(["gone", "a"], ["a"])).toEqual({ change: true, profileId: "b" })
+    })
+
+    it("leaves an active profile that is not excluded where it is", () => {
+      expect(replace(["c", "b", "a"], ["b"])).toEqual({ change: false })
+    })
+
+    it("names no profile when all are excluded", () => {
+      expect(replace(["c", "b", "a"], ["a", "b", "c"])).toEqual({ change: true, profileId: undefined })
+    })
+  })
+
   it("returns stable error envelopes", async () => {
     const excluded = profileExcludedResponse("reserved", ORIGIN)
     const empty = noEligibleProfilesResponse(ORIGIN)
