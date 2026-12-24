@@ -4,6 +4,10 @@ export const LOANER_TIER_PREFIX = "/loaner-tiers/v1"
 export const LOANER_TIER_HEADER = "x-meridian-loaner-tier"
 export const LOANER_TIER_REFUSAL_HEADER = "x-meridian-loaner-tier-refusal"
 export const LOANER_TIER_CAPABILITY = "loaner-routing-tiers-v1"
+/** Advertised while this instance takes tiers relayed from the Meridian whose logins it serves on. */
+export const RELAYED_LOANER_TIER_CAPABILITY = "loaner-routing-tiers-relayed-v1"
+/** How long a relayed observation may serve: about the life of the access tokens relayed with it. */
+export const RELAYED_TIER_MAX_AGE_MS = 8 * 60 * 60_000
 
 export type LoanerTier = "prioritized" | "unrestricted"
 export type LoanerProvider = "anthropic" | "openai"
@@ -52,12 +56,12 @@ function matchesRoster(pool: Pool, roster: LoanerRoster): boolean {
   return roster.length === pool.profiles.length && roster.every(member => pool.profiles.includes(member.id))
 }
 
-function parsePool(value: unknown, roster: LoanerRoster, now: number): Pool | undefined {
+function parsePool(value: unknown, roster: LoanerRoster, now: number, maxAgeMs: number): Pool | undefined {
   if (!record(value) || Object.keys(value).some(key => !["observedAt", "validUntil", "profiles", "prioritized", "unrestricted", "relievedBaselineLoanerIds", "relievedBaselineReserveIds"].includes(key))) return
   const { observedAt, validUntil, profiles, prioritized, unrestricted, relievedBaselineLoanerIds, relievedBaselineReserveIds } = value
   if (typeof observedAt !== "number" || !Number.isSafeInteger(observedAt) || observedAt <= 0 || observedAt > now ||
       typeof validUntil !== "number" || !Number.isSafeInteger(validUntil) || validUntil <= now ||
-      validUntil - observedAt > CAPACITY_OBSERVATION_MAX_AGE_MS ||
+      validUntil - observedAt > maxAgeMs ||
       !uniqueIds(profiles) || !uniqueIds(prioritized) || !uniqueIds(unrestricted)) return
   if (relievedBaselineLoanerIds !== undefined && (!uniqueIds(relievedBaselineLoanerIds) ||
       relievedBaselineLoanerIds.some(id => !prioritized.includes(id) && !unrestricted.includes(id)))) return
@@ -75,7 +79,13 @@ function isOrderedSubset(subset: readonly string[], whole: readonly string[]): b
   return index === subset.length
 }
 
-export function createLoanerTierSettings(roster: (provider: LoanerProvider) => LoanerRoster) {
+/**
+ * `relayed` is whether this instance serves on another Meridian's logins. Its
+ * supervisor then relays that Meridian's tiers, which must outlive the link to
+ * it: they hold up to `RELAYED_TIER_MAX_AGE_MS`, and the same observation may
+ * be written again with another relief, since only the exclusions here age.
+ */
+export function createLoanerTierSettings(roster: (provider: LoanerProvider) => LoanerRoster, relayed: () => boolean = () => false) {
   let pools: Pools = {}
   const highWater: Partial<Record<LoanerProvider, number>> = {}
   const current = (provider: LoanerProvider, now: number) => {
@@ -103,13 +113,14 @@ export function createLoanerTierSettings(roster: (provider: LoanerProvider) => L
       if (!record(value) || value.version !== 1 || Object.keys(value).length !== 2 || !record(value.pools) ||
           Object.keys(value.pools).some(key => key !== "anthropic" && key !== "openai")) return { error: 400 }
       const next: Pools = {}
+      const isRelayed = relayed()
       for (const provider of providers) {
         if (!(provider in value.pools)) continue
-        const pool = parsePool(value.pools[provider], roster(provider), now)
+        const pool = parsePool(value.pools[provider], roster(provider), now, isRelayed ? RELAYED_TIER_MAX_AGE_MS : CAPACITY_OBSERVATION_MAX_AGE_MS)
         if (!pool || [...pool.relievedBaselineLoanerIds ?? [], ...pool.relievedBaselineReserveIds ?? []].some(id => !managed.includes(id))) return { error: 400 }
         const previous = current(provider, now)
         const seen = highWater[provider] ?? 0
-        if (pool.observedAt < seen || (pool.observedAt === seen && (!previous || pool.validUntil > previous.validUntil ||
+        if (pool.observedAt < seen || (!isRelayed && pool.observedAt === seen && (!previous || pool.validUntil > previous.validUntil ||
             !isOrderedSubset(pool.prioritized, previous.prioritized) || !isOrderedSubset(pool.unrestricted, previous.unrestricted) ||
             !(pool.relievedBaselineLoanerIds ?? []).every(id => previous.relievedBaselineLoanerIds?.includes(id)) ||
             !(pool.relievedBaselineReserveIds ?? []).every(id => previous.relievedBaselineReserveIds?.includes(id))))) return { error: 409 }

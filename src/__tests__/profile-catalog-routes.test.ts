@@ -312,6 +312,19 @@ test("a read-only standby accepts and serves pushed access tokens but still writ
   expect(await pushed.json()).toMatchObject({ accepted: { claude: ["borrowed"] }, ignored: [{ id: "own", reason: "own_credential" }] })
   expect((await list(app)).profiles.find(entry => entry.id === "borrowed")).toMatchObject({ credentialSource: "injected", injectedExpiresAt: expiresAt })
   expect(await tokens.createPlatformCredentialStore({ claudeConfigDir: borrowed }).write(credential)).toBe(false)
+  // The master's loaner tiers come along, and hold while the master is out of reach.
+  const routing = (init?: RequestInit) => app.fetch(new Request("http://127.0.0.1:3899/settings/api/routing", init), loopback)
+  const observedAt = Date.now() - 60 * 60_000
+  const relayed = await routing({ method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({
+    routingManagedExcludedProfiles: ["borrowed"],
+    routingLoanerTiers: { version: 1, pools: { anthropic: { observedAt, validUntil: observedAt + 8 * 60 * 60_000,
+      profiles: ["own", "borrowed"], prioritized: [], unrestricted: ["borrowed"], relievedBaselineLoanerIds: ["borrowed"] } } },
+  }) })
+  expect(relayed.status).toBe(200)
+  expect(await (await routing()).json()).toMatchObject({
+    capabilities: expect.arrayContaining(["loaner-routing-tiers-relayed-v1"]),
+    routingLoanerTiers: { pools: { anthropic: { observedAt, unrestricted: ["borrowed"] } } },
+  })
   expect(existsSync(join(borrowed, ".credentials.json"))).toBe(false)
   expect((await importCatalog(app)).status).toBe(403)
 })

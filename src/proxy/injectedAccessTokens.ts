@@ -92,6 +92,13 @@ export class InjectedAccessTokens {
       .map(entry => ({ ...entry, generation: snapshot.generation, source: snapshot.source }))
   }
 
+  /** Whether this instance serves on another Meridian's logins: it holds pushed access that has not lapsed. */
+  holdsLiveAccess(): boolean {
+    const snapshot = this.current()
+    const at = Date.now()
+    return snapshot !== undefined && [...snapshot.claude, ...snapshot.chatgpt].some(entry => entry.expiresAt > at)
+  }
+
   hasChatGptInventory(): boolean {
     return (this.current()?.chatgpt.length ?? 0) > 0
   }

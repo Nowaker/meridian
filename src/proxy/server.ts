@@ -48,7 +48,7 @@ import { providerForModel } from './upstream/provider'
 import { completeUpstreamResponse } from './upstream/completion'
 import { Hono } from "hono"
 import { getPath } from "hono/utils/url"
-import { createLoanerTierSettings, keepsManagedExclusion, loanerCanonicalPath, loanerTierFor, loanerTierResponse, LoanerTierUnavailable, parseLoanerTier, LOANER_TIER_CAPABILITY, LOANER_TIER_HEADER, LOANER_TIER_PREFIX, LOANER_TIER_REFUSAL_HEADER, LOANER_TIER_UNAVAILABLE_CODE, type LoanerTier, type LoanerTierRefusalReason } from "./loanerTiers"
+import { createLoanerTierSettings, keepsManagedExclusion, loanerCanonicalPath, loanerTierFor, loanerTierResponse, LoanerTierUnavailable, parseLoanerTier, LOANER_TIER_CAPABILITY, RELAYED_LOANER_TIER_CAPABILITY, LOANER_TIER_HEADER, LOANER_TIER_PREFIX, LOANER_TIER_REFUSAL_HEADER, LOANER_TIER_UNAVAILABLE_CODE, type LoanerTier, type LoanerTierRefusalReason } from "./loanerTiers"
 import { originGuard } from "./originGuard"
 import { stream } from "hono/streaming"
 import { serve, createAdaptorServer } from "@hono/node-server"
@@ -12333,7 +12333,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   ]
   const loanerTiers = createLoanerTierSettings(provider => provider === "anthropic"
     ? getEffectiveProfiles(finalConfig.profiles)
-    : chatGptProfiles?.profiles().map(profile => ({ id: profile.id, aliases: [profile.seat, ...profile.aliases] })) ?? [])
+    : chatGptProfiles?.profiles().map(profile => ({ id: profile.id, aliases: [profile.seat, ...profile.aliases] })) ?? [], () => injectedTokens.holdsLiveAccess())
   const chatGptLoanerAdmissions = new WeakMap<Context, ReadonlyMap<string, string>>()
   // A profile the user forced active leads the unrestricted tier, whatever the
   // supervisor says of it; the prioritized tier takes no notice of a force.
@@ -13115,7 +13115,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
