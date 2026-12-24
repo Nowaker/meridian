@@ -207,13 +207,21 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   (`chatGptActiveSeat`) is, so a seat force and a Claude force hold together
   and neither releases the other. The user's own `routingExcludedProfiles`, a
   missing login and follow mode are never forced; a force while the setting is
-  off answers 409 `force_disabled`. While a force holds and its profile is its
-  pool's active pointer, that profile (a seat also by its seat id) is read out
-  of `routingManagedExcludedProfiles`, `routingHeldProfiles` and its usage
-  reserve everywhere they are judged (the pointer reconcile, unpinned dispatch,
-  failover, a seat's route-refusal proof, which is not offered while a seat is
-  forced), while the lists themselves keep what the supervisor wrote;
-  `cvpManagedExcludedProfiles` is untouched.
+  off answers 409 `force_disabled`. While a force holds, its profile keeps its
+  pool's active pointer past those lists, and `unrestricted` tier work tries it
+  first (*Exact loaner tiers*). Ordinary unpinned work meets the supervisor's
+  managed exclusions, holds and reserves exactly as written, the forced profile
+  included: when they leave no account it gets `no_routable_account`, with the
+  usual route-refusal attestation, because the supervisor's verdict is what a
+  client waits on and a force is not a way around it (2026-12-24: a session
+  paused on a spent fleet ran on after its user forced a held-back account).
+  A force ends the moment its account has no allowance left for anyone: a
+  five-hour or weekly window at its limit or refused with its reset ahead for a
+  Claude profile, a spent plan for a seat. That is read at every recorded
+  Claude refusal and every 15 seconds, and puts the ordinary rules back like
+  `until`. An account that is already drained when it is forced is saved with
+  `drained: true` and holds 15 minutes from `forcedAt`; if it has allowance
+  again before then, `until` becomes the ordinary five hours.
   A switch away from a live force without `releaseForce: true` answers 409 `profile_forced` (`refusal.kind: "forced_elsewhere"`, with `forceable` and `forceAllowed` both false). If the target is also blocked only by a supervisor exclusion, hold or usage reserve and forcing is enabled, the same refusal names both reasons, includes the source force in `refusal.forced`, and adds `releaseAndForce: true`, even on a `force: true` request. Confirming that combined action sends `releaseForce: true` and `force: true` together in a same-origin request.
   Release consent can also carry `releaseForceFor: {profile, forcedAt}` from the displayed force. A supplied value must contain a non-empty profile string and a finite timestamp number or the Claude switch returns 400. With `releaseForce: true`, the pair must match the live force on another profile both before and after the auth check; a mismatch returns a fresh 409 `profile_forced` describing that force. If no force stands in the way, activation continues under the ordinary rules. Omitting `releaseForceFor` retains the plain boolean behavior. The route changes the pointer and releases or replaces the old force only after the login and current policy checks pass; a refused switch leaves both unchanged.
   Before startup reconciliation, a CLI restart with `MERIDIAN_PROFILES` clears an unexpired saved force if forcing is off or the saved `activeProfile` differs from the force's profile. Selecting that profile as an ordinary fallback cannot then revive the force. For a matching force with forcing enabled, the CLI restores the local active pointer in memory only if the profile's exact ID is configured. An existing local active pointer, follow mode or a personal exclusion prevents restoration. A matching force is neither rewritten nor renewed. Disk discovery and programmatic startup are unchanged.

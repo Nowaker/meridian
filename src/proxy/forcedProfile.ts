@@ -11,6 +11,9 @@
 /** How long a force holds when nobody releases it: one five-hour window. */
 export const FORCED_PROFILE_HOLD_MS = 5 * 60 * 60 * 1000
 
+/** How long a force on an account that already had no allowance left holds, unless it recovers first. */
+export const DRAINED_FORCE_HOLD_MS = 15 * 60 * 1000
+
 /** The longest supervisor reason kept, so a runaway writer cannot bloat settings. */
 const MANAGED_REASON_MAX_LENGTH = 300
 
@@ -20,20 +23,38 @@ export interface ForcedProfile {
   readonly seat?: string
   readonly forcedAt: number
   readonly until: number
+  /** The account had no allowance left when it was forced, so this force holds only `DRAINED_FORCE_HOLD_MS`. */
+  readonly drained?: true
 }
 
-export function forcedProfileFor(profile: string, now: number, seat?: string): ForcedProfile {
-  return { profile, ...(seat === undefined ? {} : { seat }), forcedAt: now, until: now + FORCED_PROFILE_HOLD_MS }
+export function forcedProfileFor(profile: string, now: number, options: { readonly seat?: string; readonly drained?: boolean } = {}): ForcedProfile {
+  const { seat, drained } = options
+  return {
+    profile, ...(seat === undefined ? {} : { seat }), forcedAt: now,
+    until: now + (drained ? DRAINED_FORCE_HOLD_MS : FORCED_PROFILE_HOLD_MS), ...(drained ? { drained: true as const } : {}),
+  }
+}
+
+/**
+ * What a live force becomes once its account's allowance is read again: null
+ * when the account ran out under it, the full hold when an account forced
+ * while drained has allowance again, else the same record.
+ */
+export function settledForce(forced: ForcedProfile, drainedNow: boolean): ForcedProfile | null {
+  if (!forced.drained) return drainedNow ? null : forced
+  if (drainedNow) return forced
+  const { drained: _drained, ...rest } = forced
+  return { ...rest, until: forced.forcedAt + FORCED_PROFILE_HOLD_MS }
 }
 
 /** The saved force while it holds; null when there is none, it expired, or it is malformed. */
 export function liveForcedProfile(value: unknown, now: number): ForcedProfile | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const { profile, seat, forcedAt, until } = value as Record<string, unknown>
+  const { profile, seat, forcedAt, until, drained } = value as Record<string, unknown>
   if (typeof profile !== "string" || profile === "") return null
   if (typeof forcedAt !== "number" || typeof until !== "number" || !Number.isFinite(until)) return null
   if (now >= until) return null
-  return typeof seat === "string" && seat !== "" ? { profile, seat, forcedAt, until } : { profile, forcedAt, until }
+  return { profile, ...(typeof seat === "string" && seat !== "" ? { seat } : {}), forcedAt, until, ...(drained === true ? { drained } : {}) }
 }
 
 /** A supervisor's list, less the profiles the user forced (a Claude profile, a ChatGPT seat by id or seat id). */
@@ -96,12 +117,17 @@ export function describeActivationRefusal(input: {
   readonly allowForcing: boolean
   readonly forced?: ForcedProfile
   readonly targetBlocker?: ActivationRefusal
+  /** The account has no allowance left, for anyone. */
+  readonly drained?: boolean
 }): ActivationRefusal {
   const { kind, profile } = input
   const forceable = FORCEABLE.has(kind)
   const forceAllowed = forceable && input.allowForcing
   const base = { kind, profile, forceable, forceAllowed }
-  const forceHours = FORCED_PROFILE_HOLD_MS / 3_600_000
+  const hold = input.drained
+    ? `for ${DRAINED_FORCE_HOLD_MS / 60_000} minutes, because it has no allowance left; if it has some again by then, the force stays for its full ${FORCED_PROFILE_HOLD_MS / 3_600_000} hours`
+    : `for up to ${FORCED_PROFILE_HOLD_MS / 3_600_000} hours, or until it runs out of allowance`
+  const reach = "Only the unrestricted providers use it; ordinary work still keeps off it."
   let by: string
   let reason: string
   switch (kind) {
@@ -138,7 +164,7 @@ export function describeActivationRefusal(input: {
           ...base, forced, releaseAndForce: true,
           by: `${by}; ${targetBlocker.by}`,
           reason: `${sourceReason} "${profile}" is also blocked: ${targetBlocker.reason}`,
-          forceNote: `Confirming releases the force on "${forced.profile}" and forces "${profile}" active for up to ${forceHours} hours. If the switch fails, the current force stays in place.`,
+          forceNote: `Confirming releases the force on "${forced.profile}" and forces "${profile}" active ${hold}. ${reach} If the switch fails, the current force stays in place.`,
         }
       }
       reason = `${sourceReason} Release that force to switch.`
@@ -146,7 +172,7 @@ export function describeActivationRefusal(input: {
     }
   }
   const forceNote = forceAllowed
-    ? `Activate anyway makes "${profile}" the active profile for up to ${forceHours} hours, or until you release it; the supervisor cannot switch away from it meanwhile.`
+    ? `Activate anyway makes "${profile}" the active profile ${hold}. You can release it earlier. ${reach}`
     : forceable
       ? `Forcing is off. Turn on ${SETTING} to activate it anyway.`
       : kind === "excluded"

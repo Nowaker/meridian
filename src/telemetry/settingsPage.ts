@@ -836,8 +836,8 @@ async function loadRouting() {
     forId: 'routing-allow-force',
     controlHtml: '<input type="checkbox" id="routing-allow-force"' + (cfg.allowForcingForbiddenProfile ? ' checked' : '') + '>',
     desc: 'When a routing supervisor (such as Vibeterm\u2019s fleet policy) keeps a Claude profile or a ChatGPT seat out of work, through its managed exclusions, its held list or a usage reserve, '
-      + 'activating that profile on Home or Profiles offers \u201cActivate anyway\u201d. A forced profile stays active for up to five hours, or until you release it, and the supervisor '
-      + 'cannot switch away from it meanwhile. Your own exclusions and a missing login are never forced past. Off by default.',
+      + 'activating that profile on Home or Profiles offers \u201cActivate anyway\u201d. Only the unrestricted providers use a forced profile; ordinary work still keeps off it. It stays active for up to five hours, '
+      + 'until it runs out of allowance, or until you release it; one that is already out of allowance gets 15 minutes. Your own exclusions and a missing login are never forced past. Off by default.',
     statusHtml: [
       nowLine(cfg.allowForcingForbiddenProfile ? 'allowed' : 'off'),
       forcedNow.length

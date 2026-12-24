@@ -293,7 +293,7 @@ import { activateProfile } from "./profileActivation"
 import { organizationNames, organizationNeedsRefresh, organizationRecordCurrent, organizationLookupEnabled, refreshOrganizationNameSoon, refreshOrganizationNow, type OrganizationRecord } from "./organizationName"
 import { findDuplicateProfiles, type IdentifiedProfile } from "./duplicateProfiles"
 import { ProfileFactsRefresh } from "./profileFactsRefresh"
-import { describeActivationRefusal, forcedProfileFor, liveForcedProfile, parseRoutingManagedReasons, withoutForcedProfile, type ActivationRefusal, type ActivationRefusalKind, type ForcedProfile } from "./forcedProfile"
+import { describeActivationRefusal, forcedProfileFor, liveForcedProfile, parseRoutingManagedReasons, settledForce, withoutForcedProfile, type ActivationRefusal, type ActivationRefusalKind, type ForcedProfile } from "./forcedProfile"
 import { UsageRefreshGate, claudeRefreshNote, openedWindowTypes, usageReadState } from "./usageRefresh"
 import { SKIPPED_WITHOUT_LOGIN, accountChanged, claudeLoginPart, cvpPart, modelsPart, seatLoginPart, tooSoonPart, type RefreshPart, type RefreshPartState } from "./profileRefresh"
 import {
@@ -1562,9 +1562,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // Both are merged and canonicalised against rename aliases, so an exclusion
   // written under a profile's former name still bites after the rename.
   //
-  // A profile the user forced active (forcedProfile.ts) is taken out of the
-  // supervisor's lists while the force holds, so neither the active-pointer
-  // reconcile nor dispatch moves work off it; the user's own list still bites.
+  // A profile the user forced active (forcedProfile.ts) keeps the active
+  // pointer and leads the unrestricted tier while the force holds. Ordinary
+  // work meets the supervisor's lists as written: a force is no way past them.
   // A force holds only while its profile is the active pointer.
   const liveForced = (): ForcedProfile | null => {
     const forced = liveForcedProfile(getSetting("forcedActiveProfile"), Date.now())
@@ -1578,15 +1578,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const forced = liveForcedProfile(getSetting("forcedActiveChatGptProfile"), Date.now())
     return forced?.seat !== undefined && getSetting("chatGptActiveSeat") === forced.seat ? forced : null
   }
-  /** Every id a live force lifts out of the supervisor's lists: the forced Claude profile, the forced seat's id and seat id. */
-  const forcedIds = (): string[] => {
-    const claude = liveForced()
-    const seat = liveForcedSeat()
-    return [...(claude ? [claude.profile] : []), ...(seat ? [seat.profile, seat.seat!] : [])]
-  }
   const configuredRoutingExcludedProfileIds = () => mergeRoutingExcludedProfiles(
     parseRoutingExcludedProfiles(getSetting("routingExcludedProfiles")),
-    withoutForcedProfile(parseRoutingExcludedProfiles(getSetting("routingManagedExcludedProfiles")), forcedIds()),
+    parseRoutingExcludedProfiles(getSetting("routingManagedExcludedProfiles")),
   )
   const routingExcludedProfileIdsFor = (profiles: readonly ProfileConfig[]) => canonicalRoutingExcludedProfileIds(
     profiles,
@@ -1596,7 +1590,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // The two lists split again where a pin is judged: the user's own refuses
   // a pin, the supervisor's only keeps unpinned work away.
   const userRoutingExcludedProfileIds = () => parseRoutingExcludedProfiles(getSetting("routingExcludedProfiles"))
-  const managedRoutingExcludedProfileIds = () => withoutForcedProfile(parseRoutingExcludedProfiles(getSetting("routingManagedExcludedProfiles")), forcedIds())
+  const managedRoutingExcludedProfileIds = () => parseRoutingExcludedProfiles(getSetting("routingManagedExcludedProfiles"))
   // Kept in settings with the list it describes: a restart that kept the
   // list and lost its evidence would count a profile kept only for cybersec
   // work as excluded until the supervisor's next push.
@@ -1621,7 +1615,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const configuredRoutingHeldProfileIds = () => parseRoutingExcludedProfiles(getSetting("routingHeldProfiles"))
   const routingHeldProfileIdsFor = (profiles: readonly ProfileConfig[]) => canonicalRoutingExcludedProfileIds(
     profiles,
-    withoutForcedProfile(configuredRoutingHeldProfileIds(), forcedIds()),
+    configuredRoutingHeldProfileIds(),
   )
   const routingHeldProfileIds = () => routingHeldProfileIdsFor(getEffectiveProfiles(finalConfig.profiles))
   /** What unpinned work never reaches: excluded and held profiles alike. */
@@ -1655,12 +1649,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const preserved = cybersecPreservedProfileIds()
     return canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed).filter(id => !preserved.has(id))
   }
-  /** What the active pointer must not rest on: preserved profiles only while the machine default keeps work off them. */
+  /** What the active pointer must not rest on: preserved profiles only while the machine default keeps work off them, and never a forced one. */
   const pointerUnavailableProfileIdsFor = (profiles: readonly ProfileConfig[]): string[] => {
     return [...new Set([
-      ...canonicalRoutingExcludedProfileIds(profiles, mergeRoutingExcludedProfiles(
-        userRoutingExcludedProfileIds(), managedRoutingExcludedProfileIdsFor(cybersecPreservationDefault()))),
-      ...routingHeldProfileIdsFor(profiles),
+      ...canonicalRoutingExcludedProfileIds(profiles, userRoutingExcludedProfileIds()),
+      ...withoutForcedProfile([
+        ...canonicalRoutingExcludedProfileIds(profiles, managedRoutingExcludedProfileIdsFor(cybersecPreservationDefault())),
+        ...routingHeldProfileIdsFor(profiles),
+      ], forcedProfileId()),
     ])]
   }
   /**
@@ -1726,6 +1722,27 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // The Claude force and the ChatGPT seat's force are saved apart, one per
   // active pointer; both run out and are released the same way.
   const FORCE_SETTINGS = ["forcedActiveProfile", "forcedActiveChatGptProfile"] as const
+  const FORCE_CHECK_MS = 15_000
+  /** Whether a Claude account has no allowance left for anyone: its five-hour or weekly window is spent or refused, and not reset yet. */
+  function claudeDrained(profileId: string, now: number): boolean {
+    const named = spentProfiles.get(profileId)?.diagnosis
+    return knownUsageReset(profileId, now) !== null ||
+      (named?.reported === true && (named.bucket === "five_hour" || named.bucket === "seven_day") && (named.resetsAt ?? 0) > now)
+  }
+  /** Ends a force whose account ran out, and gives an account forced while drained its full hold once it has allowance again. */
+  function settleForcedProfiles(): void {
+    const now = Date.now()
+    for (const [key, forced] of [["forcedActiveProfile", liveForced()], ["forcedActiveChatGptProfile", liveForcedSeat()]] as const) {
+      if (!forced) continue
+      const settled = settledForce(forced, forced.seat === undefined ? claudeDrained(forced.profile, now) : chatGptCreditState(forced.seat).planSpent)
+      if (settled === null) releaseForcedProfile("drained", forced.profile)
+      else if (settled !== forced) {
+        setSetting(key, settled)
+        claudeLog("profile.force_extended", { profile: forced.profile, until: settled.until, ...(forced.seat ? { provider: "chatgpt" } : {}) })
+        scheduleForcedExpiry()
+      }
+    }
+  }
   let forcedExpiryTimer: ReturnType<typeof setTimeout> | undefined
   function scheduleForcedExpiry(): void {
     if (forcedExpiryTimer) clearTimeout(forcedExpiryTimer)
@@ -1744,8 +1761,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         claudeLog("profile.force_expired", { profile: next.forced.profile, ...(next.forced.seat ? { provider: "chatgpt" } : {}) })
         reconcileActiveProfileWithExclusions()
       }
+      settleForcedProfiles()
       scheduleForcedExpiry()
-    }, Math.min(next.forced.until - Date.now() + 1_000, 2 ** 31 - 1))
+    }, Math.min(next.forced.until - Date.now() + 1_000, FORCE_CHECK_MS))
     forcedExpiryTimer.unref?.()
   }
   /** Ends the force on `profile` (a Claude profile or a seat, by id or seat id), or every force; answers the profiles released. */
@@ -2627,7 +2645,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** The window a Claude profile's usage reserve holds it back on, from its newest reading; null when none does. */
   function claudeReserveHold(profileId: string, reserves: UsageReserveMap, now = Date.now(), refresh = true): UsageReserveState | null {
     const reserve = reserves[profileId]
-    if (!reserve || profileId === forcedProfileId()) return null
+    if (!reserve) return null
     const snapshot = peekOAuthUsage(profileId)
     if (refresh && (!snapshot || now - snapshot.fetchedAt > USAGE_RESERVE_READING_MAX_AGE_MS)) refreshReserveReading(profileId)
     return usageReserveHold(newestClaudeWindows(snapshot, rateLimitStore.getAll(profileId)), reserve, now)
@@ -2725,6 +2743,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     })
     const record = spentProfiles.record(opts.profileId, diagnosis, opts.message)
     if (opts.evidence) claudeRefusalEvidence.set(record, opts.evidence)
+    settleForcedProfiles()
     failoverEvents.append({
       kind: "refused",
       profile: opts.profileId,
@@ -4090,7 +4109,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const plainWork = unpinnedWork && requirements.known.length === 0
         const preserveHolders = !plainWork || preservation.value === "on"
         const generalManaged = loanerTier ? claudeLoanerManagedExclusions(loanerTier) : managedRoutingExcludedProfileIdsFor(preserveHolders)
-        const attestedModel = !loanerTier && isPoolRouting(routingMode) && !requirements.cvp && !requestedProfileId && !forcedProfileId() &&
+        const attestedModel = !loanerTier && isPoolRouting(routingMode) && !requirements.cvp && !requestedProfileId &&
           c.req.header("x-meridian-route-refusal") === "1" &&
           c.req.header("x-request-id") === requestMeta.requestId &&
           /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(requestMeta.requestId) &&
@@ -4483,7 +4502,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
               }
               // An account-shaped error after dispatch cannot attest that the request was unsent.
-              const attestPool = retainOnlyProfile === undefined && !forcedProfileId() ? attestedModel : undefined
+              const attestPool = retainOnlyProfile === undefined ? attestedModel : undefined
               const refuseUnsent = (input: {
                 lead: string; reason: "weekly_held" | "extra_usage_off" | "reserve_held" | "quota_exhausted";
                 provenProfiles?: NoRoutableProfile[];
@@ -4727,7 +4746,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         })
 
         let injected = await claudeInjection(profile)
-        if (injected.known && !injected.injection && !requestedProfileId && (loanerTier || !forcedProfileId())) {
+        if (injected.known && !injected.injection && !requestedProfileId) {
           for (const alternative of routingAccess.profiles) {
             if (alternative.id === profile.id || (lacksCvp && lacksCvp(alternative.id)) ||
                 !loanerAllowed(alternative.id) ||
@@ -12240,7 +12259,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     activeSeat: () => getSetting("chatGptActiveSeat"),
     excluded: configuredRoutingExcludedProfileIds,
     pinExcluded: userRoutingExcludedProfileIds,
-    held: () => withoutForcedProfile(configuredRoutingHeldProfileIds(), forcedIds()),
+    held: configuredRoutingHeldProfileIds,
+    forcedSeat: () => liveForcedSeat()?.seat,
     order: priorityProfileOrderSetting,
     spent: (profileId) => spentProfiles.get(profileId),
     freeSeatOrder: () => getChatGptFeatures().freeSeatOrder,
@@ -12510,7 +12530,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     profileId: (seat) => chatGptProfiles?.profileIdFor(seat) ?? seat,
     refusalOrigin: decidedBy,
     routeRefusalProof: (input, c) => {
-      if (forcedProfileId() || liveForcedSeat() || chatGptBodyOverrides.has(c) || !chatGptSource.isServing() || !chatGptProfiles || !chatGptCatalog || !chatGptUsage) return
+      if (chatGptBodyOverrides.has(c) || !chatGptSource.isServing() || !chatGptProfiles || !chatGptCatalog || !chatGptUsage) return
       const features = getChatGptFeatures()
       const admitted = chatGptLedger.open(c, features).features
       if (features.fallbackModel || admitted.fallbackModel || features.maxBudgetUsd > 0 || admitted.maxBudgetUsd > 0) return
@@ -12552,7 +12572,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     },
     usageReserve: (seat) => {
       const profile = chatGptProfiles?.profileIdFor(seat)
-      if (profile === undefined || liveForcedSeat()?.seat === seat) return null
+      if (profile === undefined) return null
       const reserve = usageReserves()[profile]
       return profile !== undefined && reserve ? { profile, reserve } : null
     },
@@ -12632,7 +12652,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const query = { provider, model, variant, ...(tier ? { loaner_tier: tier } : {}) }
     if (provider === "claude") {
       const unpinnedPool = () => (tier !== undefined ||
-        isPoolRouting(getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing"))) && !forcedProfileId()) && getClaudeExtraUsagePolicy(process.env.MERIDIAN_CLAUDE_EXTRA_USAGE ?? getSetting("claudeExtraUsage")) !== "immediately"
+        isPoolRouting(getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing")))) && getClaudeExtraUsagePolicy(process.env.MERIDIAN_CLAUDE_EXTRA_USAGE ?? getSetting("claudeExtraUsage")) !== "immediately"
       const requirements = parseRoutingRequirements(c.req.header(ROUTING_REQUIRE_HEADER))
       const preservation = resolveCybersecPreservation(c.req.header(CYBERSEC_PRESERVATION_HEADER), cybersecPreservationDefault())
       if (!isExactClaudeWireModel(model) || !normalizeEffort(variant) || !unpinnedPool() ||
@@ -12698,7 +12718,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       return c.json(routeAvailability(query, eligible, checkedAt))
     }
-    if ((!tier && forcedProfileId()) || c.req.header("x-meridian-profile") !== undefined || c.req.header(ROUTING_REQUIRE_HEADER) !== undefined) {
+    if (c.req.header("x-meridian-profile") !== undefined || c.req.header(ROUTING_REQUIRE_HEADER) !== undefined) {
       return c.json(routeAvailability(query, [], now))
     }
     const route = tier ? chatGptLoanerRoute(tier, now) : chatGptProfiles?.route(undefined, "work")
@@ -13940,7 +13960,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         : preserve && cybersecPreservedProfileIds().has(active) ? resolvePriorityOrder([...ids], priorityProfileOrderSetting()).order[0]
         : ids[0]
       const access = selected === undefined ? undefined : evidenceFor(selected)?.access
-      if (selected !== undefined && !reserved.has(selected) && !(access?.known && !access.injection && !forcedProfileId())) {
+      if (selected !== undefined && !reserved.has(selected) && !(access?.known && !access.injection)) {
         current = [selected]
       }
     }
@@ -14578,6 +14598,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     readonly seat?: boolean
     readonly forced?: ForcedProfile | null
     readonly targetBlocker?: ActivationRefusal
+    readonly drained?: boolean
   }): ActivationRefusal =>
     describeActivationRefusal({
       kind,
@@ -14617,22 +14638,23 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const seatNames = new Set([seat.id, seat.seat, ...seat.aliases])
         const names = (ids: readonly string[]) => ids.some(id => seatNames.has(id))
         const excluded = names(userRoutingExcludedProfileIds())
-        const checkSupervisor = !excluded && (!releaseRequired || getSetting("allowForcingForbiddenProfile") === true)
+        const drained = chatGptCreditState(seat.seat).planSpent
+        const checkSupervisor = !excluded && forced?.profile !== seat.id && (!releaseRequired || getSetting("allowForcingForbiddenProfile") === true)
         const reserveHold = checkSupervisor ? chatGptReserveHold(seat.seat) : null
         const blocker: { readonly refusal: ActivationRefusal; readonly respond: (refusal: ActivationRefusal) => Response } | null =
           !checkSupervisor ? null
             : names(managedRoutingExcludedProfileIds())
-              ? { refusal: activationRefusal("managed_excluded", seat.id, { forced }), respond: refusal => profileExcludedResponse(seat.id, decidedBy(), { refusal }) }
-              : names(withoutForcedProfile(configuredRoutingHeldProfileIds(), forcedIds()))
-                ? { refusal: activationRefusal("held", seat.id, { forced }), respond: refusal => profileHeldResponse(seat.id, decidedBy(), { refusal }) }
+              ? { refusal: activationRefusal("managed_excluded", seat.id, { forced, drained }), respond: refusal => profileExcludedResponse(seat.id, decidedBy(), { refusal }) }
+              : names(configuredRoutingHeldProfileIds())
+                ? { refusal: activationRefusal("held", seat.id, { forced, drained }), respond: refusal => profileHeldResponse(seat.id, decidedBy(), { refusal }) }
                 : reserveHold
                   ? (() => {
                       const error = heldMessage(seat.id, reserveHold)
-                      return { refusal: activationRefusal("usage_reserve", seat.id, { detail: error, forced }), respond: (refusal: ActivationRefusal) => c.json({ error, code: "usage_reserve", refusal }, 409) }
+                      return { refusal: activationRefusal("usage_reserve", seat.id, { detail: error, forced, drained }), respond: (refusal: ActivationRefusal) => c.json({ error, code: "usage_reserve", refusal }, 409) }
                     })()
                   : null
         if (releaseRequired) {
-          const refusal = activationRefusal("forced_elsewhere", seat.id, { forced: releaseRequired, targetBlocker: blocker?.refusal })
+          const refusal = activationRefusal("forced_elsewhere", seat.id, { forced: releaseRequired, targetBlocker: blocker?.refusal, drained })
           return c.json({ error: refusal.reason, code: "profile_forced", forced: releaseRequired, refusal }, 409)
         }
         if (excluded) return profileExcludedResponse(seat.id, decidedBy(), { refusal: activationRefusal("excluded", seat.id, { forced }) })
@@ -14659,7 +14681,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const releasedForce = forced?.profile === seat.id ? null : forced
         let forcedNow = releasedForce ? null : forced
         if (forcing) {
-          forcedNow = forcedProfileFor(seat.id, Date.now(), seat.seat)
+          forcedNow = forcedProfileFor(seat.id, Date.now(), { seat: seat.seat, drained })
           setSetting("forcedActiveChatGptProfile", forcedNow)
           claudeLog("profile.forced", { profile: seat.id, provider: "chatgpt", refusal: blocker.refusal.kind, until: forcedNow.until })
           plog(`[PROXY] ChatGPT profile ${seat.id} forced active past ${blocker.refusal.kind} until ${new Date(forcedNow.until).toISOString()}`)
@@ -14730,21 +14752,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const releaseRequired = forced && forced.profile !== requested && !releaseAuthorized ? forced : null
       const effectiveProfiles = getEffectiveProfiles(finalConfig.profiles)
       const excluded = canonicalRoutingExcludedProfileIds(effectiveProfiles, userRoutingExcludedProfileIds()).includes(requested)
-      const checkSupervisor = !excluded && (!releaseRequired || getSetting("allowForcingForbiddenProfile") === true)
+      const drained = claudeDrained(requested, Date.now())
+      const checkSupervisor = !excluded && forced?.profile !== requested && (!releaseRequired || getSetting("allowForcingForbiddenProfile") === true)
       const blocker: { readonly refusal: ActivationRefusal; readonly respond: (refusal: ActivationRefusal) => Response } | null =
         !checkSupervisor ? null
           : canonicalRoutingExcludedProfileIds(effectiveProfiles, managedRoutingExcludedProfileIdsFor(cybersecPreservationDefault())).includes(requested)
-            ? { refusal: activationRefusal("managed_excluded", requested, { forced }), respond: refusal => profileExcludedResponse(requested, decidedBy(), { refusal }) }
+            ? { refusal: activationRefusal("managed_excluded", requested, { forced, drained }), respond: refusal => profileExcludedResponse(requested, decidedBy(), { refusal }) }
             : routingHeldProfileIdsFor(effectiveProfiles).includes(requested)
-              ? { refusal: activationRefusal("held", requested, { forced }), respond: refusal => profileHeldResponse(requested, decidedBy(), { refusal }) }
+              ? { refusal: activationRefusal("held", requested, { forced, drained }), respond: refusal => profileHeldResponse(requested, decidedBy(), { refusal }) }
               : (() => {
                   const reserveHold = claudeReserveHold(requested, usageReserves())
                   if (!reserveHold) return null
                   const error = heldMessage(requested, reserveHold)
-                  return { refusal: activationRefusal("usage_reserve", requested, { detail: error, forced }), respond: (refusal: ActivationRefusal) => c.json({ error, code: "usage_reserve", refusal }, 409) }
+                  return { refusal: activationRefusal("usage_reserve", requested, { detail: error, forced, drained }), respond: (refusal: ActivationRefusal) => c.json({ error, code: "usage_reserve", refusal }, 409) }
                 })()
       if (releaseRequired) {
-        const refusal = activationRefusal("forced_elsewhere", requested, { forced: releaseRequired, targetBlocker: blocker?.refusal })
+        const refusal = activationRefusal("forced_elsewhere", requested, { forced: releaseRequired, targetBlocker: blocker?.refusal, drained })
         return { response: c.json({ error: refusal.reason, code: "profile_forced", forced: releaseRequired, refusal }, 409) }
       }
       if (excluded) {
@@ -14791,7 +14814,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const releasedForce = forced?.profile === requested ? null : forced
     let forcedNow = releasedForce ? null : forced
     if (forcePast) {
-      forcedNow = forcedProfileFor(requested, Date.now())
+      forcedNow = forcedProfileFor(requested, Date.now(), { drained: claudeDrained(requested, Date.now()) })
       setSetting("forcedActiveProfile", forcedNow)
       claudeLog("profile.forced", { profile: requested, refusal: forcePast.kind, until: forcedNow.until })
       plog(`[PROXY] Profile ${requested} forced active past ${forcePast.kind} until ${new Date(forcedNow.until).toISOString()}`)

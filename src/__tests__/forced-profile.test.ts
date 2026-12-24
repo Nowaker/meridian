@@ -1,10 +1,12 @@
 import { describe, expect, it } from "bun:test"
 import {
+  DRAINED_FORCE_HOLD_MS,
   FORCED_PROFILE_HOLD_MS,
   describeActivationRefusal,
   forcedProfileFor,
   liveForcedProfile,
   parseRoutingManagedReasons,
+  settledForce,
   withoutForcedProfile,
 } from "../proxy/forcedProfile"
 
@@ -17,6 +19,20 @@ describe("forced active profile", () => {
     const forced = forcedProfileFor("loaner-bob", 1_000)
     expect(liveForcedProfile(forced, forced.until - 1)).toEqual(forced)
     expect(liveForcedProfile(forced, forced.until)).toBeNull()
+  })
+
+  it("ends when its account runs out, and not before", () => {
+    const forced = forcedProfileFor("loaner-bob", 1_000)
+    expect(settledForce(forced, false)).toBe(forced)
+    expect(settledForce(forced, true)).toBeNull()
+  })
+
+  it("holds 15 minutes on an account already out of allowance, or the full span once it recovers", () => {
+    const forced = forcedProfileFor("loaner-bob", 1_000, { drained: true })
+    expect(forced).toEqual({ profile: "loaner-bob", forcedAt: 1_000, until: 1_000 + DRAINED_FORCE_HOLD_MS, drained: true })
+    expect(liveForcedProfile(forced, forced.until - 1)).toEqual(forced)
+    expect(settledForce(forced, true)).toBe(forced)
+    expect(settledForce(forced, false)).toEqual(forcedProfileFor("loaner-bob", 1_000))
   })
 
   it("ignores a malformed saved value", () => {
@@ -84,7 +100,7 @@ describe("describeActivationRefusal", () => {
   })
 
   it("keeps a forced seat's seat id and drops a malformed one", () => {
-    const forced = forcedProfileFor("seat0", 1_000, "user-0__ws-0")
+    const forced = forcedProfileFor("seat0", 1_000, { seat: "user-0__ws-0" })
     expect(forced).toEqual({ profile: "seat0", seat: "user-0__ws-0", forcedAt: 1_000, until: 1_000 + FORCED_PROFILE_HOLD_MS })
     expect(liveForcedProfile(forced, 2_000)).toEqual(forced)
     expect(liveForcedProfile({ ...forced, seat: 3 }, 2_000)).toEqual(forcedProfileFor("seat0", 1_000))

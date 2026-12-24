@@ -1490,8 +1490,8 @@ function render(data, quotaData, viewOnly) {
       html += renderSpentBadge((quotaById[p.id] || {}).spent, p);
       if ((quotaById[p.id] || {}).servingOnCredits) html += '<span class="profile-badge badge-credits" title="This seat\u2019s plan usage is spent; its turns are paid with Codex credits">on credits</span>';
       if (p.forced) {
-        html += '<span class="profile-badge badge-forced" title="You activated this profile although a routing supervisor keeps it out of work. It stays active until '
-          + attr(new Date(p.forced.until).toLocaleString()) + ', or until you release it.">forced \u00b7 until ' + esc(new Date(p.forced.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) + '</span>';
+        html += '<span class="profile-badge badge-forced" title="You activated this profile although a routing supervisor keeps it out of work. Only the unrestricted providers use it. It stays active until '
+          + attr(new Date(p.forced.until).toLocaleString()) + ', until it runs out of allowance, or until you release it.">forced \u00b7 until ' + esc(new Date(p.forced.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) + '</span>';
         html += release;
       }
       html += '<span class="profile-card-actions">' + renderProfileEditButtons(p) + '</span>';

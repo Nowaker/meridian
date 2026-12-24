@@ -96,6 +96,8 @@ export interface ChatGptProfileSurfaceDeps {
    * but a turn pinned to one is served there. None when absent.
    */
   held?: () => readonly string[]
+  /** The seat the user forced active past its supervisor, while that holds: it stays the pointer, and unpinned work still keeps off it. */
+  forcedSeat?: () => string | undefined
   /** The saved profile order (`profileOrder`), Claude ids included; ChatGPT failover follows it after the active seat. */
   order?: () => readonly string[] | undefined
   spent: (profileId: string) => SpentRecord | undefined
@@ -217,6 +219,13 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
     return firstServing(list.filter(profile => !excluded.has(profile.seat)))
   }
 
+  /** The seat shown as active: the forced one while a force holds, else the one work goes to. */
+  const pointed = (list: readonly ChatGptProfile[]): ChatGptProfile | undefined => {
+    const forced = deps.forcedSeat?.()
+    const profile = forced === undefined ? undefined : list.find(candidate => candidate.seat === forced)
+    return profile && !refusedSeats(list, (deps.pinExcluded ?? deps.excluded)?.() ?? []).has(profile.seat) ? profile : active(list)
+  }
+
   // The seat a turn would go to first among `candidates`: a paid seat with
   // plan quota (or whose policy spends its credits at once) before a free one.
   const firstServing = (candidates: readonly ChatGptProfile[]): ChatGptProfile | undefined => {
@@ -265,7 +274,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
       const profile = findChatGptProfile(profiles(), idOrSeat)
       return profile ? loginFor(profile).state : "unverified"
     },
-    activeProfileId: (): string | null => active(profiles())?.id ?? null,
+    activeProfileId: (): string | null => pointed(profiles())?.id ?? null,
 
     /** Validate a switch; the caller persists `profile.seat` and logs it. */
     activate(idOrSeat: string): ChatGptActivation {
@@ -291,11 +300,12 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
      * naming neither is `unknown`: the client asked for one account, and the
      * pool would serve it from another. A warm may use an excluded seat, as a
      * Claude warm may; work may not. A held seat is the reverse: work pinned
-     * to it is served, a warm is refused.
+     * to it is served, a warm is refused. `workExclusions` replaces every list
+     * unpinned work would meet, the held one included.
      */
     route(pin: string | undefined, purpose: "work" | "warm", workExclusions?: readonly string[]) {
       const list = profiles()
-      const excluded = workExclusions === undefined ? excludedSeats(list) : new Set([...refusedSeats(list, workExclusions), ...heldSeats(list)])
+      const excluded = workExclusions === undefined ? excludedSeats(list) : refusedSeats(list, workExclusions)
       const pinned = findChatGptProfile(list, pin)
       const named = pin?.trim()
       if (!pinned && named && !deps.reserved().has(named)) {
@@ -357,7 +367,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
 
     listEntries() {
       const list = profiles()
-      const activeId = active(list)?.id
+      const activeId = pointed(list)?.id
       const freeSeatOrder = deps.freeSeatOrder?.() ?? "before-credits"
       const usage = deps.usage()
       const usageById = new Map((usage?.entries ?? []).map(entry => [entry.id, entry]))
@@ -431,7 +441,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
 
     quotaEntries() {
       const list = profiles()
-      const activeId = active(list)?.id
+      const activeId = pointed(list)?.id
       const creditsBurn = deps.creditBurn?.() ?? null
       const usageById = new Map((deps.usage()?.entries ?? []).map(entry => [entry.id, entry]))
       const observed = deps.observed()

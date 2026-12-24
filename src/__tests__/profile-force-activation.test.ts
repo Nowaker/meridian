@@ -15,10 +15,14 @@ import { installModelsMock } from "./modelsMock"
 
 let queryTokens: Array<string | undefined> = []
 let onAuthRead: ((profile?: string) => void) | undefined
+/** Tokens whose account refuses with its five-hour limit. */
+let spentTokens = new Set<string>()
+const SESSION_LIMIT = "Claude Code returned an error result: You've hit your session limit \u00b7 resets 12:30am (America/Chicago)"
 
 installSdkMock(() => ({
   query: (params: { prompt: unknown; options?: { env?: Record<string, string> } }) => {
     queryTokens.push(params.options?.env?.CLAUDE_CODE_OAUTH_TOKEN)
+    if (spentTokens.has(params.options?.env?.CLAUDE_CODE_OAUTH_TOKEN ?? "")) throw new Error(SESSION_LIMIT)
     return (async function* () {
       yield withMockSdkSessionId(assistantMessage([{ type: "text", text: "ok" }]), params.options)
     })()
@@ -51,6 +55,7 @@ const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const { getActiveProfileId, resetActiveProfile, setActiveProfile } = await import("../proxy/profiles")
 const { resetFollowActive } = await import("../proxy/followActive")
 const { setSetting } = await import("../settings")
+const { rateLimitStore } = await import("../proxy/rateLimitStore")
 
 const PROFILES = [
   { id: "own", type: "oauth-token" as const, oauthToken: "token-own" },
@@ -101,6 +106,12 @@ async function routing(target: ReturnType<typeof app>): Promise<Record<string, u
   return await (await target.fetch(new Request("http://localhost/settings/api/routing"))).json() as Record<string, unknown>
 }
 
+const turn = (target: ReturnType<typeof app>, tier?: string) => target.fetch(new Request(`http://localhost${tier ? "/loaner-tiers/v1" : ""}/v1/messages`, {
+  method: "POST",
+  headers: { "content-type": "application/json", ...(tier ? { "x-meridian-loaner-tier": tier } : {}) },
+  body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 32, stream: false, messages: [{ role: "user", content: "hi" }] }),
+}))
+
 function resetSettings(): void {
   setSetting("routingExcludedProfiles", [])
   setSetting("routingManagedExcludedProfiles", [])
@@ -114,6 +125,8 @@ function resetSettings(): void {
 
 beforeEach(async () => {
   queryTokens = []
+  spentTokens = new Set()
+  rateLimitStore.clear()
   await clearSessionCache()
   resetActiveProfile()
   resetFollowActive()
@@ -198,14 +211,9 @@ describe("activating a forbidden profile", () => {
     expect(settings.forcedActiveProfile).toMatchObject({ profile: "loaner-bob" })
     expect(settings.capabilities).toContain("forced-active-profile")
 
-    // Unpinned work goes to the forced account.
-    const res = await target.fetch(new Request("http://localhost/v1/messages", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 32, stream: false, messages: [{ role: "user", content: "hi" }] }),
-    }))
-    expect(res.status).toBe(200)
-    expect(queryTokens).toEqual(["token-loaner"])
+    // Ordinary work still keeps off it.
+    expect((await turn(target)).status).toBe(200)
+    expect(queryTokens).toEqual(["token-own"])
 
     const listed = await (await target.fetch(new Request("http://localhost/profiles/list"))).json() as {
       forcedActiveProfile: { profile: string } | null
@@ -303,11 +311,6 @@ describe("activating a forbidden profile", () => {
         observedAt, validUntil: observedAt + 60_000, profiles: ["own", "loaner-bob"], prioritized: ["own"], unrestricted,
       } } }
     }
-    const turn = (target: ReturnType<typeof app>, tier: string) => target.fetch(new Request("http://localhost/loaner-tiers/v1/v1/messages", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-meridian-loaner-tier": tier },
-      body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 32, stream: false, messages: [{ role: "user", content: "hi" }] }),
-    }))
     async function forced(routingMode: string) {
       setSetting("routing", routingMode)
       setSetting("routingManagedExcludedProfiles", ["loaner-bob"])
@@ -339,6 +342,60 @@ describe("activating a forbidden profile", () => {
       expect((await turn(target, "unrestricted")).status).toBe(200)
       expect(queryTokens).toEqual(["token-own"])
     })
+  })
+
+  it.each(["active", "active+priority"])("ordinary work is refused, not sent to the forced profile, when the supervisor allows no account (%s)", async (mode) => {
+    setSetting("routing", mode)
+    setSetting("routingManagedExcludedProfiles", ["own", "loaner-bob"])
+    setSetting("allowForcingForbiddenProfile", true)
+    const target = app()
+    expect((await activate(target, { profile: "loaner-bob", force: true, releaseForce: true })).status).toBe(200)
+    const refused = await turn(target)
+    expect(refused.status).toBe(429)
+    expect(await refused.json()).toMatchObject({ error: { code: "no_routable_account" } })
+    expect(queryTokens).toEqual([])
+    expect((await turn(target, "unrestricted")).status).toBe(200)
+    expect(queryTokens).toEqual(["token-loaner"])
+  })
+
+  it("ordinary work meets the forced profile's hold and reserve too", async () => {
+    setSetting("routingHeldProfiles", ["loaner-bob"])
+    setSetting("allowForcingForbiddenProfile", true)
+    const target = app()
+    expect((await activate(target, { profile: "loaner-bob", force: true })).status).toBe(200)
+    expect(getActiveProfileId()).toBe("loaner-bob")
+    expect((await turn(target)).status).toBe(200)
+    expect(queryTokens).toEqual(["token-own"])
+  })
+
+  it.each(["active", "active+priority"])("a force ends when its account refuses for its limit, and the pointer moves on (%s)", async (mode) => {
+    setSetting("routing", mode)
+    setSetting("routingManagedExcludedProfiles", ["loaner-bob"])
+    setSetting("allowForcingForbiddenProfile", true)
+    const target = app()
+    expect((await activate(target, { profile: "loaner-bob", force: true })).status).toBe(200)
+    spentTokens.add("token-loaner")
+    await turn(target, "unrestricted")
+    expect((await routing(target)).forcedActiveProfile).toBeNull()
+    expect(getActiveProfileId()).toBe("own")
+  })
+
+  it("an account already out of allowance is forced for 15 minutes, and says so first", async () => {
+    setSetting("routingManagedExcludedProfiles", ["loaner-bob"])
+    setSetting("allowForcingForbiddenProfile", true)
+    rateLimitStore.record("loaner-bob", { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt: Date.now() + 86_400_000 })
+    const target = app()
+    expect((await activate(target, { profile: "loaner-bob" })).body.refusal).toMatchObject({ forceAllowed: true, forceNote: expect.stringContaining("15 minutes") })
+    const forced = (await activate(target, { profile: "loaner-bob", force: true })).body.forced!
+    expect(forced.until - forced.forcedAt).toBe(15 * 60_000)
+    // A refusal elsewhere re-reads the forces; the drained one keeps its 15 minutes.
+    spentTokens.add("token-own")
+    await turn(target)
+    expect((await routing(target)).forcedActiveProfile).toMatchObject({ profile: "loaner-bob", until: forced.until, drained: true })
+    // With allowance again, the next reading gives it the full hold.
+    rateLimitStore.clear()
+    await turn(target)
+    expect((await routing(target)).forcedActiveProfile).toEqual({ profile: "loaner-bob", forcedAt: forced.forcedAt, until: forced.forcedAt + 5 * 3_600_000 })
   })
 
   it("release puts the ordinary rules back at once", async () => {

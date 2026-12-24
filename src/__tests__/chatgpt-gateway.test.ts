@@ -1109,7 +1109,7 @@ describe("ChatGPT seats on the profile surface", () => {
     }
     const FLEET_REASON = "Vibeterm's fleet policy: its weekly window is spent"
 
-    it("forces it on the same terms as a Claude profile, and routes unpinned work to it", async () => {
+    it("forces it on the same terms as a Claude profile, and keeps ordinary work off it", async () => {
       writePool([account(0), account(1)])
       saveSettings({ chatGptActiveSeat: "user-1__workspace-1", routingManagedExcludedProfiles: ["seat0-pace-0"], routingManagedReasons: { "seat0-pace-0": FLEET_REASON } })
       const { app } = await server("follow-external")
@@ -1136,7 +1136,7 @@ describe("ChatGPT seats on the profile surface", () => {
       expect(list.profiles.find(p => p.id === "seat0-pace-0")?.forced).toEqual({ forcedAt: forced.body.forced!.forcedAt, until: forced.body.forced!.until })
       expect(list.profiles.find(p => p.id === "seat1-pace-1")?.forced).toBeNull()
       expect(list.activeProfiles?.chatgpt).toBe("seat0-pace-0")
-      expect(await unpinnedSeat(app)).toEqual(["workspace-0"])
+      expect(await unpinnedSeat(app)).toEqual(["workspace-1"])
 
       // Moving off it takes releasing the force, as for a Claude profile.
       const away = await activate(app, { profile: "seat1-pace-1" })
@@ -1180,13 +1180,20 @@ describe("ChatGPT seats on the profile surface", () => {
       expect(await exactSeat("prioritized")).toEqual([200, "workspace-1"])
     })
 
-    it("forces past a hold and a usage reserve too, and lifts the reserve for the forced seat", async () => {
+    it("forces past a hold too, for unrestricted work only", async () => {
       writePool([account(0), account(1)])
       saveSettings({ allowForcingForbiddenProfile: true, chatGptActiveSeat: "user-1__workspace-1", routingHeldProfiles: ["seat0-pace-0"] })
       const { app } = await server("follow-external")
       expect((await activate(app, { profile: "seat0-pace-0" })).body.refusal).toMatchObject({ kind: "held", forceAllowed: true })
       expect((await activate(app, { profile: "seat0-pace-0", force: true })).status).toBe(200)
-      expect(await unpinnedSeat(app)).toEqual(["workspace-0"])
+      expect(await unpinnedSeat(app)).toEqual(["workspace-1"])
+      expect((await get<ListBody>(app, "/profiles/list")).activeProfiles?.chatgpt).toBe("seat0-pace-0")
+      upstreamCalls = []
+      await (await app.fetch(new Request("http://localhost/loaner-tiers/v1/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json", "x-meridian-loaner-tier": "unrestricted" },
+        body: JSON.stringify({ ...LUNA, stream: false }),
+      }))).text()
+      expect(upstreamCalls.map(call => call.accountId)).toEqual(["workspace-0"])
     })
 
     it("never forces past the user's own exclusion", async () => {
