@@ -97,6 +97,52 @@ describe("OpenCode transient hook lineage", () => {
     })
   })
 
+  describe("oh-my-openagent request-only blocks", () => {
+    const reminder = text(["", "[Category+Skill Reminder]", "", "**Built-in**: playwright, git (+16 more)",
+      "**\u26a1 YOUR SKILLS (PRIORITY)**: (none)", "",
+      "> User-installed skills OVERRIDE built-in defaults. ALWAYS prefer YOUR SKILLS when domain matches.", "",
+      "```typescript", 'task(category="visual-engineering", load_skills=["playwright"], run_in_background=true)',
+      "```", ""].join("\n"))
+    const monitors = (matched: number) => text(
+      `Active monitors: mon_1 (deploy log, running, ${matched} matched) - stop one with background_cancel(taskId="<id>")`)
+    const toolResult = { type: "tool_result", tool_use_id: "a", content: "ran a" }
+    const head = [{ role: "user", content: [text("Run the checks.")] }, { role: "assistant", content: [text("Done.")] }]
+    const next = (block?: { type: string; text: string }) => [
+      { role: "assistant", content: [text("Seen.")] }, { role: "user", content: [...(block ? [block] : []), text("Continue.")] }]
+    const verdict = (stored: Array<{ role: string; content: unknown }>, incoming: Array<{ role: string; content: unknown }>) =>
+      verifyLineage({ claudeSessionId: "source", lastAccess: 0, messageCount: stored.length,
+        lineageHash: computeLineageHash(stored), messageHashes: computeMessageHashes(stored),
+        messageBlockHashes: computeMessageBlockHashes(stored) }, incoming)
+
+    for (const [name, before, after, later] of [
+      ["the reminder is added to a sent turn", [], [reminder], undefined],
+      ["the reminder is gone from a sent turn", [reminder], [], undefined],
+      ["the monitor status counts on", [monitors(1)], [monitors(2)], undefined],
+      ["the monitor status moves to the new turn", [monitors(1)], [], monitors(2)],
+    ] as const) {
+      for (const durable of [[text("What next?")], [toolResult, text("What next?")]]) {
+        it(`resumes when ${name} (${durable.length} durable blocks)`, () => {
+          const turn = (blocks: readonly unknown[]) => ({ role: "user",
+            content: [...durable.slice(0, -1), ...blocks, durable.at(-1)] })
+          const stored = [...head, turn(before)]
+          const incoming = [...head, turn(after), ...next(later)]
+          expect(verdict(stored, incoming)).toMatchObject({ type: "diverged", reason: "modified-history" })
+          expect(verdict(canonicalize(stored), canonicalize(incoming))).toMatchObject({ type: "continuation", resumeFrom: 3 })
+        })
+      }
+    }
+
+    it("retains the same words in a user's own text, alone in a turn, or from the assistant", () => {
+      const messages = [
+        { role: "user", content: [text(`Why do I see this?\n${reminder.text}`), text("ALPHA")] },
+        { role: "user", content: [text(`${monitors(1).text}. Is it stuck?`), text("ALPHA")] },
+        { role: "user", content: [monitors(1)] },
+        { role: "assistant", content: [reminder, text("ALPHA")] },
+      ]
+      expect(canonicalize(messages)).toEqual(messages)
+    })
+  })
+
   it("preserves the order and identity of every surviving content block", () => {
     const before = text("ALPHA")
     const after = text("BETA")

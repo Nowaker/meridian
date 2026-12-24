@@ -83,13 +83,36 @@ function isTransientPrefillRecovery(block: unknown): boolean {
   return isRecord(block) && block.type === "text" && block.text === PREFILL_RECOVERY_TEXT
 }
 
+/**
+ * NOTE: OpenCode-specific (oh-my-openagent plugin). Two of its hooks add a text
+ * block to a user turn of the outgoing request only. The category reminder
+ * goes into the latest turn once and is gone from the next request. The
+ * monitor status precedes the latest turn on every request while a monitor
+ * runs, so it moves and its counters change. OpenCode stores neither, and
+ * hashing them made the turn that carried one look edited: the next request
+ * replayed the whole conversation into a fresh SDK session.
+ *
+ * Only a whole block in the hook's own wording counts. The same words inside a
+ * longer message are the user's.
+ */
+const OMO_TRANSIENT_BLOCKS = [
+  /^\s*\[Category\+Skill Reminder\]\n[\s\S]*\ntask\(category="visual-engineering", load_skills=\[[^\]\n]*\], run_in_background=true\)\n```\s*$/,
+  /^Active monitors: [\s\S]+ matched\) - stop one with background_cancel\(taskId="<id>"\)$/,
+]
+
+function isTransientOmoBlock(block: unknown): boolean {
+  if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") return false
+  const { text } = block
+  return OMO_TRANSIENT_BLOCKS.some((pattern) => pattern.test(text))
+}
+
 export function canonicalizeOpenCodeMessagesForLineage(
   messages: Array<{ role: string; content: unknown }>,
 ): Array<{ role: string; content: unknown }> {
   // Preserve message positions exactly; only block content may be filtered.
   return messages.map((message) => {
     if (message.role !== "user" || !Array.isArray(message.content)) return message
-    let content = message.content.filter((block) => !isTransientUserPromptHook(block))
+    let content = message.content.filter((block) => !isTransientUserPromptHook(block) && !isTransientOmoBlock(block))
     // Recognize the actual wire shape: completed tool results followed by one
     // synthetic recovery block. Preserve the wording when it is embedded in
     // a user's meaningful follow-up or appears before the tool results.
