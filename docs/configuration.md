@@ -219,6 +219,7 @@ With it set:
 | Renewing owned ChatGPT seats ahead of expiry, on boot and every 60s | Not scheduled |
 | Auth-status cache (10 min TTL) | Also invalidated when the credential file's mtime changes, so a rotation by the other instance is picked up on the next tick |
 | Any credential write | Refused at the credential store, and logged to stderr |
+| Profile catalog import | Refused, unless the instance holds unexpired access tokens pushed to it; it then creates signed-out profiles, without a credential |
 | Any OAuth refresh request | Not sent — the grant would rotate the token server-side even if the result were never written |
 
 The instance announces the mode once at startup. Reads are untouched: it

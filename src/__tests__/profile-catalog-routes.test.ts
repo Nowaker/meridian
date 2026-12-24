@@ -326,7 +326,14 @@ test("a read-only standby accepts and serves pushed access tokens but still writ
     routingLoanerTiers: { pools: { anthropic: { observedAt, unrestricted: ["borrowed"] } } },
   })
   expect(existsSync(join(borrowed, ".credentials.json"))).toBe(false)
-  expect((await importCatalog(app)).status).toBe(403)
+  // The master's profile list comes with its tokens: without a slot here, a pushed token for a new account is ignored.
+  const imported = await importCatalog(app)
+  expect(imported.status).toBe(200)
+  const created = (await imported.json() as { created: { provider: string; id: string }[] }).created.filter(entry => entry.provider === "claude").map(entry => entry.id)
+  expect(created.length).toBeGreaterThan(0)
+  const slots = (await list(app)).profiles
+  for (const id of created) expect(slots.find(entry => entry.id === id)).toMatchObject({ credentialSource: null, loggedIn: false })
+  expect(existsSync(join(borrowed, ".credentials.json"))).toBe(false)
 })
 
 test("ChatGPT retires a refused injection, prefers a live local seat, and accepts an injection for the dead local seat", async () => {

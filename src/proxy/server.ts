@@ -14290,7 +14290,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return c.json({ code: "forbidden_origin", error: "Profile catalog import requires loopback or a same-origin request" }, 403)
       }
     }
-    if (isCredentialsReadOnly()) return c.json({ code: "credentials_readonly", error: "MERIDIAN_CREDENTIALS_READONLY forbids profile catalog imports" }, 403)
+    // A read-only instance shares another's profiles, unless it lives on pushed access tokens: those reach only a
+    // profile it has, and the import creates signed-out slots without a credential.
+    if (isCredentialsReadOnly() && !injectedTokens.holdsLiveAccess()) {
+      return c.json({ code: "credentials_readonly", error: "MERIDIAN_CREDENTIALS_READONLY forbids profile catalog imports" }, 403)
+    }
     const body: unknown = await c.req.json().catch(() => null)
     const parsed = profileCatalogSchema.safeParse(body)
     if (!parsed.success) return c.json({ code: "invalid_catalog", error: "Expected a version 1 profile catalog" }, 400)
