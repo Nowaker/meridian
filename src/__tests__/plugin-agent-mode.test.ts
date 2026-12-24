@@ -175,6 +175,11 @@ describe("plugin/meridian.ts agent-mode header", () => {
     expect(h["User-Agent"]).toStartWith("opencode/1.18.11 ")
   })
 
+  it.each(["anthropic-cybersec", "anthropic-restricted", "anthropic-prioritized", "anthropic-unrestricted"])("tags %s requests as it tags anthropic ones", async (provider) => {
+    const hooks = await instance()
+    expect(await pluginHeadersFor(hooks, "explore", provider)).toEqual(await pluginHeadersFor(hooks, "explore"))
+  })
+
   it("tags anthropic-meridian requests as it tags anthropic ones, and no other clone", async () => {
     const hooks = await instance()
     const pinned = await headersFor(hooks, "explore", "anthropic-meridian", "ses_test", { "x-meridian-profile": "work" })
