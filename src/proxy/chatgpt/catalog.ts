@@ -133,6 +133,7 @@ export interface ChatGptModelCatalog {
   entries(): CatalogModel[]
   view(): ChatGptModelCatalogView
   routeOffered(model: string, effort: string, plan: string): boolean
+  routeValidUntil(model: string, effort: string, plan: string): number | undefined
   /** True only when the fresh catalog lists `model` without the seat's plan; anything unknown is false. */
   seatLacksModel(seat: string, model: string): boolean
   /** Re-read the catalog when due. Concurrent calls share one read; undefined when not due. */
@@ -234,13 +235,17 @@ export function createChatGptModelCatalog(options: ChatGptModelCatalogOptions): 
     return offeredModels(catalog.models, seatPlans())
   }
 
+  const routeValidUntil = (model: string, effort: string, plan: string): number | undefined => {
+    const snapshot = current()
+    if (snapshot?.models.some(entry => entry.slug === model && entry.plans?.includes(plan) && entry.efforts?.includes(effort))) {
+      return snapshot.fetchedAt + CATALOG_TTL_MS
+    }
+  }
   return {
     entries,
     models: () => entries().map(model => model.slug),
-    routeOffered(model, effort, plan) {
-      return current()?.models.some(entry =>
-        entry.slug === model && entry.plans?.includes(plan) && entry.efforts?.includes(effort)) === true
-    },
+    routeOffered: (model, effort, plan) => routeValidUntil(model, effort, plan) !== undefined,
+    routeValidUntil,
     seatLacksModel(seat, model) {
       const view = source.seats().find(candidate => candidate.id === seat)
       const plan = view && planOf(view, options.planTypes?.() ?? new Map())

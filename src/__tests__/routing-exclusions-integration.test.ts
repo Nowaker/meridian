@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -8,6 +8,8 @@ import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
 import { installModelsMock } from "./modelsMock"
 import { decidedByNote, refusalOrigin } from "../proxy/refusalOrigin"
+import { clearOAuthUsageForProfile, fetchOAuthUsage } from "../proxy/oauthUsage"
+import { rateLimitStore } from "../proxy/rateLimitStore"
 
 type QueryCall = {
   readonly oauthToken?: string
@@ -17,6 +19,7 @@ type QueryCall = {
 }
 
 let queryCalls: QueryCall[] = []
+let beforeSdkResult: (() => void) | undefined
 
 installSdkMock(() => ({
   query: (params: { prompt: string | AsyncIterable<unknown>; options?: { env?: Record<string, string>; model?: string; resume?: string } }) => {
@@ -40,6 +43,7 @@ installSdkMock(() => ({
           }
         }
       }
+      beforeSdkResult?.()
       yield withMockSdkSessionId(assistantMessage([{ type: "text", text: "ok" }]), params.options)
     })()
   },
@@ -102,13 +106,281 @@ function createRenamedTestApp(): TestApp {
   return createProxyServer({ port: 0, host: "127.0.0.1", profiles: RENAMED_PROFILES, defaultProfile: "work" }).app
 }
 
-function anthropicRequest(path = "/v1/messages", profile?: string): Request {
+function anthropicRequest(path = "/v1/messages", profile?: string, model = "claude-sonnet-4-6"): Request {
   return new Request(`http://localhost${path}`, {
     method: "POST",
     headers: { "content-type": "application/json", ...(profile ? { "x-meridian-profile": profile } : {}) },
-    body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 32, stream: false, messages: [{ role: "user", content: "work" }] }),
+    body: JSON.stringify({ model, max_tokens: 32, stream: false, messages: [{ role: "user", content: "work" }] }),
   })
 }
+
+describe("exact loaner tier HTTP routing", () => {
+  const path = "/loaner-tiers/v1/v1/messages"
+  const exact = (tier: string, url = path, model?: string) => {
+    const request = anthropicRequest(url, undefined, model)
+    request.headers.set("x-meridian-loaner-tier", tier)
+    return request
+  }
+  const update = (app: TestApp, body: object) => app.fetch(new Request("http://localhost/settings/api/routing", {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }))
+  function envelope() {
+    const observedAt = Date.now()
+    return { version: 1, pools: { anthropic: { observedAt, validUntil: observedAt + 120_000,
+      profiles: ["work", "personal"], prioritized: [], unrestricted: ["work"] } } }
+  }
+
+  it("selects the exact positive tier while plain work retains the managed exclusion", async () => {
+    const app = createTestApp()
+    const tierState = envelope()
+    expect((await update(app, {
+      routingManagedExcludedProfiles: ["work"],
+      routingLoanerTiers: { version: 1, pools: { anthropic: { ...tierState.pools.anthropic, relievedBaselineLoanerIds: ["work"] } } },
+    })).status).toBe(200)
+
+    expect((await app.fetch(exact("prioritized"))).status).toBe(503)
+    expect((await app.fetch(exact("unrestricted"))).status).toBe(200)
+    expect((await app.fetch(anthropicRequest())).status).toBe(200)
+    expect(queryCalls.map(call => call.oauthToken)).toEqual(["token-work", "token-personal"])
+  })
+
+  it("reports tier_empty only while the requested Claude tier has a current empty projection", async () => {
+    const app = createTestApp()
+    const tierState = envelope()
+    const clock = spyOn(Date, "now").mockReturnValue(tierState.pools.anthropic.observedAt)
+    const probe = async (marker: string | null = null) => {
+      const response = await app.fetch(exact("prioritized"))
+      expect(response.status).toBe(503)
+      expect(response.headers.get("x-meridian-loaner-tier-refusal")).toBe(marker)
+      return response.json()
+    }
+    const generic = { type: "error", error: { type: "overloaded_error", code: "loaner_tier_unavailable",
+      message: "No currently eligible profile in the requested loaner tier" } }
+    try {
+      expect(await probe()).toEqual(generic)
+      expect((await update(app, { routingLoanerTiers: tierState })).status).toBe(200)
+      expect(await probe("tier_empty")).toEqual({ ...generic, error: { ...generic.error, reason: "tier_empty" } })
+      const translated = await app.fetch(new Request("http://localhost/loaner-tiers/v1/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json", "x-meridian-loaner-tier": "prioritized" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", input: "work", stream: false }),
+      }))
+      expect(translated.status).toBe(503)
+      expect(translated.headers.get("x-meridian-loaner-tier-refusal")).toBe("tier_empty")
+      expect(await translated.json()).toEqual({ error: { ...generic.error, reason: "tier_empty" } })
+      clock.mockReturnValue(tierState.pools.anthropic.validUntil)
+      expect(await probe()).toEqual(generic)
+      expect(queryCalls).toEqual([])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("refuses a missing snapshot and rejects a tier header on a plain URL without dispatch", async () => {
+    const app = createTestApp()
+
+    expect((await app.fetch(exact("unrestricted"))).status).toBe(503)
+    expect((await app.fetch(exact("unrestricted", "/v1/messages"))).status).toBe(400)
+    expect((await app.fetch(exact("UNRESTRICTED"))).status).toBe(400)
+    expect(queryCalls).toEqual([])
+  })
+
+  it("rejects a partial roster without applying the accompanying legacy write", async () => {
+    const app = createTestApp()
+    const tierState = envelope()
+    tierState.pools.anthropic.profiles = ["work"]
+
+    expect((await update(app, { routingManagedExcludedProfiles: ["work"], routingLoanerTiers: tierState })).status).toBe(400)
+    const refused = await app.fetch(exact("prioritized"))
+    expect(refused.status).toBe(503)
+    expect(await refused.json()).not.toHaveProperty("error.reason")
+    expect((await app.fetch(anthropicRequest())).status).toBe(200)
+    expect(queryCalls.map(call => call.oauthToken)).toEqual(["token-work"])
+  })
+
+  it("does not treat a held profile as eligible even in the unrestricted positive list", async () => {
+    const app = createTestApp()
+    expect((await update(app, { routingHeldProfiles: ["work"], routingLoanerTiers: envelope() })).status).toBe(200)
+
+    const response = await app.fetch(exact("unrestricted"))
+    expect(response.status).toBe(503)
+    expect(await response.json()).not.toHaveProperty("error.reason")
+    expect(queryCalls).toEqual([])
+  })
+
+  it.each([["active", "usage"], ["priority", "usage"], ["priority", "weekly"]] as const)("only unrestricted passes a local Claude reserve in %s mode (%s), never a spent plan", async (routing, reserve) => {
+    const app = createTestApp()
+    const { pools: { anthropic } } = envelope()
+    if (reserve === "weekly") setSetting("weeklyReserve", { work: 20 })
+    expect((await update(app, { routing, usageReserves: reserve === "usage" ? { work: { seven_day: { floor: 50, ceiling: 50 } } } : {},
+      routingLoanerTiers: { version: 1, pools: { anthropic: { ...anthropic, prioritized: ["work"] } } },
+    })).status).toBe(200)
+    const resetsAt = Date.now() + 3_600_000
+    rateLimitStore.record("work", { rateLimitType: "seven_day", status: "allowed", utilization: 0.9, resetsAt })
+    try {
+      expect((await app.fetch(exact("prioritized"))).status).toBe(503)
+      expect((await app.fetch(exact("unrestricted"))).status).toBe(200)
+      expect((await app.fetch(anthropicRequest())).status).toBe(200)
+      rateLimitStore.record("work", { rateLimitType: "seven_day", status: "rejected", utilization: 1, resetsAt })
+      expect((await app.fetch(exact("unrestricted"))).status).toBe(503)
+      expect(queryCalls.map(call => call.oauthToken)).toEqual(["token-work", "token-personal"])
+    } finally {
+      setSetting("usageReserves", {})
+      setSetting("weeklyReserve", undefined)
+      rateLimitStore.clear("work")
+    }
+  })
+
+  it.each(["usage-reserve", "spent"])("requires an unrestricted reserve receipt and honors a conflicting %s reason", async reason => {
+    const app = createTestApp()
+    const { pools: { anthropic } } = envelope()
+    expect((await update(app, {
+      routingManagedExcludedProfiles: ["work"],
+      routingManagedExclusionEvidence: { version: 1, observedAt: anthropic.observedAt, reasons: { work: reason } },
+      routingLoanerTiers: { version: 1, pools: { anthropic: { ...anthropic, relievedBaselineReserveIds: ["work"] } } },
+    })).status).toBe(200)
+    expect((await app.fetch(exact("unrestricted"))).status).toBe(reason === "usage-reserve" ? 200 : 503)
+    expect(queryCalls.map(call => call.oauthToken)).toEqual(reason === "usage-reserve" ? ["token-work"] : [])
+  })
+
+  it.each([false, true])("keeps Claude reserve relief on fallback without reaching a held profile (held: %s)", async held => {
+    const app = createTestApp()
+    const { pools: { anthropic } } = envelope()
+    expect((await update(app, { routing: "priority", routingHeldProfiles: held ? ["personal"] : [],
+      usageReserves: { work: { seven_day: { floor: 50, ceiling: 50 } }, personal: { seven_day: { floor: 50, ceiling: 50 } } },
+      routingLoanerTiers: { version: 1, pools: { anthropic: { ...anthropic, unrestricted: ["work", "personal"] } } },
+    })).status).toBe(200)
+    const resetsAt = Date.now() + 3_600_000
+    for (const id of ["work", "personal"]) rateLimitStore.record(id, { rateLimitType: "seven_day", status: "allowed", utilization: 0.9, resetsAt })
+    beforeSdkResult = () => {
+      beforeSdkResult = undefined
+      throw new Error("Claude Code returned an error result: Your Claude Max subscription is inactive — update your payment method to continue.")
+    }
+    try {
+      expect((await app.fetch(exact("unrestricted", path, "claude-fable-5-2"))).status).toBe(held ? 402 : 200)
+      expect(queryCalls.map(call => call.oauthToken)).toEqual(held ? ["token-work"] : ["token-work", "token-personal"])
+    } finally {
+      beforeSdkResult = undefined
+      rateLimitStore.clear("work")
+      rateLimitStore.clear("personal")
+      setSetting("usageReserves", {})
+    }
+  })
+
+  it("does not restore a cleared pool from the same observation and keeps routing writes atomic", async () => {
+    const app = createTestApp()
+    const tierState = envelope()
+    expect((await update(app, { routingLoanerTiers: tierState })).status).toBe(200)
+    expect((await update(app, { profileOrder: ["personal", "work"] })).status).toBe(200)
+    expect((await app.fetch(exact("unrestricted"))).status).toBe(200)
+    expect((await update(app, { routingManagedExcludedProfiles: ["personal"] })).status).toBe(200)
+
+    expect((await update(app, { routingManagedExcludedProfiles: [], routingLoanerTiers: tierState })).status).toBe(409)
+    const settings = await app.fetch(new Request("http://localhost/settings/api/routing"))
+    expect(await settings.json()).toMatchObject({ capabilities: expect.arrayContaining(["loaner-routing-tiers-v1"]),
+      routingLoanerTiers: { version: 1, pools: {} }, routingManagedExcludedProfiles: ["personal"] })
+    expect((await app.fetch(exact("unrestricted"))).status).toBe(503)
+    expect(queryCalls.map(call => call.oauthToken)).toEqual(["token-work"])
+  })
+
+  it("does not lift a typed hard managed exclusion even with a contradictory relief receipt", async () => {
+    const app = createTestApp()
+    const { pools: { anthropic } } = envelope()
+    expect((await update(app, {
+      routingManagedExcludedProfiles: ["work"],
+      routingManagedExclusionEvidence: { version: 1, observedAt: anthropic.observedAt, reasons: { work: "cybersec-preserved" } },
+      routingLoanerTiers: { version: 1, pools: { anthropic: { ...anthropic, relievedBaselineLoanerIds: ["work"] } } },
+    })).status).toBe(200)
+    const request = exact("unrestricted")
+    request.headers.set("x-meridian-cybersec-preservation", "off")
+
+    expect(await (await app.fetch(request)).json()).toMatchObject({ error: { code: "loaner_tier_unavailable" } })
+    expect(queryCalls).toEqual([])
+  })
+
+  it("keeps the same auth gate on the prefixed endpoint", async () => {
+    process.env.MERIDIAN_API_KEY = "scratch-api-key"
+    const app = createTestApp()
+
+    expect((await app.fetch(exact("unrestricted"))).status).toBe(401)
+    expect(queryCalls).toEqual([])
+  })
+
+  it("expires the positive receipt at the supplied boundary without falling back to plain", async () => {
+    const app = createTestApp()
+    const tierState = envelope()
+    const clock = spyOn(Date, "now").mockReturnValue(tierState.pools.anthropic.observedAt)
+    try {
+      expect((await update(app, { routingLoanerTiers: tierState })).status).toBe(200)
+      clock.mockReturnValue(tierState.pools.anthropic.validUntil)
+
+      expect((await app.fetch(exact("unrestricted"))).status).toBe(503)
+      expect(queryCalls).toEqual([])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it.each(["seven_day_fable", "seven_day_overage_included"])("skips a freshly spent %s on first exact dispatch without affecting Sonnet or plain routing", async bucket => {
+    const app = createTestApp()
+    const tierState = envelope()
+    tierState.pools.anthropic.unrestricted = ["work", "personal"]
+    expect((await update(app, { routingLoanerTiers: tierState })).status).toBe(200)
+    const reset = Date.now() + 3_600_000
+    try {
+      expect(await fetchOAuthUsage({ profileId: "work", force: true,
+        store: { read: async () => ({ claudeAiOauth: { accessToken: "scratch", refreshToken: "scratch", expiresAt: reset } }), write: async () => true },
+        fetchImpl: async () => Response.json({ [bucket]: { utilization: 100, resets_at: new Date(reset).toISOString() } }),
+      })).toMatchObject({ windows: [{ type: bucket, utilization: 1, resetsAt: reset }] })
+
+      for (const model of ["claude-fable-5-2", "claude-mythos-5-2", "claude-sonnet-4-6"]) {
+        expect((await app.fetch(exact("unrestricted", path, model))).status).toBe(200)
+      }
+      expect((await app.fetch(anthropicRequest("/v1/messages", undefined, "claude-fable-5-2"))).status).toBe(200)
+      expect(queryCalls.map(call => call.oauthToken)).toEqual(["token-personal", "token-personal", "token-work", "token-work"])
+    } finally {
+      clearOAuthUsageForProfile("work")
+    }
+  })
+
+  it("rechecks newly spent Fable evidence before retrying the same exact-tier SDK dispatch", async () => {
+    const app = createTestApp()
+    expect((await update(app, { routingLoanerTiers: envelope() })).status).toBe(200)
+    beforeSdkResult = () => {
+      beforeSdkResult = undefined
+      rateLimitStore.record("work", { rateLimitType: "seven_day_fable", status: "allowed", utilization: 1, resetsAt: Date.now() + 3_600_000 })
+      throw new Error("429 rate limit exceeded")
+    }
+    try {
+      const response = await app.fetch(exact("unrestricted", path, "claude-fable-5-2"))
+
+      expect(response.status).toBe(503)
+      const body = await response.json()
+      expect(body).toMatchObject({ error: { code: "loaner_tier_unavailable" } })
+      expect(body).not.toHaveProperty("error.reason")
+      expect(queryCalls.map(call => call.oauthToken)).toEqual(["token-work"])
+    } finally {
+      beforeSdkResult = undefined
+      rateLimitStore.clear("work")
+    }
+  })
+
+  it.each([
+    { reason: "stale observation", age: 120_001, untilReset: 3_600_000, utilization: 1 },
+    { reason: "elapsed reset", age: 0, untilReset: -1, utilization: 1 },
+    { reason: "unknown utilization", age: 0, untilReset: 3_600_000, utilization: undefined },
+  ])("does not infer spent Fable quota from $reason", async ({ age, untilReset, utilization }) => {
+    const app = createTestApp()
+    expect((await update(app, { routingLoanerTiers: envelope() })).status).toBe(200)
+    const now = Date.now()
+    rateLimitStore.record("work", { rateLimitType: "seven_day_fable", status: "allowed", utilization, resetsAt: now + untilReset }, now - age)
+    try {
+      expect((await app.fetch(exact("unrestricted", path, "claude-fable-5-2"))).status).toBe(200)
+      expect(queryCalls.map(call => call.oauthToken)).toEqual(["token-work"])
+    } finally {
+      rateLimitStore.clear("work")
+    }
+  })
+})
 
 async function responseErrorType(response: Response): Promise<string | undefined> {
   const body: unknown = await response.json()

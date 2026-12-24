@@ -193,12 +193,16 @@ export function accountModelsState(cacheKey: string): { listedAt: number | null;
 }
 
 export function accountOffersModelEffort(profile: string, route: { readonly model: string; readonly variant: string }, evidence: { readonly now: number; readonly tokenDigest: string }): boolean {
+  return accountModelEffortValidUntil(profile, route, evidence) !== undefined
+}
+
+export function accountModelEffortValidUntil(profile: string, route: { readonly model: string; readonly variant: string }, evidence: { readonly now: number; readonly tokenDigest: string }): number | undefined {
   const entry = cache.get(profile)
   const { now, tokenDigest } = evidence
-  if (!entry?.models || entry.tokenDigest !== tokenDigest || inflight.has(profile) || failures.has(profile) || now < entry.at || now - entry.at >= ACCOUNT_MODELS_TTL_MS) return false
+  if (!entry?.models || entry.tokenDigest !== tokenDigest || inflight.has(profile) || failures.has(profile) || now < entry.at || now - entry.at >= ACCOUNT_MODELS_TTL_MS) return
   const capability = entry.models.find(item => item.id === route.model)?.capabilities?.effort
   const support = modelCapability.safeParse(capability)
-  return support.success && modelCapability.safeParse(support.data[route.variant]).success
+  if (support.success && modelCapability.safeParse(support.data[route.variant]).success) return entry.at + ACCOUNT_MODELS_TTL_MS
 }
 
 /** Forget one profile's list (a new login may be another account), or all of them. */

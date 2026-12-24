@@ -42,6 +42,7 @@ import type { RequestAttribution, StageSpan } from "../../telemetry/types"
 import { currentStageClock, noteUpstreamFirstToken, noteUpstreamTotal, timeUpstreamFetch } from "../stageClock"
 import { retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
 import { chatGptNoRoutableResponse, chatGptRefusalBinding, chatGptRefusalPoolKey, type ChatGptRefusalInput, type ChatGptRouteRefusalReason } from "../chatgpt/routeRefusal"
+import { loanerTierResponse, stripLoanerTierRefusalHeader, type LoanerTier } from "../loanerTiers"
 import type { NoRoutableProfile, NoRoutableReason } from "../profileHealth"
 import { decidedByNote, refusalOrigin, type RefusalOrigin } from "../refusalOrigin"
 import { chatGptCaptureResponse, DEBUG_CAPTURE_HEADER, parseDebugCapture } from "../debugCapture"
@@ -159,6 +160,8 @@ export type ChatGptRoute =
   | {
     kind: "pool"; preferred?: string; excluded: ReadonlySet<string>; order?: readonly string[]; spendCredits?: boolean
     free?: ReadonlySet<string>; freeSeatOrder?: ChatGptFreeSeatOrder; warm?: boolean
+    loanerAllows?: (seat: string) => boolean
+    loanerTier?: LoanerTier
   }
   | { kind: "pinned"; seat: string; spendCredits?: boolean; warm?: boolean }
   | { kind: "refuse"; response: Response; error: string }
@@ -170,7 +173,7 @@ export interface ChatGptBackendOptions<Ctx> {
   /** A ChatGPT-only exhaustion tracker; never shared with Claude profiles. */
   exhaustion: ProfileExhaustion
   /** Seat selection per turn; without it every eligible seat serves in the owner's order. */
-  route?: (turn: ChatGptTurnInfo) => ChatGptRoute
+  route?: (turn: ChatGptTurnInfo, context: Ctx) => ChatGptRoute
   /**
    * A seat's Codex credits from the last usage read, with when it was taken;
    * null when unknown. Response headers observed later take precedence.
@@ -224,7 +227,7 @@ export interface ChatGptSeatCreditState {
 }
 
 export interface ChatGptBackend<Ctx> extends UpstreamBackend<Ctx> {
-  planSeatAvailable(seat: string, model: string): boolean
+  planSeatAvailable(seat: string, model: string, tier?: LoanerTier): boolean
   /** Latest `x-codex-*` window headers per seat, from real responses. */
   observedLimits(): ReadonlyMap<string, ObservedSeatLimits>
   seatCreditState(seat: string): ChatGptSeatCreditState
@@ -432,6 +435,10 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
     }
   }
 
+  const planSeatAvailable = (seat: string, model: string | undefined, tier?: LoanerTier): boolean =>
+    source.candidateSeats(model).includes(seat) && !(source.reserveSeats?.(model) ?? []).includes(seat) &&
+    !exhaustion.isExhausted(seat) && !refusesModel(seat, model) && !readingSpent(seat) && (tier === "unrestricted" || reserveHold(seat) === null)
+
   return {
     provider: "chatgpt",
     observedLimits: () => observed,
@@ -443,10 +450,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         .filter((at): at is number => typeof at === "number" && at > now())
       return opens.length > 0 ? Math.min(...opens) : null
     },
-    planSeatAvailable(seat, model) {
-      return source.candidateSeats(model).includes(seat) && !(source.reserveSeats?.(model) ?? []).includes(seat) &&
-        !exhaustion.isExhausted(seat) && !refusesModel(seat, model) && !readingSpent(seat) && reserveHold(seat) === null
-    },
+    planSeatAvailable,
 
     forgetSeat(seat) {
       quotaBenchedAt.delete(seat)
@@ -519,15 +523,17 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       }
 
       clock?.start("meridian.account")
-      const route = options.route?.(turn) ?? { kind: "pool", excluded: new Set<string>() }
+      const route = options.route?.(turn, request.context) ?? { kind: "pool", excluded: new Set<string>() }
       if (route.kind === "refuse") return fail(route.response, route.error)
+      const loanerAllows = route.kind === "pool" ? route.loanerAllows : undefined
+      const applyLocalReserve = route.kind !== "pool" || route.loanerTier !== "unrestricted"
 
       if (hooks?.admit) clock?.start("meridian.admit")
       const refused = await hooks?.admit?.(turn)
       if (refused) return fail(refused, "refused_by_admission")
       clock?.start("meridian.account")
 
-      const refusalBinding = request.route === "/v1/responses" && route.kind === "pool" && !route.warm && options.routeRefusalProof
+      const refusalBinding = !loanerAllows && request.route === "/v1/responses" && route.kind === "pool" && !route.warm && options.routeRefusalProof
         ? chatGptRefusalBinding(inbound.headers, parsed) : undefined
       const refusalPoolKey = refusalBinding && chatGptRefusalPoolKey(source.refusalPool?.(refusalBinding.model))
 
@@ -544,11 +550,12 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       // below says why it cannot serve, if it cannot.
       const stampedSpent = source.reserveSeats?.(model) ?? []
       const listed = route.kind === "pinned" ? [route.seat] : inOwnerOrder([...source.candidateSeats(model), ...stampedSpent], model)
+        .filter(seat => !loanerAllows || loanerAllows(seat))
       // A seat whose plan lacks the model is never asked for it, unless no
       // listed seat's plan has it: then the backend's own refusal answers.
       const lacksModel = new Set(route.kind === "pool" && model && options.planLacksModel
         ? listed.filter(seat => options.planLacksModel!(seat, model)) : [])
-      if (lacksModel.size === listed.length) lacksModel.clear()
+      if (!loanerAllows && lacksModel.size === listed.length) lacksModel.clear()
       const routable = route.kind === "pool" ? listed.filter(seat => !route.excluded.has(seat) && !lacksModel.has(seat)) : listed
       if (route.kind === "pool" && listed.some(seat => route.excluded.has(seat))) reasons.add("excluded")
       const anotherSeatHasModel = () => listed.some(seat => !refusesModel(seat, model) && !lacksModel.has(seat))
@@ -588,10 +595,11 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         const reason = benched.get(seat)
         if (reason !== undefined && reason !== "quota_spent") { uncertainty.add(seat); reasons.add("quota_exhausted"); continue }
         const planLeft = !stampedSpent.includes(seat) && reason === undefined && !readingSpent(seat)
-        const hold = planLeft && route.warm !== true ? reserveHold(seat) : null
+        const hold = planLeft && route.warm !== true && applyLocalReserve ? reserveHold(seat) : null
         if (hold) { reasons.add("reserved"); reserveHeld.set(seat, hold); continue }
         if (planLeft) { planTier.push(seat); continue }
         reasons.add("quota_exhausted")
+        if (loanerAllows) continue
         if ((reserveRefusedUntil.get(reserveKey(seat, model)) ?? 0) > now()) continue
         const policy = policyOf(seat)
         if (policy === "immediately") immediate.push(seat)
@@ -612,6 +620,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       const seats = ((): string[] => {
         const eligible = routable.filter(seat => planTier.includes(seat) || onCreditsNow.has(seat))
         const live = route.kind === "pool" && route.order ? inSavedOrder(eligible, route.order) : eligible
+        if (loanerAllows) return live
         const freePlan = live.filter(seat => freeSeats.has(seat) && planTier.includes(seat))
         const rest = live.filter(seat => !freePlan.includes(seat))
         let tiers: string[][]
@@ -671,7 +680,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       for (const seat of seats) enqueue(seat, onCreditsNow.has(seat))
       const dispatched = new Set<string>()
       const credentialRefused = new Set<string>()
-      const askSittingOut = !anotherSeatHasModel()
+      const askSittingOut = !loanerAllows && !anotherSeatHasModel()
       let reserveQueued = false
       for (let next = 0; ; next++) {
         if (next === queue.length && !reserveQueued) {
@@ -694,6 +703,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
         let retriedAuth = false
         for (;;) {
+          if (loanerAllows && (!loanerAllows(seat) || onCredits || !planSeatAvailable(seat, model, route.kind === "pool" ? route.loanerTier : undefined) ||
+              model !== undefined && options.planLacksModel?.(seat, model))) break
           const { url, headers } = imageOperation
             ? buildCodexImagesRequest(imageOperation, credential.account)
             : buildCodexRequest(adapted.body, credential.account)
@@ -707,12 +718,11 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
             const reason = inbound.signal.aborted ? "cancelled" : "upstream_unreachable"
             return failDispatch(reason, chatGptFetchDiagnostic(error))
           }
-          if (!imageOperation) {
-            try {
-              upstream = asEventStream(upstream)
-            } catch {
-              return failDispatch("upstream_unreachable")
-            }
+          try {
+            upstream = stripLoanerTierRefusalHeader(upstream)
+            if (!imageOperation) upstream = asEventStream(upstream)
+          } catch {
+            return failDispatch("upstream_unreachable")
           }
 
           const sniffed = await sniffChatGptFailure(upstream)
@@ -817,6 +827,16 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         }
       }
       settle(null)
+
+      if (loanerAllows) {
+        if (modelRefusal) {
+          void spent?.body?.cancel().catch(() => {})
+          return fail(refusalResponse(modelRefusal.status, modelRefusal.text, modelRefusal.headers), "request_refused")
+        }
+        if (spent && spentKind !== "requires_reauth") return fail(spent, spentKind ?? "refused")
+        void spent?.body?.cancel().catch(() => {})
+        return fail(loanerTierResponse(true), "loaner_tier_unavailable")
+      }
 
       // Why each seat this turn could reach did not serve it, and when it
       // may again: what a pool refusal names, as a Claude pool's does.

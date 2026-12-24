@@ -245,6 +245,181 @@ afterAll(() => {
 })
 
 describe("ChatGPT gateway routing", () => {
+  it("only unrestricted passes a local ChatGPT reserve and never dispatches a spent plan", async () => {
+    writePool([account(0), account(1)])
+    let used = 96
+    respond = () => completed("pong", codexWindows([{ minutes: 10080, used, resetInS: 3 * 86400 }]))
+    const { app } = await server("follow-external")
+    const seat = "seat0-pace-0"
+    await (await app.fetch(responses(LUNA, { "x-meridian-profile": seat }))).text()
+    const observedAt = Date.now()
+    const settings = await app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        usageReserves: { [seat]: { seven_day: { floor: 95, ceiling: 95 } } },
+        routingLoanerTiers: { version: 1, pools: { openai: {
+          observedAt, validUntil: observedAt + 120_000, profiles: [seat, "seat1-pace-1"], prioritized: [seat], unrestricted: [seat],
+        } } },
+      }),
+    }))
+    expect(settings.status).toBe(200)
+    const exact = (tier: string) => app.fetch(new Request("http://localhost/loaner-tiers/v1/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", "x-meridian-loaner-tier": tier },
+      body: JSON.stringify({ ...LUNA, stream: false }),
+    }))
+    expect((await exact("prioritized")).status).toBe(503)
+    used = 100
+    const lastPlanTurn = await exact("unrestricted")
+    expect(lastPlanTurn.status).toBe(200)
+    await lastPlanTurn.text()
+    expect((await exact("unrestricted")).status).toBe(503)
+    expect(upstreamCalls.map(call => call.accountId)).toEqual(["workspace-0", "workspace-0"])
+  })
+
+  it("unrestricted ChatGPT fallback passes a separately attested baseline reserve", async () => {
+    writePool([account(0), account(1)])
+    const { app } = await server("follow-external")
+    const observedAt = Date.now()
+    const [first, second] = ["seat0-pace-0", "seat1-pace-1"]
+    const saved = await app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        routingManagedExcludedProfiles: [second],
+        routingManagedChatGptExclusionEvidence: { version: 1, observedAt, reasons: { [second]: "weekly-reserve" } },
+        routingLoanerTiers: { version: 1, pools: { openai: {
+          observedAt, validUntil: observedAt + 120_000, profiles: [first, second], prioritized: [first], unrestricted: [first, second],
+          relievedBaselineReserveIds: [second],
+        } } },
+      }),
+    }))
+    expect(saved.status).toBe(200)
+    respond = call => call.accountId === "workspace-0"
+      ? Response.json({ detail: "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account." }, { status: 400 })
+      : completed()
+    const exact = (tier: string) => app.fetch(new Request("http://localhost/loaner-tiers/v1/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", "x-meridian-loaner-tier": tier },
+      body: JSON.stringify({ ...LUNA, model: "gpt-6.1-sol", stream: false }),
+    }))
+    expect((await exact("unrestricted")).status).toBe(200)
+    expect((await exact("prioritized")).status).toBe(503)
+    expect(upstreamCalls.map(call => call.accountId)).toEqual(["workspace-0", "workspace-1"])
+  })
+
+  it("reports tier_empty only while the requested ChatGPT tier has a current empty projection", async () => {
+    writePool([account(0), account(1)])
+    const { app } = await server("follow-external")
+    const observedAt = Date.now()
+    const validUntil = observedAt + 120_000
+    const clock = spyOn(Date, "now").mockReturnValue(observedAt)
+    const probe = async (marker: string | null = null) => {
+      const response = await app.fetch(new Request("http://localhost/loaner-tiers/v1/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json", "x-meridian-loaner-tier": "unrestricted" },
+        body: JSON.stringify({ ...LUNA, stream: false }),
+      }))
+      expect(response.status).toBe(503)
+      expect(response.headers.get("x-meridian-loaner-tier-refusal")).toBe(marker)
+      return response.json()
+    }
+    const error = { type: "overloaded_error", code: "loaner_tier_unavailable", message: "No currently eligible profile in the requested loaner tier" }
+    try {
+      expect(await probe()).toEqual({ error })
+      const updated = await app.fetch(new Request("http://localhost/settings/api/routing", {
+        method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({
+          routingLoanerTiers: { version: 1, pools: { openai: {
+            observedAt, validUntil, profiles: ["seat0-pace-0", "seat1-pace-1"], prioritized: ["seat0-pace-0"], unrestricted: [],
+          } } },
+        }),
+      }))
+      expect(updated.status).toBe(200)
+      expect(await probe("tier_empty")).toEqual({ error: { ...error, reason: "tier_empty" } })
+      const upstreamBody = { error: { ...error, reason: "tier_empty" } }
+      respond = () => Response.json(upstreamBody, { status: 503, headers: { "x-meridian-loaner-tier-refusal": "tier_empty" } })
+      const forwarded = await app.fetch(new Request("http://localhost/loaner-tiers/v1/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json", "x-meridian-loaner-tier": "prioritized" },
+        body: JSON.stringify({ ...LUNA, stream: false }),
+      }))
+      expect(forwarded.status).toBe(503)
+      expect(forwarded.headers.get("x-meridian-loaner-tier-refusal")).toBeNull()
+      expect(await forwarded.json()).toEqual(upstreamBody)
+      clock.mockReturnValue(validUntil)
+      expect(await probe()).toEqual({ error })
+      expect(upstreamCalls.map(call => call.accountId)).toEqual(["workspace-0"])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("exact loaner tiers keep a model refusal and its retries inside the selected seats", async () => {
+    writePool([account(0), account(1)])
+    const { app } = await server("follow-external")
+    const observedAt = Date.now()
+    const settings = await app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        routingLoanerTiers: { version: 1, pools: { openai: {
+          observedAt, validUntil: observedAt + 120_000, profiles: ["seat0-pace-0", "seat1-pace-1"],
+          prioritized: ["seat0-pace-0"], unrestricted: ["seat0-pace-0", "seat1-pace-1"],
+        } } },
+      }),
+    }))
+    expect(settings.status).toBe(200)
+    const detail = "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."
+    respond = call => call.accountId === "workspace-0"
+      ? Response.json({ detail }, { status: 400 }) : completed()
+    const turn = (tier: string) => new Request("http://localhost/loaner-tiers/v1/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", "x-meridian-loaner-tier": tier },
+      body: JSON.stringify({ ...LUNA, model: "gpt-6.1-sol", stream: false }),
+    })
+
+    const first = await app.fetch(turn("prioritized"))
+    expect(first.status).toBe(400)
+    expect(await first.json()).toMatchObject({ error: { message: detail } })
+    const repeated = await app.fetch(turn("prioritized"))
+    expect(repeated.status).toBe(503)
+    const repeatedBody = await repeated.json()
+    expect(repeatedBody).toMatchObject({ error: { code: "loaner_tier_unavailable" } })
+    expect(repeatedBody).not.toHaveProperty("error.reason")
+    expect((await app.fetch(turn("unrestricted"))).status).toBe(200)
+    expect(upstreamCalls.map(call => call.accountId)).toEqual(["workspace-0", "workspace-1"])
+    expect(sdkCalls).toBe(0)
+  })
+
+  it.each([false, true])("exact loaner tier retries recheck changed evidence without certifying an empty tier (model fallback: %s)", async fallback => {
+    writePool([account(0), account(1)])
+    if (fallback) saveSettings({ chatgpt: { fallbackModel: "gpt-5.4" } })
+    const { app } = await server("follow-external")
+    const put = (body: object) => app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }))
+    const observedAt = Date.now()
+    const projection = {
+      observedAt, validUntil: observedAt + 120_000, profiles: ["seat0-pace-0", "seat1-pace-1"],
+      prioritized: ["seat0-pace-0", "seat1-pace-1"], unrestricted: [],
+    }
+    expect((await put({ routingLoanerTiers: { version: 1, pools: { openai: projection } } })).status).toBe(200)
+    let revocation: number | undefined
+    const detail = "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."
+    respond = async call => {
+      if (call.accountId !== "workspace-0") return completed()
+      const pools = fallback ? { openai: { ...projection, prioritized: [] } } : {}
+      revocation = (await put({ routingLoanerTiers: { version: 1, pools } })).status
+      return Response.json({ detail }, { status: 400 })
+    }
+
+    const response = await app.fetch(new Request("http://localhost/loaner-tiers/v1/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json", "x-meridian-loaner-tier": "prioritized" },
+      body: JSON.stringify({ ...LUNA, model: "gpt-6.1-sol", stream: false }),
+    }))
+    expect(revocation).toBe(200)
+    const body = await response.json()
+    if (fallback) {
+      expect(response.status).toBe(503)
+      expect(body).toMatchObject({ error: { code: "loaner_tier_unavailable" } })
+    } else {
+      expect(response.status).toBe(400)
+      expect(body).toMatchObject({ error: { message: detail } })
+    }
+    expect(body).not.toHaveProperty("error.reason")
+    expect(upstreamCalls.map(call => call.accountId)).toEqual(["workspace-0"])
+  })
+
   it("serves a GPT model from the seat's token and keeps client attribution local", async () => {
     writePool([account(0), account(1)])
     const { app } = await server("follow-external")
@@ -1336,6 +1511,29 @@ describe("ChatGPT seats on the profile surface", () => {
       await check("default", false)
       await check(effort, false, { "x-meridian-profile": "seat0-pace-0" })
       await check(effort, false, { "x-meridian-require": "cvp" })
+      const observedAt = Date.now()
+      const validUntil = observedAt + 15_000
+      const seat = "seat0-pace-0"
+      const saved = await realFetch(new URL("/settings/api/routing", listener.url), { method: "PUT",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({
+          usageReserves: { [seat]: { seven_day: { floor: 10, ceiling: 10 } } },
+          routingLoanerTiers: { version: 1, pools: { openai: { observedAt, validUntil,
+            profiles: [seat], prioritized: [seat], unrestricted: [seat] } } },
+        }) })
+      expect(saved.status).toBe(200)
+      const exact = new URL("/profiles/route-availability", listener.url)
+      exact.search = new URLSearchParams({ provider: "chatgpt", model, variant: effort, loaner_tier: "unrestricted" }).toString()
+      expect(await (await realFetch(exact)).json()).toMatchObject({ version: 1, provider: "chatgpt", model, variant: effort,
+        loaner_tier: "unrestricted", available: true, routable_allotment: 0.8, valid_until: validUntil })
+      exact.searchParams.set("loaner_tier", "prioritized")
+      expect(await (await realFetch(exact)).json()).toMatchObject({ loaner_tier: "prioritized", available: false, observed_at: null, valid_until: null })
+      exact.searchParams.append("loaner_tier", "unrestricted")
+      expect((await realFetch(exact)).status).toBe(400)
+      exact.searchParams.set("loaner_tier", "unrestricted")
+      Date.now = () => validUntil
+      try {
+        expect(await (await realFetch(exact)).json()).toMatchObject({ loaner_tier: "unrestricted", available: false, valid_until: null })
+      } finally { Date.now = clock }
       Date.now = () => clock() + 31_000
       try { await check(effort, false) } finally { Date.now = clock }
       writePool([account(0, { accessToken: seatToken(0, Math.floor(NOW / 1000) + 7200), planType: "pro" })])

@@ -318,14 +318,14 @@ describe("restricted work", () => {
 })
 
 it.each([
-  { name: "Opus family", model: "claude-opus-5-5", effort: "high", window: "seven_day_opus", expected: 0.25 },
+  { name: "Opus family", model: "claude-opus-5-5", effort: "high", window: "seven_day_opus", expected: 0.25, exactTier: true },
   { name: "Sonnet exact model", model: "claude-sonnet-4-6", effort: "medium", scope: "Claude Sonnet 4.6", expected: 0.25 },
   { name: "Terra reverse target", model: "claude-sonnet-5-5", effort: "high", scope: "Claude Sonnet 5.5", expected: 0.25 },
   { name: "Fable family", model: "claude-fable-5-2", effort: "xhigh", scope: "Fable", expected: 0.25 },
   { name: "Astra reverse target", model: "claude-fable-5-2", effort: "high", scope: "Fable", expected: 0.25 },
   { name: "Mythos governed by Fable", model: "claude-mythos-5-2", effort: "max", window: "seven_day_overage_included", expected: 0.25 },
   { name: "Mythos governed by versioned Fable scope", model: "claude-mythos-5-2", effort: "max", scope: "Claude Fable 5.2", expected: 0.25 },
-  { name: "Mythos SDK Fable refusal", model: "claude-mythos-5-2", effort: "max", scope: "Fable", sdkBucket: "seven_day_overage_included", expected: 0 },
+  { name: "Mythos SDK Fable refusal", model: "claude-mythos-5-2", effort: "max", scope: "Fable", sdkBucket: "seven_day_overage_included", expected: 0, exactTier: true },
   { name: "explicit Haiku", model: "claude-haiku-5-5", effort: "low", expected: 1 - 0.7 },
   { name: "Haiku catalog omits effort", model: "claude-haiku-5-5", effort: "low", noEffort: true, expected: 0 },
   { name: "default Haiku", model: "claude-haiku-4-5-20251001", effort: "default", expected: 0 },
@@ -351,7 +351,7 @@ it.each([
   { name: "Haiku on an account without a five-hour limit", model: "claude-haiku-5-5", effort: "low", noFiveHour: true, expected: 1 - 0.7 },
   { name: "unreadable five-hour window", model: "claude-opus-5-5", effort: "high", window: "seven_day_opus", fiveHourUnreadable: true, expected: 0 },
   { name: "answered since its reading", model: "claude-opus-5-5", effort: "high", window: "seven_day_opus", answeredSince: true, expected: 0.25 },
-])("attests only exact available Claude routes over loopback: $name", async ({ model, effort, window, scope, offered, offeredEffort, noEffort, used = 75, expired, replaced, header, sdkBucket, paid, unknownPaid, immediatePaid, excluded, preserved, cold, noFiveHour, fiveHourUnreadable, answeredSince, expected }) => {
+])("attests only exact available Claude routes over loopback: $name", async ({ model, effort, window, scope, offered, offeredEffort, noEffort, used = 75, expired, replaced, header, sdkBucket, paid, unknownPaid, immediatePaid, excluded, preserved, cold, noFiveHour, fiveHourUnreadable, answeredSince, expected, exactTier }) => {
   const root = await mkdtemp(join(tmpdir(), "meridian-return-"))
   const dir = join(root, "work")
   const profileId = "return-work"
@@ -421,6 +421,24 @@ it.each([
     expect(res.headers.get("cache-control")).toBe("no-store")
     expect(await res.json()).toEqual({ version: 1, provider: "claude", model, variant: effort,
       available: expected > 0, routable_allotment: expected, observed_at: expected > 0 ? sample?.fetchedAt : null })
+    if (exactTier) {
+      if (!sample) throw new Error("Expected the scratch OAuth usage sample")
+      const observedAt = sample.fetchedAt
+      const validUntil = observedAt + 15_000
+      const saved = await fetch(new URL("/settings/api/routing", listener.url), { method: "PUT",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({
+          usageReserves: { [profileId]: { seven_day: { floor: 50, ceiling: 50 } } },
+          routingLoanerTiers: { version: 1, pools: { anthropic: { observedAt, validUntil,
+            profiles: [profileId, ...PROFILES.map(p => p.id)], prioritized: [profileId], unrestricted: [profileId] } } },
+        }) })
+      expect(saved.status).toBe(200)
+      for (const tier of ["prioritized", "unrestricted"]) {
+        url.searchParams.set("loaner_tier", tier)
+        const available = !sdkBucket && tier === "unrestricted"
+        expect(await (await fetch(url)).json()).toEqual({ version: 1, provider: "claude", model, variant: effort, loaner_tier: tier,
+          available, routable_allotment: available ? expected : 0, observed_at: available ? observedAt : null, valid_until: available ? validUntil : null })
+      }
+    }
     expect(sdkCalls).toBe(0)
   } finally {
     globalThis.fetch = network

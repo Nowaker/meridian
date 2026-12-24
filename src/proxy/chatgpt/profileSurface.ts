@@ -293,9 +293,9 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
      * Claude warm may; work may not. A held seat is the reverse: work pinned
      * to it is served, a warm is refused.
      */
-    route(pin: string | undefined, purpose: "work" | "warm") {
+    route(pin: string | undefined, purpose: "work" | "warm", workExclusions?: readonly string[]) {
       const list = profiles()
-      const excluded = excludedSeats(list)
+      const excluded = workExclusions === undefined ? excludedSeats(list) : new Set([...refusedSeats(list, workExclusions), ...heldSeats(list)])
       const pinned = findChatGptProfile(list, pin)
       const named = pin?.trim()
       if (!pinned && named && !deps.reserved().has(named)) {

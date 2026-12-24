@@ -113,6 +113,7 @@ if (!isScenario(arg)) {
   const root = mkdtempSync(join(tmpdir(), "meridian-profile-expiry-"))
   const originalFetch = globalThis.fetch
   const restores: Array<() => void> = []
+  let settleHistoryWrites: (() => Promise<void>) | undefined
   let assertions = 0
   let requests = 0
   let nativeCalls = 0
@@ -194,6 +195,8 @@ if (!isScenario(arg)) {
       () => organizationSpy.mockRestore(),
     )
     const { createProxyServer } = await import("../proxy/server")
+    const { settleAuthLifecycleWrites } = await import("../proxy/authLifecycle")
+    settleHistoryWrites = settleAuthLifecycleWrites
     const { resetActiveProfile } = await import("../proxy/profiles")
     const expiryFields = ["refreshTokenExpiresAt", "daysUntilRenewal", "renewalRequiredSoon", "accessTokenExpiresAt"] as const
     const historyFields = ["authObtainedAt", "authObtainedVia", "lastRefreshAt", "firstUnauthedAt", "unauthedReason"] as const
@@ -703,6 +706,7 @@ if (!isScenario(arg)) {
       actualProvider: false,
     }))
   } finally {
+    await settleHistoryWrites?.()
     for (const restore of restores.reverse()) restore()
     globalThis.fetch = originalFetch
     rmSync(root, { recursive: true, force: true })
