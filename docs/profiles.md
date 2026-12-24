@@ -353,6 +353,12 @@ An empty `?login=` turns every state chip off. A card that is updating after a s
 
 **With full resets**, after the login-state chips, starts off. Turn it on to keep only the accounts that have an unused, unexpired full reset, including one Anthropic does not let you redeem right now. Fable resets and ChatGPT seats' resets do not count. It works on top of the other chips, and its number is how many accounts have one. The browser remembers it for both pages. `/profiles?resets=full` opens a page with it on, and `?resets=` with it off, without changing that remembered choice.
 
+### Hide Fable resets you have no use for
+
+A Fable reset gives back only Fable usage, so it is worth little on an account that hardly uses Fable. **Settings → Fable Resets → Hide Fable resets on accounts that barely use Fable** (`hideLowUseFableResets`, off by default) leaves those resets off the cards and tables of `/` and `/profiles`, together with their redeem button. Full resets always stay.
+
+Meridian judges use by pace: it projects the account's Fable usage to the end of its week. 6% used two days into the week is heading for 21%, so with the limit at its default of 25% (`lowFableUsePercent`, 1 to 100) that account's Fable reset is hidden. An account that is already past the limit, or whose Fable usage is unknown, keeps its reset on the page. The reset itself is not touched: `/v1/usage/quota/all` still lists it and `POST /v1/usage/quota/reset` still redeems it.
+
 ### Sticky session routing
 
 With multiple profiles (e.g. two Claude Max subscriptions), Meridian can distribute sessions across profiles automatically while preserving **session affinity** — Anthropic's prompt caching is per-account, so keeping a session on one account helps preserve its cache:

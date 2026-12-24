@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from "bun:test"
 import { createContext, runInContext } from "node:vm"
-import { freeResetOutcomeText, freeResetView, type FreeResetGroup, type FreeResetView } from "../telemetry/freeResets"
+import { fableUseIsLow, freeResetOutcomeText, freeResetView, type FreeResetGroup, type FreeResetView } from "../telemetry/freeResets"
 import { profilePageHtml } from "../telemetry/profilePage"
 import { landingHtml } from "../telemetry/landing"
 
@@ -308,6 +308,66 @@ function profilesPage(answer: { status: number; body: unknown } = { status: 200,
   }
   return { render, redeem, asked, posted, sandbox }
 }
+
+describe("fableUseIsLow projects the week's Fable use from its pace", () => {
+  const pageLow = new Function(`return (${fableUseIsLow.toString()})`)() as typeof fableUseIsLow
+  /** A reading of `used` percent taken `elapsed` into a week, judged `later` after it. */
+  const low = (used: number, elapsed: number, limit = 25, over: Record<string, unknown> = {}, later = 0) => {
+    const reading = { fetchedAt: NOW, windows: [{ type: "seven_day_fable", utilization: used / 100, resetsAt: NOW - elapsed + 7 * DAY }], ...over }
+    expect(pageLow(reading, limit, NOW + later)).toBe(fableUseIsLow(reading, limit, NOW + later))
+    return fableUseIsLow(reading, limit, NOW + later)
+  }
+
+  it("holds from 0% used up to a projection of exactly the limit, and not above it", () => {
+    expect(low(0, 3 * DAY)).toBe(true)
+    // 12.5% halfway through the week is heading for 25%.
+    expect(low(12.5, 3.5 * DAY)).toBe(true)
+    expect(low(12.6, 3.5 * DAY)).toBe(false)
+    expect(low(12.6, 3.5 * DAY, 26)).toBe(true)
+    // 7% after 39% of the week is heading for 18%.
+    expect([low(7, 0.39 * 7 * DAY, 25), low(7, 0.39 * 7 * DAY, 18), low(7, 0.39 * 7 * DAY, 17)]).toEqual([true, true, false])
+  })
+
+  it("counts at least a day of pace, so one early request does not look like a heavy week", () => {
+    // 1% in the first hour: 1 + 1 * 6.96 days, not 1 * 168.
+    expect([low(1, HOUR, 8), low(1, HOUR, 7)]).toEqual([true, false])
+    // From exactly 24 hours it is the plain pace: 3% a day is 21%.
+    expect([low(3, DAY, 21), low(3, DAY, 20)]).toEqual([true, false])
+  })
+
+  it("never calls an account low once it has used more than the limit", () => {
+    for (const elapsed of [0, DAY, 6 * DAY, 7 * DAY - 1]) expect(low(26, elapsed)).toBe(false)
+    expect(low(100, 6 * DAY, 100)).toBe(false)
+  })
+
+  it("judges a stale reading as of when it was taken, while its own week runs", () => {
+    expect(low(12.6, 3.5 * DAY, 25, { stale: true }, 3 * DAY)).toBe(false)
+    expect(low(12.5, 3.5 * DAY, 25, { stale: true }, 3 * DAY)).toBe(true)
+    expect(low(0, 3.5 * DAY, 25, { stale: true }, 3.5 * DAY)).toBe(false)
+  })
+
+  it("does not know without a Fable window, its use, its renewal or the reading's time", () => {
+    expect(low(0, DAY, 25, { windows: [] })).toBe(false)
+    expect(low(0, DAY, 25, { windows: null })).toBe(false)
+    expect(low(0, DAY, 25, { windows: [{ type: "seven_day_fable", utilization: 0, resetsAt: null }] })).toBe(false)
+    expect(low(0, DAY, 25, { windows: [{ type: "seven_day_fable", utilization: null, resetsAt: NOW + DAY }] })).toBe(false)
+    expect(low(0, DAY, 25, { fetchedAt: null })).toBe(false)
+    expect(fableUseIsLow(null, 25, NOW)).toBe(false)
+  })
+})
+
+describe("freeResetView without the Fable resets", () => {
+  it("drops them from the groups and the totals, and leaves every other kind alone", () => {
+    const view = freeResetView({ ...SUB1, grants: [...SUB1.grants, grant("mystery")] }, NOW, LIVE, true)
+    expect(view?.groups.map(g => [g.kind, g.available])).toEqual([["full", 1], ["unknown", 1]])
+    expect([view?.available, view?.usable]).toEqual([2, 2])
+    expect(view?.groups[0]).toEqual(groupOf(freeResetView(SUB1, NOW, LIVE), "full"))
+  })
+
+  it("is no view at all when nothing else is banked", () => {
+    expect(freeResetView({ ...SUB1, grants: [fableGrant("launch-2610-fable", 0)] }, NOW, LIVE, true)).toBeNull()
+  })
+})
 
 describe("/profiles draws one block per kind", () => {
   it("offers one named action per usable kind, and none on a Fable reset with nothing to give back", () => {

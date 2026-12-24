@@ -132,6 +132,11 @@ Record what Meridian did and show it to the operator:
   now", "Fable usage unknown", "Fable usage not confirmed: the last reading is
   stale") and no redeem button. A known zero is shown even while Anthropic
   holds every Fable grant back. Muted also means none of that kind is usable.
+- **Fable resets can be left out on accounts that barely use Fable** (`fableUseIsLow` in `freeResets.ts`; settings `hideLowUseFableResets`, off by default, and `lowFableUsePercent`, 25 by default). Both pages draw resets only through `shownFreeResets`, which passes `freeResetView` the decision, so a hidden reset is missing from the row or block, the redeem button, the table cell and every total alike, its muted states included. Full and unrecognised resets are never hidden, and neither quota route changes: this is display only.
+  - Low means the week is heading for no more than the limit: `used + used / max(elapsed, 24 h) * (7 days - elapsed)`, from the `seven_day_fable` window. `elapsed` runs to the reading's `fetchedAt`, not to now, so an old reading does not look slower as it ages. The 24-hour floor keeps one request in the first hour from projecting past 100%. The projection is never below what is used, so an account over the limit is never hidden.
+  - A stale reading counts while its own week runs, because most readings are stale under the provider's rate limit and the row must not come and go with that. Without the window, its `resetsAt` or a `fetchedAt`, or once `resetsAt` has passed, the pace is unknown and the reset is shown.
+  - Why 25: of 28 account weeks measured in December 2026, 26 peaked at 10% or less and two went above 25%, so the default separates the accounts that use Fable from the ones that do not.
+  - The pages read both settings from `/settings/api/layout` on every poll and keep the last answer when a poll fails; until the first one nothing is hidden.
 - **Only `/profiles` redeems.** A card on `/` shows one "resets" row per kind
   (its name, count, and the reason or usable count with its soonest expiry)
   and never redeems. `/profiles` shows one block per kind, each with its own

@@ -30,7 +30,7 @@ interface StubElement {
 }
 
 type Loader = () => Promise<void>
-interface PageLoaders { loadTelemetry: Loader; loadUpdates: Loader; loadRouting: Loader; loadTranscripts: Loader }
+interface PageLoaders { loadTelemetry: Loader; loadUpdates: Loader; loadRouting: Loader; loadTranscripts: Loader; loadFableResets: Loader }
 
 /** The page script up to its start-up calls, evaluated with a stub DOM. */
 function pageLoaders(app: TestApp, cards: Map<string, StubElement>): PageLoaders {
@@ -51,7 +51,7 @@ function pageLoaders(app: TestApp, cards: Map<string, StubElement>): PageLoaders
   }
   const location = new URL("http://localhost/settings")
   const fetch = (url: string) => app.fetch(new Request(new URL(url, location).href))
-  const build = new Function("document", "fetch", "location", `${script}\nreturn { loadTelemetry, loadUpdates, loadRouting, loadTranscripts };`)
+  const build = new Function("document", "fetch", "location", `${script}\nreturn { loadTelemetry, loadUpdates, loadRouting, loadTranscripts, loadFableResets };`)
   return build(document, fetch, location) as PageLoaders
 }
 
@@ -118,6 +118,20 @@ describe("settings page env-override lines", () => {
     await page.loadTelemetry()
     return envLines(cards.get("telemetry-body")?.innerHTML ?? "")
   }
+
+  it("the Fable reset rows show the saved choice, with the percentage disabled but kept while hiding is off", async () => {
+    const control = async (id: string) => {
+      await page.loadFableResets()
+      return cards.get("fable-resets-body")!.innerHTML.match(new RegExp(`<input[^>]*id="${id}"[^>]*>`))![0]
+    }
+    expect(await control("fable-hide")).not.toContain("checked")
+    expect(await control("fable-low")).toMatch(/value="25" min="1" max="100" step="1" disabled/)
+    setSetting("lowFableUsePercent", 10)
+    expect(await control("fable-low")).toMatch(/value="10".* disabled/)
+    setSetting("hideLowUseFableResets", true)
+    expect(await control("fable-hide")).toContain("checked")
+    expect(await control("fable-low")).not.toContain("disabled")
+  })
 
   it("a numeric retention variable outranks the saved setting", async () => {
     setSetting("telemetryRetentionDays", 14)

@@ -270,7 +270,7 @@ second instance pointed at an empty directory starts genuinely empty:
 
 | File | Holds |
 |---|---|
-| `settings.json` | Active profile, routing mode, priority order, `checkForUpdates`, `cacheKeepalive`, page `layout`, `transcriptRetentionDays` |
+| `settings.json` | Active profile, routing mode, priority order, `checkForUpdates`, `cacheKeepalive`, page `layout`, `hideLowUseFableResets`, `lowFableUsePercent`, `transcriptRetentionDays` |
 | `profiles.json` | Configured profiles ([Multi-Profile Support](profiles.md)) |
 | `profiles/<id>/` | Per-profile `CLAUDE_CONFIG_DIR` (credentials, SDK state) |
 | `adapter-instances.json` | [Adapter instances](agents.md#adapter-instances) |
@@ -461,12 +461,12 @@ The token count is Meridian's replay-budget estimate, not a tokenizer count: Ant
 | `GET /profiles/chatgpt-resets/plan` | What auto-redeem plans for each owned seat's banked resets; [contract](../MONITORING.md#auto-redeeming-chatgpt-banked-resets) |
 | `PUT /profiles/chatgpt-resets/decisions` | Approve or prevent one planned reset by `creditKey` |
 | `POST /profiles/:id/chatgpt-resets/redeem` | Redeem an owned ChatGPT seat's soonest-expiring banked reset; [contract](../MONITORING.md#redeeming-a-chatgpt-seats-banked-reset) |
-| `GET /settings` | Routing, SDK feature toggles, model pricing, telemetry storage, update-check, site-header and page layout UI |
+| `GET /settings` | Routing, SDK feature toggles, model pricing, telemetry storage, update-check, site-header, Fable reset display and page layout UI |
 | `GET/PUT /settings/api/updates` | Read or set `checkForUpdates` (JSON `{"checkForUpdates": true}`); takes effect on the running proxy. Also reports each loaded plugin's installed and latest version in `plugins`; turning it on also sends loaded plugins' npm package names to the registry |
 | `GET/PUT /settings/api/header` | Read or set `showHostname` (JSON `{"showHostname": true}`): name the machine beside the header's status; takes effect on the running proxy |
 | `GET/PUT /settings/api/hooks`, `POST /settings/api/hooks/test` | [Event hooks](#event-hooks) webhooks and the public URL (JSON); `test` sends a `hooks.test` event to webhooks. Management clients only: `MERIDIAN_API_KEY`, or without one this machine at its loopback address |
 | `GET /callback/<id>/<path>` | A loopback OAuth redirect, relayed from another machine (see [Event hooks](#event-hooks)). No API key; unknown ids are 404 |
-| `GET/PUT /settings/api/layout` | Read or set the web pages' `layout`: `contained` (default, a centered column) or `wide` (spans the window, more cards per row). JSON `{"layout": "wide"}`, `null` to unset; applies on the next page load |
+| `GET/PUT /settings/api/layout` | Read or set the web pages' `layout`: `contained` (default, a centered column) or `wide` (spans the window, more cards per row). JSON `{"layout": "wide"}`, `null` to unset; applies on the next page load. Also `hideLowUseFableResets` (boolean, default false) and `lowFableUsePercent` (whole number 1 to 100, default 25): [leave Fable resets off the account pages](profiles.md#hide-fable-resets-you-have-no-use-for) where Fable is barely used; applies on the pages' next poll. A request with an invalid value is refused with 400 and saves nothing |
 | `GET /plugins` | Plugin management page (`/plugins/list`, `POST /plugins/reload` for JSON/actions) |
 
 Illustrative health response excerpt (versions and status vary by installation):

@@ -162,7 +162,9 @@ at its provider, so card CSS never names one.
   green while one of that kind can be redeemed and in `--muted` otherwise,
   beside the reason or how many are usable, and that kind's soonest expiry. A
   Fable reset with no Fable usage to give back stays visible, muted, and says
-  so. On `/` each kind is a "resets" row under the usage figures, labelled
+  so, unless the owner chose under Settings → Fable Resets to leave Fable
+  resets out where Fable is barely used; then nothing marks the omission. On
+  `/` each kind is a "resets" row under the usage figures, labelled
   "full reset", "Fable reset" or "other reset", and never redeems. On
   `/profiles` each kind is a block below them; a kind that can be redeemed
   carries its own small blue "Redeem full reset" / "Redeem Fable reset"

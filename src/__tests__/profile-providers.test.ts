@@ -1876,3 +1876,55 @@ describe("an account right after a reset, before Anthropic confirms it", () => {
     })
   }
 })
+
+describe("Fable resets on accounts that barely use Fable", () => {
+  // Two days into the week: 1% used is heading for 3.5%, 6% for 21%, 10% for 35%.
+  const account = (id: string, used: number | null, kinds: string[]) => ({
+    id, error: null, stale: true, fetchedAt: Date.now(),
+    windows: used === null ? [] : [{ type: "seven_day_fable", utilization: used / 100, resetsAt: Date.now() + 5 * DAY_MS }],
+    bankedResets: { eligible: true, nextGrantId: null, grants: kinds.map(kind => ({ id: `${id}-${kind}`, kind, resetsLeft: 1, expiresAt: Date.now() + DAY_MS, usableNow: true })) },
+  })
+  const quota = () => ({ profiles: [
+    account("c-both", 1, ["full", "fable"]), account("c-only", 1, ["fable"]), account("c-some", 6, ["fable", "unknown"]),
+    account("c-heavy", 10, ["fable"]), account("c-unread", null, ["fable"]),
+  ] })
+  const profiles = ["c-both", "c-only", "c-some", "c-heavy", "c-unread"].map(id => claude(id))
+  const KINDS = [["full", /full reset/i], ["fable", /fable reset/i], ["other", /(other|unrecognised) reset/i]] as const
+
+  /** What each account shows after the page's own poll, with the given display settings. */
+  const polled = async (page: "home" | "profiles", settings: unknown, table = false) => {
+    const storage = table ? inTableView(new MemoryStorage(), page) : new MemoryStorage()
+    if (table && page === "home") storage.setItem("meridian.profileTable.home", '{"view":"table","order":["name","fullReset","fableReset","otherReset"],"hidden":[]}')
+    const loaded = loadPage(page === "home" ? landingHtml : profilePageHtml, storage)
+    const poll = async (display: unknown) => {
+      const answers = { "/profiles/list": { profiles, routing: "active" }, "/v1/usage/quota/all": quota(), "/health": { auth: { loggedIn: true } },
+        "/telemetry/summary?window=86400000": { totalRequests: 0, errorCount: 0 }, "/settings/api/routing": {}, "/settings/api/layout": display }
+      loaded.run(`var answers = ${JSON.stringify(answers)}; fetch = function (url) { return answers[url] ? Promise.resolve({ ok: true, json: function () { return Promise.resolve(answers[url]); } }) : Promise.reject(new Error(url)); }`)
+      await loaded.run<Promise<void>>("refresh()")
+      const html = loaded.element("content").innerHTML
+      const chunks = table ? html.split('data-profile-row="').slice(1) : html.split(/<div class="profile-card /).slice(1)
+      return Object.fromEntries(chunks.map((chunk, i) => {
+        const text = table ? [...chunk.matchAll(/data-key="(full|fable|other)Reset">(?!&#8212;)/g)].map(m => `${m[1]} reset`).join() : chunk.replace(/title="[^"]*"/g, "")
+        return [profiles[i]!.id, KINDS.filter(([, name]) => name.test(text)).map(([kind]): string => kind)]
+      }))
+    }
+    return { poll, shown: await poll(settings) }
+  }
+  const ALL = { "c-both": ["full", "fable"], "c-only": ["fable"], "c-some": ["fable", "other"], "c-heavy": ["fable"], "c-unread": ["fable"] }
+
+  for (const page of ["home", "profiles"] as const) for (const table of [false, true]) {
+    test(`${page} ${table ? "table" : "cards"}: hidden only when asked, at the pace asked for, from the next poll on`, async () => {
+      const { poll, shown } = await polled(page, { hideLowUseFableResets: false, lowFableUsePercent: 25 }, table)
+      expect(shown).toEqual(ALL)
+      expect(await poll({ hideLowUseFableResets: true, lowFableUsePercent: 25 })).toEqual({ ...ALL, "c-both": ["full"], "c-only": [], "c-some": ["other"] })
+      // A poll that cannot read the settings keeps the last answer.
+      expect(await poll(undefined)).toEqual({ ...ALL, "c-both": ["full"], "c-only": [], "c-some": ["other"] })
+      expect(await poll({ hideLowUseFableResets: true, lowFableUsePercent: 20 })).toEqual({ ...ALL, "c-both": ["full"], "c-only": [] })
+      expect(await poll({ hideLowUseFableResets: false, lowFableUsePercent: 20 })).toEqual(ALL)
+    })
+  }
+
+  test("an instance that cannot say hides nothing", async () => {
+    for (const page of ["home", "profiles"] as const) expect((await polled(page, undefined)).shown).toEqual(ALL)
+  })
+})

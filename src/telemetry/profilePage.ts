@@ -10,7 +10,7 @@ import { reorderClientJs, reorderCss, reorderLiveRegionHtml } from "./profileOrd
 import { PROVIDERS_NONE_SHOWN_HTML, profileProvidersCss, profileProvidersJs } from "./profileProviders"
 import { LOGIN_STATES_NONE_SHOWN_HTML, profileLoginStatesCss, profileLoginStatesJs } from "./profileLoginStates"
 import { FULL_RESETS_NONE_SHOWN_HTML, profileFullResetsCss, profileFullResetsJs } from "./profileFullResets"
-import { freeResetOutcomeText, freeResetView, resetAssumedView } from "./freeResets"
+import { freeResetOutcomeText, freeResetsJs } from "./freeResets"
 import { chatGptRedeemOutcomeText, chatGptResetCardView } from "./chatGptResets"
 import { isUnusableJs } from "./profileSpent"
 import { WINDOW_LABELS } from "./profileUsage"
@@ -571,8 +571,7 @@ function formatExtraUsage(eu) {
 ${isUnusableJs}
 
 // Shared with / (freeResets.ts), so both pages count an account's resets alike.
-var freeResetView = ${freeResetView.toString()};
-var resetAssumedView = ${resetAssumedView.toString()};
+${freeResetsJs}
 var freeResetOutcomeText = ${freeResetOutcomeText.toString()};
 // A ChatGPT seat's banked resets on its card (chatGptResets.ts).
 var chatGptResetCardView = ${chatGptResetCardView.toString()};
@@ -764,10 +763,11 @@ async function refresh() {
   var requestedAt = Date.now();
   var seq = ++refreshesIssued;
   try {
-    var [profilesRes, quotaRes, routingRes] = await Promise.all([
+    var [profilesRes, quotaRes, routingRes, displayRes] = await Promise.all([
       fetch('/profiles/list'),
       fetch('/v1/usage/quota/all').catch(function () { return null; }),
       fetch('/settings/api/routing').catch(function () { return null; }),
+      fetch('/settings/api/layout').catch(function () { return null; }),
     ]);
     var profiles = await profilesRes.json();
     var quota = null;
@@ -778,9 +778,14 @@ async function refresh() {
     if (routingRes && routingRes.ok) {
       try { routing = await routingRes.json(); } catch (_) { routing = null; }
     }
+    var display = null;
+    if (displayRes && displayRes.ok) {
+      try { display = await displayRes.json(); } catch (_) { display = null; }
+    }
     if (seq < refreshDrawn) return;
     refreshDrawn = seq;
     if (quota) lastQuota = quota;
+    adoptFreeResetDisplay(display);
     if (routing) {
       lastRouting = routing;
       try { meridianReorder.adopt(routing); } catch (_) { /* keep the last good order */ }
@@ -1137,7 +1142,7 @@ function renderUsageSection(profileQuota, p) {
   var usageTag = cachedTag(profileQuota.stale ? 'cached' : 'live');
   var chatgpt = isChatGptProfile(p);
   var credits = chatgpt ? codexCreditsView(profileQuota.credits, profileQuota) : null;
-  var resets = chatgpt ? null : freeResetView(profileQuota.bankedResets, Date.now(), profileQuota);
+  var resets = chatgpt ? null : shownFreeResets(profileQuota);
 
   var assumed = resetAssumedView(profileQuota.resetAssumed, labelForWindow);
 
@@ -1453,7 +1458,7 @@ function render(data, quotaData, viewOnly) {
     const loginHtml = '<div class="login-slot" id="login-slot-' + attr(p.id) + '"' + (loginPanelOpen(p.id) ? ' data-patch-own' : '') + '></div>';
     if (tableMode) {
       const q = quotaById[p.id];
-      const resets = q && !isChatGptProfile(p) ? freeResetView(q.bankedResets, Date.now(), q) : null;
+      const resets = q && !isChatGptProfile(p) ? shownFreeResets(q) : null;
       const spent = spentSummary(spentById ? spentById.get(p.id) : q && q.spent);
       const refused = refusalSubject(p);
       const cells = meridianTableFacts({

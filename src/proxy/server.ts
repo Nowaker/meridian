@@ -347,7 +347,7 @@ import {
   retryAfterBodyFields,
   OVERLOADED_RETRY_AFTER_SECONDS,
 } from "./retryAfter"
-import { getSetting, setSetting, saveSettings, TELEMETRY_SETTING_LIMITS, type MeridianSettings } from "../settings"
+import { getSetting, isLowFableUsePercent, loadSettings, LOW_FABLE_USE_PERCENT, resolveFableResetDisplay, setSetting, saveSettings, TELEMETRY_SETTING_LIMITS, type MeridianSettings } from "../settings"
 import { headerSettingsResponse, healthHostname, permitsLocalBrowserWrite } from "../headerSettings"
 import { claudeExecutableSettingsResponse } from "./claudeExecutableSettings"
 import { createClaudeProbeOwner } from "./claudeProbeOwnership"
@@ -13601,9 +13601,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return c.json({ ok: true, features: resetChatGptFeatures() })
   })
 
-  // Every page reads this as it is served, so a change shows on the next page
-  // load; nothing has to restart.
-  const layoutSettingsState = () => ({ layout: resolvePageLayout(getSetting("layout")), layouts: PAGE_LAYOUTS })
+  // How the web pages draw. Every page reads the layout as it is served, and
+  // `/` and `/profiles` read the Fable reset settings on each poll, so a change
+  // shows without a restart.
+  const layoutSettingsState = () => {
+    const settings = loadSettings()
+    return { layout: resolvePageLayout(settings.layout), layouts: PAGE_LAYOUTS, ...resolveFableResetDisplay(settings) }
+  }
   app.get("/settings/api/layout", (c) => c.json(layoutSettingsState()))
   app.put("/settings/api/layout", async (c) => {
     let input: unknown
@@ -13611,12 +13615,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (typeof input !== "object" || input === null || Array.isArray(input)) {
       return c.json({ error: "Settings must be a JSON object" }, 400)
     }
-    const { layout } = input as Record<string, unknown>
-    if (layout === null) setSetting("layout", undefined)
-    else if (isPageLayout(layout)) setSetting("layout", layout)
+    // Everything is checked before anything is saved.
+    const { layout, hideLowUseFableResets: hide, lowFableUsePercent: low } = input as Record<string, unknown>
+    const patch: Partial<MeridianSettings> = {}
+    if (layout === null || isPageLayout(layout)) patch.layout = layout ?? undefined
     else if (layout !== undefined) {
       return c.json({ error: `layout must be one of: ${PAGE_LAYOUTS.join(", ")}, or null to unset` }, 400)
     }
+    if (hide === null || typeof hide === "boolean") patch.hideLowUseFableResets = hide ?? undefined
+    else if (hide !== undefined) {
+      return c.json({ error: "hideLowUseFableResets must be a boolean, or null to unset" }, 400)
+    }
+    if (low === null || isLowFableUsePercent(low)) patch.lowFableUsePercent = low ?? undefined
+    else if (low !== undefined) {
+      return c.json({ error: `lowFableUsePercent must be a whole number between ${LOW_FABLE_USE_PERCENT.min} and ${LOW_FABLE_USE_PERCENT.max}, or null to unset` }, 400)
+    }
+    if (Object.keys(patch).length > 0) saveSettings(patch)
     return c.json(layoutSettingsState())
   })
 

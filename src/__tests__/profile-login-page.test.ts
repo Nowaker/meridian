@@ -185,7 +185,7 @@ test("an older /profiles/list answer landing after a newer one is not drawn", as
   const context: Record<string, unknown> = {
     editingProfile: null, removingProfile: null, detailFactFocused: () => false,
     lastQuota: null, lastProfiles: null, lastProfilesRequestedAt: null,
-    meridianReorder: { adopt() {} }, adoptChatGpt() {}, noticeNewChatGptSeats() {},
+    meridianReorder: { adopt() {} }, adoptFreeResetDisplay() {}, adoptChatGpt() {}, noticeNewChatGptSeats() {},
     render: (data: { tag: string }) => { drawn.push(data.tag) },
     document: { getElementById: () => ({ innerHTML: "" }) },
     fetch: async (url: string) => url === "/profiles/list"

@@ -55,8 +55,12 @@ export interface FreeResetView {
   readonly groups: readonly FreeResetGroup[]
 }
 
-/** `quota` is the profile's `/v1/usage/quota/all` entry: its `stale` flag and `seven_day_fable` window. */
-export function freeResetView(raw: unknown, nowMs: number, quota?: unknown): FreeResetView | null {
+/**
+ * `quota` is the profile's `/v1/usage/quota/all` entry: its `stale` flag and
+ * `seven_day_fable` window. `hideFable` leaves the Fable resets out, as though
+ * the account had none.
+ */
+export function freeResetView(raw: unknown, nowMs: number, quota?: unknown, hideFable?: boolean): FreeResetView | null {
   if (typeof raw !== "object" || raw === null) return null
   const banked = raw as { eligible?: unknown; nextGrantId?: unknown; grants?: unknown }
   if (banked.eligible !== true || !Array.isArray(banked.grants)) return null
@@ -92,6 +96,7 @@ export function freeResetView(raw: unknown, nowMs: number, quota?: unknown): Fre
       : g.kind !== undefined ? "unknown"
       : id === "full-reset-2611" ? "full"
       : id !== null && /^launch-2610-fable(-6mo|-12mo)?$/.test(id) ? "fable" : "unknown"
+    if (hideFable === true && kind === "fable") continue
     const providerType = text(g.providerType)
     const description = text(g.description)
     const used = typeof g.percentUsed === "object" && g.percentUsed !== null
@@ -221,6 +226,31 @@ export function freeResetView(raw: unknown, nowMs: number, quota?: unknown): Fre
   return { available, usable, groups }
 }
 
+/**
+ * Whether an account barely uses Fable: its use so far plus the rest of the
+ * week at the same pace stays within `limitPercent` of the weekly Fable
+ * allowance. False when that is not known, so nothing is hidden on a guess.
+ *
+ * The pace is taken at the reading's own time, so an old reading does not look
+ * slower as it ages, and over at least a day, so one request in the first hour
+ * does not project to a full week. `quota` is the profile's
+ * `/v1/usage/quota/all` entry.
+ */
+export function fableUseIsLow(quota: unknown, limitPercent: number, nowMs: number): boolean {
+  if (typeof quota !== "object" || quota === null) return false
+  const DAY = 86_400_000
+  const reading = quota as { windows?: unknown; fetchedAt?: unknown }
+  const window = (Array.isArray(reading.windows) ? reading.windows as unknown[] : []).find(w =>
+    typeof w === "object" && w !== null && (w as { type?: unknown }).type === "seven_day_fable") as { utilization?: unknown; resetsAt?: unknown } | undefined
+  const known = (v: unknown): v is number => typeof v === "number" && isFinite(v)
+  if (!window || !known(window.utilization) || !known(window.resetsAt) || !known(reading.fetchedAt) || window.resetsAt <= nowMs) return false
+  const used = window.utilization * 100
+  const left = Math.max(0, Math.min(7 * DAY, window.resetsAt - reading.fetchedAt))
+  const projected = used + used / Math.max(7 * DAY - left, DAY) * left
+  // The tolerance absorbs rounding only: 0.07 * 100 is not exactly 7.
+  return projected <= limitPercent + 1e-9
+}
+
 export interface ResetAssumedView {
   readonly text: string
   readonly title: string
@@ -274,3 +304,24 @@ export function freeResetOutcomeText(status: number, body: unknown, label?: (win
     text: "Not redeemed: " + error + "." + (answer.indeterminate === true ? " It may have gone through - check the figures before trying again." : ""),
   }
 }
+
+/**
+ * The browser half both pages interpolate. `shownFreeResets` is the only way
+ * either page turns a quota entry into the resets it draws, so a card, its
+ * table row and the other page's card never differ on what is hidden.
+ */
+export const freeResetsJs = `
+var freeResetView = ${freeResetView.toString()};
+var fableUseIsLow = ${fableUseIsLow.toString()};
+var resetAssumedView = ${resetAssumedView.toString()};
+// The display settings of /settings/api/layout, as last read; until then nothing is hidden.
+var freeResetDisplay = { hideLowUseFableResets: false, lowFableUsePercent: 0 };
+function adoptFreeResetDisplay(settings) {
+  if (settings && typeof settings.lowFableUsePercent === 'number') freeResetDisplay = settings;
+}
+function shownFreeResets(quota) {
+  var now = Date.now();
+  return freeResetView(quota.bankedResets, now, quota,
+    freeResetDisplay.hideLowUseFableResets === true && fableUseIsLow(quota, freeResetDisplay.lowFableUsePercent, now));
+}
+`

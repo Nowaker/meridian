@@ -197,6 +197,13 @@ export interface MeridianSettings {
    *  them in a centered column, "wide" spans the window. Read on every page
    *  load, so a change shows on the next reload. */
   layout?: PageLayout
+  /** Leave Fable resets off `/` and `/profiles` for an account on pace to use
+   *  at most `lowFableUsePercent` of its weekly Fable allowance. Display only;
+   *  off unless switched on. */
+  hideLowUseFableResets?: boolean
+  /** What counts as low Fable use, in percent of the week's allowance (default
+   *  25). Kept while `hideLowUseFableResets` is off. */
+  lowFableUsePercent?: number
   /** Which Claude Code executable runs each turn: "system" (default) prefers
    *  the `claude` on PATH, "bundled" the copy Meridian ships with, "custom"
    *  `claudeExecutablePath`. MERIDIAN_CLAUDE_PATH wins over all three. Read
@@ -287,6 +294,23 @@ export const TELEMETRY_SETTING_LIMITS = {
   telemetrySize: { min: 10, max: 1_000_000 },
   diagnosticLogSize: { min: 10, max: 1_000_000 },
 } as const satisfies Record<string, { min: number; max: number }>
+
+/** Accepted range and default of `lowFableUsePercent`. Most accounts use a tenth
+ *  of their Fable or less, so a quarter separates them from the ones that do use it. */
+export const LOW_FABLE_USE_PERCENT = { min: 1, max: 100, default: 25 } as const
+
+export function isLowFableUsePercent(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= LOW_FABLE_USE_PERCENT.min && value <= LOW_FABLE_USE_PERCENT.max
+}
+
+/** The Fable reset display settings in force; a value that is not usable reads as the default. */
+export function resolveFableResetDisplay(settings: MeridianSettings): { hideLowUseFableResets: boolean; lowFableUsePercent: number } {
+  const { hideLowUseFableResets, lowFableUsePercent } = settings
+  return {
+    hideLowUseFableResets: hideLowUseFableResets === true,
+    lowFableUsePercent: isLowFableUsePercent(lowFableUsePercent) ? lowFableUsePercent : LOW_FABLE_USE_PERCENT.default,
+  }
+}
 
 /** Read settings from disk. Returns empty object if file doesn't exist or is invalid. */
 export function loadSettings(): MeridianSettings {

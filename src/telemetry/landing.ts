@@ -5,7 +5,7 @@
  * (usage + est. cost, click to switch the active profile), and a compact
  * 24h traffic strip. Site chrome (logo, nav, status) lives in the shared
  * header from profileBar.ts. Fetches /health, /telemetry/summary,
- * /v1/usage/quota/all, /profiles/list and /settings/api/routing client-side for live data.
+ * /v1/usage/quota/all, /profiles/list, /settings/api/routing and /settings/api/layout client-side for live data.
  */
 
 import { profileBarCss, profileBarHtml, profileBarJs, themeCss } from "./profileBar"
@@ -17,7 +17,7 @@ import { profileLoginStatesCss, profileLoginStatesJs } from "./profileLoginState
 import { profileFullResetsCss, profileFullResetsJs } from "./profileFullResets"
 import { DEFAULT_PROFILE_SORT, PROFILE_SORT_MODES } from "./profileSort"
 import { FADE_FROM, GENERAL_WINDOW_TYPES, SPENT_AT, isUnusableJs } from "./profileSpent"
-import { freeResetView, resetAssumedView } from "./freeResets"
+import { freeResetsJs } from "./freeResets"
 import { domPatchJs } from "./domPatch"
 import { profileCardStatusCss, profileCardStatusJs } from "./profileCardStatus"
 import { ICON_REFRESH_SVG, profileActionsCss, profileActionsJs } from "./profileActions"
@@ -363,8 +363,7 @@ var FADE_FROM=${FADE_FROM};
 var SPENT_AT=${SPENT_AT};
 ${isUnusableJs}
 // Shared with /profiles (freeResets.ts), so both pages count an account's resets alike.
-var freeResetView=${freeResetView.toString()};
-var resetAssumedView=${resetAssumedView.toString()};
+${freeResetsJs}
 // One row per kind, since each clears something different; the row is muted
 // while nothing of its kind can be redeemed, and its note says why.
 function freeResetRows(resets){
@@ -690,7 +689,7 @@ function profileSection(q,s,pl,h){
     var switchable=multi&&p.configured&&!p.isActive&&(chat||(!isPriority&&!follow));
     var showsActive=p.isActive&&!(isPriority&&!chat);
     var credits=chat?codexCreditsView(quota.credits,quota):null;
-    var resets=chat?null:freeResetView(quota.bankedResets,Date.now(),quota);
+    var resets=chat?null:shownFreeResets(quota);
     var assumed=resetAssumedView(quota.resetAssumed,winLabel);
     var sp=spentByProfile[p.id];
     if(tableMode){
@@ -863,16 +862,18 @@ function strip(items){
 async function refresh(){
   if(infoPopOpen())return;
   try{
-    const [health,stats,quota,profiles,routing]=await Promise.all([
+    const [health,stats,quota,profiles,routing,display]=await Promise.all([
       fetch('/health').then(r=>r.json()),
       fetch('/telemetry/summary?window=86400000').then(r=>r.json()),
       fetch('/v1/usage/quota/all').then(r=>r.json()).catch(function(){return null}),
       fetch('/profiles/list').then(r=>r.json()).catch(function(){return null}),
-      fetch('/settings/api/routing').then(r=>r.json()).catch(function(){return null})
+      fetch('/settings/api/routing').then(r=>r.json()).catch(function(){return null}),
+      fetch('/settings/api/layout').then(r=>r.json()).catch(function(){return null})
     ]);
     if(infoPopOpen()||meridianProfileTable.dragging())return;
     if(routing&&!routing.error)lastRouting=routing;
     meridianReorder.adopt(routing);
+    adoptFreeResetDisplay(display);
     render(health,stats,quota,profiles);
   }catch(e){if(!infoPopOpen()&&!meridianProfileTable.dragging())document.getElementById('content').innerHTML='<div style="color:var(--red);padding:40px;text-align:center">Could not connect</div>'}
 }

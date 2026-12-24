@@ -5,6 +5,7 @@
 
 import { profileBarCss, profileBarHtml, profileBarJs, themeCss } from "./profileBar"
 import { envOverrideText, settingRowHtml } from "./settingRow"
+import { LOW_FABLE_USE_PERCENT } from "../settings"
 
 export const settingsPageHtml = `<!DOCTYPE html>
 <html lang="en">
@@ -80,6 +81,9 @@ export const settingsPageHtml = `<!DOCTYPE html>
     margin-left: auto; min-width: 0; max-width: 100%;
   }
   .setting-control > * { max-width: 100%; }
+  /* A row that only matters while the switch above it is on. */
+  .setting-dependent { margin-left: 20px; }
+  .setting-dependent.off .setting-row { opacity: 0.55; }
   .setting-unit { color: var(--muted); font-size: 12px; }
   .setting-desc { font-size: 12px; color: var(--muted); margin-top: 4px; }
   .setting-status { font-size: 12px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
@@ -321,6 +325,16 @@ ${profileBarHtml}
   </p>
   <div class="adapter-card" id="hooks-card">
     <div id="hooks-body">Loading…</div>
+  </div>
+
+  <h1 style="margin-top:40px">Fable Resets</h1>
+  <p class="subtitle" style="max-width:720px;line-height:1.6">
+    A Fable reset gives back Fable usage only, so it is worth little on an account that hardly uses Fable. Home and
+    Profiles can leave it out there. Use is judged by where the week is heading at its pace so far: an account at 6%
+    two days into its week is heading for 21%, which counts as low with the limit at 25%. Full resets always stay.
+  </p>
+  <div class="adapter-card" id="fable-resets-card">
+    <div id="fable-resets-body">Loading…</div>
   </div>
 
   <h1 style="margin-top:40px">Layout</h1>
@@ -1414,6 +1428,54 @@ async function testHooks() {
   setHooksMsg(deliveries.length ? deliveries.length + ' target(s) tried; results below.' : 'No webhook takes hooks.test. Save one first; commands run only for sign-in events.', false);
 }
 
+// The settings as last read, so a change that did not reach Meridian is undone on the page.
+var fableResets = null;
+
+async function loadFableResets() {
+  fableResets = await (await fetch('/settings/api/layout')).json();
+  drawFableResets(fableResets);
+}
+
+function drawFableResets(cfg) {
+  const off = !cfg.hideLowUseFableResets;
+  document.getElementById('fable-resets-body').innerHTML = '<div class="setting-stack">' + settingRowHtml({
+    label: 'Hide Fable resets on accounts that barely use Fable',
+    forId: 'fable-hide',
+    controlHtml: '<input type="checkbox" id="fable-hide"' + (off ? '' : ' checked') + '>',
+  }) + '<div class="setting-dependent' + (off ? ' off' : '') + '">' + settingRowHtml({
+    label: 'Low Fable use: at most this much of the week\u2019s Fable by the time it renews',
+    forId: 'fable-low',
+    controlHtml: '<input type="number" class="setting-input" id="fable-low" value="' + telemetryEsc(cfg.lowFableUsePercent) + '"'
+      + ' min="${LOW_FABLE_USE_PERCENT.min}" max="${LOW_FABLE_USE_PERCENT.max}" step="1"' + (off ? ' disabled' : '') + ' style="width:72px"><span class="setting-unit">%</span>',
+  }) + '</div></div>';
+  document.getElementById('fable-hide').addEventListener('change', (e) => putFableResets({ hideLowUseFableResets: e.target.checked }, 'fable-hide'));
+  document.getElementById('fable-low').addEventListener('change', (e) => {
+    const raw = e.target.value.trim();
+    putFableResets({ lowFableUsePercent: raw === '' ? null : Number(raw) }, 'fable-low');
+  });
+}
+
+async function putFableResets(body, control) {
+  try {
+    const res = await fetch('/settings/api/layout', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.ok) showSaved();
+    else {
+      const err = await res.json().catch(() => ({}));
+      meridianDialog.fail('Could not save the Fable reset settings', err, 'Meridian refused the change (HTTP ' + res.status + ').');
+    }
+    await loadFableResets();
+    // The redraw replaced the control that was just used; someone who tabbed on keeps their place.
+    if (document.activeElement === document.body) document.getElementById(control).focus();
+  } catch {
+    drawFableResets(fableResets);
+    meridianDialog.fail('Could not save the Fable reset settings', null, 'Could not reach Meridian.');
+  }
+}
+
 async function loadLayout() {
   const cfg = await (await fetch('/settings/api/layout')).json();
   const el = document.getElementById('layout-body');
@@ -1455,6 +1517,7 @@ loadUpdates();
 loadClaudeExecutable();
 loadHeaderSettings();
 loadHooks();
+loadFableResets();
 loadLayout();
 ${profileBarJs}
 </script>

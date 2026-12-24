@@ -508,8 +508,8 @@ describe("expiry fact focus survives automatic refresh", () => {
             profilePageHtml.indexOf("function esc(s)", profilePageHtml.indexOf("function detailFactFocused()")))
         : landingHtml.slice(landingHtml.indexOf("function infoPopOpen(){"), landingHtml.indexOf("function profileSection(q,s,pl,h)"))
           + landingHtml.slice(landingHtml.indexOf("async function refresh(){"), landingHtml.indexOf("function tokens(v)"))
-      const refresh = new Function("document", "fetch", "render", "meridianReorder", "meridianProfileTable",
-        source + "\nreturn refresh;")(document, fetch, () => { renders++ }, { adopt: () => {} }, { dragging: () => false }) as () => Promise<void>
+      const refresh = new Function("document", "fetch", "render", "meridianReorder", "meridianProfileTable", "adoptFreeResetDisplay",
+        source + "\nreturn refresh;")(document, fetch, () => { renders++ }, { adopt: () => {} }, { dragging: () => false }, () => {}) as () => Promise<void>
       return {
         refresh, resolve: () => resolve(response), reject: () => reject(new Error("fixture unavailable")),
         focus: () => { focused = true }, blur: () => { focused = false }, hover: () => { hovered = true }, content, document,

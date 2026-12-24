@@ -13,7 +13,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 
 const { createProxyServer } = await import("../proxy/server")
-const { getSetting } = await import("../settings")
+const { getSetting, resolveFableResetDisplay } = await import("../settings")
 const { PAGE_LAYOUTS, resolvePageLayout, withPageLayout } = await import("../telemetry/pageLayout")
 const { landingHtml } = await import("../telemetry/landing")
 const { providerPageHtml } = await import("../telemetry/providerPage")
@@ -63,7 +63,7 @@ describe("layout settings routes", () => {
   })
 
   const get = async () =>
-    await (await app.fetch(new Request("http://localhost/settings/api/layout"))).json() as { layout: string; layouts: string[] }
+    await (await app.fetch(new Request("http://localhost/settings/api/layout"))).json() as { layout: string; layouts: string[]; hideLowUseFableResets: boolean; lowFableUsePercent: number }
 
   const put = (body: unknown) =>
     app.fetch(new Request("http://localhost/settings/api/layout", {
@@ -79,7 +79,7 @@ describe("layout settings routes", () => {
   }
 
   it("is contained until someone chooses otherwise, and says what it accepts", async () => {
-    expect(await get()).toEqual({ layout: "contained", layouts: [...PAGE_LAYOUTS] })
+    expect(await get()).toEqual({ layout: "contained", layouts: [...PAGE_LAYOUTS], hideLowUseFableResets: false, lowFableUsePercent: 25 })
     for (const path of PAGES) expect(await page(path), path).not.toContain("<html data-layout")
   })
 
@@ -108,6 +108,34 @@ describe("layout settings routes", () => {
 
     expect(response.status).toBe(400)
     expect(getSetting("layout")).toBe("wide")
+  })
+
+  it("saves the Fable reset settings on their own, keeps the percentage while hiding is off, and null unsets each", async () => {
+    await put({ layout: "wide" })
+    expect(await (await put({ hideLowUseFableResets: true, lowFableUsePercent: 10 })).json())
+      .toMatchObject({ layout: "wide", hideLowUseFableResets: true, lowFableUsePercent: 10 })
+    expect(await (await put({ hideLowUseFableResets: false })).json()).toMatchObject({ hideLowUseFableResets: false, lowFableUsePercent: 10 })
+    expect([getSetting("hideLowUseFableResets"), getSetting("lowFableUsePercent")]).toEqual([false, 10])
+    await put({ hideLowUseFableResets: null, lowFableUsePercent: null })
+    expect(await get()).toMatchObject({ layout: "wide", hideLowUseFableResets: false, lowFableUsePercent: 25 })
+    expect([getSetting("hideLowUseFableResets"), getSetting("lowFableUsePercent")]).toEqual([undefined, undefined])
+  })
+
+  it("rejects a bad Fable reset setting by name and saves nothing from that request", async () => {
+    for (const value of [0, 101, 2.5, "25", true]) {
+      const response = await put({ layout: "wide", hideLowUseFableResets: true, lowFableUsePercent: value })
+      expect(response.status).toBe(400)
+      expect(await response.json()).toEqual({ error: "lowFableUsePercent must be a whole number between 1 and 100, or null to unset" })
+    }
+    const response = await put({ hideLowUseFableResets: "yes", lowFableUsePercent: 10 })
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({ error: "hideLowUseFableResets must be a boolean, or null to unset" })
+    expect(await get()).toMatchObject({ layout: "contained", hideLowUseFableResets: false, lowFableUsePercent: 25 })
+  })
+
+  it("reads a hand-edited Fable reset setting it cannot use as the default", () => {
+    expect(resolveFableResetDisplay(JSON.parse('{"hideLowUseFableResets":"yes","lowFableUsePercent":250}'))).toEqual({ hideLowUseFableResets: false, lowFableUsePercent: 25 })
+    expect(resolveFableResetDisplay({ hideLowUseFableResets: true, lowFableUsePercent: 100 })).toEqual({ hideLowUseFableResets: true, lowFableUsePercent: 100 })
   })
 
   it("answers a malformed or non-object body with 400, not 500", async () => {
