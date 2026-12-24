@@ -8,7 +8,7 @@
  * disagree about how many resets of each kind an account has or whether one
  * can be redeemed.
  *
- * Both functions are serialized with `.toString()` into the pages' inline
+ * All of them are serialized with `.toString()` into the pages' inline
  * scripts (the buildBadge.ts pattern), so each must stay self-contained: no
  * references to anything outside its own body. They take `unknown` because
  * the browser hands them raw JSON; a grant that cannot be read is skipped.
@@ -219,6 +219,29 @@ export function freeResetView(raw: unknown, nowMs: number, quota?: unknown): Fre
     usable += g.usable
   }
   return { available, usable, groups }
+}
+
+export interface ResetAssumedView {
+  readonly text: string
+  readonly title: string
+  /** Window types whose 0% is assumed rather than read. */
+  readonly windows: readonly string[]
+}
+
+/**
+ * The mark on an account whose reset no reading has confirmed yet, from its
+ * entry's `resetAssumed`; null without one. `label` names a window.
+ */
+export function resetAssumedView(raw: unknown, label: (window: string) => string): ResetAssumedView | null {
+  if (typeof raw !== "object" || raw === null) return null
+  const { at, windows: named } = raw as { at?: unknown; windows?: unknown }
+  if (typeof at !== "number" || !isFinite(at)) return null
+  const windows = Array.isArray(named) ? named.filter((w): w is string => typeof w === "string") : []
+  const used = "A reset was used at " + new Date(at).toLocaleString() + ". "
+  return windows.length === 0
+    ? { text: "reset used, first reading pending", title: used + "Meridian had no reading of this account before it and is waiting for the first.", windows }
+    : { text: "reset used, not confirmed yet", title: used + windows.map(w => label(w)).join(", ")
+        + " assumed to be at 0% until Anthropic confirms it; other figures are from the last reading before it.", windows }
 }
 
 /** What /profiles says after `POST /v1/usage/quota/reset` answers `status` with `body`; `label` names a window. */

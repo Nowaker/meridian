@@ -177,6 +177,10 @@ at its provider, so card CSS never names one.
     with 0% Fable used: "Full reset 1 · all usable now · expires in 24d
     [Redeem full reset]", then a muted "Fable reset 3 · no Fable usage to
     give back right now · next expires in 12d" with no button.
+- **Reset used, not confirmed yet:** after a redeem, the cleared windows show
+  0% with one muted mark saying so where the card names its reading's age. It
+  is information, never yellow or red, and its tooltip names the time and the
+  assumed windows.
 - **ChatGPT banked resets:** on `/profiles` a seat with banked resets shows a
   "Banked resets" block below its usage: the count in green when the seat can
   redeem here (muted otherwise), "soonest expires <time>", and a small blue

@@ -100,9 +100,23 @@ Only `result: "reset"` confirms redemption. Other results are `already_used`,
 Times are epoch milliseconds, or `null` when unavailable; timezone-free provider
 timestamps are UTC. Invalid optional metadata becomes unknown without hiding
 a confirmed `result: "reset"`.
-Confirmed resets and `already_used` outcomes invalidate the selected account's
-cached usage. Superseded quota polls join the current read rather than reporting
-a false upstream failure.
+An `already_used` or uncertain outcome invalidates the selected account's cached
+usage. Superseded quota polls join the current read rather than reporting a false
+upstream failure.
+
+A confirmed reset instead corrects the cached usage, because Anthropic often
+refuses the next usage read for a while. Until a read succeeds, the account's
+entry in `/v1/usage/quota/all` is its last reading with the cleared windows at 0
+and the spent grant counted down, plus:
+
+```json
+{ "stale": true, "fetchedAt": 1798142400000, "resetAssumed": { "at": 1798142400000, "windows": ["seven_day", "seven_day_fable"] } }
+```
+
+`resetAssumed` names the windows Meridian set to 0 and when; Anthropic has not
+confirmed them. `fetchedAt` is the time of the reset, and the other windows are
+from the reading before it. With no earlier reading `resetAssumed.windows` and the
+entry's `windows` are empty. The field disappears with the next successful reading.
 
 Only a confirmed reset clears local SDK windows explicitly listed in `cleared`
 and matching reported refusal state. Uncleared weekly/model limits and independent

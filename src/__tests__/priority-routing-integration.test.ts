@@ -3467,7 +3467,7 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     expect(resetRequests).toEqual([])
   })
 
-  it("targets a named account instead of the active default and invalidates only that account's usage", async () => {
+  it("targets a named account instead of the active default and corrects only that account's usage", async () => {
     const { app, workDir, personalDir } = createReauthTestApp()
     for (const [profileId, directory] of [["work", workDir], ["personal", personalDir]] as const) {
       await seedResetCredentials(directory, `fake-${profileId}-token`)
@@ -3484,11 +3484,12 @@ describe("re-authenticated profile unbenching (#1385)", () => {
     expect(response.status).toBe(200)
     expect(credentialDirs).toEqual([personalDir])
     expect(resetRequests).toEqual([expect.objectContaining({ authorization: "Bearer fake-personal-token" })])
-    expect(peekOAuthUsage("personal")).toBeUndefined()
-    expect(peekOAuthUsage("work")).toBeDefined()
+    expect(peekOAuthUsage("personal")).toMatchObject({ windows: [{ type: "five_hour", utilization: 0, resetsAt: null }], stale: true, resetAssumed: { windows: ["five_hour"] } })
+    expect(peekOAuthUsage("work")?.windows).toMatchObject([{ type: "five_hour", utilization: 1 }])
+    expect(peekOAuthUsage("work")).not.toHaveProperty("resetAssumed")
   })
 
-  it("targets explicit single-account default credentials and invalidates the unscoped usage cache", async () => {
+  it("targets explicit single-account default credentials and corrects the unscoped usage cache", async () => {
     const directory = join(tempDir, "prof-default")
     await seedResetCredentials(directory, "fake-default-token")
     resetOAuthUsageCache()
@@ -3507,7 +3508,7 @@ describe("re-authenticated profile unbenching (#1385)", () => {
       authorization: "Bearer fake-default-token",
       url: "https://api.anthropic.com/api/organizations/00000000-0000-4000-8000-000000000001/reset_rate_limits",
     })])
-    expect(peekOAuthUsage()).toBeUndefined()
+    expect(peekOAuthUsage()).toMatchObject({ windows: [{ type: "five_hour", utilization: 0, resetsAt: null }], stale: true, resetAssumed: { windows: ["five_hour"] } })
     resetOAuthUsageCache()
   })
 

@@ -145,9 +145,11 @@ Record what Meridian did and show it to the operator:
   poll is held while a redeem is in flight, and the outcome stays in the
   block of the kind it was for (or in a block of its own once that kind is
   used up) for two minutes, so the poll that follows does not wipe it. The
-  route clears the profile's cached usage after a reset, so the next read of
-  `/v1/usage/quota/all` (the page's refresh, or Vibeterm's re-check) shows
-  the new state.
+  route corrects the profile's cached usage after a confirmed reset
+  (profiles-routing.spec.md), so the next read of `/v1/usage/quota/all` shows
+  the new state even while Anthropic refuses usage reads.
+
+- **A reset that no reading confirms yet is marked once per account** (`resetAssumedView` in `freeResets.ts`, from the entry's `resetAssumed`). The windows it cleared are drawn at 0% with the muted mark "reset used, not confirmed yet"; its tooltip names the time and the assumed windows. On `/profiles` the mark stands where the reading's age does, assumed windows are tagged "(assumed)" and the others "(cached)"; on `/` it is one line under the figures; in the table it replaces "Last reading" in the assumed cells. A rate limit adds no failed-check line beside it, any other failure does. With no reading before the reset both pages say "reset used, first reading pending". An account without figures or mark says "no current reading", never that there has not been one, because an uncertain reset drops the last reading too.
 
 - **A ChatGPT seat's banked resets on `/profiles`** (`chatGptResets.ts`): a
   "Banked resets" block under the seat's usage, with the count and the

@@ -35,6 +35,9 @@ import { followedUsageSnapshot } from "./followUsage"
 import { bundledClaudeCodeVersion } from "./models"
 import { parseResetGrantMetadata, type OAuthBankedResetGrant, type OAuthBankedResets } from "./oauthResetGrants"
 import { classifyConnectionError } from "./upstreamReachability"
+import { claudeFamilyAllowanceBuckets } from "./freshPlanExhaustion"
+import { rateLimitStore } from "./rateLimitStore"
+import { newestClaudeWindows } from "./usageReserve"
 
 export type { OAuthBankedResetGrant, OAuthBankedResets } from "./oauthResetGrants"
 
@@ -135,8 +138,20 @@ export interface OAuthUsageSnapshot {
   bankedResets: OAuthBankedResets | null
   fetchedAt: number
   /** Set when this is a previous snapshot served because a fresh fetch
-   *  failed transiently (credential-read blip, upstream error). */
+   *  failed transiently (credential-read blip, upstream error), and on one
+   *  carrying `resetAssumed`. */
   stale?: boolean
+  resetAssumed?: ResetAssumed
+}
+
+/**
+ * A redeemed reset no usage reading has confirmed yet. `windows` are the
+ * window types Meridian set to 0 on the strength of the redeem's own answer;
+ * every other figure is the last reading's. See profiles-routing.spec.md.
+ */
+export interface ResetAssumed {
+  readonly at: number
+  readonly windows: readonly string[]
 }
 
 /**
@@ -183,6 +198,8 @@ export interface OAuthUsageResult extends RawUsageResult {
    *  point `staleOr` stops serving it as `snapshot`. Lets a display keep the
    *  last known numbers, labelled, instead of blanking. */
   lastGood: OAuthUsageSnapshot | null
+  /** A reset redeemed while there was no reading to correct. */
+  resetAssumed?: ResetAssumed
 }
 
 /** The per-profile usage shape the quota routes serve. */
@@ -196,6 +213,8 @@ export interface UsageEntryFields {
   stale: boolean
   error: OAuthUsageError | null
   failure: OAuthUsageFailure | null
+  /** Present from a confirmed reset until the next successful reading. */
+  resetAssumed?: ResetAssumed
 }
 
 /**
@@ -213,6 +232,7 @@ export interface UsageEntryFields {
  */
 export function toUsageEntry(result: OAuthUsageResult): UsageEntryFields {
   const shown = result.snapshot ?? result.lastGood
+  const resetAssumed = shown ? shown.resetAssumed : result.resetAssumed
   return {
     windows: shown?.windows ?? [],
     extraUsage: shown?.extraUsage ?? null,
@@ -221,6 +241,7 @@ export function toUsageEntry(result: OAuthUsageResult): UsageEntryFields {
     stale: shown != null && (result.snapshot === null || result.snapshot.stale === true),
     error: result.error,
     failure: result.failure,
+    ...(resetAssumed ? { resetAssumed } : {}),
   }
 }
 
@@ -257,6 +278,8 @@ const RATE_LIMIT_BACKOFF_MAX_MS = 15 * 60_000
 
 /** Per-profile cache. Key = profileId (or DEFAULT_KEY for the unscoped default). */
 const cacheByProfile = new Map<string, OAuthUsageSnapshot>()
+/** Confirmed resets of profiles that had no reading to correct. */
+const unreadResetByProfile = new Map<string, ResetAssumed>()
 const inflightByProfile = new Map<string, Promise<RawUsageResult>>()
 const rateLimitedUntilByProfile = new Map<string, number>()
 const rateLimitBackoffByProfile = new Map<string, number>()
@@ -276,11 +299,20 @@ function recordFailure(cacheKey: string, reason: OAuthUsageError): void {
   })
 }
 
+/** File a reading taken by a check that succeeded; it ends whatever stood in for one. */
+function storeReading(cacheKey: string, snapshot: OAuthUsageSnapshot): void {
+  cacheByProfile.set(cacheKey, snapshot)
+  unreadResetByProfile.delete(cacheKey)
+  failureByProfile.delete(cacheKey)
+}
+
 function withProvenance(cacheKey: string, result: RawUsageResult): OAuthUsageResult {
+  const unreadReset = unreadResetByProfile.get(cacheKey)
   return {
     ...result,
     failure: failureByProfile.get(cacheKey) ?? null,
     lastGood: cacheByProfile.get(cacheKey) ?? null,
+    ...(unreadReset ? { resetAssumed: unreadReset } : {}),
   }
 }
 
@@ -601,9 +633,70 @@ export type OAuthResetResult = OAuthResetFailure | {
   }
 }
 
+/** The unscoped account is cached under its own key and under `default`. */
+const resetCacheKeys = (profileId?: string | null): string[] => profileId == null ? [DEFAULT_KEY, "default"] : [profileId]
+
 function invalidateResetUsage(profileId?: string | null): void {
-  clearOAuthUsageForProfile(profileId)
-  if (profileId == null) clearOAuthUsageForProfile("default")
+  for (const key of resetCacheKeys(profileId)) clearOAuthUsageForProfile(key)
+}
+
+const FIVE_HOUR = "five_hour"
+
+/**
+ * What a profile's figures most likely are right after a confirmed reset: the
+ * last reading with the cleared windows at 0 and the spent grant counted down.
+ * Null when nothing says which windows were cleared.
+ *
+ * It is dated at the reset, so nothing observed before it (an SDK limit event,
+ * a followed instance's copy) outranks the zeros, and `stale`, so nothing that
+ * needs proof takes them for a reading. The windows the reset left alone take
+ * any newer SDK observation first, since that date would otherwise hide it.
+ */
+function readingAfterReset(
+  last: OAuthUsageSnapshot,
+  sdk: Parameters<typeof newestClaudeWindows>[1],
+  grantId: string,
+  outcome: { cleared: readonly string[]; resetsLeft: number | null; weeklyResetsAt: number | null },
+  at: number,
+): OAuthUsageSnapshot | null {
+  const cleared = outcome.cleared.length > 0 ? outcome.cleared
+    : last.bankedResets?.grants.find(grant => grant.id === grantId)?.clears ?? []
+  if (cleared.length === 0) return null
+  // The provider names Fable's weekly allowance differently in a reset than in a reading.
+  const fable = claudeFamilyAllowanceBuckets("fable")
+  const clears = (type: string) => cleared.includes(type) || (fable.includes(type) && cleared.some(name => fable.includes(name)))
+  const observed = new Map(newestClaudeWindows(last, sdk).map(window => [window.type, window]))
+  const windows = last.windows.map((window): OAuthUsageWindow => clears(window.type)
+    ? { type: window.type, utilization: 0, resetsAt: window.type === FIVE_HOUR ? null : outcome.weeklyResetsAt ?? window.resetsAt }
+    : { type: window.type, utilization: observed.get(window.type)?.utilization ?? null, resetsAt: observed.get(window.type)?.resetsAt ?? null })
+  const banked = last.bankedResets
+  const grants = banked?.grants.map(grant => {
+    if (grant.id !== grantId) return grant
+    const resetsLeft = outcome.resetsLeft ?? Math.max(0, grant.resetsLeft - 1)
+    return { ...grant, resetsLeft, usableNow: resetsLeft === 0 ? false : grant.usableNow }
+  })
+  const spent = grants?.some(grant => grant.id === grantId && grant.resetsLeft === 0)
+  return {
+    ...last,
+    windows,
+    bankedResets: banked && grants ? { ...banked, grants, nextGrantId: spent && banked.nextGrantId === grantId ? null : banked.nextGrantId } : null,
+    fetchedAt: at,
+    stale: true,
+    resetAssumed: { at, windows: [...new Set([...(last.resetAssumed?.windows ?? []), ...windows.map(w => w.type).filter(clears)])] },
+  }
+}
+
+/** Replace the cached reading, and drop any read still running, after `result: "reset"`. */
+function assumeResetUsage(profileId: string | null | undefined, grantId: string, outcome: Parameters<typeof readingAfterReset>[3]): void {
+  const keys = resetCacheKeys(profileId)
+  const last = keys.flatMap(key => cacheByProfile.get(key) ?? []).sort((a, b) => b.fetchedAt - a.fetchedAt)[0]
+  const at = Date.now()
+  const assumed = last ? readingAfterReset(last, rateLimitStore.getAll(profileId ?? "default"), grantId, outcome, at) : null
+  invalidateResetUsage(profileId)
+  for (const key of keys) {
+    if (assumed) cacheByProfile.set(key, assumed)
+    else unreadResetByProfile.set(key, { at, windows: [] })
+  }
 }
 
 function fail(status: OAuthResetFailure["status"], code: OAuthResetFailureCode, message: string, indeterminate = false): OAuthResetFailure {
@@ -677,15 +770,17 @@ export async function redeemOAuthQuotaReset(
       return afterDispatch(fail(502, "invalid_response", "Reset response was invalid; outcome is unknown", true))
     }
     const value = result.data
-    if (value.result === "reset" || value.result === "already_used") invalidateResetUsage(opts?.profileId)
-    return { ok: true, outcome: {
+    const outcome = {
       result: value.result,
       reason: typeof value.reason === "string" ? value.reason : null,
       resetsLeft: typeof value.resets_left === "number" && Number.isSafeInteger(value.resets_left) && value.resets_left >= 0 ? value.resets_left : null,
       cleared: value.cleared,
       weeklyResetsAt: parseResetDate(value.weekly_resets_at),
       cooldownUntil: parseResetDate(value.cooldown_until),
-    } }
+    }
+    if (outcome.result === "reset") assumeResetUsage(opts?.profileId, input.grantId, outcome)
+    else if (outcome.result === "already_used") invalidateResetUsage(opts?.profileId)
+    return { ok: true, outcome }
   } catch {
     invalidateResetUsage(opts?.profileId)
     return afterDispatch(fail(502, "reset_indeterminate", "Reset outcome is unknown; do not automatically retry", true))
@@ -859,7 +954,8 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
 
   if (!opts?.force) {
     const cached = cacheByProfile.get(cacheKey)
-    if (cached && Date.now() - cached.fetchedAt < ttl) return { snapshot: cached, error: null }
+    // An assumed reading is no answer to a poll: the check it waits for runs now.
+    if (cached && !cached.resetAssumed && Date.now() - cached.fetchedAt < ttl) return { snapshot: cached, error: null }
   }
   const existing = inflightByProfile.get(cacheKey)
   if (existing) return existing
@@ -873,11 +969,10 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
   // A forced read wants this account's figures now (a limit just hit, a new
   // login), not a copy that may be minutes old.
   const followed = opts?.force ? undefined : followedUsageSnapshot(opts?.profileId ?? "default")
-  if (followed) {
+  if (followed && followed.fetchedAt >= (unreadResetByProfile.get(cacheKey)?.at ?? 0)) {
     const local = cacheByProfile.get(cacheKey)
     if (local && local.fetchedAt > followed.fetchedAt) return { snapshot: local, error: null }
-    cacheByProfile.set(cacheKey, followed)
-    failureByProfile.delete(cacheKey)
+    storeReading(cacheKey, followed)
     return { snapshot: followed, error: null }
   }
 
@@ -960,10 +1055,9 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
 
       rateLimitedUntilByProfile.delete(cacheKey)
       rateLimitBackoffByProfile.delete(cacheKey)
-      failureByProfile.delete(cacheKey)
       const snapshot = buildSnapshot(result)
       usageTokenDigests.set(snapshot, createHash("sha256").update(token).digest("hex"))
-      cacheByProfile.set(cacheKey, snapshot)
+      storeReading(cacheKey, snapshot)
       return { snapshot, error: null }
     } catch (err) {
       claudeLog("oauth_usage.fetch_failed", { profile: cacheKey, error: err instanceof Error ? err.message : String(err) })
@@ -1009,6 +1103,7 @@ export function peekLastGoodOAuthUsage(profileId: string, tokenDigest?: string):
 export function clearOAuthUsageForProfile(profileId?: string | null): void {
   const key = profileId ?? DEFAULT_KEY
   cacheByProfile.delete(key)
+  unreadResetByProfile.delete(key)
   inflightByProfile.delete(key)
   rateLimitedUntilByProfile.delete(key)
   rateLimitBackoffByProfile.delete(key)
@@ -1020,6 +1115,7 @@ export function clearOAuthUsageForProfile(profileId?: string | null): void {
 /** Test-only / shutdown helper — clears all cached snapshots and pending fetches. */
 export function resetOAuthUsageCache(): void {
   cacheByProfile.clear()
+  unreadResetByProfile.clear()
   inflightByProfile.clear()
   rateLimitedUntilByProfile.clear()
   rateLimitBackoffByProfile.clear()

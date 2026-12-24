@@ -30,7 +30,7 @@
 
 import { followTarget } from "./followActive"
 import { claudeLog } from "../logger"
-import type { OAuthBankedResets, OAuthExtraUsageInfo, OAuthUsageSnapshot, OAuthUsageWindow } from "./oauthUsage"
+import type { OAuthBankedResets, OAuthExtraUsageInfo, OAuthUsageSnapshot, OAuthUsageWindow, ResetAssumed } from "./oauthUsage"
 
 /**
  * Poll cadence.
@@ -106,6 +106,13 @@ function readBankedResets(raw: unknown): OAuthBankedResets | null {
   return raw as OAuthBankedResets
 }
 
+function readResetAssumed(raw: unknown): ResetAssumed | null {
+  if (!raw || typeof raw !== "object") return null
+  const { at, windows } = raw as { at?: unknown; windows?: unknown }
+  if (asFiniteOrNull(at) === null || !Array.isArray(windows)) return null
+  return { at: at as number, windows: windows.filter((type): type is string => typeof type === "string") }
+}
+
 /**
  * Pure: the usable snapshots in a `/v1/usage/quota/all` body.
  *
@@ -132,6 +139,7 @@ export function readFollowedUsage(body: unknown): Map<string, OAuthUsageSnapshot
       fetchedAt?: unknown
       stale?: unknown
       error?: unknown
+      resetAssumed?: unknown
     }
     const id = typeof entry.id === "string" ? entry.id : undefined
     if (!id || (entry.error != null && entry.error !== "")) continue
@@ -150,12 +158,14 @@ export function readFollowedUsage(body: unknown): Map<string, OAuthUsageSnapshot
     }
     if (windows.length === 0) continue
 
+    const resetAssumed = readResetAssumed(entry.resetAssumed)
     out.set(id, {
       windows,
       extraUsage: readExtraUsage(entry.extraUsage),
       bankedResets: readBankedResets(entry.bankedResets),
       fetchedAt: asFiniteOrNull(entry.fetchedAt) ?? Date.now(),
       ...(entry.stale === true ? { stale: true } : {}),
+      ...(resetAssumed ? { resetAssumed } : {}),
     })
   }
   return out

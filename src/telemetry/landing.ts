@@ -17,7 +17,7 @@ import { profileLoginStatesCss, profileLoginStatesJs } from "./profileLoginState
 import { profileFullResetsCss, profileFullResetsJs } from "./profileFullResets"
 import { DEFAULT_PROFILE_SORT, PROFILE_SORT_MODES } from "./profileSort"
 import { FADE_FROM, GENERAL_WINDOW_TYPES, SPENT_AT, isUnusableJs } from "./profileSpent"
-import { freeResetView } from "./freeResets"
+import { freeResetView, resetAssumedView } from "./freeResets"
 import { domPatchJs } from "./domPatch"
 import { profileCardStatusCss, profileCardStatusJs } from "./profileCardStatus"
 import { ICON_REFRESH_SVG, profileActionsCss, profileActionsJs } from "./profileActions"
@@ -364,6 +364,7 @@ var SPENT_AT=${SPENT_AT};
 ${isUnusableJs}
 // Shared with /profiles (freeResets.ts), so both pages count an account's resets alike.
 var freeResetView=${freeResetView.toString()};
+var resetAssumedView=${resetAssumedView.toString()};
 // One row per kind, since each clears something different; the row is muted
 // while nothing of its kind can be redeemed, and its note says why.
 function freeResetRows(resets){
@@ -690,6 +691,7 @@ function profileSection(q,s,pl,h){
     var showsActive=p.isActive&&!(isPriority&&!chat);
     var credits=chat?codexCreditsView(quota.credits,quota):null;
     var resets=chat?null:freeResetView(quota.bankedResets,Date.now(),quota);
+    var assumed=resetAssumedView(quota.resetAssumed,winLabel);
     var sp=spentByProfile[p.id];
     if(tableMode){
       var entry=p.entry||p;
@@ -705,7 +707,7 @@ function profileSection(q,s,pl,h){
       var name=p.label||p.id;
       var cells=meridianTableFacts({profile:entry,quota:quota,name:name,provider:slot.provider,
         login:p.configured?loginStates[i]:h?.auth?.loggedIn?'authenticated':null,active:!!p.isActive,routing:pl&&pl.routing,forced:entry.forced,
-        resetView:resets,spentLabel:spentLabel,spentDetail:spentDetail,routingDetail:routingDetail});
+        resetView:resets,resetAssumed:assumed,spentLabel:spentLabel,spentDetail:spentDetail,routingDetail:routingDetail});
       if(p.configured)cells.name.html='<a href="'+esc(profileHref(p.id))+'">'+esc(name)+'</a>';
       if(cost)cells.cost={value:cost.estimatedUsd,html:esc(usd(cost.estimatedUsd))+'<span class="profile-table-note">'+cost.requests+' requests · 24h</span>'};
       if(credits)cells.credits={value:quota.credits?.unlimited?null:quota.credits?.balance??null,html:esc(credits.value)+'<span class="profile-table-note">'
@@ -746,9 +748,10 @@ function profileSection(q,s,pl,h){
         +'<span class="w-pct" style="color:'+paceColor(pc)+'">'+deltaLabel+'</span>'
         +'<span class="w-reset">'+(pc.status==='over'?'runs out before reset':pc.proj!=null?'~'+pc.proj+'% by reset':'')+'</span></div>';
     }
+    if(assumed)rows+='<div class="usage-row credits-row" title="'+esc(assumed.title)+'"><span class="w-credits-note credits-pace">'+esc(assumed.text)+'</span></div>';
     if(!rows){
       var gap=chat?chatGptUsageGap(quota.error):'';
-      rows='<div class="no-usage">'+(gap?'no reading \u2014 '+esc(gap):'no usage data yet')+'</div>';
+      rows='<div class="no-usage">'+(gap?'no reading \u2014 '+esc(gap):'no current reading')+'</div>';
     }
     // The same facts as the /profiles card's credits block, from the same view.
     if(credits)rows+='<div class="usage-row credits-row" title="'+esc(credits.note)+'"><span class="w-label">credits</span>'

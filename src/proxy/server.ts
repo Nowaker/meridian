@@ -2600,7 +2600,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   /** Already-observed facts only: never fetches. */
   function profileDrawsExtraUsage(profileId: string): boolean {
-    const oauth = peekOAuthUsage(profileId)
+    const reading = peekOAuthUsage(profileId)
+    // An assumed reading says something new about the plan only when the week
+    // itself was reset; otherwise what the SDK last reported stands.
+    const oauth = reading?.resetAssumed && !reading.resetAssumed.windows.includes(WEEKLY_RESERVE_WINDOW) ? undefined : reading
     return drawsExtraUsage({
       sdk: rateLimitStore.getAll(profileId),
       oauth: oauth && {

@@ -1,7 +1,7 @@
 import { LOGIN_STATES } from "./profileLoginStates"
 import { PROFILE_PROVIDERS } from "./profileProviders"
 import { formatExtraUsage, formatExtraUsageAmount, formatResetCountdown, classifyUtilization } from "./profileUsage"
-import type { FreeResetView } from "./freeResets"
+import type { FreeResetView, ResetAssumedView } from "./freeResets"
 
 type Cell = { readonly value: number | string | null; readonly html?: string }
 type Input = {
@@ -15,6 +15,7 @@ type Input = {
     readonly extraUsage?: Parameters<typeof formatExtraUsage>[0]
     readonly stale?: boolean
   }
+  readonly resetAssumed?: ResetAssumedView | null
   readonly spentLabel?: string | null
   readonly spentDetail?: string | null
   readonly routingDetail?: string | null
@@ -39,10 +40,15 @@ function tableFacts(input: Input, format: {
         + esc(reset > Date.now() ? 'Resets ' + format.countdown(reset) : 'Reset at ' + new Date(reset).toLocaleString()) + '</time>'
       : ""
     const value = utilization != null && Number.isFinite(utilization) ? utilization * 100 : null
-    if (value === null && !note) return { value }
+    // An unread account's mark goes on the weekly cell, the one every plan has.
+    const assumed = input.resetAssumed
+    const marked = assumed && (assumed.windows.length === 0 ? type === 'seven_day' : assumed.windows.includes(type)) ? assumed : null
+    if (value === null && !note && !marked) return { value }
     const reading = value === null ? "\u2014" : Math.round(value) + "%"
-    return { value, html: reading + (note || input.quota?.stale
-      ? '<span class="profile-table-note">' + note + (input.quota?.stale ? (note ? ' · ' : '') + 'Last reading' : '') + '</span>' : '') }
+    const source = marked ? '<span title="' + esc(marked.title) + '">' + esc(marked.text.charAt(0).toUpperCase() + marked.text.slice(1)) + '</span>'
+      : input.quota?.stale ? 'Last reading' : ''
+    return { value, html: reading + (note || source
+      ? '<span class="profile-table-note">' + note + (note && source ? ' · ' : '') + source + '</span>' : '') }
   }
   const extra = format.extra(input.quota?.extraUsage)
   const pointer = (): string => {

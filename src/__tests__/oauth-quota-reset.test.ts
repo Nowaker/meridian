@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
-import { clearOAuthUsageForProfile, fetchOAuthUsage, fetchOAuthUsageResult, oauthUserAgent, peekOAuthUsage, redeemOAuthQuotaReset, redeemOAuthQuotaResetOnce, resetOAuthUsageCache } from "../proxy/oauthUsage"
+import { clearOAuthUsageForProfile, fetchOAuthUsage, fetchOAuthUsageResult, oauthUserAgent, peekOAuthUsage, redeemOAuthQuotaReset, redeemOAuthQuotaResetOnce, resetOAuthUsageCache, toUsageEntry } from "../proxy/oauthUsage"
+import { readFollowedUsage, resetFollowedUsage, setFollowedUsageForTesting } from "../proxy/followUsage"
+import { rateLimitStore } from "../proxy/rateLimitStore"
+import { newestClaudeWindows } from "../proxy/usageReserve"
 import type { CredentialStore } from "../proxy/tokenRefresh"
 
 const input = { profile: "work", grantId: "grant_1", requestId: "Request-1" }
@@ -11,6 +14,8 @@ const store: CredentialStore = {
 const options = { store, profileId: "work", refreshImpl: async () => { throw new Error("Unexpected refresh") } }
 afterEach(() => {
   resetOAuthUsageCache()
+  resetFollowedUsage()
+  rateLimitStore.clear()
   setSystemTime()
 })
 
@@ -418,5 +423,159 @@ describe("single-flight and request-ID replay", () => {
     expect(await redeemOAuthQuotaResetOnce({ ...input, requestId: "Request-1" }, { ...options, fetchImpl })).toMatchObject({ replayed: true })
     expect(await redeemOAuthQuotaResetOnce({ ...input, requestId: "Request-0" }, { ...options, fetchImpl })).toMatchObject({ replayed: false })
     expect(counts.posts).toBe(258)
+  })
+})
+
+describe("the assumed reading after a confirmed reset", () => {
+  const NOW = Date.parse("2026-12-24T20:00:00Z")
+  const RENEWS = "2026-12-28T00:00:00Z"
+  const limit = (utilization: number, resets_at = RENEWS) => ({ utilization, resets_at })
+  const usage = (over: Record<string, unknown> = {}) => ({
+    five_hour: limit(60, "2026-12-24T22:00:00Z"), seven_day: limit(98), seven_day_fable: limit(40), seven_day_opus: limit(30),
+    extra_usage: { is_enabled: true, monthly_limit: 500, used_credits: 100, currency: "USD" },
+    cedar_ember: { eligible: true, next_grant_id: "grant_1", grants: [
+      { id: "grant_1", resets_left: 1, usable_now: true, clears: ["seven_day", "seven_day_overage_included"] },
+      { id: "grant_2", resets_left: 1, usable_now: true },
+    ] },
+    ...over,
+  })
+  const FULL = { result: "reset", resets_left: 0, cleared: ["seven_day", "seven_day_overage_included", "seven_day_unheard_of"] }
+  const read = (response: () => Response | Promise<Response>, over: Record<string, unknown> = {}) => fetchOAuthUsageResult({ ...options, ...over, fetchImpl: async () => response() })
+  const limited = () => new Response(null, { status: 429 })
+  const redeem = (outcome: unknown, grantId = "grant_1") => redeemOAuthQuotaReset({ ...input, grantId }, {
+    ...options, fetchImpl: async (_url, init) => Response.json(init?.method === "POST" ? outcome : { organization: { uuid: org } }),
+  })
+  const windowsOf = (entry: { windows: Array<{ type: string; utilization: number | null; resetsAt: number | null }> }) =>
+    Object.fromEntries(entry.windows.map(w => [w.type, [w.utilization, w.resetsAt]]))
+  const renews = Date.parse(RENEWS)
+
+  test("serves the last reading with the cleared windows at 0 through 429s, until a real reading replaces it", async () => {
+    setSystemTime(new Date(NOW - 3 * 3_600_000))
+    await read(() => Response.json(usage()))
+    setSystemTime(new Date(NOW))
+    await redeem(FULL)
+    let reads = 0
+    const entry = toUsageEntry(await read(() => { reads++; return limited() }))
+    expect(reads).toBe(1)
+    expect(windowsOf(entry)).toEqual({
+      five_hour: [0.6, Date.parse("2026-12-24T22:00:00Z")], seven_day: [0, renews], seven_day_fable: [0, renews], seven_day_opus: [0.3, renews],
+    })
+    expect(entry).toMatchObject({ stale: true, fetchedAt: NOW, error: null, failure: { reason: "rate_limited" }, extraUsage: { usedCredits: 1 },
+      resetAssumed: { at: NOW, windows: ["seven_day", "seven_day_fable"] } })
+    expect(entry.bankedResets?.nextGrantId).toBeNull()
+    expect(entry.bankedResets?.grants.map(g => [g.id, g.resetsLeft, g.usableNow])).toEqual([["grant_1", 0, false], ["grant_2", 1, true]])
+
+    // Past the stale bound the figures still stand, as any last reading does.
+    setSystemTime(new Date(NOW + 16 * 60_000))
+    const later = toUsageEntry(await read(limited))
+    expect(windowsOf(later).seven_day).toEqual([0, renews])
+    expect(later.resetAssumed).toEqual({ at: NOW, windows: ["seven_day", "seven_day_fable"] })
+
+    setSystemTime(new Date(NOW + 40 * 60_000))
+    const confirmed = toUsageEntry(await read(() => Response.json(usage({ seven_day: limit(3) }))))
+    expect(windowsOf(confirmed).seven_day).toEqual([0.03, renews])
+    expect(confirmed).toMatchObject({ stale: false, failure: null })
+    expect(confirmed).not.toHaveProperty("resetAssumed")
+  })
+
+  test("a Fable reset leaves the week as read, a cleared five-hour window has no reset time, and a stated renewal date wins", async () => {
+    await read(() => Response.json(usage()))
+    await redeem({ result: "reset", cleared: ["five_hour", "seven_day_overage_included"], weekly_resets_at: "2026-12-30T00:00:00Z" })
+    const entry = toUsageEntry(await read(limited))
+    expect(windowsOf(entry)).toMatchObject({ five_hour: [0, null], seven_day: [0.98, renews], seven_day_fable: [0, Date.parse("2026-12-30T00:00:00Z")] })
+    // No count in the answer: one less than before.
+    expect(entry.bankedResets?.grants[0]).toMatchObject({ resetsLeft: 0, usableNow: false })
+    expect(entry.resetAssumed?.windows).toEqual(["five_hour", "seven_day_fable"])
+  })
+
+  test("a grant with resets left stays usable, and a second reset adds its windows to the mark", async () => {
+    await read(() => Response.json(usage()))
+    await redeem({ result: "reset", resets_left: 2, cleared: ["seven_day_overage_included"] })
+    expect(peekOAuthUsage("work")?.bankedResets).toMatchObject({ nextGrantId: "grant_1", grants: [{ resetsLeft: 2, usableNow: true }, {}] })
+    await redeem(FULL, "grant_2")
+    expect(peekOAuthUsage("work")?.resetAssumed?.windows).toEqual(["seven_day_fable", "seven_day"])
+  })
+
+  test("an answer without readable windows falls back to the grant's own scope", async () => {
+    await read(() => Response.json(usage()))
+    await redeem({ result: "reset", cleared: null })
+    expect(peekOAuthUsage("work")?.resetAssumed?.windows).toEqual(["seven_day", "seven_day_fable"])
+    await redeem({ result: "reset", cleared: null }, "grant_2")
+    expect(peekOAuthUsage("work")).toBeUndefined()
+  })
+
+  test("a read that started before the redeem and ends after it cannot bring the old figures back", async () => {
+    await read(() => Response.json(usage()))
+    const started = Promise.withResolvers<void>()
+    const old = Promise.withResolvers<Response>()
+    let calls = 0
+    const late = read(() => {
+      calls++
+      if (calls > 1) return limited()
+      started.resolve()
+      return old.promise
+    }, { force: true })
+    await started.promise
+    await redeem(FULL)
+    old.resolve(Response.json(usage({ seven_day: limit(100) })))
+    expect(windowsOf(toUsageEntry(await late)).seven_day).toEqual([0, renews])
+    expect(windowsOf(peekOAuthUsage("work")!).seven_day).toEqual([0, renews])
+  })
+
+  test("with no last reading the windows stay empty and only the mark says a reset was used", async () => {
+    await redeem(FULL)
+    const entry = toUsageEntry(await read(limited))
+    expect(entry).toMatchObject({ windows: [], fetchedAt: null, stale: false, error: "rate_limited" })
+    expect(entry.resetAssumed?.windows).toEqual([])
+    setSystemTime(new Date(Date.now() + 3_600_000))
+    expect(toUsageEntry(await read(() => Response.json(usage())))).not.toHaveProperty("resetAssumed")
+  })
+
+  test("only a confirmed reset assumes anything", async () => {
+    for (const outcome of [{ result: "already_used" }, { result: "future" }]) {
+      await read(() => Response.json(usage()))
+      await redeem(outcome)
+      const entry = toUsageEntry(await read(limited))
+      expect(entry.windows).toEqual([])
+      expect(entry).not.toHaveProperty("resetAssumed")
+      clearOAuthUsageForProfile("work")
+    }
+  })
+
+  test("limits the SDK reported before the reset do not outrank the zeros, and still correct the windows it left alone", async () => {
+    setSystemTime(new Date(NOW - 3_600_000))
+    await read(() => Response.json(usage()))
+    rateLimitStore.record("work", { status: "allowed_warning", rateLimitType: "seven_day", utilization: 0.99, resetsAt: renews }, NOW - 60_000)
+    rateLimitStore.record("work", { status: "allowed_warning", rateLimitType: "five_hour", utilization: 0.9, resetsAt: NOW + 3_600_000 }, NOW - 60_000)
+    setSystemTime(new Date(NOW))
+    await redeem(FULL)
+    const judged = newestClaudeWindows(peekOAuthUsage("work"), rateLimitStore.getAll("work"))
+    expect(judged.find(w => w.type === "seven_day")?.utilization).toBe(0)
+    expect(judged.find(w => w.type === "five_hour")).toEqual({ type: "five_hour", utilization: 0.9, resetsAt: NOW + 3_600_000 })
+  })
+
+  test("the unscoped account keeps its figures under both of its names", async () => {
+    await read(() => Response.json(usage()), { profileId: undefined })
+    await redeemOAuthQuotaReset({ ...input, profile: "default" }, { ...options, profileId: undefined, fetchImpl: async (_url, init) =>
+      Response.json(init?.method === "POST" ? FULL : { organization: { uuid: org } }) })
+    for (const id of [undefined, "default"]) expect(peekOAuthUsage(id)?.windows.find(w => w.type === "seven_day")?.utilization).toBe(0)
+  })
+
+  test("a follower passes the mark on, and an older followed copy does not undo its own reset", async () => {
+    process.env.MERIDIAN_FOLLOW_ACTIVE = "http://127.0.0.1:1"
+    try {
+      const entry = { id: "work", windows: [{ type: "seven_day", utilization: 0, resetsAt: renews }], fetchedAt: NOW, stale: true, error: null, resetAssumed: { at: NOW, windows: ["seven_day"] } }
+      expect(readFollowedUsage({ profiles: [entry] }).get("work")?.resetAssumed).toEqual({ at: NOW, windows: ["seven_day"] })
+      expect(readFollowedUsage({ profiles: [{ ...entry, resetAssumed: { at: "x" } }] }).get("work")).not.toHaveProperty("resetAssumed")
+      setSystemTime(new Date(NOW))
+      const old = { windows: [{ type: "seven_day", utilization: 0.98, resetsAt: renews }], extraUsage: null, bankedResets: null, fetchedAt: NOW - 60_000 }
+      setFollowedUsageForTesting(new Map([["work", old]]), NOW)
+      await redeem(FULL)
+      expect(toUsageEntry(await read(limited))).toMatchObject({ windows: [], resetAssumed: { at: NOW, windows: [] } })
+      resetOAuthUsageCache()
+      await read(limited)
+      await redeem(FULL)
+      expect(windowsOf(toUsageEntry(await read(limited)))).toEqual({ seven_day: [0, renews] })
+    } finally { delete process.env.MERIDIAN_FOLLOW_ACTIVE }
   })
 })

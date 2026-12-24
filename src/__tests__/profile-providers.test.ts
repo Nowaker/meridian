@@ -1807,3 +1807,72 @@ describe("the profiles page filters by full reset", () => {
     expect([card.hidden, page.element("profiles-reset-none").hidden]).toEqual([false, true])
   })
 })
+
+describe("an account right after a reset, before Anthropic confirms it", () => {
+  const at = Date.parse("2026-12-24T20:00:00Z")
+  const renews = Date.now() + 3 * DAY_MS
+  const limited = { reason: "rate_limited", consecutiveFailures: 2, lastFailureAt: at }
+  const assumed = (over: Record<string, unknown> = {}) => ({
+    ...banked("c1", "full", { resetsLeft: 0, usableNow: false }), stale: true, fetchedAt: at, failure: limited,
+    windows: [{ type: "five_hour", utilization: 0.6, resetsAt: renews }, { type: "seven_day", utilization: 0, resetsAt: renews }, { type: "seven_day_fable", utilization: 0, resetsAt: renews }],
+    resetAssumed: { at, windows: ["seven_day", "seven_day_fable"] }, ...over,
+  })
+  const pending = { id: "c1", windows: [], bankedResets: null, fetchedAt: null, stale: false, error: "rate_limited", failure: limited, resetAssumed: { at, windows: [] } }
+  const MARK = "reset used, not confirmed yet"
+  const TITLE = `A reset was used at ${new Date(at).toLocaleString()}. 7d, 7d Fable assumed to be at 0% until Anthropic confirms it; other figures are from the last reading before it.`
+  const profiles = [claude("c1", { isActive: true }), claude("c2")]
+  const draw = (page: "home" | "profiles", quota: unknown, table = false) => {
+    const storage = table ? inTableView(new MemoryStorage(), page) : new MemoryStorage()
+    if (page === "home") return loadPage(landingHtml, storage).run<{ html: string }>(
+      `profileSection(${JSON.stringify({ profiles: [quota] })}, {}, ${JSON.stringify({ profiles, routing: "active" })}, { auth: { loggedIn: true } })`).html
+    const loaded = loadPage(profilePageHtml, storage)
+    loaded.run(`lastProfiles = ${JSON.stringify({ profiles })}; render(lastProfiles, ${JSON.stringify({ profiles: [quota] })})`)
+    return loaded.element("content").innerHTML
+  }
+
+  test("/profiles: one calm mark in place of the age, assumed windows tagged, and no failed-check line for a rate limit", () => {
+    const html = draw("profiles", assumed())
+    expect(html).toContain(`<span class="usage-as-of" title="${TITLE}">${MARK}</span>`)
+    expect(html.split(MARK).length - 1).toBe(1)
+    expect([...html.matchAll(/<span class="usage-label">([^<]+)<\/span><span class="usage-pct">(\d+%)<span class="cached-tag">\((\w+)\)/g)].map(m => m.slice(1)))
+      .toEqual([["5h", "60%", "cached"], ["7d", "0%", "assumed"], ["7d Fable", "0%", "assumed"]])
+    expect(html).not.toContain("usage-stale-note")
+    expect(html).not.toContain("Redeem full reset")
+  })
+
+  test("/profiles: another kind of failure is still said, without calling the assumed figures a reading", () => {
+    const html = draw("profiles", assumed({ failure: { ...limited, reason: "provider_unreachable" } }))
+    expect(html).toContain('<div class="usage-stale-note">Last 2 checks failed (usage endpoint unavailable), retrying.</div>')
+  })
+
+  test("/: the card carries the mark once under its figures", () => {
+    const html = draw("home", assumed())
+    expect(html).toContain(`<div class="usage-row credits-row" title="${TITLE}"><span class="w-credits-note credits-pace">${MARK}</span></div>`)
+    expect(html.split(MARK).length - 1).toBe(1)
+  })
+
+  for (const page of ["home", "profiles"] as const) {
+    test(`${page} table: the assumed weekly cell says so, the five-hour one stays a last reading`, () => {
+      const row = draw(page, assumed(), true).split('data-profile-row="c1"')[1]!.split("</tr>")[0]!
+      const cells = Object.fromEntries([...row.matchAll(/data-key="(fiveHour|weekly)">(.*?)<\/td>/g)].map(m => [m[1], m[2]]))
+      expect(cells.weekly).toMatch(/^0%/)
+      expect(cells.weekly).toContain(`<span title="${TITLE}">Reset used, not confirmed yet</span>`)
+      expect(cells.weekly).not.toContain("Last reading")
+      expect(cells.fiveHour).toContain("Last reading")
+    })
+
+    test(`${page}: a reset with no reading before it says the first reading is pending`, () => {
+      for (const table of [false, true]) {
+        const html = draw(page, pending, table)
+        expect(html).toMatch(/reset used, first reading pending/i)
+        expect(html).not.toMatch(/No reading yet|no usage data yet/)
+      }
+    })
+
+    test(`${page}: without the mark a missing reading is not called a first one`, () => {
+      const html = draw(page, { ...pending, resetAssumed: undefined })
+      expect(html).toMatch(/no current reading/i)
+      expect(html).not.toMatch(/No reading yet|no usage data yet|reset used/i)
+    })
+  }
+})

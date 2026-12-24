@@ -10,7 +10,7 @@ import { reorderClientJs, reorderCss, reorderLiveRegionHtml } from "./profileOrd
 import { PROVIDERS_NONE_SHOWN_HTML, profileProvidersCss, profileProvidersJs } from "./profileProviders"
 import { LOGIN_STATES_NONE_SHOWN_HTML, profileLoginStatesCss, profileLoginStatesJs } from "./profileLoginStates"
 import { FULL_RESETS_NONE_SHOWN_HTML, profileFullResetsCss, profileFullResetsJs } from "./profileFullResets"
-import { freeResetOutcomeText, freeResetView } from "./freeResets"
+import { freeResetOutcomeText, freeResetView, resetAssumedView } from "./freeResets"
 import { chatGptRedeemOutcomeText, chatGptResetCardView } from "./chatGptResets"
 import { isUnusableJs } from "./profileSpent"
 import { WINDOW_LABELS } from "./profileUsage"
@@ -572,6 +572,7 @@ ${isUnusableJs}
 
 // Shared with / (freeResets.ts), so both pages count an account's resets alike.
 var freeResetView = ${freeResetView.toString()};
+var resetAssumedView = ${resetAssumedView.toString()};
 var freeResetOutcomeText = ${freeResetOutcomeText.toString()};
 // A ChatGPT seat's banked resets on its card (chatGptResets.ts).
 var chatGptResetCardView = ${chatGptResetCardView.toString()};
@@ -1138,10 +1139,13 @@ function renderUsageSection(profileQuota, p) {
   var credits = chatgpt ? codexCreditsView(profileQuota.credits, profileQuota) : null;
   var resets = chatgpt ? null : freeResetView(profileQuota.bankedResets, Date.now(), profileQuota);
 
-  // No figures at all means this profile has never been read successfully —
-  // the route serves the last good reading at any age, so an empty windows
-  // array is no longer "the stale window lapsed". Saying so keeps it distinct
-  // from a profile genuinely sitting at 0%.
+  var assumed = resetAssumedView(profileQuota.resetAssumed, labelForWindow);
+
+  // No figures at all means there is no reading to show: none was ever taken,
+  // or a reset with an uncertain outcome dropped the last one. The route serves
+  // the last good reading at any age, so an empty windows array is no longer
+  // "the stale window lapsed". Saying so keeps it distinct from a profile
+  // genuinely sitting at 0%.
   if (windows.length === 0 && !extra && !credits && !resets) {
     if (chatgpt) {
       var gap = chatGptUsageGap(profileQuota.error);
@@ -1155,13 +1159,19 @@ function renderUsageSection(profileQuota, p) {
         + '<div class="usage-empty">Run <code style="background:var(--bg);padding:1px 5px;border-radius:3px">claude login</code> to see usage.</div>'
         + '</div>';
     }
+    if (assumed) {
+      return '<div class="usage-section">'
+        + '<div class="usage-section-title">Usage</div>'
+        + '<div class="usage-empty" title="' + attr(assumed.title) + '">' + esc(assumed.text.charAt(0).toUpperCase() + assumed.text.slice(1)) + '.</div>'
+        + '</div>';
+    }
     // Credentials are fine here — Anthropic is throttling the usage endpoint
-    // and there has never been a reading to fall back on. Saying "run claude
+    // and there is no reading to fall back on. Saying "run claude
     // login" would send the user chasing a problem they don't have.
     if (profileQuota.error === 'rate_limited') {
       return '<div class="usage-section">'
         + '<div class="usage-section-title">Usage</div>'
-        + '<div class="usage-empty">No reading yet — '
+        + '<div class="usage-empty">No current reading — '
         +   esc(failedRun || 'rate limited upstream') + ', retrying.</div>'
         + '</div>';
     }
@@ -1170,7 +1180,8 @@ function renderUsageSection(profileQuota, p) {
 
   // A seat's windows come from its usage endpoint or, when newer, from the
   // headers of the last response it served; the second is worth naming.
-  var asOf = profileQuota.fetchedAt
+  var asOf = assumed ? '<span class="usage-as-of" title="' + attr(assumed.title) + '">' + esc(assumed.text) + '</span>'
+    : profileQuota.fetchedAt
     ? '<span class="usage-as-of">updated ' + timeAgo(profileQuota.fetchedAt)
       + (chatgpt && profileQuota.windowSource === 'headers' ? ' \u00b7 from its last response' : '') + '</span>'
     : '';
@@ -1178,10 +1189,12 @@ function renderUsageSection(profileQuota, p) {
   // Figures are only ever this old because a later check failed, so the note
   // and the "updated Xm ago" beside the title answer the two halves of the
   // same question: how old these numbers are, and why they haven't moved.
-  var staleNote = failedRun
+  // Right after a reset the mark beside the title already says the figures
+  // wait for a reading, so a rate limit adds nothing.
+  var staleNote = failedRun && !(assumed && profileQuota.failure.reason === 'rate_limited')
     ? '<div class="usage-stale-note">'
       + esc(failedRun.charAt(0).toUpperCase() + failedRun.slice(1))
-      + ' — figures below are the last successful read.</div>'
+      + (assumed ? ', retrying.' : ' — figures below are the last successful read.') + '</div>'
     : '';
 
   var cards = windows.map(function (w) {
@@ -1196,7 +1209,7 @@ function renderUsageSection(profileQuota, p) {
     return '<div class="usage-card status-' + esc(status) + '" title="' + esc(tip) + '">'
       + '<div class="usage-row">'
       +   '<span class="usage-label">' + esc(label) + '</span>'
-      +   '<span class="usage-pct">' + pctRound + '%' + usageTag + '</span>'
+      +   '<span class="usage-pct">' + pctRound + '%' + (assumed && assumed.windows.indexOf(w.type) >= 0 ? '<span class="cached-tag">(assumed)</span>' : usageTag) + '</span>'
       + '</div>'
       + '<div class="usage-bar' + (bounds ? ' reserved' : '') + '"><div class="usage-fill" style="width:' + (pct * 100).toFixed(1) + '%"></div>'
       +   (bounds ? '<div class="reserve-marker" style="left:' + Math.max(0, Math.min(100, bounds.allowance)).toFixed(1) + '%" title="' + attr(reserveTip(bounds)) + '"></div>' : '')
@@ -1445,7 +1458,7 @@ function render(data, quotaData, viewOnly) {
       const refused = refusalSubject(p);
       const cells = meridianTableFacts({
         profile: p, quota: q, name: p.id, provider: slot.provider,
-        login: loginStateById[p.id], active: isActive, routing: data.routing, forced: p.forced, resetView: resets,
+        login: loginStateById[p.id], active: isActive, routing: data.routing, forced: p.forced, resetView: resets, resetAssumed: q ? resetAssumedView(q.resetAssumed, labelForWindow) : null,
         spentLabel: spent ? 'Out of ' + spent.label : null,
         spentDetail: spent ? [refused.vendor + ' is refusing this ' + refused.noun + '.',
           spent.reset ? 'Expected back ' + spent.reset + '.' : '',

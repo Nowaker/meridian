@@ -680,7 +680,9 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
 - **Grant-selection fields are passed through, not computed.** `bankedResets`
   exposes the provider's `nextGrantId` (null unless it names a listed grant)
   and `ineligibleReason`, and per grant `startsAt`, `paused` and `usableNow`;
-  malformed values become `null`. Meridian never picks a grant itself.
+  malformed values become `null`. Meridian never picks a grant itself. The one
+  exception to "passed through" is a grant Meridian has just seen redeemed,
+  below.
 
 ### Banked reset scope
 
@@ -688,6 +690,18 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
 - `kind: "fable"` identifies the known Fable launch grants (`launch-2610-fable`, `launch-2610-fable-6mo`, `launch-2610-fable-12mo`) when `clears` contains `seven_day_overage_included` and no other window except optional `five_hour`, and `gives_back_weekly` is not explicitly false. Personal grants have been observed clearing only the former; Team grants clear both. The observed grants have `type: "full"` and `gives_back_weekly: true`. Order and repeated window IDs do not affect classification or change the reported `clears`. Other grant IDs do not become Fable grants just because they share these windows and flags.
 - If `clears` is absent or null, those exact IDs are a fallback when `gives_back_weekly` does not contradict the known scope. An explicit empty or different list, or an unreadable list, does not trigger that fallback. If no rule identifies the scope, `kind` is `"unknown"` and the provider's ID, type and label remain available.
 - `providerType`, `clears`, `givesBackWeekly`, `description` and `percentUsed` preserve the corresponding readable provider metadata. `description` is the provider's `label`, not a scope rule. `percentUsed` keeps finite numeric values from 0 through 100 inclusive, including `seven_day_overage_included` and unfamiliar window IDs, without rescaling or coercing them. These fields describe the inventory only; 0% does not override the provider's `usableNow` flag.
+
+### Reading after a confirmed reset
+
+Anthropic often answers the usage read that follows a reset with 429, so dropping the cached reading left the account with no figures, and readers kept the ones from before the reset. After `result: "reset"`, and no other outcome, Meridian replaces the cached reading with what it most likely is now (`readingAfterReset` in `oauthUsage.ts`):
+
+- It is a copy of the last good reading, whatever its age. The windows named in `cleared` are at 0; if the answer names none, the grant's own `clears` is used. `seven_day_overage_included` is `seven_day_fable` here (`claudeFamilyAllowanceBuckets`), and a name without a window is ignored. A Fable reset leaves the week as last read, because nothing says how much it gives back. A cleared weekly window renews at the answer's `weeklyResetsAt`, else when it already did: observed full resets do not move the renewal. A cleared `five_hour` window has no `resetsAt`, because none is running.
+- The redeemed grant has the answer's `resetsLeft`, else one less. At 0 it is not `usableNow` and not `nextGrantId`.
+- The entry carries `resetAssumed: {at, windows}`, the time of the reset and the window types set to 0. The field is absent otherwise. The next successful reading replaces the whole entry and ends it; polls keep trying for one from the first request on.
+- `fetchedAt` is the time of the reset, so an SDK limit event or a followed instance's copy from before it does not outrank the zeros in the usage and weekly reserves. Windows the reset left alone take a newer SDK observation first. `stale` is true, so nothing that asks for proof (exhaustion attestation, preferred-return evidence, a Fable redeem) treats the figures as read. An account counts as off Extra Usage on this evidence only when the week was among the cleared windows.
+- A usage read already running when the reset is confirmed is superseded and cannot restore the old figures. A follower passes `resetAssumed` on.
+- With no last reading, or nothing that says what was cleared, there is nothing to correct: `windows` is empty, `fetchedAt` null, and `resetAssumed.windows` is empty.
+- `already_used` and uncertain outcomes drop the cached reading and assume nothing.
 
 ## Cross-provider evidence
 
