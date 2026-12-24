@@ -1149,6 +1149,37 @@ describe("ChatGPT seats on the profile surface", () => {
       expect(await unpinnedSeat(app)).toEqual(["workspace-1"])
     })
 
+    it("sends unrestricted work to the forced seat first and leaves prioritized work alone", async () => {
+      writePool([account(0), account(1)])
+      saveSettings({ allowForcingForbiddenProfile: true, chatGptActiveSeat: "user-1__workspace-1", routingManagedExcludedProfiles: ["seat0-pace-0"] })
+      const { app } = await server("follow-external")
+      expect((await activate(app, { profile: "seat0-pace-0", force: true })).status).toBe(200)
+      const exactSeat = async (tier: string) => {
+        upstreamCalls = []
+        const res = await app.fetch(new Request("http://localhost/loaner-tiers/v1/v1/responses", {
+          method: "POST", headers: { "content-type": "application/json", "x-meridian-loaner-tier": tier },
+          body: JSON.stringify({ ...LUNA, stream: false }),
+        }))
+        await res.text()
+        return [res.status, ...upstreamCalls.map(call => call.accountId)]
+      }
+      // Without a published tier the forced seat is all unrestricted work may use.
+      expect(await exactSeat("unrestricted")).toEqual([200, "workspace-0"])
+      expect(await exactSeat("prioritized")).toEqual([503])
+
+      const observedAt = Date.now()
+      const saved = await app.fetch(new Request("http://localhost/settings/api/routing", {
+        method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({
+          routingLoanerTiers: { version: 1, pools: { openai: {
+            observedAt, validUntil: observedAt + 120_000, profiles: ["seat0-pace-0", "seat1-pace-1"], prioritized: ["seat1-pace-1"], unrestricted: ["seat1-pace-1"],
+          } } },
+        }),
+      }))
+      expect(saved.status).toBe(200)
+      expect(await exactSeat("unrestricted")).toEqual([200, "workspace-0"])
+      expect(await exactSeat("prioritized")).toEqual([200, "workspace-1"])
+    })
+
     it("forces past a hold and a usage reserve too, and lifts the reserve for the forced seat", async () => {
       writePool([account(0), account(1)])
       saveSettings({ allowForcingForbiddenProfile: true, chatGptActiveSeat: "user-1__workspace-1", routingHeldProfiles: ["seat0-pace-0"] })

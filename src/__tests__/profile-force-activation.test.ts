@@ -296,6 +296,51 @@ describe("activating a forbidden profile", () => {
     })
   })
 
+  describe("exact tiers while a profile is forced", () => {
+    const tierPool = (unrestricted: string[]) => {
+      const observedAt = Date.now()
+      return { version: 1, pools: { anthropic: {
+        observedAt, validUntil: observedAt + 60_000, profiles: ["own", "loaner-bob"], prioritized: ["own"], unrestricted,
+      } } }
+    }
+    const turn = (target: ReturnType<typeof app>, tier: string) => target.fetch(new Request("http://localhost/loaner-tiers/v1/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-meridian-loaner-tier": tier },
+      body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 32, stream: false, messages: [{ role: "user", content: "hi" }] }),
+    }))
+    async function forced(routingMode: string) {
+      setSetting("routing", routingMode)
+      setSetting("routingManagedExcludedProfiles", ["loaner-bob"])
+      setSetting("allowForcingForbiddenProfile", true)
+      const target = app()
+      expect((await activate(target, { profile: "loaner-bob", force: true })).status).toBe(200)
+      return target
+    }
+
+    it.each(["active", "active+priority"])("unrestricted work goes to the forced profile first, even with no tier published (%s)", async (mode) => {
+      const target = await forced(mode)
+      expect((await turn(target, "unrestricted")).status).toBe(200)
+      expect(await putRouting(target, { routingLoanerTiers: tierPool(["own"]) })).toBe(200)
+      expect((await turn(target, "unrestricted")).status).toBe(200)
+      expect(queryTokens).toEqual(["token-loaner", "token-loaner"])
+    })
+
+    it.each(["active", "active+priority"])("prioritized work takes no notice of the force (%s)", async (mode) => {
+      const target = await forced(mode)
+      expect(await putRouting(target, { routingLoanerTiers: tierPool(["own"]) })).toBe(200)
+      expect((await turn(target, "prioritized")).status).toBe(200)
+      expect(queryTokens).toEqual(["token-own"])
+    })
+
+    it("the user's own exclusion still keeps unrestricted work off it", async () => {
+      const target = await forced("active+priority")
+      setSetting("routingExcludedProfiles", ["loaner-bob"])
+      expect(await putRouting(target, { routingLoanerTiers: tierPool(["own"]) })).toBe(200)
+      expect((await turn(target, "unrestricted")).status).toBe(200)
+      expect(queryTokens).toEqual(["token-own"])
+    })
+  })
+
   it("release puts the ordinary rules back at once", async () => {
     setSetting("routingManagedExcludedProfiles", ["loaner-bob"])
     setSetting("allowForcingForbiddenProfile", true)
