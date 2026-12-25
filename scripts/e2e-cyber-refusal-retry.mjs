@@ -103,7 +103,7 @@ try {
   })
   if (!proxy.server.listening) await once(proxy.server, 'listening')
   const url = `http://127.0.0.1:${proxy.server.address().port}`
-  assert(![3456, 3450].includes(proxy.server.address().port), 'The rig must not take a live Meridian port')
+  assert(![3456, 3457, 3450].includes(proxy.server.address().port), 'The rig must not take a live Meridian port')
   const reading = await fetch(`${url}/profiles/cvp/cvp-access`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ models: [{ id: 'claude-opus-5-5', name: 'Opus 5.5', badge: { message: 'CVP: Defense Access' } }] }),

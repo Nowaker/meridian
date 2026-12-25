@@ -98,13 +98,14 @@ describe("CyberSplice: the refused attempt", () => {
     expect(splice.firstHeld()).toEqual(thinkingRefusal.slice(6))
     expect(splice.firstVerdict()).toEqual({
       refused: true, category: { category: "cyber", source: "structured" }, shown: "thinking", released: false,
+      error: { type: "api_error", code: null },
     })
   })
 
   it("reads a refusal with nothing shown, and one without a message, from the CLI's text", () => {
     const splice = new CyberSplice()
     expect(feedFirst(splice, [": ping", cliRefusal()])).toEqual([": ping"])
-    expect(splice.firstVerdict()).toEqual({ refused: true, category: { category: "cyber", source: "text" }, shown: "none", released: false })
+    expect(splice.firstVerdict()).toMatchObject({ refused: true, category: { category: "cyber", source: "text" }, shown: "none", released: false })
   })
 
   it("says what a client saw: text or a tool call", () => {
@@ -120,10 +121,26 @@ describe("CyberSplice: the refused attempt", () => {
     const other = new CyberSplice()
     feedFirst(other, [messageStart("m"), refusalDelta({ type: "refusal", category: "bio" }), cliRefusal("cyber")])
     expect(other.firstVerdict().category).toEqual({ category: "bio", source: "structured" })
+  })
+
+  it("sends a normal ending at once instead of holding it until the stream closes", () => {
     const plain = new CyberSplice()
-    feedFirst(plain, answer)
-    expect(plain.firstVerdict()).toMatchObject({ refused: false, category: null })
-    expect(plain.firstHeld()).toEqual(answer.slice(-2))
+    expect(feedFirst(plain, answer)).toEqual(answer)
+    expect(plain.firstVerdict()).toMatchObject({ refused: false, category: null, released: true, error: null })
+    expect(plain.firstHeld()).toEqual([])
+
+    // max_tokens is also how a failure ends, so it waits for what follows.
+    const truncated = new CyberSplice()
+    const maxTokens = frame("message_delta", { type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null }, usage: { output_tokens: 9 } })
+    expect(truncated.first(messageStart("m"))).toHaveLength(1)
+    expect(truncated.first(maxTokens)).toEqual([])
+    expect(truncated.first(messageStop)).toEqual([maxTokens, messageStop])
+
+    const failed = new CyberSplice()
+    const limit = frame("error", { type: "error", error: { type: "rate_limit_error", code: "no_routable_account", message: "No routable Claude account" } })
+    feedFirst(failed, [messageStart("m"), maxTokens, limit, messageStop])
+    expect(failed.firstHeld()).toEqual([maxTokens, limit, messageStop])
+    expect(failed.firstVerdict()).toMatchObject({ refused: false, released: false, error: { type: "rate_limit_error", code: "no_routable_account" } })
   })
 
   it("takes a message closed with another stop reason as no refusal, whatever the error text says", () => {
@@ -152,24 +169,21 @@ describe("CyberSplice: the retry continues the same answer", () => {
     const splice = new CyberSplice()
     feedFirst(splice, thinkingRefusal)
     const sent = feedRetry(splice, answer)
-    expect(sent.map(eventOf)).toEqual(["content_block_start", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop"])
-    expect(sent.map(f => data(f).index)).toEqual([2, 2, 2, 3, 3, 3])
+    expect(sent.map(eventOf)).toEqual(["content_block_start", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"])
+    expect(sent.slice(0, 6).map(f => data(f).index)).toEqual([2, 2, 2, 3, 3, 3])
     expect(data(sent[1]!).delta).toEqual({ type: "signature_delta", signature: "sig-b0" })
-    const end = splice.retryEnd()
-    expect(end.outcome).toBe("served")
-    expect(end.frames.map(eventOf)).toEqual(["message_delta", "message_stop"])
     // The client kept the refused attempt's message_start; the retry's input
     // and cache tokens reach it on the final usage.
-    expect(data(end.frames[0]!).usage).toEqual({ output_tokens: 20, input_tokens: 4, cache_read_input_tokens: 9000, cache_creation_input_tokens: 300 })
+    expect(data(sent[6]!).usage).toEqual({ output_tokens: 20, input_tokens: 4, cache_read_input_tokens: 9000, cache_creation_input_tokens: 300 })
+    expect(splice.retryEnd()).toEqual({ outcome: "served", frames: [] })
   })
 
   it("keeps the retry's own message when the refused attempt never opened one", () => {
     const splice = new CyberSplice()
     feedFirst(splice, [cliRefusal()])
     const sent = feedRetry(splice, answer)
-    expect(sent[0]).toBe(answer[0])
-    expect(sent.map(f => data(f).index).slice(1)).toEqual([0, 0, 0, 1, 1, 1])
-    expect(splice.retryEnd().frames).toEqual(answer.slice(-2))
+    expect(sent).toEqual(answer)
+    expect(splice.retryEnd()).toEqual({ outcome: "served", frames: [] })
   })
 
   it("ends with the original refusal when the retry refuses too", () => {
@@ -177,6 +191,17 @@ describe("CyberSplice: the retry continues the same answer", () => {
     feedFirst(splice, thinkingRefusal)
     feedRetry(splice, [messageStart("msg_b"), blockStart(0, { type: "thinking", thinking: "" }), blockStop(0), refusalDelta(), cliRefusal(), messageStop])
     expect(splice.retryEnd()).toEqual({ outcome: "refused", frames: thinkingRefusal.slice(6) })
+  })
+
+  it("ends with the second attempt's own refusal when it took over after a failure", () => {
+    const splice = new CyberSplice()
+    feedFirst(splice, [messageStart("msg_a"), frame("error", { type: "error", error: { type: "rate_limit_error", message: "limit" } })])
+    const second = [blockStart(0, { type: "thinking", thinking: "" }), blockStop(0), refusalDelta(), cliRefusal(), messageStop]
+    feedRetry(splice, [messageStart("msg_b"), ...second])
+    const end = splice.retryEnd(true)
+    expect(end.outcome).toBe("refused")
+    expect(end.frames.map(eventOf)).toEqual(["message_delta", "error", "message_stop"])
+    expect(data(end.frames[0]!).delta.stop_details).toEqual(cyberDetails)
   })
 
   it("gives an honest end when the retry fails after thinking, and closes what it left open", () => {

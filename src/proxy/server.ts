@@ -181,9 +181,9 @@ import { LRUMap } from "../utils/lruMap"
 import { telemetryStore, diagnosticLog, createTelemetryRoutes, landingHtml, renderPrometheusMetrics, resolveTelemetryConfig, telemetryEnvSources, diagnosticLogCapacity, injectedClaudeRefusalMarker } from "../telemetry"
 import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
-import { assistantRefusalOf, refusalCategoryOf, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
+import { assistantRefusalOf, refusalCategoryOf, type AssistantRefusal, type RefusalCategory, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, nextSseFrame, relayStreamAttempt } from "./sseFailureSniff"
-import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryGap, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberRefusalOutcome, type CyberWatch } from "./cyberRetry"
+import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryGap, cyberRetryPingMs, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { invalidateAuthStatusOnCredentialChange } from "./authStatusInvalidation"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
@@ -655,6 +655,9 @@ interface HandleMessagesOptions {
 
 /** What the client had seen of a refused attempt. */
 type CyberRefusalOutcomeShown = "none" | "thinking" | "text" | "tool" | "sdk_tool" | "structured"
+
+/** One opted-in request's model and conversation key, and how long its cache stays warm. */
+type CyberPlan = { readonly model: string; readonly affinityKey: string | undefined; readonly ttlMs: number }
 
 type CyberRoute =
   | { readonly kind: "retry"; readonly exclude: ReadonlySet<string> }
@@ -3436,11 +3439,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /**
    * Serve an `x-meridian-cyber-retry: cvp` request (profiles-routing spec,
    * "A cyber refusal is retried once on a CVP account"). A conversation a
-   * retry answered stays on that account while its cache is warm. Otherwise
-   * the request routes as usual, and a cyber refusal before any text, tool
-   * call or SDK tool work is asked once more of the CVP accounts, without the
-   * refusing one. The refusing account is not benched, and nothing here
-   * publishes a route or an assignment.
+   * retry answered stays on that account while its cache is warm; a turn
+   * there that fails on the account before anything irreversible routes as
+   * usual instead. Otherwise the request routes as usual, and a cyber refusal
+   * before any text, tool call or SDK tool work is asked once more of the CVP
+   * accounts, without the refusing one. The refusing account is not benched,
+   * and nothing here publishes a route or an assignment.
    */
   async function serveWithCyberRetry(
     c: Context,
@@ -3450,37 +3454,31 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   ): Promise<Response> {
     const body = options.body
     const model: string = body.model
-    const wantsStream = body.stream === true
     // Only the conversation's own turns read or write its affinity: a title,
-    // summary or side call beside it neither moves nor keeps it.
+    // summary or subagent has its own session key and neither moves nor keeps it.
     const affinityKey = request.agentSessionId && !request.auxiliary
       ? `${request.adapter.name}:${request.agentSessionId}`
       : undefined
-    const ttlMs = c.req.header(CACHE_TTL_HEADER)?.trim().toLowerCase() === "5m" ? 5 * 60_000 : PROMPT_CACHE_TTL_MS
+    const plan: CyberPlan = {
+      model,
+      affinityKey,
+      ttlMs: c.req.header(CACHE_TTL_HEADER)?.trim().toLowerCase() === "5m" ? 5 * 60_000 : PROMPT_CACHE_TTL_MS,
+    }
 
     if (affinityKey && request.agentSessionId) {
       const { entry, ended } = cyberAffinity.current(affinityKey, model, Date.now())
-      if (ended) claudeLog("cyber_retry.affinity_ended", { sessionKey: affinityKey, reason: ended })
+      if (ended) noteCyberAffinityEnded(requestMeta, affinityKey, ended)
       if (entry) {
         const lineageMessages = request.adapter.canonicalizeMessagesForLineage?.(body.messages) ?? body.messages
         const lineage = lookupSession(mappingKeyOn(entry.profileId, request.agentSessionId), lineageMessages)
         if (lineage.type !== "continuation") {
           cyberAffinity.end(affinityKey, "not_continuation")
-          claudeLog("cyber_retry.affinity_ended", { sessionKey: affinityKey, reason: "not_continuation", lineage: lineage.type })
+          noteCyberAffinityEnded(requestMeta, affinityKey, "not_continuation", { lineage: lineage.type })
         } else {
           const watch: CyberWatch = { role: "affinity" }
           requestMeta.cyberWatch = watch
           const kept = await handleMessages(c, requestMeta, { ...options, cyberRoute: { kind: "affinity", only: entry.profileId } })
-          if (!watch.sdkStarted && watch.shown === undefined && !kept.ok && !isEventStream(kept)) {
-            // The account cannot take this turn now: route it as usual.
-            await discardResponse(kept)
-            cyberAffinity.end(affinityKey, "unroutable")
-            claudeLog("cyber_retry.affinity_ended", { sessionKey: affinityKey, reason: "unroutable", status: kept.status })
-          } else {
-            cyberAffinity.set(affinityKey, { ...entry, servedAt: Date.now(), ttlMs })
-            claudeLog("cyber_retry.affinity_served", { sessionKey: affinityKey, profile: entry.profileId })
-            return observeCyberRefusal(c, requestMeta, options, kept, watch, { affinityKey, ttlMs, retry: false })
-          }
+          return keepCyberAffinity(c, requestMeta, options, kept, watch, plan, entry)
         }
       }
     }
@@ -3488,8 +3486,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const watch: CyberWatch = { role: "first" }
     requestMeta.cyberWatch = watch
     const first = await handleMessages(c, requestMeta, options)
-    if (wantsStream && !isEventStream(first)) return first
-    return observeCyberRefusal(c, requestMeta, options, first, watch, { affinityKey, ttlMs, retry: true })
+    if (body.stream === true && !isEventStream(first)) return first
+    return retryCyberRefusal(c, requestMeta, options, first, watch, plan)
+  }
+
+  /** The request routed as if it had no affinity, and asked no CVP account again. */
+  function routeWithoutCyberAffinity(c: Context, requestMeta: RequestMeta, options: HandleMessagesOptions): Promise<Response> {
+    return handleMessages(c, { ...forkAttemptMeta(requestMeta, 1), cyberWatch: undefined }, options)
   }
 
   /** The retry's own attempt: cvp work without the refusing account (and its twins). */
@@ -3504,74 +3507,122 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
 
   /**
-   * Watch an answer for a safeguard refusal, record it, and when `retry`
-   * allows, retry a cyber refusal nothing irreversible came before. A stream
-   * continues the refused message with the retry's (CyberSplice).
+   * Every refusal of an opted-in request, and every affinity that ends early,
+   * goes to the process log, the in-memory log of /profiles/cyber-refusals and
+   * the persisted diagnostic log (category `routing`), so each one can be
+   * looked up later by time, session, account and outcome.
    */
-  async function observeCyberRefusal(
+  function recordCyberRefusal(requestMeta: RequestMeta, event: CyberRefusalEvent): void {
+    cyberRefusals.record(event)
+    const fields = {
+      outcome: event.outcome, session: event.sessionKey, profile: event.profile, servedBy: event.servedBy,
+      model: event.model, mode: event.mode, shown: event.shown, category: event.category,
+      categorySource: event.categorySource, afterEarlierRetry: event.afterEarlierRetry,
+    }
+    claudeLog("cyber_retry.refusal", fields)
+    diagnosticLog.log({
+      level: event.outcome === "retried_served" ? "info" : "warn",
+      category: "routing",
+      requestId: requestMeta.requestId,
+      message: `cyber refusal ${event.outcome}: ${JSON.stringify(fields)}`,
+    })
+  }
+
+  function noteCyberAffinityEnded(requestMeta: RequestMeta, sessionKey: string, reason: CyberAffinityEnd, extra: Record<string, unknown> = {}): void {
+    const fields = { session: sessionKey, reason, ...extra }
+    claudeLog("cyber_retry.affinity_ended", fields)
+    diagnosticLog.log({ level: "info", category: "routing", requestId: requestMeta.requestId, message: `cyber affinity ended: ${JSON.stringify(fields)}` })
+  }
+
+  function cyberRefusalEvent(
+    requestMeta: RequestMeta,
+    plan: CyberPlan,
+    watch: CyberWatch,
+    event: Pick<CyberRefusalEvent, "mode" | "shown" | "outcome"> & { category: RefusalCategory | null; servedBy?: string | undefined; afterEarlierRetry?: boolean },
+  ): CyberRefusalEvent {
+    return {
+      at: Date.now(),
+      requestId: requestMeta.requestId,
+      sessionKey: plan.affinityKey ?? null,
+      profile: watch.profileId ?? null,
+      model: plan.model,
+      mode: event.mode,
+      category: event.category?.category ?? null,
+      categorySource: event.category?.source ?? null,
+      shown: event.shown,
+      outcome: event.outcome,
+      servedBy: event.servedBy ?? null,
+      afterEarlierRetry: event.afterEarlierRetry ?? false,
+    }
+  }
+
+  /** Why a refusal is not retried, or undefined when it may be. */
+  function declineCyberRetry(category: RefusalCategory | null, shown: CyberRefusalOutcomeShown, retry: boolean, profileId: string | undefined): CyberRefusalOutcome | undefined {
+    if (category?.category !== "cyber") return "not_retried_category"
+    if (!retry) return "not_retried_on_cvp"
+    if (shown === "text" || shown === "tool" || shown === "sdk_tool" || shown === "structured") return "not_retried_shown"
+    if (!profileId) return "no_cvp_candidate"
+    return undefined
+  }
+
+  /** What the client saw: the frames decide, the watch adds what they cannot show. */
+  function cyberShown(verdict: FirstVerdict, watch: CyberWatch): CyberRefusalOutcomeShown {
+    if (verdict.shown === "text" || verdict.shown === "tool") return verdict.shown
+    return watch.shown === "sdk_tool" || watch.shown === "structured" ? watch.shown : verdict.shown
+  }
+
+  function isAccountFailure(error: { type: string | null; code: string | null } | null): boolean {
+    return error !== null && (isAccountFailoverError(error.type) || error.code === "no_routable_account")
+  }
+
+  async function readErrorBody(response: Response): Promise<{ text: string; type: string | null; code: string | null; message: string | undefined }> {
+    const text = await response.text().catch(() => "")
+    await responseCompletions.get(response)?.catch(() => {})
+    let error: { type?: unknown; code?: unknown; message?: unknown } | undefined
+    try { error = (JSON.parse(text) as { error?: typeof error } | null)?.error } catch { error = undefined }
+    return {
+      text,
+      type: typeof error?.type === "string" ? error.type : null,
+      code: typeof error?.code === "string" ? error.code : null,
+      message: typeof error?.message === "string" ? error.message : undefined,
+    }
+  }
+
+  /**
+   * The request's own answer: a cyber refusal before anything irreversible is
+   * asked once of the CVP accounts, and a stream continues the refused
+   * message with the retry's.
+   */
+  async function retryCyberRefusal(
     c: Context,
     requestMeta: RequestMeta,
     options: HandleMessagesOptions,
     first: Response,
     watch: CyberWatch,
-    plan: { affinityKey: string | undefined; ttlMs: number; retry: boolean },
+    plan: CyberPlan,
   ): Promise<Response> {
-    const model: string = options.body.model
-    const afterEarlierRetry = plan.affinityKey !== undefined && watch.role === "first" && cyberAffinity.hadRetry(plan.affinityKey, Date.now())
-    const record = (event: {
-      mode: "stream" | "non-stream"
-      category: ReturnType<typeof refusalCategoryOf>
-      shown: CyberRefusalOutcomeShown
-      outcome: CyberRefusalOutcome
-      servedBy?: string
-    }): void => {
-      cyberRefusals.record({
-        at: Date.now(),
-        requestId: requestMeta.requestId,
-        sessionKey: plan.affinityKey ?? null,
-        profile: watch.profileId ?? null,
-        model,
-        mode: event.mode,
-        category: event.category?.category ?? null,
-        categorySource: event.category?.source ?? null,
-        shown: event.shown,
-        outcome: event.outcome,
-        servedBy: event.servedBy ?? null,
-        afterEarlierRetry,
-      })
-      claudeLog("cyber_retry.refusal", { profile: watch.profileId ?? null, outcome: event.outcome, shown: event.shown, category: event.category?.category ?? null, servedBy: event.servedBy ?? null, afterEarlierRetry })
-    }
-    /** Why a refusal is not retried, or undefined when it is. */
-    const decline = (category: ReturnType<typeof refusalCategoryOf>, shown: CyberRefusalOutcomeShown): CyberRefusalOutcome | undefined => {
-      if (category?.category !== "cyber") return "not_retried_category"
-      if (!plan.retry) return "not_retried_on_cvp"
-      if (shown === "text" || shown === "tool" || shown === "sdk_tool" || shown === "structured") return "not_retried_shown"
-      if (!watch.profileId) return "no_cvp_candidate"
-      return undefined
-    }
+    const afterEarlierRetry = plan.affinityKey !== undefined && cyberAffinity.hadRetry(plan.affinityKey, Date.now())
+    const record = (event: Parameters<typeof cyberRefusalEvent>[3]) =>
+      recordCyberRefusal(requestMeta, cyberRefusalEvent(requestMeta, plan, watch, { ...event, afterEarlierRetry }))
     const keep = (profileId: string | undefined): void => {
-      if (!plan.affinityKey || !profileId) return
-      cyberAffinity.set(plan.affinityKey, { profileId, model, servedAt: Date.now(), ttlMs: plan.ttlMs })
+      if (plan.affinityKey && profileId) cyberAffinity.set(plan.affinityKey, { profileId, model: plan.model, servedAt: Date.now(), ttlMs: plan.ttlMs })
     }
 
     if (!isEventStream(first)) {
       if (first.ok) return first
-      const text = await first.text()
-      await responseCompletions.get(first)?.catch(() => {})
-      const original = (): Response => new Response(text, { status: first.status, headers: first.headers })
-      let message: unknown
-      try { message = (JSON.parse(text) as { error?: { message?: unknown } } | null)?.error?.message } catch { message = undefined }
-      const category = watch.refusal ?? refusalCategoryOf(null, typeof message === "string" ? message : undefined)
-      if (!category) return original()
+      const original = await readErrorBody(first)
+      const reply = (): Response => new Response(original.text, { status: first.status, headers: first.headers })
+      const category = watch.refusal ?? refusalCategoryOf(null, original.message)
+      if (!category) return reply()
       const shown: CyberRefusalOutcomeShown = watch.shown ?? "none"
-      const declined = decline(category, shown)
+      const declined = declineCyberRetry(category, shown, true, watch.profileId)
       if (declined) {
         record({ mode: "non-stream", category, shown, outcome: declined })
-        return original()
+        return reply()
       }
       if (requestAbortSignal(c, options).aborted) {
         record({ mode: "non-stream", category, shown, outcome: "cancelled" })
-        return original()
+        return reply()
       }
       const { response: second, watch: retryWatch } = await runCyberRetry(c, requestMeta, options, watch.profileId!)
       if (second.ok) {
@@ -3579,19 +3630,144 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         record({ mode: "non-stream", category, shown, outcome: "retried_served", servedBy: retryWatch.profileId })
         return second
       }
-      const secondText = await second.text().catch(() => "")
-      await responseCompletions.get(second)?.catch(() => {})
-      let secondMessage: unknown
-      try { secondMessage = (JSON.parse(secondText) as { error?: { message?: unknown } } | null)?.error?.message } catch { secondMessage = undefined }
-      const refusedAgain = retryWatch.refusal ?? refusalCategoryOf(null, typeof secondMessage === "string" ? secondMessage : undefined)
+      const failed = await readErrorBody(second)
+      const refusedAgain = retryWatch.refusal ?? refusalCategoryOf(null, failed.message)
       record({
         mode: "non-stream", category, shown,
         outcome: refusedAgain ? "retried_refused" : retryWatch.sdkStarted ? "retried_failed" : "no_cvp_candidate",
         servedBy: retryWatch.sdkStarted ? retryWatch.profileId : undefined,
       })
-      return original()
+      return reply()
     }
 
+    return spliceCyberAnswer(c, requestMeta, options, first, verdict => {
+      if (!verdict.refused) return { kind: "end" }
+      const category = watch.refusal ?? verdict.category
+      const shown = cyberShown(verdict, watch)
+      const declined = verdict.released ? "not_retried_shown" : declineCyberRetry(category, shown, true, watch.profileId)
+      if (declined) {
+        record({ mode: "stream", category, shown, outcome: declined })
+        return { kind: "end" }
+      }
+      return {
+        kind: "continue",
+        ownRefusal: false,
+        onCancelled: () => record({ mode: "stream", category, shown, outcome: "cancelled" }),
+        start: async () => {
+          const { response, watch: retryWatch } = await runCyberRetry(c, requestMeta, options, watch.profileId!)
+          return {
+            response,
+            finish: outcome => {
+              if (outcome === "served") keep(retryWatch.profileId)
+              record({
+                mode: "stream", category, shown,
+                outcome: outcome === "unavailable" ? "no_cvp_candidate" : outcome === "cancelled" ? "cancelled" : `retried_${outcome}`,
+                servedBy: outcome === "unavailable" ? undefined : retryWatch.profileId,
+              })
+            },
+          }
+        },
+      }
+    })
+  }
+
+  /**
+   * A turn kept on the account a retry answered from. Served, it extends the
+   * affinity; refused, the refusal stands (one CVP attempt per request). A
+   * failure on the account itself (a limit, a login, no account) before
+   * anything irreversible ends the affinity and routes the same request as
+   * usual, continuing a stream that showed only thinking.
+   */
+  async function keepCyberAffinity(
+    c: Context,
+    requestMeta: RequestMeta,
+    options: HandleMessagesOptions,
+    kept: Response,
+    watch: CyberWatch,
+    plan: CyberPlan,
+    entry: CyberAffinityEntry,
+  ): Promise<Response> {
+    const affinityKey = plan.affinityKey!
+    const served = (): void => {
+      cyberAffinity.set(affinityKey, { ...entry, servedAt: Date.now(), ttlMs: plan.ttlMs })
+      claudeLog("cyber_retry.affinity_served", { session: affinityKey, profile: entry.profileId })
+    }
+    const fallBack = (reason: CyberAffinityEnd, extra: Record<string, unknown>): void => {
+      cyberAffinity.end(affinityKey, reason)
+      noteCyberAffinityEnded(requestMeta, affinityKey, reason, { profile: entry.profileId, ...extra })
+    }
+
+    if (!isEventStream(kept)) {
+      if (kept.ok) {
+        served()
+        return kept
+      }
+      const failed = await readErrorBody(kept)
+      const reply = (): Response => new Response(failed.text, { status: kept.status, headers: kept.headers })
+      const category = watch.refusal ?? refusalCategoryOf(null, failed.message)
+      if (category) {
+        recordCyberRefusal(requestMeta, cyberRefusalEvent(requestMeta, plan, watch, {
+          mode: "non-stream", category, shown: watch.shown ?? "none",
+          outcome: declineCyberRetry(category, watch.shown ?? "none", false, watch.profileId) ?? "not_retried_on_cvp",
+        }))
+        return reply()
+      }
+      if (watch.shown === undefined && (!watch.sdkStarted || isAccountFailure({ type: failed.type, code: failed.code }))) {
+        fallBack(watch.sdkStarted ? "account_failure" : "unroutable", { status: kept.status, error: failed.type })
+        return routeWithoutCyberAffinity(c, requestMeta, options)
+      }
+      return reply()
+    }
+
+    return spliceCyberAnswer(c, requestMeta, options, kept, verdict => {
+      if (verdict.released) {
+        served()
+        return { kind: "end" }
+      }
+      const shown = cyberShown(verdict, watch)
+      if (verdict.refused) {
+        const category = watch.refusal ?? verdict.category
+        recordCyberRefusal(requestMeta, cyberRefusalEvent(requestMeta, plan, watch, {
+          mode: "stream", category, shown,
+          outcome: declineCyberRetry(category, shown, false, watch.profileId) ?? "not_retried_on_cvp",
+        }))
+        return { kind: "end" }
+      }
+      if (!isAccountFailure(verdict.error) || shown === "text" || shown === "tool" || shown === "sdk_tool" || shown === "structured") {
+        return { kind: "end" }
+      }
+      fallBack("account_failure", { error: verdict.error?.type ?? null, code: verdict.error?.code ?? null })
+      return {
+        kind: "continue",
+        ownRefusal: true,
+        onCancelled: () => {},
+        start: async () => ({ response: await routeWithoutCyberAffinity(c, requestMeta, options), finish: () => {} }),
+      }
+    })
+  }
+
+  type CyberSpliceDecision =
+    | { kind: "end" }
+    | {
+        kind: "continue"
+        /** The second attempt's refusal ends the answer, not the first attempt's ending. */
+        ownRefusal: boolean
+        onCancelled: () => void
+        start: () => Promise<{ response: Response; finish: (outcome: RetryOutcome | "cancelled") => void }>
+      }
+
+  /**
+   * Relay `first` through a CyberSplice; once it ends, `decide` says whether a
+   * second attempt continues the same answer. Between the two the client gets
+   * keepalives, and a client gone by then starts nothing.
+   */
+  function spliceCyberAnswer(
+    c: Context,
+    requestMeta: RequestMeta,
+    options: HandleMessagesOptions,
+    first: Response,
+    decide: (verdict: FirstVerdict) => CyberSpliceDecision,
+  ): Response {
     const encoder = new TextEncoder()
     const requestAbort = options.requestAbortLink
     let resolveCompletion: () => void = () => {}
@@ -3604,7 +3780,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       const splice = new CyberSplice()
       let active: Response = first
-      let phase: "first" | "gap" | "retry" = "first"
+      let phase: "first" | "gap" | "second" = "first"
+      let pings: ReturnType<typeof setInterval> | undefined
+      const stopPings = () => { if (pings) clearInterval(pings); pings = undefined }
       try {
         const firstReader = first.body!.getReader()
         sink.registerCancel(reason => { void firstReader.cancel(reason).catch(() => {}) })
@@ -3615,72 +3793,63 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }, sink.isCancelled)
         sink.registerCancel(() => {})
         phase = "gap"
+        // The relay's own heartbeat stopped at the first frame it forwarded.
+        pings = setInterval(() => { if (!sink.isCancelled()) void sink.enqueue(encoder.encode(": ping\n\n")) }, cyberRetryPingMs())
         await responseCompletions.get(first)?.catch(() => {})
         if (sink.isCancelled()) return
-        const verdict = splice.firstVerdict()
-        if (!verdict.refused) {
-          await send(splice.firstHeld())
-          return
-        }
-        const category = watch.refusal ?? verdict.category
-        // The frames say what the client saw; the watch adds what it cannot
-        // see in them, SDK tool work and structured output.
-        const shown: CyberRefusalOutcomeShown = verdict.shown === "text" || verdict.shown === "tool"
-          ? verdict.shown
-          : watch.shown === "sdk_tool" || watch.shown === "structured" ? watch.shown : verdict.shown
-        const declined = verdict.released ? "not_retried_shown" : decline(category, shown)
-        if (declined) {
-          record({ mode: "stream", category, shown, outcome: declined })
+        const decision = decide(splice.firstVerdict())
+        if (decision.kind === "end") {
+          stopPings()
           await send(splice.firstHeld())
           return
         }
         await cyberRetryGap()
-        // The client may leave between the refusal and the retry: start nothing then.
+        // The client may leave between the first attempt and the second: start nothing then.
         if (sink.isCancelled() || requestAbortSignal(c, options).aborted) {
-          record({ mode: "stream", category, shown, outcome: "cancelled" })
+          decision.onCancelled()
           return
         }
-        const { response: second, watch: retryWatch } = await runCyberRetry(c, requestMeta, options, watch.profileId!)
+        const { response: second, finish } = await decision.start()
+        stopPings()
         active = second
         if (sink.isCancelled()) {
           await discardResponse(second)
-          record({ mode: "stream", category, shown, outcome: "cancelled" })
+          finish("cancelled")
           return
         }
         if (!isEventStream(second)) {
-          // No CVP account could take it: the client gets the refusal as it was.
+          // Nobody could take it: the first attempt's ending stands as it was.
           await discardResponse(second)
-          record({ mode: "stream", category, shown, outcome: "no_cvp_candidate" })
           await send(splice.firstHeld())
+          finish("unavailable")
           return
         }
-        phase = "retry"
+        phase = "second"
         const secondReader = second.body!.getReader()
         sink.registerCancel(reason => { void secondReader.cancel(reason).catch(() => {}) })
         await readSseFrames(secondReader, async frame => { await send(splice.retry(frame)) }, sink.isCancelled)
         sink.registerCancel(() => {})
-        await responseCompletions.get(second)?.catch(() => {})
         if (sink.isCancelled()) {
-          record({ mode: "stream", category, shown, outcome: "cancelled" })
+          await responseCompletions.get(second)?.catch(() => {})
+          finish("cancelled")
           return
         }
-        const end = splice.retryEnd()
+        const end = splice.retryEnd(decision.ownRefusal)
         await send(end.frames)
-        const outcome: CyberRefusalOutcome = end.outcome === "unavailable" ? "no_cvp_candidate" : `retried_${end.outcome}`
-        if (end.outcome === "served") keep(retryWatch.profileId)
-        record({ mode: "stream", category, shown, outcome, servedBy: retryWatch.profileId })
+        await responseCompletions.get(second)?.catch(() => {})
+        finish(end.outcome)
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        claudeLog("cyber_retry.relay_failed", { error: message })
-        // End the answer where it stands: the refusal as it was before the
-        // retry started, else the retry closed as cut short.
+        claudeLog("cyber_retry.relay_failed", { error: error instanceof Error ? error.message : String(error) })
+        // End the answer where it stands: the first attempt's ending before a
+        // second one started, else the second closed as cut short.
         if (!sink.isCancelled()) {
           await send(phase === "gap" ? splice.firstHeld()
-            : phase === "retry" ? splice.retryEnd().frames
+            : phase === "second" ? splice.retryEnd().frames
             : [`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: "The answer could not be completed" } })}`])
         }
         requestAbort?.abort("cyber retry relay failed")
       } finally {
+        stopPings()
         void (async () => {
           try {
             await responseCompletions.get(active)?.catch(() => {})
@@ -3694,10 +3863,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       requestAbort?.abort(reason)
       requestMeta.cascadeSubtreeCancel?.("stream_cancel")
     })
-    const response = new Response(stream, {
-      status: first.status,
-      headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" },
-    })
+    // The first answer's headers go on (withheld-header markers and the like);
+    // the body is now this relay's.
+    const headers = new Headers(first.headers)
+    headers.delete("content-length")
+    headers.set("Content-Type", "text/event-stream")
+    headers.set("Cache-Control", "no-cache")
+    headers.set("Connection", "keep-alive")
+    const response = new Response(stream, { status: first.status, headers })
     responseCompletions.set(response, completion)
     return response
   }
@@ -4457,7 +4630,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           return c.json({ type: "error", error: { type: "invalid_request_error", message: preservation.error } }, 400)
         }
         const cvpModel = typeof body.model === "string" ? body.model : ""
-        const loanerTier = loanerTierFor(c.req.raw)
+        // Cyber retry routing, its pool hops included, is plain cvp work: the
+        // request's loaner tier names ordinary accounts, which the retry is
+        // never for, and the instance's own reserves apply.
+        const loanerTier = options.cyberRoute || cyberRole === "retry" || cyberRole === "affinity" ? undefined : loanerTierFor(c.req.raw)
         const applyLocalReserves = loanerTier !== "unrestricted"
         const requestReserveHold: typeof claudeReserveHold = (id, reserves, now, refresh) =>
           applyLocalReserves ? claudeReserveHold(id, reserves, now, refresh) : null

@@ -117,6 +117,8 @@ interface Terminal {
   stopReason?: string
   stopDetails?: unknown
   errorMessage?: string
+  errorType?: string
+  errorCode?: string
   sawDelta: boolean
   sawStop: boolean
   sawError: boolean
@@ -137,6 +139,17 @@ function refusalOf(terminal: Terminal): { refused: boolean; category: RefusalCat
   return { refused: terminal.stopReason === "refusal" || category !== null, category }
 }
 
+/**
+ * An answer ended normally, so nothing more needs holding: a stop other than
+ * a refusal or max_tokens (which a failure reports too), or a message_stop
+ * with neither a refusal nor an error before it.
+ */
+function settled(terminal: Terminal): boolean {
+  if (terminal.sawError || terminal.stopReason === "refusal") return false
+  if (terminal.stopReason !== undefined && terminal.stopReason !== "max_tokens") return true
+  return terminal.sawStop
+}
+
 function noteTerminal(terminal: Terminal, frame: Frame): void {
   if (frame.event === "message_delta") {
     terminal.sawDelta = true
@@ -146,8 +159,10 @@ function noteTerminal(terminal: Terminal, frame: Frame): void {
     terminal.sawStop = true
   } else if (frame.event === "error") {
     terminal.sawError = true
-    const message = frame.data?.error?.message
+    const { message, type, code } = frame.data?.error ?? {}
     if (typeof message === "string") terminal.errorMessage = message
+    if (typeof type === "string") terminal.errorType = type
+    if (typeof code === "string") terminal.errorCode = code
   }
 }
 
@@ -157,8 +172,10 @@ export type FirstVerdict = {
   /** Its category, from the refusal's details or, without them, the CLI's text. */
   category: RefusalCategory | null
   shown: WireShown
-  /** Content came after a terminal frame, so the held frames were already sent. */
+  /** The held frames already went out: the answer ended normally, or content followed them. */
   released: boolean
+  /** The error frame that ended the attempt, if one did. */
+  error: { type: string | null; code: string | null } | null
 }
 
 /** `unavailable`: the retry never started a message, so no account answered it. */
@@ -189,6 +206,7 @@ export class CyberSplice {
   private readonly terminalB: Terminal = { sawDelta: false, sawStop: false, sawError: false }
   private startedB = false
   private contentB = false
+  private releasedB = false
   private shownB: WireShown = "none"
   private readonly openB = new Set<number>()
   private startUsageB: Record<string, unknown> | undefined
@@ -201,7 +219,9 @@ export class CyberSplice {
       noteTerminal(this.terminalA, frame)
       if (this.released) return [raw]
       this.heldA.push(raw)
-      return []
+      if (!settled(this.terminalA)) return []
+      this.released = true
+      return this.heldA.splice(0)
     }
     const out = this.heldA.length > 0 && !this.released ? this.heldA.splice(0) : []
     if (out.length > 0) this.released = true
@@ -216,7 +236,13 @@ export class CyberSplice {
   }
 
   firstVerdict(): FirstVerdict {
-    return { ...refusalOf(this.terminalA), shown: this.shownA, released: this.released }
+    const terminal = this.terminalA
+    return {
+      ...refusalOf(terminal),
+      shown: this.shownA,
+      released: this.released,
+      error: terminal.sawError ? { type: terminal.errorType ?? null, code: terminal.errorCode ?? null } : null,
+    }
   }
 
   /** A's held terminal frames: its answer as it would have ended. */
@@ -230,8 +256,12 @@ export class CyberSplice {
     if (frame.event === null || frame.event === "ping") return [raw]
     if (TERMINAL_EVENTS.has(frame.event)) {
       noteTerminal(this.terminalB, frame)
+      if (this.releasedB) return [this.withRetryUsage(frame)]
       this.heldB.push(frame)
-      return []
+      // A normal end goes out at once; only a refusal or a failure waits for the stream to close.
+      if (!this.contentB || !settled(this.terminalB)) return []
+      this.releasedB = true
+      return this.heldB.splice(0).map(held => this.withRetryUsage(held))
     }
     this.contentB = true
     if (frame.event === "message_start") {
@@ -257,15 +287,20 @@ export class CyberSplice {
     return this.shownB
   }
 
-  /** How B ended, and the frames that end the answer. */
-  retryEnd(): { outcome: RetryOutcome; frames: string[] } {
+  /**
+   * How B ended, and the frames that end the answer. A refused B ends with A's
+   * original ending, unless `ownRefusal`: B was not a retry of A's refusal but
+   * took over after A failed, so its refusal is the answer.
+   */
+  retryEnd(ownRefusal = false): { outcome: RetryOutcome; frames: string[] } {
+    if (this.releasedB) return { outcome: this.terminalB.sawError ? "failed" : "served", frames: [] }
     const { refused } = refusalOf(this.terminalB)
-    // Every CVP account failed before answering: the refusal stands as it was.
+    // Every account failed before answering: A's ending stands as it was.
     if (!this.contentB && !refused) return { outcome: "unavailable", frames: this.firstHeld() }
     const closeOpen = [...this.openB].sort((a, b) => a - b)
       .map(index => serialize("content_block_stop", { type: "content_block_stop", index }))
     this.openB.clear()
-    if (refused && (this.startedA || !this.startedB)) {
+    if (refused && !ownRefusal && (this.startedA || !this.startedB)) {
       return { outcome: "refused", frames: [...closeOpen, ...this.firstHeld()] }
     }
     const ended = this.terminalB.sawDelta || this.terminalB.sawError || this.terminalB.sawStop
@@ -306,6 +341,19 @@ export class CyberSplice {
   }
 }
 
+/** How often the gap between a refusal and its retry's first frame is kept alive. */
+export const CYBER_RETRY_PING_MS = 15_000
+let retryPingMs = CYBER_RETRY_PING_MS
+
+/** Test-only: a shorter keepalive in the gap. */
+export function __setCyberRetryPingMsForTests(ms: number | undefined): void {
+  retryPingMs = ms ?? CYBER_RETRY_PING_MS
+}
+
+export function cyberRetryPingMs(): number {
+  return retryPingMs
+}
+
 let retryGapForTests: (() => Promise<void>) | undefined
 
 /** Test-only: runs between the refused attempt's end and the retry's start. */
@@ -328,7 +376,8 @@ export interface CyberAffinityEntry {
   readonly ttlMs: number
 }
 
-export type CyberAffinityEnd = "cold" | "model" | "not_continuation" | "unroutable" | "refused" | "no_header"
+/** Why an affinity ended: gone cold, another model, a copy that no longer continues, the account unroutable or failing. */
+export type CyberAffinityEnd = "cold" | "model" | "not_continuation" | "unroutable" | "account_failure"
 
 /** Remembers a retry this long after its affinity ends, to see refusals on the way back. */
 export const CYBER_RETRY_MEMORY_MS = 24 * 60 * 60_000

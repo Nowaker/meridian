@@ -18,6 +18,8 @@ type Script = { readonly messages: readonly any[]; readonly error?: string }
 let scripts: Record<string, Script[]> = {}
 let served: string[] = []
 let prompts: string[] = []
+/** Each query's account and the transcript it resumed. */
+let queries: Array<{ token: string; resume: string | undefined; sessionId: string | undefined }> = []
 
 const A_DETAILS = { type: "refusal", category: "cyber", cyber_verification: { type: "inactive", reason: "not_enrolled" } }
 const B_DETAILS = { type: "refusal", category: "cyber", cyber_verification: { type: "active", tier: "c" } }
@@ -70,6 +72,11 @@ function answerRow() {
   const row = assistantMessage([{ type: "thinking", thinking: "", signature: "sig-b0" }, { type: "text", text: ANSWER_TEXT }])
   return { ...row, message: { ...row.message, model: "claude-opus-5-5", usage: B_USAGE } }
 }
+/** The account's limit runs out after the message started, as a 429 inside the stream. */
+const limitInStream = (): Script => ({
+  messages: [messageStart("msg_limit"), ...thinking(0, "sig-limit")],
+  error: "429 Too Many Requests - rate limit exceeded",
+})
 const failsAfterThinking = (): Script => ({
   messages: [messageStart("msg_b"), ...thinking(0, "sig-b0")],
   error: "API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal server error\"}}",
@@ -88,6 +95,7 @@ installSdkMock(() => ({
   query: (params: any) => {
     const token = params.options?.env?.CLAUDE_CODE_OAUTH_TOKEN ?? "none"
     served.push(token)
+    queries.push({ token, resume: params.options?.resume, sessionId: params.options?.sessionId })
     const script = scripts[token]?.shift() ?? answer()
     const sessionId = resolveMockSdkSessionId(params.options, `cyber-${token}`)
     return (async function* () {
@@ -117,7 +125,8 @@ const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const { resetActiveProfile } = await import("../proxy/profiles")
 const { clearAccountModels } = await import("../proxy/accountModels")
 const { resetCvpAccessCacheForTests } = await import("../proxy/cvpAccess")
-const { __setCyberRetryGapForTests } = await import("../proxy/cyberRetry")
+const { __setCyberRetryGapForTests, __setCyberRetryPingMsForTests } = await import("../proxy/cyberRetry")
+const { createPriorityAttestation } = await import("../../plugin/priority-attestation")
 const { __setFetchOAuthUsageOverride } = await import("../proxy/oauthUsage")
 const { configPath } = await import("../configDir")
 const { setSetting } = await import("../settings")
@@ -182,6 +191,31 @@ async function events(response: Response) {
   return parseSSE(await response.text())
 }
 
+const finalDelta = (sse: Awaited<ReturnType<typeof events>>) => sse.filter(e => e.event === "message_delta").at(-1)!.data as any
+
+/** A conversation's history after `answers` turns the CVP account answered, ending with `next`. */
+function laterTurn(answers: number, next: string) {
+  const history: unknown[] = afterRetry("turn 2").slice(0, -1)
+  for (let turn = 2; turn <= answers; turn++) history.push(user(`turn ${turn}`), { role: "assistant", content: [{ type: "text", text: ANSWER_TEXT }] })
+  return [...history, user(next)]
+}
+
+const ATTESTATION_KEY = Buffer.alloc(32, 0x5c)
+let attestedAt = Math.floor(Date.now() / 1000)
+/** The headers of a human turn OpenCode's plugin signed: they give the conversation a durable route. */
+function trustedTurn(sessionId: string, humanMessageId: string): Record<string, string> {
+  attestedAt += 1
+  const token = createPriorityAttestation({ generation: "oc1", sessionId, agentId: "build", humanMessageId, issuedAt: attestedAt }, ATTESTATION_KEY)
+  if (!token) throw new Error("could not sign the test turn")
+  return {
+    "x-opencode-session": sessionId,
+    "x-opencode-request": humanMessageId,
+    "x-opencode-agent-name": "build",
+    "x-opencode-agent-mode": "primary",
+    "x-meridian-opencode-turn": token,
+  }
+}
+
 async function refusals(target: TestApp) {
   return await (await target.fetch(new Request("http://localhost/profiles/cyber-refusals"))).json() as {
     refusals: number
@@ -195,6 +229,7 @@ beforeEach(async () => {
   scripts = {}
   served = []
   prompts = []
+  queries = []
   rmSync(configPath("cvp-access.json"), { force: true })
   rmSync(configPath("organizations.json"), { force: true })
   resetCvpAccessCacheForTests()
@@ -208,7 +243,7 @@ beforeEach(async () => {
   setSetting("cvpActiveProfile", undefined)
   setSetting("cvpManagedExcludedProfiles", undefined)
   __setFetchOAuthUsageOverride(async () => null)
-  for (const key of ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER"]) savedEnv[key] = process.env[key]
+  for (const key of ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_OPENCODE_ATTESTATION_KEY"]) savedEnv[key] = process.env[key]
   process.env.MERIDIAN_ROUTING = "active+priority"
   process.env.MERIDIAN_PROFILE_ORDER = "max,team,team2"
   globalThis.fetch = Object.assign(
@@ -229,6 +264,7 @@ afterEach(() => {
   }
   __setFetchOAuthUsageOverride(null)
   __setCyberRetryGapForTests(undefined)
+  __setCyberRetryPingMsForTests(undefined)
   setSystemTime()
   resetActiveProfile()
 })
@@ -350,6 +386,53 @@ describe("x-meridian-cyber-retry: the stream", () => {
     expect((await refusals(server)).counts.cancelled).toBe(1)
   })
 
+  it("keeps the client's connection alive between the refusal and the retry", async () => {
+    const server = await app()
+    scripts["token-max"] = [thinkingRefusal()]
+    __setCyberRetryPingMsForTests(5)
+    let pinged: () => void = () => {}
+    const ping = new Promise<void>(resolve => { pinged = resolve })
+    // The retry starts only once the client has seen a keepalive in the gap.
+    __setCyberRetryGapForTests(() => ping)
+    const response = await post(server, { headers: RETRY })
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    let text = ""
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      const piece = decoder.decode(chunk.value, { stream: true })
+      if (piece.includes(": ping")) pinged()
+      text += piece
+    }
+    expect(text).toContain(": ping")
+    expect(finalDelta(parseSSE(text)).delta.stop_reason).toBe("end_turn")
+    expect(served).toEqual(["token-max", "token-team"])
+  })
+
+  it("retries work of a loaner tier on CVP accounts outside the tier, and keeps it there", async () => {
+    const server = await app()
+    const observedAt = Date.now()
+    const tiers = await server.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ routingLoanerTiers: { version: 1, pools: { anthropic: {
+        observedAt, validUntil: observedAt + 3_600_000, profiles: ["max", "team", "team2"], prioritized: ["max"], unrestricted: ["max"],
+      } } } }),
+    }))
+    expect(tiers.status).toBe(200)
+    const viaTier = (tier: string, messages: unknown[]) => server.fetch(new Request("http://localhost/loaner-tiers/v1/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...SESSION, ...RETRY, "x-meridian-loaner-tier": tier },
+      body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 64, stream: true, messages }),
+    }))
+    scripts["token-max"] = [thinkingRefusal()]
+
+    const sse = await events(await viaTier("unrestricted", FIRST_TURN))
+    expect(served).toEqual(["token-max", "token-team"])
+    expect(finalDelta(sse).delta.stop_reason).toBe("end_turn")
+
+    await events(await viaTier("prioritized", afterRetry("go on")))
+    expect(served).toEqual(["token-max", "token-team", "token-team"])
+  })
+
   it("benches nothing: the refusing account keeps its work", async () => {
     const server = await app()
     scripts["token-max"] = [thinkingRefusal()]
@@ -401,6 +484,7 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
     expect(served).toEqual(["token-max", "token-team"])
     served = []
     prompts = []
+    queries = []
     return server
   }
 
@@ -455,6 +539,73 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
     const log = await refusals(server)
     expect(log.refusedAgainAfterRetry).toBe(1)
     expect(log.events[0]!.afterEarlierRetry).toBe(true)
+  })
+
+  it("routes as usual when the CVP account's limit runs out during a kept turn, and ends the affinity", async () => {
+    const server = await retried()
+    scripts["token-team"] = [limitInStream()]
+
+    const sse = await events(await post(server, { headers: RETRY, messages: afterRetry("limit") }))
+
+    expect(served).toEqual(["token-team", "token-max"])
+    expect(sse.some(e => e.event === "error")).toBe(false)
+    expect(sse.filter(e => e.event === "message_start")).toHaveLength(1)
+    expect(finalDelta(sse).delta.stop_reason).toBe("end_turn")
+    expect(sse.filter(e => e.event === "content_block_delta" && (e.data.delta as any).type === "text_delta").map(e => (e.data.delta as any).text).join("")).toBe(ANSWER_TEXT)
+    // The failed turn did not extend the affinity: the next turn routes as usual.
+    await events(await post(server, { headers: RETRY, messages: [...afterRetry("limit"), { role: "assistant", content: [{ type: "text", text: ANSWER_TEXT }] }, user("after the limit")] }))
+    expect(served).toEqual(["token-team", "token-max", "token-max"])
+  })
+
+  it("routes as usual when a kept turn without a stream fails on the CVP account", async () => {
+    const server = await retried()
+    scripts["token-team"] = [{ messages: [], error: "429 Too Many Requests - rate limit exceeded" }]
+    const response = await post(server, { headers: RETRY, stream: false, messages: afterRetry("limit, no stream") })
+    expect(response.status).toBe(200)
+    expect(JSON.stringify(await response.json())).toContain(ANSWER_TEXT)
+    expect(served).toEqual(["token-team", "token-max"])
+  })
+
+  it("goes back after several turns on the CVP account without losing or repeating a step", async () => {
+    const server = await retried()
+    for (const turns of [2, 3]) {
+      await events(await post(server, { headers: RETRY, messages: laterTurn(turns - 1, `turn ${turns}`) }))
+    }
+    expect(served).toEqual(["token-team", "token-team"])
+    const lastOnTeam = queries.at(-1)!
+
+    await events(await post(server, { messages: laterTurn(3, "back to max") }))
+
+    expect(served).toEqual(["token-team", "token-team", "token-max"])
+    // The ordinary account resumes the CVP account's newest copy, and sends
+    // only the new step.
+    expect(queries.at(-1)!.resume).toBe(lastOnTeam.sessionId)
+    expect(prompts.at(-1)).toContain("back to max")
+    expect(prompts.at(-1)).not.toContain("turn 3")
+    expect(prompts.at(-1)).not.toContain("sig-a0")
+  })
+
+  it("leaves a durable route usable after a refused turn that showed thinking", async () => {
+    process.env.MERIDIAN_ROUTING = "priority"
+    process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY = ATTESTATION_KEY.toString("base64url")
+    const server = await app()
+    scripts["token-max"] = [thinkingRefusal()]
+    const session = "ses-durable"
+
+    const first = await events(await post(server, { headers: { ...trustedTurn(session, "msg_h1"), ...RETRY } }))
+    expect(finalDelta(first).delta.stop_reason).toBe("end_turn")
+    expect(served).toEqual(["token-max", "token-team"])
+
+    const kept = await post(server, { headers: { ...trustedTurn(session, "msg_h2"), ...RETRY }, messages: afterRetry("signed, kept") })
+    expect(kept.status).toBe(200)
+    await events(kept)
+    expect(served).toEqual(["token-max", "token-team", "token-team"])
+
+    const answered = { role: "assistant", content: [{ type: "text", text: ANSWER_TEXT }] }
+    const back = await post(server, { headers: trustedTurn(session, "msg_h3"), messages: [...afterRetry("signed, kept"), answered, user("signed, without the header")] })
+    expect(back.status).toBe(200)
+    await events(back)
+    expect(served).toEqual(["token-max", "token-team", "token-team", "token-max"])
   })
 
   it("publishes no assignment: priority routing keeps the conversation's own account", async () => {
