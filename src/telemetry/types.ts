@@ -127,6 +127,10 @@ export interface RequestMetric extends RequestAttribution {
   cybersecPreservation?: "on" | "off"
   cybersecPreservationSource?: "header" | "default"
 
+  /** A turn the cyber refusal retry routed to a CVP account: the retry
+   *  itself, or a later turn kept on that account. Absent otherwise. */
+  cyberRetry?: "retry" | "affinity"
+
   /** Correlates the internal hops of ONE client request. Priority routing
    *  re-enters the proxy once per candidate account, so a failover writes
    *  several rows; they share this id (the outer request's id). Absent on

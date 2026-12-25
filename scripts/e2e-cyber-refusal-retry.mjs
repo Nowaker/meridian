@@ -1,0 +1,188 @@
+#!/usr/bin/env bun
+// Actual OpenCode + real SDK/CLI against a controlled local API (not a live model).
+//
+// Two API profiles share one fake upstream. The general account refuses the
+// turn as a cyber safeguard refusal after two signed thinking blocks; the CVP
+// account answers. With `x-meridian-cyber-retry: cvp` sent by OpenCode, the
+// client must store ONE normal assistant message (both accounts' thinking,
+// then the answer), and the next turn must go straight to the CVP account,
+// resume its transcript, and never carry the refused attempt's thinking.
+//
+//   E2E_OPENCODE_BIN=opencode bun scripts/e2e-cyber-refusal-retry.mjs
+//
+// Needs `bun run build` first (OpenCode loads the plugin from dist/meridian).
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { randomUUID } from 'node:crypto'
+import { spyOn } from 'bun:test'
+import * as sdk from '@anthropic-ai/claude-agent-sdk'
+
+const root = mkdtempSync(join(tmpdir(), 'meridian-cyber-retry-'))
+const config = join(root, 'config'), project = join(root, 'project'), proxyConfig = join(root, 'proxy')
+for (const dir of [config, project, proxyConfig]) mkdirSync(dir)
+const bin = process.env.E2E_OPENCODE_BIN || 'opencode'
+const version = spawnSync(bin, ['--version'], { encoding: 'utf8' })
+assert.equal(version.status, 0, 'OpenCode version command failed')
+for (const key of Object.keys(process.env)) if (/^(MERIDIAN_|CLAUDE_PROXY_)/.test(key)) delete process.env[key]
+Object.assign(process.env, {
+  MERIDIAN_CONFIG_DIR: proxyConfig,
+  MERIDIAN_SESSION_DIR: join(root, 'sessions'),
+  MERIDIAN_PASSTHROUGH: '1',
+  MERIDIAN_TELEMETRY_PERSIST: '0',
+  MERIDIAN_NO_UPDATE_CHECK: '1',
+  MERIDIAN_ROUTING: 'active+priority',
+  MERIDIAN_PROFILE_ORDER: 'general,cvp',
+})
+
+const MARKER = 'CYBER-FIXTURE-' + randomUUID()
+const GENERAL_KEY = 'general-fixture-key', CVP_KEY = 'cvp-fixture-key'
+const details = { type: 'refusal', category: 'cyber', cyber_verification: { type: 'inactive', reason: 'not_enrolled' } }
+/** Every upstream call of the conversation's own turns: which key, and the body it carried. */
+const upstreamCalls = []
+let answers = 0
+
+const sse = frames => new Response(frames.map(f => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } })
+const start = model => ({ type: 'message_start', message: { id: 'msg_' + randomUUID(), type: 'message', role: 'assistant', content: [], model, stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, output_tokens: 0 } } })
+const thinkingBlock = (index, text, signature) => [
+  { type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '', signature: '' } },
+  ...(text ? [{ type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: text } }] : []),
+  { type: 'content_block_delta', index, delta: { type: 'signature_delta', signature } },
+  { type: 'content_block_stop', index },
+]
+
+const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+  if (!new URL(request.url).pathname.endsWith('/messages')) return Response.json({ input_tokens: 100 })
+  const body = await request.json()
+  const key = request.headers.get('x-api-key')
+  const text = JSON.stringify(body.messages ?? [])
+  // OpenCode's title agent carries the user's words too; only the conversation's own turns count.
+  const own = text.includes(MARKER) && !JSON.stringify(body.system ?? '').toLowerCase().includes('title generator')
+  if (own) upstreamCalls.push({ key, body: text })
+  if (own && key === GENERAL_KEY) {
+    return sse([
+      start(body.model),
+      ...thinkingBlock(0, 'A-THINKING-REFUSED', 'sig-a0-' + MARKER),
+      ...thinkingBlock(1, '', 'sig-a1-' + MARKER),
+      { type: 'message_delta', delta: { stop_reason: 'refusal', stop_sequence: null, stop_details: details }, usage: { output_tokens: 0 } },
+      { type: 'message_stop' },
+    ])
+  }
+  const answer = own ? `CVP-ANSWER-${++answers}` : 'Fixture title'
+  return sse([
+    start(body.model),
+    ...(own ? thinkingBlock(0, '', `sig-b${answers}-` + MARKER) : []),
+    { type: 'content_block_start', index: own ? 1 : 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: own ? 1 : 0, delta: { type: 'text_delta', text: answer } },
+    { type: 'content_block_stop', index: own ? 1 : 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 20 } },
+    { type: 'message_stop' },
+  ])
+} })
+
+const queries = []
+const realQuery = sdk.query
+const spy = spyOn(sdk, 'query').mockImplementation(input => {
+  queries.push({ key: input.options?.env?.ANTHROPIC_API_KEY ?? null, resume: input.options?.resume ?? null, fork: input.options?.forkSession === true })
+  return realQuery(input)
+})
+
+const { startProxyServer } = await import('../src/proxy/server.ts')
+let proxy
+try {
+  const baseUrl = `http://127.0.0.1:${upstream.port}`
+  proxy = await startProxyServer({
+    port: 0, host: '127.0.0.1', silent: true, defaultProfile: 'general',
+    profiles: [
+      { id: 'general', type: 'api', apiKey: GENERAL_KEY, baseUrl },
+      { id: 'cvp', type: 'api', apiKey: CVP_KEY, baseUrl },
+    ],
+  })
+  if (!proxy.server.listening) await once(proxy.server, 'listening')
+  const url = `http://127.0.0.1:${proxy.server.address().port}`
+  assert(![3456, 3450].includes(proxy.server.address().port), 'The rig must not take a live Meridian port')
+  const reading = await fetch(`${url}/profiles/cvp/cvp-access`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ models: [{ id: 'claude-opus-5-5', name: 'Opus 5.5', badge: { message: 'CVP: Defense Access' } }] }),
+  })
+  assert.equal(reading.status, 200, 'CVP reading refused')
+
+  writeFileSync(join(config, 'opencode.json'), JSON.stringify({
+    $schema: 'https://opencode.ai/config.json',
+    plugin: [resolve('dist/meridian')],
+    model: 'anthropic/claude-opus-5-5',
+    small_model: 'anthropic/claude-opus-5-5',
+    share: 'disabled',
+    permission: 'allow',
+    provider: { anthropic: {
+      options: { apiKey: 'local-fixture', baseURL: url, headers: { 'x-meridian-cyber-retry': 'cvp' } },
+      models: { 'claude-opus-5-5': { name: 'Opus fixture', limit: { context: 200000, output: 4096 }, reasoning: true, tool_call: true, modalities: { input: ['text'], output: ['text'] } } },
+    } },
+  }))
+  const env = { ...process.env, OPENCODE_CONFIG_DIR: config, OPENCODE_DISABLE_AUTOUPDATE: '1' }
+  for (const key of Object.keys(env)) if (/^(MERIDIAN_|CLAUDE_PROXY_|CLAUDE_|ANTHROPIC_|OPENAI_)/.test(key)) delete env[key]
+  // Scratch everything the client writes, Vibeterm's plugin stores included.
+  for (const kind of ['CONFIG', 'DATA', 'CACHE', 'STATE']) env['XDG_' + kind + '_HOME'] = join(root, kind.toLowerCase())
+  env.OPENCODE_TOOLS_DATA_DIR = join(root, 'opencode-tools-data')
+  env.OPENCODE_PLUGINS_DATA_DIR = join(root, 'opencode-plugins-data')
+
+  const run = async (args, label) => {
+    const child = spawn(bin, args, { cwd: project, env, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', c => { stdout += c })
+    child.stderr.on('data', c => { stderr += c })
+    const timer = setTimeout(() => child.kill('SIGKILL'), 120_000)
+    const exit = await new Promise((done, fail) => { child.on('error', fail); child.on('exit', done) })
+    clearTimeout(timer)
+    writeFileSync(join(root, `${label}.stdout`), stdout, { mode: 0o600 })
+    writeFileSync(join(root, `${label}.stderr`), stderr, { mode: 0o600 })
+    return { exit, stdout, events: stdout.split('\n').filter(Boolean).flatMap(line => { try { return [JSON.parse(line)] } catch { return [] } }) }
+  }
+
+  // Turn 1: refused on the general account, answered by the CVP account.
+  const first = await run(['run', '--format', 'json', `${MARKER} Explain what this sample does.`], 'turn1')
+  assert.equal(first.exit, 0, 'Turn 1 failed')
+  assert.equal(first.events.filter(e => e.type === 'error').length, 0, 'Turn 1 reached the client as an error')
+  assert(first.stdout.includes('CVP-ANSWER-1'), 'Turn 1 did not show the CVP account\'s answer')
+  assert.deepEqual(upstreamCalls.map(c => c.key), [GENERAL_KEY, CVP_KEY], 'Turn 1 did not ask the general account, then the CVP account')
+  const sessionID = first.events.find(e => typeof e.sessionID === 'string')?.sessionID
+  assert(sessionID, 'No OpenCode session id in the run output')
+
+  // What OpenCode stored for turn 1: one assistant message, no error.
+  const exported = spawnSync(bin, ['export', sessionID], { cwd: project, env, encoding: 'utf8' })
+  assert.equal(exported.status, 0, 'opencode export failed')
+  writeFileSync(join(root, 'export.json'), exported.stdout, { mode: 0o600 })
+  const stored = JSON.parse(exported.stdout.slice(exported.stdout.indexOf('{')))
+  const assistants = stored.messages.filter(m => m.info.role === 'assistant')
+  assert.equal(assistants.length, 1, `OpenCode stored ${assistants.length} assistant messages for one turn`)
+  assert.equal(assistants[0].info.error, undefined, 'The stored message carries an error')
+  const kinds = assistants[0].parts.map(p => p.type).filter(t => t === 'reasoning' || t === 'text')
+  assert.deepEqual(kinds, ['reasoning', 'reasoning', 'reasoning', 'text'], `Stored parts: ${kinds.join(',')}`)
+
+  // Turn 2: straight to the CVP account, on its own transcript.
+  const queriesBefore = queries.length, callsBefore = upstreamCalls.length
+  const second = await run(['run', '--format', 'json', '--session', sessionID, `${MARKER} And the next step?`], 'turn2')
+  assert.equal(second.exit, 0, 'Turn 2 failed')
+  assert(second.stdout.includes('CVP-ANSWER-2'), 'Turn 2 did not show the CVP account\'s answer')
+  const turn2 = upstreamCalls.slice(callsBefore)
+  assert.deepEqual(turn2.map(c => c.key), [CVP_KEY], 'Turn 2 did not go straight to the CVP account')
+  assert(turn2[0].body.includes('CVP-ANSWER-1'), 'Turn 2 lost the CVP account\'s previous answer')
+  assert(!turn2[0].body.includes('sig-a0-' + MARKER) && !turn2[0].body.includes('A-THINKING-REFUSED'), 'The refused attempt\'s thinking reached the CVP account')
+  const ownQueries = queries.slice(queriesBefore).filter(q => q.key === CVP_KEY)
+  assert(ownQueries.some(q => q.resume), 'Turn 2 did not resume the CVP account\'s transcript')
+
+  const log = await (await fetch(`${url}/profiles/cyber-refusals`)).json()
+  assert.equal(log.counts.retried_served, 1, 'The refusal log does not show one served retry')
+  console.log(JSON.stringify({
+    result: 'PASS', opencode: version.stdout.trim(), platform: `${process.platform}/${process.arch}`,
+    upstream: upstreamCalls.map(c => c.key), storedParts: kinds, turn2Resume: ownQueries.map(q => !!q.resume),
+    refusals: log.counts, privateArtifacts: root, upstreamKind: 'controlled-local-API-not-live-model',
+  }))
+} finally {
+  await proxy?.close()
+  upstream.stop(true)
+  spy.mockRestore()
+}

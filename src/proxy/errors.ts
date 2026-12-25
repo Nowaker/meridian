@@ -849,6 +849,26 @@ export function assistantRefusalOf(row: {
   return { stopDetails: typeof details === "object" ? details : null }
 }
 
+export interface RefusalCategory {
+  readonly category: string
+  /** `structured`: the refusal row's stop_details; `text`: the CLI's ``Details: `[category]` `` line. */
+  readonly source: "structured" | "text"
+}
+
+const CLI_REFUSAL_DETAILS = /^Details: `\[([a-z_]+)\]`$/m
+
+/**
+ * A safeguard refusal's category. The structured row decides; the CLI's error
+ * text is read only when no row names one, because its wording changes
+ * between versions.
+ */
+export function refusalCategoryOf(refusal: AssistantRefusal | null, errorText: string | undefined): RefusalCategory | null {
+  const category = (refusal?.stopDetails as { category?: unknown } | null | undefined)?.category
+  if (typeof category === "string" && category) return { category, source: "structured" }
+  const marked = errorText ? CLI_REFUSAL_DETAILS.exec(errorText)?.[1] : undefined
+  return marked ? { category: marked, source: "text" } : null
+}
+
 /** Why a streamed-but-uncaptured tool call is not complete and executable. */
 export type StreamedToolBlockVeto = "unforwarded" | "unclosed" | "incomplete_json"
 

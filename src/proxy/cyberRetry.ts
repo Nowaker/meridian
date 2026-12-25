@@ -1,0 +1,457 @@
+/**
+ * One silent retry of a cyber safeguard refusal on an account holding Cyber
+ * Verification Program access, for requests that send
+ * `x-meridian-cyber-retry: cvp`. Policy and contract: profiles-routing.spec.md,
+ * "A cyber refusal is retried once on a CVP account".
+ *
+ * Pure parts only: the header, the per-attempt watch the handler fills in,
+ * the SSE splice that continues a refused answer with the retry's, the
+ * per-conversation affinity, and the refusal log. server.ts owns routing,
+ * attempts and I/O.
+ *
+ * Leaf module: no imports from server.ts or session/.
+ */
+
+import { refusalCategoryOf, type AssistantRefusal, type RefusalCategory } from "./errors"
+
+export const CYBER_RETRY_HEADER = "x-meridian-cyber-retry"
+export const CYBER_RETRY_CAPABILITY = "cyber-refusal-retry-v1"
+
+export type CyberRetryHeader = { ok: true; enabled: boolean } | { ok: false; error: string }
+
+/** Read `x-meridian-cyber-retry`: absent is off, `cvp` is on, anything else is refused (400). */
+export function parseCyberRetryHeader(value: string | undefined): CyberRetryHeader {
+  if (value === undefined) return { ok: true, enabled: false }
+  if (value.trim().toLowerCase() === "cvp") return { ok: true, enabled: true }
+  return { ok: false, error: `${CYBER_RETRY_HEADER} accepts only "cvp". Omit it to leave refusals as they are.` }
+}
+
+/** What reached, or acted for, the client that a second account must never repeat. */
+export type CyberShown = "text" | "tool" | "sdk_tool" | "structured"
+
+/** What one attempt of an opted-in request is: the request's own, the retry, or a turn kept on the retry's account. */
+export type CyberRole = "first" | "retry" | "affinity"
+
+/** Filled in by the handler while one attempt of an opted-in request runs. */
+export interface CyberWatch {
+  readonly role: CyberRole
+  /** The account the attempt ran on; a later pool attempt overwrites it. */
+  profileId?: string
+  /** The first thing a retry could not take back. Thinking never sets it. */
+  shown?: CyberShown
+  /** The refusal row's own category, when the attempt ended in one. */
+  refusal?: RefusalCategory
+  /** The SDK child started: the attempt is no longer a routing refusal. */
+  sdkStarted?: boolean
+}
+
+/** A new attempt on an account resets what the previous one saw. */
+export function resetCyberWatch(watch: CyberWatch, profileId: string): void {
+  watch.profileId = profileId
+  watch.shown = undefined
+  watch.refusal = undefined
+  watch.sdkStarted = undefined
+}
+
+export function noteCyberShown(watch: CyberWatch | undefined, shown: CyberShown): void {
+  if (watch && watch.shown === undefined) watch.shown = shown
+}
+
+/** A refusal row's structured category; the CLI's wording is read later, from the answer. */
+export function noteCyberRefusal(watch: CyberWatch | undefined, refusal: AssistantRefusal | null): void {
+  if (!watch || !refusal) return
+  const category = refusalCategoryOf(refusal, undefined)
+  if (category) watch.refusal = category
+}
+
+/** What a client saw of an attempt, from the frames themselves. */
+export type WireShown = "none" | "thinking" | "text" | "tool"
+
+interface Frame {
+  readonly raw: string
+  readonly event: string | null
+  readonly data: any
+}
+
+function parseFrame(raw: string): Frame {
+  let event: string | null = null
+  let data: string | null = null
+  for (const line of raw.split(/\r\n|\n|\r/)) {
+    if (line === "" || line.startsWith(":")) continue
+    const colon = line.indexOf(":")
+    if (colon === -1) continue
+    const field = line.slice(0, colon)
+    let value = line.slice(colon + 1)
+    if (value.startsWith(" ")) value = value.slice(1)
+    if (field === "event") event = value
+    else if (field === "data") data = data === null ? value : `${data}\n${value}`
+  }
+  let parsed: any = null
+  if (data !== null) {
+    try { parsed = JSON.parse(data) } catch { parsed = null }
+  }
+  return { raw, event: event ?? (typeof parsed?.type === "string" ? parsed.type : null), data: parsed }
+}
+
+const serialize = (event: string, data: unknown): string => `event: ${event}\ndata: ${JSON.stringify(data)}`
+
+const TERMINAL_EVENTS = new Set(["message_delta", "message_stop", "error"])
+const THINKING_BLOCKS = new Set(["thinking", "redacted_thinking"])
+const TOOL_BLOCKS = new Set(["tool_use", "server_tool_use", "mcp_tool_use"])
+const RANK: Record<WireShown, number> = { none: 0, thinking: 1, text: 2, tool: 3 }
+const USAGE_FROM_START = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "cache_creation"] as const
+
+function blockShown(type: unknown): WireShown {
+  if (typeof type !== "string") return "text"
+  if (THINKING_BLOCKS.has(type)) return "thinking"
+  if (TOOL_BLOCKS.has(type)) return "tool"
+  return "text"
+}
+
+function more(current: WireShown, next: WireShown): WireShown {
+  return RANK[next] > RANK[current] ? next : current
+}
+
+/** How an attempt's stream ended, read from its held terminal frames. */
+interface Terminal {
+  stopReason?: string
+  stopDetails?: unknown
+  errorMessage?: string
+  sawDelta: boolean
+  sawStop: boolean
+  sawError: boolean
+}
+
+/**
+ * A message that closed with another stop reason was not refused, whatever
+ * the error text says: a subagent's refusal reaches the error text but not the
+ * client's turn. The CLI's text decides only when no message_delta came.
+ */
+function refusalOf(terminal: Terminal): { refused: boolean; category: RefusalCategory | null } {
+  if (terminal.sawDelta && terminal.stopReason !== "refusal") return { refused: false, category: null }
+  const details = terminal.stopDetails
+  const category = refusalCategoryOf(
+    terminal.stopReason === "refusal" ? { stopDetails: typeof details === "object" && details !== null ? details : null } : null,
+    terminal.errorMessage,
+  )
+  return { refused: terminal.stopReason === "refusal" || category !== null, category }
+}
+
+function noteTerminal(terminal: Terminal, frame: Frame): void {
+  if (frame.event === "message_delta") {
+    terminal.sawDelta = true
+    terminal.stopReason = frame.data?.delta?.stop_reason ?? undefined
+    terminal.stopDetails = frame.data?.delta?.stop_details
+  } else if (frame.event === "message_stop") {
+    terminal.sawStop = true
+  } else if (frame.event === "error") {
+    terminal.sawError = true
+    const message = frame.data?.error?.message
+    if (typeof message === "string") terminal.errorMessage = message
+  }
+}
+
+export type FirstVerdict = {
+  /** The attempt ended in a safeguard refusal. */
+  refused: boolean
+  /** Its category, from the refusal's details or, without them, the CLI's text. */
+  category: RefusalCategory | null
+  shown: WireShown
+  /** Content came after a terminal frame, so the held frames were already sent. */
+  released: boolean
+}
+
+/** `unavailable`: the retry never started a message, so no account answered it. */
+export type RetryOutcome = "served" | "refused" | "failed" | "cut" | "unavailable"
+
+/**
+ * Relays the refused attempt (A) and then the retry (B) as one answer.
+ *
+ * A's frames pass through as they come, except its terminal frames
+ * (message_delta, error, message_stop), which are held until A ends. If A was
+ * a refusal worth retrying, B continues the same message: B's message_start is
+ * dropped when A's went out, and B's block indexes follow A's. B's terminal
+ * frames are held too, so a second refusal ends the answer with A's original
+ * refusal.
+ *
+ * Frames are SSE frames without their blank-line terminator; every frame this
+ * returns is to be sent followed by one.
+ */
+export class CyberSplice {
+  private readonly heldA: string[] = []
+  private readonly terminalA: Terminal = { sawDelta: false, sawStop: false, sawError: false }
+  private startedA = false
+  private maxIndexA = -1
+  private shownA: WireShown = "none"
+  private released = false
+
+  private readonly heldB: Frame[] = []
+  private readonly terminalB: Terminal = { sawDelta: false, sawStop: false, sawError: false }
+  private startedB = false
+  private contentB = false
+  private shownB: WireShown = "none"
+  private readonly openB = new Set<number>()
+  private startUsageB: Record<string, unknown> | undefined
+
+  /** One frame of A: what to send now. */
+  first(raw: string): string[] {
+    const frame = parseFrame(raw)
+    if (frame.event === null || frame.event === "ping") return [raw]
+    if (TERMINAL_EVENTS.has(frame.event)) {
+      noteTerminal(this.terminalA, frame)
+      if (this.released) return [raw]
+      this.heldA.push(raw)
+      return []
+    }
+    const out = this.heldA.length > 0 && !this.released ? this.heldA.splice(0) : []
+    if (out.length > 0) this.released = true
+    if (frame.event === "message_start") this.startedA = true
+    if (frame.event === "content_block_start") {
+      const index = frame.data?.index
+      if (typeof index === "number") this.maxIndexA = Math.max(this.maxIndexA, index)
+      this.shownA = more(this.shownA, blockShown(frame.data?.content_block?.type))
+    }
+    out.push(raw)
+    return out
+  }
+
+  firstVerdict(): FirstVerdict {
+    return { ...refusalOf(this.terminalA), shown: this.shownA, released: this.released }
+  }
+
+  /** A's held terminal frames: its answer as it would have ended. */
+  firstHeld(): string[] {
+    return this.released ? [] : [...this.heldA]
+  }
+
+  /** One frame of B: what to send now. */
+  retry(raw: string): string[] {
+    const frame = parseFrame(raw)
+    if (frame.event === null || frame.event === "ping") return [raw]
+    if (TERMINAL_EVENTS.has(frame.event)) {
+      noteTerminal(this.terminalB, frame)
+      this.heldB.push(frame)
+      return []
+    }
+    this.contentB = true
+    if (frame.event === "message_start") {
+      this.startedB = true
+      const usage = frame.data?.message?.usage
+      if (usage && typeof usage === "object") this.startUsageB = usage
+      return this.startedA ? [] : [raw]
+    }
+    if (frame.event.startsWith("content_block_") && typeof frame.data?.index === "number") {
+      const index = frame.data.index + this.offset()
+      if (frame.event === "content_block_start") {
+        this.openB.add(index)
+        this.shownB = more(this.shownB, blockShown(frame.data?.content_block?.type))
+      } else if (frame.event === "content_block_stop") {
+        this.openB.delete(index)
+      }
+      return this.offset() === 0 ? [raw] : [serialize(frame.event, { ...frame.data, index })]
+    }
+    return [raw]
+  }
+
+  retryShown(): WireShown {
+    return this.shownB
+  }
+
+  /** How B ended, and the frames that end the answer. */
+  retryEnd(): { outcome: RetryOutcome; frames: string[] } {
+    const { refused } = refusalOf(this.terminalB)
+    // Every CVP account failed before answering: the refusal stands as it was.
+    if (!this.contentB && !refused) return { outcome: "unavailable", frames: this.firstHeld() }
+    const closeOpen = [...this.openB].sort((a, b) => a - b)
+      .map(index => serialize("content_block_stop", { type: "content_block_stop", index }))
+    this.openB.clear()
+    if (refused && (this.startedA || !this.startedB)) {
+      return { outcome: "refused", frames: [...closeOpen, ...this.firstHeld()] }
+    }
+    const ended = this.terminalB.sawDelta || this.terminalB.sawError || this.terminalB.sawStop
+    if (!ended) {
+      const open = this.startedA || this.startedB
+      return {
+        outcome: "cut",
+        frames: [
+          ...closeOpen,
+          ...(open ? [serialize("message_delta", { type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null }, usage: { output_tokens: 0 } })] : []),
+          serialize("error", { type: "error", error: { type: "api_error", message: "The retried answer ended before it was complete" } }),
+          ...(open ? [serialize("message_stop", { type: "message_stop" })] : []),
+        ],
+      }
+    }
+    return {
+      outcome: refused ? "refused" : this.terminalB.sawError ? "failed" : "served",
+      frames: [...closeOpen, ...this.heldB.map(frame => this.withRetryUsage(frame))],
+    }
+  }
+
+  private offset(): number {
+    return this.startedA ? this.maxIndexA + 1 : 0
+  }
+
+  /** The client kept A's message_start, so B's input and cache tokens travel on B's final usage. */
+  private withRetryUsage(frame: Frame): string {
+    if (frame.event !== "message_delta" || !this.startedA || !this.startUsageB) return frame.raw
+    const usage = { ...(frame.data?.usage ?? {}) }
+    let changed = false
+    for (const key of USAGE_FROM_START) {
+      if (usage[key] === undefined && this.startUsageB[key] !== undefined) {
+        usage[key] = this.startUsageB[key]
+        changed = true
+      }
+    }
+    return changed ? serialize("message_delta", { ...frame.data, usage }) : frame.raw
+  }
+}
+
+let retryGapForTests: (() => Promise<void>) | undefined
+
+/** Test-only: runs between the refused attempt's end and the retry's start. */
+export function __setCyberRetryGapForTests(hook: (() => Promise<void>) | undefined): void {
+  retryGapForTests = hook
+}
+
+/** The moment between a refusal and its retry; a no-op outside tests. */
+export async function cyberRetryGap(): Promise<void> {
+  await retryGapForTests?.()
+}
+
+/** A conversation kept on the account whose retry answered it. */
+export interface CyberAffinityEntry {
+  readonly profileId: string
+  readonly model: string
+  /** When the account last served the conversation. */
+  readonly servedAt: number
+  /** How long its prompt cache stays warm after that. */
+  readonly ttlMs: number
+}
+
+export type CyberAffinityEnd = "cold" | "model" | "not_continuation" | "unroutable" | "refused" | "no_header"
+
+/** Remembers a retry this long after its affinity ends, to see refusals on the way back. */
+export const CYBER_RETRY_MEMORY_MS = 24 * 60 * 60_000
+const CYBER_AFFINITY_LIMIT = 2_000
+
+/**
+ * In-memory affinity per conversation key. A restart forgets it: the next
+ * refusal is retried once more. Nothing here touches routes or pointers.
+ */
+export class CyberAffinity {
+  private readonly entries = new Map<string, CyberAffinityEntry>()
+  private readonly retried = new Map<string, number>()
+
+  /** The live entry for `model`; an entry gone cold, or for another model, ends here. */
+  current(key: string, model: string, now: number): { entry?: CyberAffinityEntry; ended?: CyberAffinityEnd } {
+    const entry = this.entries.get(key)
+    if (!entry) return {}
+    if (entry.model !== model) return { ended: this.end(key, "model") }
+    if (now - entry.servedAt >= entry.ttlMs) return { ended: this.end(key, "cold") }
+    return { entry }
+  }
+
+  set(key: string, entry: CyberAffinityEntry): void {
+    this.entries.delete(key)
+    this.entries.set(key, entry)
+    this.retried.delete(key)
+    this.retried.set(key, entry.servedAt)
+    trim(this.entries)
+    trim(this.retried)
+  }
+
+  end(key: string, reason: CyberAffinityEnd): CyberAffinityEnd {
+    this.entries.delete(key)
+    return reason
+  }
+
+  /** A retry answered this conversation within the memory window. */
+  hadRetry(key: string, now: number): boolean {
+    const at = this.retried.get(key)
+    if (at === undefined) return false
+    if (now - at < CYBER_RETRY_MEMORY_MS) return true
+    this.retried.delete(key)
+    return false
+  }
+
+  /** Test-only. */
+  clear(): void {
+    this.entries.clear()
+    this.retried.clear()
+  }
+}
+
+function trim<V>(map: Map<string, V>): void {
+  while (map.size > CYBER_AFFINITY_LIMIT) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) return
+    map.delete(oldest)
+  }
+}
+
+export type CyberRefusalOutcome =
+  | "retried_served"
+  | "retried_refused"
+  | "retried_failed"
+  | "retried_cut"
+  | "no_cvp_candidate"
+  | "not_retried_shown"
+  | "not_retried_category"
+  | "not_retried_on_cvp"
+  | "cancelled"
+
+export const CYBER_REFUSAL_OUTCOMES: readonly CyberRefusalOutcome[] = [
+  "retried_served", "retried_refused", "retried_failed", "retried_cut", "no_cvp_candidate",
+  "not_retried_shown", "not_retried_category", "not_retried_on_cvp", "cancelled",
+]
+
+export interface CyberRefusalEvent {
+  readonly at: number
+  readonly requestId: string
+  readonly sessionKey: string | null
+  readonly profile: string | null
+  readonly model: string
+  readonly mode: "stream" | "non-stream"
+  readonly category: string | null
+  readonly categorySource: RefusalCategory["source"] | null
+  /** What the client had seen of the refused attempt. */
+  readonly shown: WireShown | "sdk_tool" | "structured"
+  readonly outcome: CyberRefusalOutcome
+  readonly servedBy: string | null
+  /** The conversation had a retry answered earlier: its refused content went back to the general accounts. */
+  readonly afterEarlierRetry: boolean
+}
+
+const CYBER_REFUSAL_EVENT_LIMIT = 200
+
+/** Counters since start plus the latest events, for GET /profiles/cyber-refusals. */
+export class CyberRefusalLog {
+  private readonly events: CyberRefusalEvent[] = []
+  private readonly counts = new Map<CyberRefusalOutcome, number>()
+  private afterEarlierRetry = 0
+  private readonly since = Date.now()
+
+  record(event: CyberRefusalEvent): void {
+    this.events.push(event)
+    if (this.events.length > CYBER_REFUSAL_EVENT_LIMIT) this.events.shift()
+    this.counts.set(event.outcome, (this.counts.get(event.outcome) ?? 0) + 1)
+    if (event.afterEarlierRetry) this.afterEarlierRetry += 1
+  }
+
+  snapshot(): {
+    since: number
+    refusals: number
+    counts: Record<CyberRefusalOutcome, number>
+    refusedAgainAfterRetry: number
+    events: CyberRefusalEvent[]
+  } {
+    const counts = Object.fromEntries(CYBER_REFUSAL_OUTCOMES.map(outcome => [outcome, this.counts.get(outcome) ?? 0])) as Record<CyberRefusalOutcome, number>
+    return {
+      since: this.since,
+      refusals: Object.values(counts).reduce((sum, n) => sum + n, 0),
+      counts,
+      refusedAgainAfterRetry: this.afterEarlierRetry,
+      events: [...this.events].reverse(),
+    }
+  }
+}

@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS metrics (
   routing_require      TEXT,
   cybersec_preservation TEXT,
   cybersec_preservation_source TEXT,
+  cyber_retry          TEXT,
   client_name          TEXT,
   client_version       TEXT,
   client_installation  TEXT,
@@ -91,6 +92,7 @@ const METRICS_MIGRATIONS = [
   "ALTER TABLE metrics ADD COLUMN routing_require TEXT",
   "ALTER TABLE metrics ADD COLUMN cybersec_preservation TEXT",
   "ALTER TABLE metrics ADD COLUMN cybersec_preservation_source TEXT",
+  "ALTER TABLE metrics ADD COLUMN cyber_retry TEXT",
   "ALTER TABLE metrics ADD COLUMN client_session_id TEXT",
   "ALTER TABLE metrics ADD COLUMN client_name TEXT",
   "ALTER TABLE metrics ADD COLUMN client_version TEXT",
@@ -178,7 +180,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         cache_creation_input_tokens, cache_hit_rate, profile_id, envelope_violations,
         route_kind, route_group_id, route_attempt, route_refused_bucket,
         reasoning_output_tokens, fallback_from_model, routing_require,
-        cybersec_preservation, cybersec_preservation_source,
+        cybersec_preservation, cybersec_preservation_source, cyber_retry,
         client_name, client_version, client_installation, client_device, purpose,
         stages, upstream_ttft_ms, client_address
       ) VALUES (
@@ -192,7 +194,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         @cacheCreationInputTokens, @cacheHitRate, @profileId, @envelopeViolations,
         @routeKind, @routeGroupId, @routeAttempt, @routeRefusedBucket,
         @reasoningOutputTokens, @fallbackFromModel, @routingRequire,
-        @cybersecPreservation, @cybersecPreservationSource,
+        @cybersecPreservation, @cybersecPreservationSource, @cyberRetry,
         @clientName, @clientVersion, @clientInstallation, @clientDevice, @purpose,
         @stages, @upstreamTtftMs, @clientAddress
       )
@@ -256,6 +258,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         routingRequire: metric.routingRequire && metric.routingRequire.length > 0 ? JSON.stringify(metric.routingRequire) : null,
         cybersecPreservation: metric.cybersecPreservation ?? null,
         cybersecPreservationSource: metric.cybersecPreservationSource ?? null,
+        cyberRetry: metric.cyberRetry ?? null,
         clientName: metric.client?.name ?? null,
         clientVersion: metric.client?.version ?? null,
         clientInstallation: metric.client?.installation ?? null,
@@ -478,7 +481,7 @@ function parseStringList(raw: unknown): string[] | undefined {
 
 function rowToMetric(r: Record<string, unknown>): RequestMetric {
   const { client_name: name, client_version: version, client_installation: installation, client_device: device, purpose } = r
-  const { cybersec_preservation: preservation, cybersec_preservation_source: preservationSource } = r
+  const { cybersec_preservation: preservation, cybersec_preservation_source: preservationSource, cyber_retry: cyberRetry } = r
   return {
     requestId: r.request_id as string,
     timestamp: r.timestamp as number,
@@ -526,6 +529,7 @@ function rowToMetric(r: Record<string, unknown>): RequestMetric {
     routingRequire: parseStringList(r.routing_require),
     ...(preservation === "on" || preservation === "off" ? { cybersecPreservation: preservation } : {}),
     ...(preservationSource === "header" || preservationSource === "default" ? { cybersecPreservationSource: preservationSource } : {}),
+    ...(cyberRetry === "retry" || cyberRetry === "affinity" ? { cyberRetry } : {}),
     ...(typeof name === "string" ? {
       client: {
         name,

@@ -2,7 +2,7 @@
  * Unit tests for classifyError — pure function, no mocks needed.
  */
 import { describe, it, expect } from "bun:test"
-import { assistantRefusalOf, canRecoverCapturedToolUses, classifyError, extendedContextHint, classifyResumeRefusal, isBusySessionError, isExtraUsageRequiredError, extractSdkTermination, formatSdkTermination, isAccountFailoverError, isQuotaRefusal, isRateLimitError } from "../proxy/errors"
+import { assistantRefusalOf, refusalCategoryOf, canRecoverCapturedToolUses, classifyError, extendedContextHint, classifyResumeRefusal, isBusySessionError, isExtraUsageRequiredError, extractSdkTermination, formatSdkTermination, isAccountFailoverError, isQuotaRefusal, isRateLimitError } from "../proxy/errors"
 
 describe("assistantRefusalOf", () => {
   const details = { type: "refusal", category: "cyber" }
@@ -21,6 +21,29 @@ describe("assistantRefusalOf", () => {
     expect(assistantRefusalOf({ message: { stop_reason: "end_turn" } })).toBeNull()
     expect(assistantRefusalOf({ message: { stop_reason: null } })).toBeNull()
     expect(assistantRefusalOf({ parent_tool_use_id: "toolu_1", message: { stop_reason: "refusal", stop_details: details } })).toBeNull()
+  })
+})
+
+describe("refusalCategoryOf", () => {
+  const cliText = (category: string) => "Claude Code returned an error result: API Error: Opus 5.6's safeguards flagged this message (https://www.anthropic.com/legal/aup).\n\nDetails: `[" + category + "]`\n\nRequest ID: req_1"
+
+  it("reads the category from the refusal row's structured details", () => {
+    expect(refusalCategoryOf({ stopDetails: { type: "refusal", category: "cyber" } }, cliText("other")))
+      .toEqual({ category: "cyber", source: "structured" })
+    expect(refusalCategoryOf({ stopDetails: { type: "refusal", category: "bio" } }, cliText("cyber")))
+      .toEqual({ category: "bio", source: "structured" })
+  })
+
+  it("falls back to the CLI's Details marker only without a structured category", () => {
+    expect(refusalCategoryOf(null, cliText("cyber"))).toEqual({ category: "cyber", source: "text" })
+    expect(refusalCategoryOf({ stopDetails: null }, cliText("cyber"))).toEqual({ category: "cyber", source: "text" })
+    expect(refusalCategoryOf({ stopDetails: { type: "refusal" } }, cliText("cyber"))).toEqual({ category: "cyber", source: "text" })
+  })
+
+  it("answers null when neither names a category", () => {
+    expect(refusalCategoryOf(null, undefined)).toBeNull()
+    expect(refusalCategoryOf(null, "API Error: 500 overloaded. Details: cyber")).toBeNull()
+    expect(refusalCategoryOf({ stopDetails: { category: 7 } }, "no marker")).toBeNull()
   })
 })
 
