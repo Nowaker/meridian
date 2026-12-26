@@ -560,7 +560,8 @@ describe("x-meridian-cyber-retry: the stream", () => {
     scripts["token-max"] = [thinkingRefusal()]
     await events(await post(server, { headers: RETRY }))
 
-    const rows = await (await server.fetch(new Request("http://localhost/telemetry/requests"))).json() as TelemetryRow[]
+    // Without hops=1 the attempts of one request are folded into one row.
+    const rows = await (await server.fetch(new Request("http://localhost/telemetry/requests?hops=1"))).json() as TelemetryRow[]
     const retry = rows.find(r => r.profileId === "team")!
     const refused = rows.find(r => r.profileId === "max")!
     expect(retry).toMatchObject({ cyberRetry: "retry", routingRequire: ["cvp"], inputTokens: 4, cacheReadInputTokens: 9000 })
