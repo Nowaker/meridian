@@ -82,7 +82,7 @@ const rate = (value: unknown) => { const n = number(value); return n !== undefin
  * stripping, Haiku and long-context tiers.
  */
 export function requestCost(row: RequestRow, overrides: PricingOverrides): number | null {
-  const pricing = resolveRequestPricing({ model: text(row.raw.model), requestModel: row.requestModel || undefined, resolvedModel: text(row.raw.resolvedModel) || undefined }, overrides)
+  const pricing = resolveRequestPricing({ model: text(row.raw.model), requestModel: row.requestModel || undefined, resolvedModel: text(row.raw.resolvedModel) || undefined, effectiveSpeed: row.raw.effectiveSpeed === 'fast' ? 'fast' : undefined }, overrides)
   if (!pricing) return null
   return estimateRequestCostUsd({ inputTokens: row.inputTokens, outputTokens: row.outputTokens, cacheReadInputTokens: row.cacheRead, cacheCreationInputTokens: row.cacheWrite }, pricing)
 }

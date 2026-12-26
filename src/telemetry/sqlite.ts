@@ -63,7 +63,9 @@ CREATE TABLE IF NOT EXISTS metrics (
   purpose              TEXT,
   stages               TEXT,
   upstream_ttft_ms     REAL,
-  client_address       TEXT
+  client_address       TEXT,
+  requested_speed      TEXT,
+  effective_speed      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_ts    ON metrics(timestamp);
 CREATE INDEX IF NOT EXISTS idx_metrics_model ON metrics(model);
@@ -102,6 +104,8 @@ const METRICS_MIGRATIONS = [
   "ALTER TABLE metrics ADD COLUMN stages TEXT",
   "ALTER TABLE metrics ADD COLUMN upstream_ttft_ms REAL",
   "ALTER TABLE metrics ADD COLUMN client_address TEXT",
+  "ALTER TABLE metrics ADD COLUMN requested_speed TEXT",
+  "ALTER TABLE metrics ADD COLUMN effective_speed TEXT",
 ]
 
 const LOGS_SCHEMA = `
@@ -182,7 +186,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         reasoning_output_tokens, fallback_from_model, routing_require,
         cybersec_preservation, cybersec_preservation_source, cyber_retry,
         client_name, client_version, client_installation, client_device, purpose,
-        stages, upstream_ttft_ms, client_address
+        stages, upstream_ttft_ms, client_address, requested_speed, effective_speed
       ) VALUES (
         @requestId, @timestamp, @adapter, @requestSource, @model, @requestModel, @resolvedModel, @mode,
         @isResume, @isPassthrough, @lineageType,
@@ -196,7 +200,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         @reasoningOutputTokens, @fallbackFromModel, @routingRequire,
         @cybersecPreservation, @cybersecPreservationSource, @cyberRetry,
         @clientName, @clientVersion, @clientInstallation, @clientDevice, @purpose,
-        @stages, @upstreamTtftMs, @clientAddress
+        @stages, @upstreamTtftMs, @clientAddress, @requestedSpeed, @effectiveSpeed
       )
     `)
 
@@ -267,6 +271,8 @@ class SqliteTelemetryStore implements ITelemetryStore {
         stages: metric.stages && metric.stages.length > 0 ? JSON.stringify(metric.stages) : null,
         upstreamTtftMs: metric.upstreamTtftMs ?? null,
         clientAddress: metric.clientAddress ?? null,
+        requestedSpeed: metric.requestedSpeed ?? null,
+        effectiveSpeed: metric.effectiveSpeed ?? null,
       })
     } catch (err) {
       this.coverage.lastLossAt = Date.now()
@@ -481,6 +487,7 @@ function parseStringList(raw: unknown): string[] | undefined {
 
 function rowToMetric(r: Record<string, unknown>): RequestMetric {
   const { client_name: name, client_version: version, client_installation: installation, client_device: device, purpose } = r
+  const { requested_speed: requestedSpeed, effective_speed: effectiveSpeed } = r
   const { cybersec_preservation: preservation, cybersec_preservation_source: preservationSource, cyber_retry: cyberRetry } = r
   return {
     requestId: r.request_id as string,
@@ -542,6 +549,8 @@ function rowToMetric(r: Record<string, unknown>): RequestMetric {
     ...parseStages(r.stages),
     ...(typeof r.upstream_ttft_ms === "number" ? { upstreamTtftMs: r.upstream_ttft_ms } : {}),
     ...(typeof r.client_address === "string" ? { clientAddress: r.client_address } : {}),
+    ...(requestedSpeed === "fast" || requestedSpeed === "standard" ? { requestedSpeed } : {}),
+    ...(effectiveSpeed === "fast" || effectiveSpeed === "standard" ? { effectiveSpeed } : {}),
   }
 }
 

@@ -18,6 +18,7 @@
  *   - cache write = 1.25× input (5-minute TTL, the TTL the SDK uses, see
  *     MONITORING.md; 1-hour TTL writes bill at 2×, so if a client opted into
  *     the long TTL this estimate is a floor)
+ * A Claude request answered in fast mode bills at FAST_MODE_MULTIPLIER.
  *
  * OpenAI (GPT/Codex) list prices live in the generated openaiPricingData.ts
  * (refreshed by scripts/update-openai-pricing.ts) and join the same table.
@@ -95,6 +96,13 @@ function rates(inputPerMTok: number, outputPerMTok: number): ModelPricing {
     cacheWritePerMTok: inputPerMTok * CACHE_WRITE_MULTIPLIER,
   }
 }
+
+/**
+ * Fast mode bills every token at twice the model's standard rate, cache
+ * multipliers on top and flat across the context window, for each model that
+ * has it (platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing).
+ */
+const FAST_MODE_MULTIPLIER = 2
 
 const FABLE = rates(10, 50)
 const FABLE_52: ModelPricing = { ...rates(8, 40), cacheReadPerMTok: 0.2 }
@@ -222,6 +230,8 @@ function isOpenAiModel(model: string): boolean {
   return normalizeModelKey(model).startsWith("gpt-")
 }
 
+type PricedRequest = Pick<RequestMetric, "model" | "requestModel" | "resolvedModel" | "effectiveSpeed">
+
 /**
  * Pricing for one recorded request. Claude requests are priced by the
  * client's id, which names an exact version where `model` is only the SDK
@@ -229,20 +239,35 @@ function isOpenAiModel(model: string): boolean {
  * request an OpenAI model served is priced as that model, and a GPT id that
  * Claude answered (the OpenAI-compatible endpoints accept them and record the
  * Claude tier as `model`) gets no built-in OpenAI rate, only a user override
- * or its recorded SDK pin. Exported for Meridian Desktop's per-request cost,
+ * or its recorded SDK pin. A Claude request answered in fast mode
+ * (effectiveSpeed) bills at that rate; one that only asked for it does not.
+ * Exported for Meridian Desktop's per-request cost,
  * which must value each request as computeCostEstimate does.
  */
 export function resolveRequestPricing(
-  metric: Pick<RequestMetric, "model" | "requestModel" | "resolvedModel">,
+  metric: PricedRequest,
   overrides?: Record<string, ModelPricing>,
 ): ModelPricing | null {
   return lookupRequestPricing(metric, overrides)?.pricing ?? null
 }
 
-function lookupRequestPricing(
-  metric: Pick<RequestMetric, "model" | "requestModel" | "resolvedModel">,
-  overrides?: Record<string, ModelPricing>,
-): PricingLookup | null {
+/** A user's override is the rate they chose, so only built-in Claude rates follow the speed. */
+function lookupRequestPricing(metric: PricedRequest, overrides?: Record<string, ModelPricing>): PricingLookup | null {
+  const lookup = lookupStandardPricing(metric, overrides)
+  if (metric.effectiveSpeed !== "fast" || !lookup || Object.values(overrides ?? {}).includes(lookup.pricing)) return lookup
+  const { inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok } = lookup.pricing
+  return {
+    ...lookup,
+    pricing: {
+      inputPerMTok: inputPerMTok * FAST_MODE_MULTIPLIER,
+      outputPerMTok: outputPerMTok * FAST_MODE_MULTIPLIER,
+      cacheReadPerMTok: cacheReadPerMTok * FAST_MODE_MULTIPLIER,
+      cacheWritePerMTok: cacheWritePerMTok * FAST_MODE_MULTIPLIER,
+    },
+  }
+}
+
+function lookupStandardPricing(metric: PricedRequest, overrides?: Record<string, ModelPricing>): PricingLookup | null {
   if (isOpenAiModel(metric.model)) return lookupModelPricing(metric.model, overrides)
   const requestKey = metric.requestModel || metric.model
   const normalizedKey = normalizeModelKey(requestKey)

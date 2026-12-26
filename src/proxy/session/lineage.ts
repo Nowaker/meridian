@@ -23,6 +23,8 @@ export interface TokenUsageIteration {
 /** Token usage counters from the SDK, including optional iteration breakdowns. */
 export interface TokenUsage extends TokenUsageIteration {
   iterations?: TokenUsageIteration[]
+  /** The speed Anthropic answered at; the only proof that fast mode ran (../fastMode.ts). */
+  speed?: string | null
 }
 
 /** Return the effective current-context usage snapshot.

@@ -271,6 +271,12 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     or assistant fragment arrival) relative to existing `tool_use` blocks
     rather than appended at the tail, so a later refused call present in
     `contentBlocks` cannot displace an earlier omitted captured call.
+- **Fast mode runs when the request asks for it, and what ran is what the answer says** (owner-requested 2026-12-26; `fastMode.ts`). Until then a body's `speed: "fast"` was dropped without a trace, while clients priced the turn as fast.
+  - Every query carries an explicit `fastMode` flag setting: `true` only when that request's body has `speed: "fast"` and the model it is served on has fast mode on Anthropic's API (Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5). A conversation's next request without it is back at standard speed, and a cache keepalive beat never runs fast. Claude Code adds the beta header itself.
+  - A model without fast mode runs at standard speed, not an error. The allow-list is ours because Claude Code still sends fast for Opus 4.8, which Anthropic refuses since 2026-11-30.
+  - Subscription accounts pay for fast mode only from usage credits. Meridian neither checks for credits nor routes by them: Claude Code repeats a refused fast request at standard speed within the same query, so an account without credits answers at standard speed.
+  - The effective speed comes only from the answer's `usage.speed`, which reaches the client in `message_start` (streaming) and `usage` (JSON). `fast_mode_state` is not used: it stays `on` for a turn that was refused in fast mode and repeated. Telemetry keeps both speeds, `requestedSpeed` also for models without fast mode, and the cost estimate follows the effective one.
+  - `bundled-cli-fast-mode.test.ts` checks these Claude Code facts against the bundled CLI on a loopback API; `proxy-fast-mode.test.ts` covers the HTTP path.
 - **Transcript retention is opt-in and delegated to Claude Code (#1261,
   owner decision 2026-10-27).** Meridian's empty `settingSources` (#490/#634)
   also skips Claude Code's retention cleanup, so transcripts Meridian's own GC
