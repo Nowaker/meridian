@@ -731,6 +731,11 @@ function credentialStoreForProfile(profile: ResolvedProfile): CredentialStore | 
   )
 }
 
+/** Where readings taken with a login another machine pushed are kept, apart from the profile's own. */
+function pushedAccountKey(profileId: string): string {
+  return `${profileId} (pushed)`
+}
+
 /** How a model-list read signs in as `profile`, and what it does about a 401. */
 function accountModelsAuth(profile: ResolvedProfile) {
   const store = credentialStoreForProfile(profile)
@@ -6925,7 +6930,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // Read from the list already in memory; no request waits for one.
       const contextOptions = () => ({
         disable1mContext: disable1mContext || extendedContextDowngraded,
-        listedWindow: listedAccountModel(profile.id, servedModel())?.max_input_tokens,
+        listedWindow: listedAccountModel(requestMeta.injectedClaude ? pushedAccountKey(profile.id) : profile.id, servedModel())?.max_input_tokens,
       })
       // Opt-in client tool result bounds (disabled by default): applied before
       // replay budgeting or rendering so withheld results neither drop history
@@ -13493,7 +13498,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return [claudeInjection(account).then(async access => {
           const pushed = access.injection
           const store = pushed ? pushedClaudeStore(pushed) : own
-          const evidenceKey = pushed ? `${account.id} (pushed)` : account.id
+          const evidenceKey = pushed ? pushedAccountKey(account.id) : account.id
           return { account, store, pushed, evidenceKey, credential: access.known && !pushed ? undefined : (await store.read())?.claudeAiOauth }
         }).catch(() => ({ account, store: own, pushed: undefined, evidenceKey: account.id, credential: undefined }))]
       }))

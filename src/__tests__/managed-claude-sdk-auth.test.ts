@@ -27,7 +27,7 @@ const { noteAuthLogin, noteRefreshRejected, settleAuthLifecycleWrites } = await 
 const { createProxyServer } = await import("../proxy/server")
 const { setSessionStoreDir } = await import("../proxy/sessionStore")
 const { clearOAuthUsageForProfile } = await import("../proxy/oauthUsage")
-const { clearAccountModels } = await import("../proxy/accountModels")
+const { clearAccountModels, fetchAccountModels } = await import("../proxy/accountModels")
 const launches: string[] = []
 const initial = "synthetic-first-access"
 const renewed = "synthetic-renewed-access"
@@ -655,6 +655,27 @@ test.each([true, false])("route availability turns positive for a signed-out acc
   expect(authorizations).toEqual([`Bearer ${renewed}`, `Bearer ${renewed}`])
   expect(launches).toEqual([])
 }, 10_000)
+
+test.each([
+  { listed: "fixture-profile (pushed)", cut: true },
+  { listed: "fixture-profile", cut: false },
+])("a turn on pushed access follows the model list read with that access ($listed)", async ({ listed, cut }) => {
+  const events: string[] = []
+  observeClaudeLog = event => events.push(event)
+  clearAccountModels()
+  await fetchAccountModels({ cacheKey: listed, auth: async () => ({ Authorization: "Bearer fixture" }),
+    fetchImpl: async () => Response.json({ data: [{ id: "claude-sonnet-5-5", max_input_tokens: 20_000 }] }) })
+  expect((await pushInjected(renewed, Date.now() + 3_600_000)).status).toBe(200)
+  const messages = Array.from({ length: 61 }, (_, index) => ({ role: index % 2 === 0 ? "user" : "assistant", content: "word ".repeat(400) }))
+  const response = await proxy.app.fetch(new Request("http://localhost/v1/messages", {
+    method: "POST", headers: { "content-type": "application/json", "x-meridian-profile": "fixture-profile" },
+    body: JSON.stringify(makeRequest({ stream: false, model: "claude-sonnet-5-5", messages })),
+  }))
+  expect(response.status).toBe(200)
+  expect(launches).toEqual(["renewed"])
+  expect(events.includes("session.replay_trimmed")).toBe(cut)
+  clearAccountModels()
+})
 
 test.each(["pin", "priority pool", "read-only with a live native login"] as const)("expired pushed access dispatches natively via %s", async route => {
   const expiry = Date.now() + 60_000
