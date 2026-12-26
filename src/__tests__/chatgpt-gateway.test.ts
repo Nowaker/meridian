@@ -46,6 +46,7 @@ const { resetCodexUsageCache } = await import("../proxy/codex/service")
 const { __setChatGptLoginListenOverride } = await import("../proxy/chatgpt/login")
 const { authLifecycleFor, noteRefreshRejected } = await import("../proxy/authLifecycle")
 const { chatGptAuthLifecycleKey } = await import("../proxy/chatgpt/refresh")
+const { ensureTokenRouteSecret, TOKEN_ROUTE_SECRET_HEADER } = await import("../proxy/tokenRouteSecret")
 
 const NOW = Date.now()
 const CODEX_PREFIX = "https://chatgpt.com/backend-api/codex/"
@@ -1550,7 +1551,8 @@ describe("ChatGPT seats on the profile surface", () => {
       await check(effort, true)
       await check(effort === "max" ? "xhigh" : "max", false)
       await check("default", false)
-      await check(effort, false, { "x-meridian-profile": "seat0-pace-0" })
+      await check(effort, true, { "x-meridian-profile": "seat0-pace-0" })
+      await check(effort, false, { "x-meridian-profile": "nobody" })
       await check(effort, false, { "x-meridian-require": "cvp" })
       const observedAt = Date.now()
       const validUntil = observedAt + 15_000
@@ -2978,4 +2980,30 @@ describe("what a ChatGPT refusal says of its end", () => {
     expect(await page.json()).toEqual({ error: { type: "api_error", code: null, message: "<html>bad gateway</html>",
       recovery: { kind: "retry", retry_at: expect.any(String), reason: "upstream_error" } } })
   })
+
+  it.each([true, false])("route availability turns positive for a pushed seat (pinned=%s)", async pinned => {
+    resetCodexUsageCache()
+    const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url")
+    const accessToken = `${part({ alg: "RS256" })}.${part({ exp: Math.floor(NOW / 1000) + 3600, "https://api.openai.com/auth": {
+      chatgpt_account_id: "workspace-0", chatgpt_account_user_id: "user-0__workspace-0", chatgpt_user_id: "user-0", chatgpt_plan_type: "pro" } })}.sig`
+    catalog = () => Response.json({ models: [{ slug: LUNA.model, visibility: "list", available_in_plans: ["pro"], supported_reasoning_levels: [{ effort: "low" }] }] })
+    wham = url => url.endsWith("/wham/usage") ? Response.json({ user_id: "user-0", account_id: "workspace-0", plan_type: "pro",
+      rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 604_800, reset_at: Math.floor(NOW / 1000) + 3600 } } }) : undefined
+    writePool([])
+    const { app } = await server("follow-external")
+    const available = async (headers: Record<string, string> = {}) => (await (await app.fetch(new Request(
+      `http://localhost/profiles/route-availability?provider=chatgpt&model=${LUNA.model}&variant=low`, { headers }))).json() as { available: boolean }).available
+    expect(await available()).toBe(false)
+    const pushed = await app.fetch(new Request("http://127.0.0.1/profiles/injected-tokens", {
+      method: "POST", headers: { host: "127.0.0.1:3456", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
+      body: JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), source: "master", claude: [], chatgpt: [
+        { name: "seat0-pace-0", accountUserId: "user-0__workspace-0", accountId: "workspace-0", email: "seat0@example.test", accessToken, expiresAt: NOW + 3_600_000 }] }),
+    }), LOOPBACK_PEER)
+    expect(await pushed.json()).toMatchObject({ accepted: { chatgpt: ["seat0-pace-0"] } })
+    const headers: Record<string, string> = pinned ? { "x-meridian-profile": "user-0__workspace-0" } : {}
+    const answered = (async () => { while (!await available(headers)) await new Promise(resolve => setImmediate(resolve)) })()
+    await Promise.race([answered, new Promise((_, reject) => AbortSignal.timeout(8_000).addEventListener("abort", () => reject(new Error("never available"))))])
+    expect(whamCalls.filter(call => call.url.endsWith("/wham/usage"))).toHaveLength(1)
+    expect(upstreamCalls).toEqual([])
+  }, 10_000)
 })

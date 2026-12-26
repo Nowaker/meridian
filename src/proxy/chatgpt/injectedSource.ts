@@ -38,6 +38,10 @@ export function withInjectedChatGptSeats(own: ChatGptCredentialSource | undefine
     isServing: () => own?.isServing() === true || injectedOnly(own?.seats() ?? []).length > 0,
     usagePool: () => own?.usagePool() ?? { error: null, pool: { path: "injected-access", accounts: [] } },
     expectsPush: () => tokens.hasChatGptInventory() && tokens.expectsPush(),
+    pushedUsagePool: () => ({ error: null, pool: { path: "injected-access", accounts: injectedOnly(own?.seats() ?? []).map(seat => ({
+      accountUserId: seat.accountUserId, accountId: seat.accountId, email: seat.email, accessToken: seat.accessToken, expiresAt: seat.expiresAt,
+      organizationId: null, accountLabel: null, planType: decodeCodexToken(seat.accessToken)?.planType ?? null, enabled: true,
+    })) } }),
     describeUnavailable: reasons => own?.describeUnavailable(reasons) ?? "No usable injected ChatGPT access token; wait for a new push or connect a local seat.",
     acquire: async () => { await own?.acquire() },
     release: () => { own?.release() },

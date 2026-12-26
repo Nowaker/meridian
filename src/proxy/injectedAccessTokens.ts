@@ -4,6 +4,7 @@ import { z } from "zod"
 import { configPath } from "../configDir"
 import { isCredentialsReadOnly } from "./credentialsMode"
 import { publishFileSnapshot, withFileLock } from "./lockedFile"
+import type { CredentialStore } from "./tokenRefresh"
 
 export const MAX_TOKEN_PUSH_BYTES = 1024 * 1024
 /** A pusher sends its set when it changes and at least every half hour (api-contract.md); past that and a missed round, nobody is pushing. */
@@ -39,6 +40,14 @@ export function ownClaudeAccess(id: string, value: { readonly accessToken?: unkn
 export function ownChatGptAccess(value: ChatGptAccess, now: number): ChatGptAccess | undefined {
   const parsed = chatGptToken.safeParse(value)
   return parsed.success && parsed.data.expiresAt > now ? parsed.data : undefined
+}
+
+/** A pushed bearer as the reads that take a credential store see it: nothing to renew, nothing to write. */
+export function pushedClaudeStore(access: ClaudeAccess): CredentialStore {
+  return {
+    read: async () => ({ claudeAiOauth: { accessToken: access.accessToken, refreshToken: "", expiresAt: access.expiresAt } }),
+    write: async () => false,
+  }
 }
 
 type DiskSnapshot = z.infer<typeof diskSchema>

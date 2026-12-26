@@ -26,6 +26,8 @@ const tokens = await import("../proxy/tokenRefresh")
 const { noteAuthLogin, noteRefreshRejected, settleAuthLifecycleWrites } = await import("../proxy/authLifecycle")
 const { createProxyServer } = await import("../proxy/server")
 const { setSessionStoreDir } = await import("../proxy/sessionStore")
+const { clearOAuthUsageForProfile } = await import("../proxy/oauthUsage")
+const { clearAccountModels } = await import("../proxy/accountModels")
 const launches: string[] = []
 const initial = "synthetic-first-access"
 const renewed = "synthetic-renewed-access"
@@ -617,6 +619,42 @@ test.each([
   }
   expect(launches).toEqual([])
 })
+
+test.each([true, false])("route availability turns positive for a signed-out account once another machine pushes its access (pinned=%s)", async pinned => {
+  process.env.MERIDIAN_ROUTING = "priority"
+  const model = "claude-sonnet-4-6"
+  clearOAuthUsageForProfile("fixture-profile (pushed)")
+  clearAccountModels("fixture-profile (pushed)")
+  const read = Promise.withResolvers<void>()
+  const authorizations: Array<string | null> = []
+  spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(String(input))
+    authorizations.push(new Headers(init?.headers).get("authorization"))
+    const resets_at = new Date(Date.now() + 3_600_000).toISOString()
+    if (url.pathname === "/api/oauth/usage") return Response.json({ five_hour: { utilization: 20, resets_at }, seven_day: { utilization: 40, resets_at }, extra_usage: { is_enabled: false } })
+    if (url.pathname !== "/v1/models") throw new Error(`Unexpected request: ${url.pathname}`)
+    setImmediate(read.resolve)
+    return Response.json({ data: [{ id: model, capabilities: { effort: { supported: true, high: { supported: true } } } }] })
+  }, { preconnect: globalThis.fetch.preconnect }))
+  const available = async (): Promise<boolean> => {
+    const response = await proxy.app.fetch(new Request(`http://localhost/profiles/route-availability?provider=claude&model=${model}&variant=high`,
+      { headers: pinned ? { "x-meridian-profile": "fixture-profile" } : {} }))
+    return (await response.json() as { available: boolean }).available
+  }
+  expect(await available()).toBe(false)
+  expect(authorizations).toEqual([])
+
+  expect((await pushInjected(renewed, Date.now() + 3_600_000)).status).toBe(200)
+  let polls = 0
+  // Each question starts at most the next missing read; the last one answers.
+  const answered = (async () => { while (!await available()) { polls++; await new Promise(resolve => setImmediate(resolve)) } })()
+  await Promise.race([answered, new Promise((_, reject) => AbortSignal.timeout(8_000).addEventListener("abort", () => reject(new Error("never available"))))])
+  await read.promise
+  expect(polls).toBeGreaterThan(0)
+  // One read of each, however often it was asked, and only with the pushed access.
+  expect(authorizations).toEqual([`Bearer ${renewed}`, `Bearer ${renewed}`])
+  expect(launches).toEqual([])
+}, 10_000)
 
 test.each(["pin", "priority pool", "read-only with a live native login"] as const)("expired pushed access dispatches natively via %s", async route => {
   const expiry = Date.now() + 60_000

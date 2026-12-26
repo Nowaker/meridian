@@ -103,6 +103,8 @@ export interface ChatGptCredentialSource {
   refusalPool?(model: string): CodexPoolResult | undefined
   /** True while another machine pushes access to this instance's seats: one that ran out or was refused comes back with the next push. */
   expectsPush?(): boolean
+  /** The pushed seats this instance serves on, as the usage service reads a pool. */
+  pushedUsagePool?(): CodexPoolResult
   /** What to tell a client when every seat was unavailable for these reasons. */
   describeUnavailable(reasons: ReadonlySet<SeatUnavailableReason>): string
   /** Take whatever authority this mode needs. No-op for follow-external. */

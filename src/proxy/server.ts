@@ -10,7 +10,7 @@ import { createChatGptBackend, type ChatGptSeatCreditState, type ChatGptSeatRefu
 import { internalClientAttributionHeaders, meridianWarmAttribution, readClientAttribution, readClientSessionId } from "./clientIdentity"
 import { sanitizeClaudeEgressEnv } from "./claudeEgress"
 import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess, requireSavedClaudeLogin } from "./managedClaudeSdkAuth"
-import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
+import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, pushedClaudeStore, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
 import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAccessRefusal } from "./injectedClaudeRefresh"
 import { claudeAuthRefusalOf, ClaudeSdkAuthenticationFailed, ClaudeSdkOAuthRefusal, ClaudeSdkOAuthRejections } from "./claudeSdkOAuthRefusal"
 import { unclassifiedRefusal } from "./unclassifiedRefusal"
@@ -2670,7 +2670,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   /** Already-observed facts only: never fetches. */
   function profileDrawsExtraUsage(profileId: string): boolean {
-    const reading = peekOAuthUsage(profileId)
+    return drawsExtraUsageOn(profileId, profileId)
+  }
+
+  /** The same for a login whose readings are kept under a key of their own (a pushed one). */
+  function drawsExtraUsageOn(profileId: string, readingKey: string): boolean {
+    const reading = peekOAuthUsage(readingKey)
     // An assumed reading says something new about the plan only when the week
     // itself was reset; otherwise what the SDK last reported stands.
     const oauth = reading?.resetAssumed && !reading.resetAssumed.windows.includes(WEEKLY_RESERVE_WINDOW) ? undefined : reading
@@ -13424,6 +13429,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     },
   }) : undefined
   let returnModelRead: Promise<unknown> | undefined
+  // Nothing polls the usage of an account served on pushed access, so its
+  // return evidence is read when a client asks: one read at a time, and the
+  // same bearer again only after two minutes, since the instance that owns
+  // the login polls the same rate-limited endpoint (followUsage.ts).
+  const PUSHED_USAGE_READ_INTERVAL_MS = 2 * 60_000
+  const pushedUsageReadAt = new Map<string, { readonly digest: string; readonly at: number }>()
+  let pushedUsageRead: Promise<unknown> | undefined
+  const readPushedUsage = (key: string, digest: string, now: number, read: () => Promise<unknown>): void => {
+    const last = pushedUsageReadAt.get(key)
+    if (pushedUsageRead || (last?.digest === digest && now - last.at < PUSHED_USAGE_READ_INTERVAL_MS)) return
+    pushedUsageReadAt.set(key, { digest, at: now })
+    pushedUsageRead = read()
+      .catch(error => { claudeLog("route_availability.pushed_read_failed", { key, error: error instanceof Error ? error.message : String(error) }) })
+      .finally(() => { pushedUsageRead = undefined })
+  }
+  let pushedChatGptUsage: CodexUsageResponse | null = null
   app.get("/profiles/route-availability", async (c) => {
     const provider = c.req.query("provider")
     const model = c.req.query("model")
@@ -13437,90 +13458,118 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const now = Date.now()
     const query = { provider, model, variant, ...(tier ? { loaner_tier: tier } : {}) }
+    // A pinned request never leaves its account, so its answer is that
+    // account's alone, past the lists and holds that only unpinned work meets.
+    const pin = c.req.header("x-meridian-profile")
     if (provider === "claude") {
       const unpinnedPool = () => (tier !== undefined ||
         isPoolRouting(getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing")))) && getClaudeExtraUsagePolicy(process.env.MERIDIAN_CLAUDE_EXTRA_USAGE ?? getSetting("claudeExtraUsage")) !== "immediately"
       const requirements = parseRoutingRequirements(c.req.header(ROUTING_REQUIRE_HEADER))
       const preservation = resolveCybersecPreservation(c.req.header(CYBERSEC_PRESERVATION_HEADER), cybersecPreservationDefault())
-      if (!isExactClaudeWireModel(model) || !normalizeEffort(variant) || !unpinnedPool() ||
-        c.req.header("x-meridian-profile") !== undefined || requirements.cvp || requirements.error !== null || preservation.error !== null) {
+      const pinned = pin === undefined ? undefined : findProfileByIdOrAlias(getEffectiveProfiles(finalConfig.profiles), pin.trim())
+      if (!isExactClaudeWireModel(model) || !normalizeEffort(variant) || requirements.error !== null || preservation.error !== null ||
+        (tier !== undefined && (pin !== undefined || requirements.cvp)) || (pin === undefined ? !unpinnedPool() : !pinned)) {
         return c.json(routeAvailability(query, [], now))
       }
       const family = claudeModelFamily(model)
-      // Restricted work's return is judged over the accounts it may reach.
-      const returnPool = () => requirements.restricted
-        ? getEffectiveProfiles(finalConfig.profiles).filter(p => !holdsCvpAccess(p.id))
-        : getEffectiveProfiles(finalConfig.profiles)
+      // Restricted and cvp work's return is judged over the accounts it may reach.
+      const returnPool = () => getEffectiveProfiles(finalConfig.profiles).filter(p =>
+        (!requirements.restricted || !holdsCvpAccess(p.id)) && (!requirements.cvp || cvpActive(p.id, model)))
       // A plain return is judged under the request's preservation; restricted
       // work keeps off every holder whatever it says.
       const pool = () => evaluateRoutingProfileAccess({
         profiles: returnPool(), defaultProfile: finalConfig.defaultProfile, purpose: "work",
         excludedProfileIds: userRoutingExcludedProfileIds(),
-        managedExcludedProfileIds: managedRoutingExcludedProfileIdsFor(requirements.restricted || preservation.value === "on"),
+        managedExcludedProfileIds: requirements.cvp ? cvpManagedExcludedProfileIds()
+          : managedRoutingExcludedProfileIdsFor(requirements.restricted || preservation.value === "on"),
         heldProfileIds: routingHeldProfileIds(),
       })
-      const candidates = (at: number) => tier
+      const pinnedPool = () => getEffectiveProfiles(finalConfig.profiles).filter(p => p.id === pinned?.id &&
+        !canonicalRoutingExcludedProfileIds([p], userRoutingExcludedProfileIds()).includes(p.id) &&
+        (!requirements.restricted || !holdsCvpAccess(p.id)) && (!requirements.cvp || cvpAccessOn(p.id, model)?.type !== "inactive"))
+      const candidates = (at: number) => pinned ? pinnedPool() : tier
         ? returnPool().filter(profile => claudeLoanerAllowed(profile.id, { tier, model, requirements }, at))
         : pool().profiles
       const observed = await Promise.all(candidates(now).flatMap(profile => {
-        if ((profile.type ?? "claude-max") !== "claude-max" || !peekLastGoodOAuthUsage(profile.id)) return []
+        if ((profile.type ?? "claude-max") !== "claude-max" ||
+          (injectedTokens.claude(profile.id).state === "missing" && !peekLastGoodOAuthUsage(profile.id))) return []
         const account = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, profile.id)
-        const store = credentialStoreForProfile(account)
-        if (!store) return []
-        return [store.read().then(value => ({ account, store, credential: value?.claudeAiOauth }), () => ({ account, store, credential: undefined }))]
+        const own = credentialStoreForProfile(account)
+        if (!own) return []
+        // What the account would serve on, and the readings taken with it.
+        return [claudeInjection(account).then(async access => {
+          const pushed = access.injection
+          const store = pushed ? pushedClaudeStore(pushed) : own
+          const evidenceKey = pushed ? `${account.id} (pushed)` : account.id
+          return { account, store, pushed, evidenceKey, credential: access.known && !pushed ? undefined : (await store.read())?.claudeAiOauth }
+        }).catch(() => ({ account, store: own, pushed: undefined, evidenceKey: account.id, credential: undefined }))]
       }))
       const checkedAt = Date.now()
-      if (!unpinnedPool()) return c.json(routeAvailability(query, [], checkedAt))
+      if (!pinned && !unpinnedPool()) return c.json(routeAvailability(query, [], checkedAt))
       const projection = tier ? loanerTiers.projection("anthropic", tier, checkedAt) : undefined
       const routable = candidates(checkedAt).map(profile => profile.id)
-      const weekly = tier ? undefined : weeklyReserveHolds(routable,
+      const weekly = tier || pinned ? undefined : weeklyReserveHolds(routable,
         parseWeeklyReserves(process.env.MERIDIAN_WEEKLY_RESERVE, getSetting("weeklyReserve")).reserves, weeklyUsageReadings, checkedAt)
       const reserves = usageReserves()
       let catalogProbe: (typeof observed)[number] | undefined
       const eligible = observed.flatMap(candidate => {
-        const { account: { id }, store, credential } = candidate
-        if (!routable.includes(id) || weekly?.has(id) || priorityExhaustion.isExhausted(id, family) || profileDrawsExtraUsage(id) ||
+        const { account: { id }, store, pushed, evidenceKey, credential } = candidate
+        if (!routable.includes(id) || weekly?.has(id) || (!pinned && priorityExhaustion.isExhausted(id, family)) || drawsExtraUsageOn(id, evidenceKey) ||
           typeof credential?.accessToken !== "string" || !credential.accessToken || !Number.isFinite(credential.expiresAt) || credential.expiresAt <= checkedAt ||
           authLifecycleFor(store.refreshKey)?.firstUnauthedAt !== undefined) return []
         const tokenDigest = createHash("sha256").update(credential.accessToken).digest("hex")
-        const snapshot = peekLastGoodOAuthUsage(id, tokenDigest)
+        // A login refused a moment ago is not back because an older reading of it was clean.
+        const served = pushed ? { kind: "injected", id: pushed.generation } as const : { kind: "own", id: tokenDigest } as const
+        if ([served, undefined].some(login => claudeSdkOAuthRejections.retryAt(id, login, checkedAt) !== undefined)) return []
+        const snapshot = peekLastGoodOAuthUsage(evidenceKey, tokenDigest)
+        if (pushed && !tier && (!snapshot || checkedAt - snapshot.fetchedAt > 30_000)) {
+          readPushedUsage(evidenceKey, tokenDigest, checkedAt, () =>
+            fetchOAuthUsageResult({ profileId: evidenceKey, store, force: true, refreshImpl: async () => false }))
+        }
         if (!snapshot?.extraUsage) return []
         const usage = claudeReturnEvidence(model, { now: checkedAt, reading: snapshot,
-          readingFailed: !peekSuccessfulOAuthUsage(id, tokenDigest), answeredAt: claudeAnsweredAt.get(id),
+          readingFailed: !peekSuccessfulOAuthUsage(evidenceKey, tokenDigest), answeredAt: claudeAnsweredAt.get(id),
           refusedAt: spentProfiles.get(id)?.at, sdk: rateLimitStore.getAll(id) })
         if (!usage || !routeAvailability({ provider, model, variant }, [usage], checkedAt).available ||
             (tier !== "unrestricted" && usageReserveHold(usage.windows, reserves[id], checkedAt))) return []
-        const catalogUntil = accountModelEffortValidUntil(id, query, { now: checkedAt, tokenDigest })
+        const catalogUntil = accountModelEffortValidUntil(evidenceKey, query, { now: checkedAt, tokenDigest })
         if (catalogUntil !== undefined) return tier
           ? projection ? [{ ...usage, validUntil: Math.min(projection.validUntil, catalogUntil, credential.expiresAt) }] : []
           : [usage]
-        if (!tier && accountModelReadDue(id, checkedAt, tokenDigest)) catalogProbe ??= candidate
+        if (!tier && accountModelReadDue(evidenceKey, checkedAt, tokenDigest)) catalogProbe ??= candidate
         return []
       })
       if (eligible.length === 0 && !returnModelRead && catalogProbe) {
-        const { account, store } = catalogProbe
-        returnModelRead = fetchAccountModels({ cacheKey: account.id, force: true,
+        const { account, store, evidenceKey } = catalogProbe
+        returnModelRead = fetchAccountModels({ cacheKey: evidenceKey, force: true,
           auth: () => resolveDesignAuthHeaders({ designToken: null, profile: account, credentialStore: store }),
         }).finally(() => { returnModelRead = undefined })
       }
       return c.json(routeAvailability(query, eligible, checkedAt))
     }
-    if (c.req.header("x-meridian-profile") !== undefined || c.req.header(ROUTING_REQUIRE_HEADER) !== undefined) {
+    if ((tier && pin !== undefined) || c.req.header(ROUTING_REQUIRE_HEADER) !== undefined) {
       return c.json(routeAvailability(query, [], now))
     }
-    const route = tier ? chatGptLoanerRoute(tier, now) : chatGptProfiles?.route(undefined, "work")
-    if (route?.kind !== "pool" || !chatGptSource?.isServing() || !chatGptBackend || !chatGptCatalog || !chatGptUsage) {
+    const route = tier ? chatGptLoanerRoute(tier, now) : chatGptProfiles?.route(pin, "work")
+    if ((route?.kind !== "pool" && route?.kind !== "pinned") || !chatGptSource?.isServing() || !chatGptBackend || !chatGptCatalog) {
       return c.json(routeAvailability(query, [], now))
     }
+    const inRoute = (seat: string) => route.kind === "pinned" ? seat === route.seat : !route.excluded.has(seat)
     const seats = new Map(chatGptSource.seats(model).map(seat => [seat.id, seat]))
-    const current = currentCodexUsageEvidence(chatGptSource.usagePool())
+    const pushedPool = chatGptSource.pushedUsagePool?.() ?? { error: null, pool: null }
+    const pushedSeats = new Set((pushedPool.pool?.accounts ?? []).flatMap(account => account.accountUserId ? [account.accountUserId] : []))
+    const current = new Map([...currentCodexUsageEvidence(chatGptSource.usagePool()), ...currentCodexUsageEvidence(pushedPool)])
     const projection = tier ? loanerTiers.projection("openai", tier, now) : undefined
-    const eligible = chatGptUsage.entries.flatMap(entry => {
+    const entries = [
+      ...(chatGptUsage?.entries ?? []).filter(entry => !pushedSeats.has(entry.id)),
+      ...(pushedChatGptUsage?.entries ?? []).filter(entry => pushedSeats.has(entry.id)),
+    ]
+    const eligible = entries.flatMap(entry => {
       const seat = seats.get(entry.id)
       const evidence = current.get(entry.id)
       if (evidence?.identityConfirmed !== true || evidence.fetchedAt !== entry.fetchedAt ||
           entry.plan === null || !seat?.eligible || seat.expiresAt === null || seat.expiresAt <= now ||
-          route.excluded.has(entry.id) || chatGptProfiles?.loginState(entry.id) !== "authenticated" ||
+          !inRoute(entry.id) || chatGptProfiles?.loginState(entry.id) !== "authenticated" ||
           !chatGptBackend.planSeatAvailable(entry.id, model, tier)) return []
       const catalogUntil = chatGptCatalog.routeValidUntil(model, variant, entry.plan.slug)
       if (catalogUntil === undefined) return []
@@ -13529,6 +13578,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       return id && projection?.order.includes(id)
         ? [{ ...entry, validUntil: Math.min(projection.validUntil, catalogUntil, seat.expiresAt) }] : []
     })
+    if (eligible.length === 0 && !tier && [...pushedSeats].some(inRoute)) {
+      void chatGptCatalog.refresh()
+      readPushedUsage("chatgpt", chatGptRefusalPoolKey(pushedPool) ?? "", now, async () => {
+        pushedChatGptUsage = await getCodexUsage({ loadPool: () => pushedPool })
+      })
+    }
     return c.json(routeAvailability(query, eligible, now))
   })
   if (chatGptBackend) {
