@@ -25,6 +25,8 @@ import {
   messageStop,
   parseSSE,
   resolveMockSdkSessionId,
+  forwardedToolTurn,
+  forwardThroughHook,
 } from "./helpers"
 
 // Track query calls to verify retry behavior
@@ -85,6 +87,8 @@ function expectSafeFallbackTargets(reconciled: boolean) {
 
 // Control what the mock does
 let unrelatedSdkDelayMs = 0
+/** When set, the first query answers with this script instead (a forwarded tool call). */
+let firstQueryScript: object[] | undefined
 let mockBehavior: "extra_usage_then_succeed" | "always_extra_usage" | "out_of_extra_usage_then_succeed" | "resume_extra_usage_then_succeed" | "succeed" | "error_assistant_then_ratelimit" | "rate_limit_twice_then_succeed" = "succeed"
 
 const EXTRA_USAGE_ERROR = "Claude Code returned an error result: API Error: Extra usage is required for 1M context · enable extra usage at claude.ai/settings/usage, or use --model to switch"
@@ -143,6 +147,13 @@ installSdkMock(() => ({
       }
       if (mockBehavior === "always_extra_usage") {
         throw new Error(EXTRA_USAGE_ERROR)
+      }
+      if (firstQueryScript && callIndex === 1) {
+        for (const message of firstQueryScript) {
+          yield { ...message, session_id: returnedSessionId }
+          forwardThroughHook(message, opts.options)
+        }
+        return
       }
 
       // Model a resumed transcript that fits the extended window but not the
@@ -263,6 +274,7 @@ describe("Extra usage required fallback", () => {
     unrelatedSdkDelayMs = 0
     queryCallCount = 0
     mockBehavior = "succeed"
+    firstQueryScript = undefined
   })
 
   describe("Non-streaming", () => {
@@ -353,6 +365,48 @@ describe("Extra usage required fallback", () => {
       const events = parseSSE(text)
       const errorEvent = events.find((e) => e.event === "error")
       expect(errorEvent).toBeDefined()
+    })
+
+    it("retries a resumed tool round on the base model, then fresh, after extra usage", async () => {
+      // The first turn forwards a call, so the next one returns its result.
+      mockBehavior = "resume_extra_usage_then_succeed"
+      firstQueryScript = forwardedToolTurn("toolu_1", "write", { path: "a.txt" }, "Running task.")
+      const write = { name: "write", description: "Write a file", input_schema: { type: "object", properties: { path: { type: "string" } } } }
+      const app = createTestApp()
+
+      await post(app, {
+        model: "sonnet",
+        stream: false,
+        tools: [write],
+        messages: [{ role: "user", content: "hello" }],
+      }, { "x-opencode-session": "sess-tool" })
+      expect(lookupSharedSession("sess-tool")?.passthroughToolCallIds).toEqual(["toolu_1"])
+
+      const response = await post(app, {
+        model: "sonnet",
+        stream: true,
+        tools: [write],
+        messages: [
+          { role: "user", content: "hello" },
+          { role: "assistant", content: [
+            { type: "text", text: "Running task." },
+            { type: "tool_use", id: "toolu_1", name: "write", input: { path: "a.txt" } },
+          ] },
+          { role: "user", content: [
+            { type: "tool_result", tool_use_id: "toolu_1", content: "done" },
+          ] },
+        ],
+      }, { "x-opencode-session": "sess-tool" })
+
+      expect(response.status).toBe(200)
+      expect(await response.text()).toContain("event: message_start")
+      const initialSessionId = queryCalls[0]?.sessionId
+      expect(queryCalls.slice(1).map(call => ({ model: call.model, resume: call.resume }))).toEqual([
+        { model: "sonnet[1m]", resume: initialSessionId },
+        { model: "sonnet", resume: initialSessionId },
+        { model: "sonnet", resume: undefined },
+      ])
+      expect(lookupSharedSession("sess-tool")?.claudeSessionId).toBe(queryCalls[3]?.sessionId)
     })
 
     it("retries resumed base model as a fresh session after extra usage", async () => {
