@@ -3909,6 +3909,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         settle(end.outcome)
       } catch (error) {
         claudeLog("cyber_retry.relay_failed", { error: error instanceof Error ? error.message : String(error), phase })
+        if (answered()) {
+          // The attempt's normal ending already reached the client, and the
+          // throw came after it (a client that closed its socket aborts the
+          // request too): it answered, so it settles as it ended.
+          if (phase === "second") settle(splice.retryEnd(pending?.ownRefusal ?? false).outcome)
+          else if (!pending) decide(splice.firstVerdict(), splice)
+          return
+        }
         // End the answer where it stands: the first attempt's ending before a
         // second one started, else the second closed as cut short.
         if (!sink.isCancelled()) {

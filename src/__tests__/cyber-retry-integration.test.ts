@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test"
 import { rmSync } from "node:fs"
+import { connect } from "node:net"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
@@ -356,6 +357,44 @@ describe("x-meridian-cyber-retry: the stream", () => {
     const log = await refusals(server)
     expect(log.refusals).toBe(1)
     expect(log.counts.retried_served).toBe(1)
+  })
+
+  it("counts a served retry as served when a real client closes its socket at message_stop", async () => {
+    const server = await app()
+    let closeUpstream: () => void = () => {}
+    const holdOpen = new Promise<void>(resolve => { closeUpstream = resolve })
+    scripts["token-max"] = [thinkingRefusal()]
+    scripts["token-team"] = [{ ...answer(), holdOpen }]
+    const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => server.fetch(request) })
+    try {
+      const body = JSON.stringify({ model: "claude-opus-5-5", max_tokens: 64, stream: true, messages: FIRST_TURN })
+      const headers = { "Content-Type": "application/json", ...SESSION, ...RETRY, Host: `127.0.0.1:${listener.port}`, "Content-Length": String(Buffer.byteLength(body)) }
+      const socket = connect(listener.port, "127.0.0.1")
+      const stopped = new Promise<void>((resolve, reject) => {
+        let text = ""
+        socket.on("data", chunk => {
+          text += chunk.toString()
+          // The upstream is still open: the client drops the connection the moment the message ends.
+          if (text.includes("event: message_stop")) { socket.destroy(); resolve() }
+        })
+        socket.on("error", reject)
+        socket.on("close", () => resolve())
+      })
+      socket.write(`POST /v1/messages HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n${body}`)
+      await stopped
+      closeUpstream()
+
+      // The conversation's next turn waits for this one's lease, so the
+      // retry has settled by the time it is served.
+      await events(await post(server, { headers: RETRY, messages: afterRetry("after the socket closed") }))
+      expect(served).toEqual(["token-max", "token-team", "token-team"])
+      const log = await refusals(server)
+      expect(log.refusals).toBe(1)
+      expect(log.counts.retried_served).toBe(1)
+    } finally {
+      closeUpstream()
+      listener.stop(true)
+    }
   })
 
   it("leaves a refusal alone without the header, with a pin, and with x-meridian-require", async () => {
