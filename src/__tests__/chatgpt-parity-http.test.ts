@@ -48,7 +48,7 @@ const savedPoolPath = process.env.MERIDIAN_CODEX_POOL_PATH
 process.env.MERIDIAN_CODEX_POOL_PATH = poolPath
 
 const { createProxyServer } = await import("../proxy/server")
-const { telemetryStore } = await import("../telemetry")
+const { telemetryStore, diagnosticLog } = await import("../telemetry")
 const { setSetting } = await import("../settings")
 const { resetChatGptFeatures, updateChatGptFeatures } = await import("../proxy/chatgpt/features")
 const { setPricingOverride, deletePricingOverride } = await import("../telemetry/pricingStore")
@@ -273,6 +273,45 @@ describe("a Responses stream with a missing or text/plain media type", () => {
     expect(text).toContain("response.completed")
     expect(text).not.toContain("response.failed")
     expect(new Set(calls.map(call => call.headers.get("chatgpt-account-id"))).size).toBe(2)
+  })
+
+  it("records the provider's code of each bench and of the failed turn, without its message", async () => {
+    const { app } = makeServer()
+    upstream = () => plainLabelled(
+      sse("response.created", { response: { id: "r", output: [] } })
+      + sse("response.failed", { response: { id: "r", status: "failed", error: { code: "invalid_encrypted_content", message: "The encrypted content could not be verified." } } }),
+    )
+    const known = new Set(diagnosticLog.getRecent({ category: "error" }))
+    await (await post(app, codexBody("gpt-5.6-sol"))).text()
+
+    const seats = new Set(calls.map(call => call.headers.get("chatgpt-account-id")))
+    expect(seats.size).toBe(2)
+    const [row] = telemetryStore.getRecent({ limit: 5 })
+    expect(row).toMatchObject({ adapter: "chatgpt", providerErrorCode: "invalid_encrypted_content" })
+    const benches = diagnosticLog.getRecent({ category: "error" }).filter(entry => !known.has(entry) && entry.message.startsWith("chatgpt seat benched:"))
+    expect(benches).toHaveLength(2)
+    for (const entry of benches) {
+      expect(JSON.parse(entry.message.slice("chatgpt seat benched: ".length))).toMatchObject({ kind: "stream_failed", status: 200, code: "invalid_encrypted_content" })
+      expect(entry.message).not.toContain("could not be verified")
+    }
+    expect(JSON.stringify(row)).not.toContain("could not be verified")
+  })
+
+  it("puts no provider code on a turn another seat served", async () => {
+    const { app } = makeServer()
+    let failNext = true
+    upstream = () => {
+      if (!failNext) return plainLabelled(completedStream("gpt-5.6-sol"))
+      failNext = false
+      return plainLabelled(
+        sse("response.created", { response: { id: "r", output: [] } })
+        + sse("response.failed", { response: { id: "r", status: "failed", error: { code: "server_error" } } }),
+      )
+    }
+    expect(await (await post(app, codexBody("gpt-5.6-sol"))).text()).toContain("response.completed")
+    const [row] = telemetryStore.getRecent({ limit: 5 })
+    expect(row?.error ?? null).toBeNull()
+    expect(row?.providerErrorCode).toBeUndefined()
   })
 
   it("still has its summaries removed with Thinking Passthrough off", async () => {

@@ -245,6 +245,10 @@ export interface RequestMetric extends RequestAttribution {
    *  retry served this request on `model` instead. */
   fallbackFromModel?: string
 
+  /** ChatGPT only: a failed turn's provider error code (`invalid_encrypted_content`),
+   *  from the last seat failure that named one. The code alone, never its message. */
+  providerErrorCode?: string
+
   /** Where the request spent its time, stage by stage (proxy/stageClock.ts).
    *  Absent on rows written before stages were recorded. */
   stages?: StageSpan[]

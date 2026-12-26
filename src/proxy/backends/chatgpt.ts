@@ -69,6 +69,8 @@ export interface ChatGptAttempt {
   seat: string
   status: number
   failure: ChatGptFailureKind | null
+  /** The provider's error code of that failure, when its stream named one. */
+  code?: string
 }
 
 /** One per client turn, success or failure. Carries no credential. */
@@ -87,6 +89,8 @@ export interface ChatGptTurnEvent extends RequestAttribution, Partial<ChatGptDis
   ttfbMs: number | null
   durationMs: number
   error: string | null
+  /** A failed turn: the provider's error code of the last seat failure that named one. */
+  providerErrorCode?: string
   reasoningSummaryEvents: number
   requestSource?: string
   readonly clientSessionId?: string
@@ -108,6 +112,8 @@ export interface ChatGptSeatRefusal {
   rateLimit: ChatGptRateLimit | null
   /** When the refused attempt started, so a refusal of a token since renewed can be told apart. */
   startedAt: number
+  /** The provider's error code, when the refusing stream named one. */
+  code?: string
 }
 
 export interface ChatGptHooks {
@@ -503,6 +509,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       const attempts: ChatGptAttempt[] = []
 
       const report = (fields: Partial<ChatGptTurnEvent> & { status: number }) => {
+        const failed = (fields.error ?? null) !== null
+        const providerErrorCode = failed ? attempts.findLast(attempt => attempt.code !== undefined)?.code : undefined
         hooks?.onTurn?.({
           requestId, startedAt, requestModel: model ?? null, model: model ?? null, seat: null,
           clientSessionId: request.clientSessionId,
@@ -510,6 +518,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           usage: null, ttfbMs: null, durationMs: now() - startedAt, error: null,
           reasoningSummaryEvents: 0, ...(requestSource ? { requestSource } : {}), ...attribution,
           ...(clock ? { stages: clock.snapshot(), ...(clock.clientAddress ? { clientAddress: clock.clientAddress } : {}) } : {}),
+          ...(providerErrorCode ? { providerErrorCode } : {}),
           ...fields,
         })
       }
@@ -721,7 +730,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           if (rateLimit) observed.set(seat, { rateLimit, at: now() })
           const stated = chatGptCreditsFromHeaders(upstream.headers)
           if (stated) observedCredits.set(seat, { credits: stated, at: now() })
-          attempts.push({ seat, status: upstream.status, failure: sniffed.failure?.kind ?? null })
+          const failureCode = sniffed.failure?.code
+          attempts.push({ seat, status: upstream.status, failure: sniffed.failure?.kind ?? null, ...(failureCode ? { code: failureCode } : {}) })
           const headersOut = forwardHeaders(upstream)
 
           // Not a seat failure yet not a success: the request itself was
@@ -805,6 +815,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           const refusal: ChatGptSeatRefusal = {
             requestId, seat, kind: failureKind, status: upstream.status,
             until: bench(seat, failureKind, rateLimit), rateLimit, startedAt: authAttemptStartedAt,
+            ...(failureCode ? { code: failureCode } : {}),
           }
           refusals.push(refusal)
           if (onCredits) reserveRefusedUntil.set(reserveKey(seat, model), refusal.until)

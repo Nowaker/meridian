@@ -12273,7 +12273,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       limit: diagnosis,
       provider: "chatgpt",
     })
-    claudeLog("profile.refused", { profile: profileId, provider: "chatgpt", bucket: diagnosis.bucket, until: refusal.until })
+    claudeLog("profile.refused", { profile: profileId, provider: "chatgpt", bucket: diagnosis.bucket, until: refusal.until, code: refusal.code ?? null })
+    // Persisted with telemetry, so each bench can be looked up later with
+    // the provider's code: the code alone, never the provider's wording.
+    diagnosticLog.log({
+      level: "warn",
+      category: "error",
+      requestId: refusal.requestId,
+      message: `chatgpt seat benched: ${JSON.stringify({ profile: profileId, kind: refusal.kind, status: refusal.status, code: refusal.code ?? null, until: new Date(refusal.until).toISOString() })}`,
+    })
   }
 
   const recordChatGptRefusalOutcome = (outcome: { refused: readonly ChatGptSeatRefusal[]; servedBy: string | null }): void => {
@@ -12349,11 +12357,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       cacheHitRate: usage && usage.inputTokens > 0 ? usage.cachedInputTokens / usage.inputTokens : undefined,
       ...(usage ? { reasoningOutputTokens: usage.reasoningTokens } : {}),
       ...(decoration.fallbackFromModel ? { fallbackFromModel: decoration.fallbackFromModel } : {}),
+      ...(event.providerErrorCode ? { providerErrorCode: event.providerErrorCode } : {}),
     })
     const dispatchDiagnostic = event.errorStage
       ? ` error_stage=${event.errorStage}${event.errorName ? ` error_name=${event.errorName}` : ""}${event.errorCode ? ` error_code=${event.errorCode}` : ""}`
       : ""
-    plog(`[PROXY] ${event.requestId} chatgpt model=${event.model ?? event.requestModel ?? "unknown"} seat=${profileId ?? "none"} status=${event.status}${event.servedOnCredits ? " credits=1" : ""} attempts=${event.attempts.length} adapted=${event.adaptations.join(",") || "none"}${usage ? ` in=${usage.inputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens} reasoning=${usage.reasoningTokens}` : ""}${decoration.fallbackFromModel ? ` fallback_from=${decoration.fallbackFromModel}` : ""}${decoration.error ? ` error=${decoration.error}` : ""}${dispatchDiagnostic}`)
+    plog(`[PROXY] ${event.requestId} chatgpt model=${event.model ?? event.requestModel ?? "unknown"} seat=${profileId ?? "none"} status=${event.status}${event.servedOnCredits ? " credits=1" : ""} attempts=${event.attempts.length} adapted=${event.adaptations.join(",") || "none"}${usage ? ` in=${usage.inputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens} reasoning=${usage.reasoningTokens}` : ""}${decoration.fallbackFromModel ? ` fallback_from=${decoration.fallbackFromModel}` : ""}${decoration.error ? ` error=${decoration.error}` : ""}${event.providerErrorCode ? ` provider_code=${event.providerErrorCode}` : ""}${dispatchDiagnostic}`)
   }
 
   const chatGptEvidencePolicy = () => {

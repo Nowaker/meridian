@@ -18,9 +18,10 @@
  * treating an unknown event as more preamble would keep scanning past
  * something that might have been content.
  *
- * A failure record carries a classification and a status and nothing else.
- * The provider's own wording reaches the CLIENT through the passthrough,
- * where it is useful; it is kept out of the value Meridian logs and stores.
+ * A failure record carries a classification, a status and, from a failure
+ * frame, the provider's error code, and nothing else. The provider's own
+ * wording reaches the CLIENT through the passthrough, where it is useful; it
+ * is kept out of the value Meridian logs and stores.
  */
 
 export type ChatGptFailureKind =
@@ -36,6 +37,8 @@ export type ChatGptFailureKind =
 export interface ChatGptFailure {
   readonly kind: ChatGptFailureKind
   readonly status: number
+  /** The provider's error code from the failure frame (`invalid_encrypted_content`); never its message. */
+  readonly code?: string
 }
 
 export interface SniffedChatGptResponse {
@@ -115,12 +118,16 @@ const CLIENT_REQUEST_ERROR_CODES: ReadonlySet<string> = new Set([
   "content_filter",
 ])
 
-function isClientRequestErrorFrame(frame: string): boolean {
+/** Only a code-shaped value is kept, so no provider wording can pass as one. */
+const ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/
+
+/** The error code a failure frame names: its code, else its type. Never its message. */
+export function frameErrorCode(frame: string): string | undefined {
   let data: string | undefined
   for (const line of frame.split("\n")) {
     if (line.startsWith("data:") && data === undefined) data = line.slice(5).trim()
   }
-  if (!data) return false
+  if (!data) return undefined
   try {
     const parsed = JSON.parse(data) as {
       code?: unknown
@@ -135,10 +142,15 @@ function isClientRequestErrorFrame(frame: string): boolean {
         : typeof err?.type === "string"
           ? err.type
           : undefined
-    return code !== undefined && CLIENT_REQUEST_ERROR_CODES.has(code)
+    return code !== undefined && ERROR_CODE.test(code) ? code : undefined
   } catch {
-    return false
+    return undefined
   }
+}
+
+function isClientRequestErrorFrame(frame: string): boolean {
+  const code = frameErrorCode(frame)
+  return code !== undefined && CLIENT_REQUEST_ERROR_CODES.has(code)
 }
 
 function classifyFrame(frame: string): FrameClass {
@@ -256,7 +268,8 @@ export async function sniffChatGptFailure(res: Response): Promise<SniffedChatGpt
       frames++
       const kind = classifyFrame(frame)
       if (kind === "failure") {
-        failure = { kind: "stream_failed", status: res.status }
+        const code = frameErrorCode(frame)
+        failure = { kind: "stream_failed", status: res.status, ...(code ? { code } : {}) }
         break scan
       }
       if (kind === "output") { sawOutput = true; break scan }

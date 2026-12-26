@@ -118,6 +118,22 @@ describe("sniffChatGptFailure - a failure hiding behind the preamble", () => {
     expect(failure?.kind).toBe("stream_failed")
   })
 
+  it.each([
+    ["in response.failed", frame("response.failed", { response: { status: "failed", error: { code: "invalid_encrypted_content", message: "The encrypted content could not be verified." } } })],
+    ["as a nested error event", frame("error", { error: { type: "invalid_request_error", code: "invalid_encrypted_content", message: "The encrypted content could not be verified." } })],
+    ["as a flat error event", frame("error", { code: "invalid_encrypted_content", message: "The encrypted content could not be verified.", param: null })],
+  ])("keeps the provider's code of a failure %s, and not its message", async (_name, failed) => {
+    const { failure } = await sniffChatGptFailure(sseResponse([CREATED, failed]))
+    expect(failure).toEqual({ kind: "stream_failed", status: 200, code: "invalid_encrypted_content" })
+  })
+
+  it("takes the error's type when it names no code, and keeps nothing that is not code-shaped", async () => {
+    const typed = frame("error", { error: { type: "server_error", code: null, message: "boom" } })
+    expect((await sniffChatGptFailure(sseResponse([CREATED, typed]))).failure).toEqual({ kind: "stream_failed", status: 200, code: "server_error" })
+    const worded = frame("response.failed", { response: { status: "failed", error: { code: "the request id req_1 failed upstream" } } })
+    expect((await sniffChatGptFailure(sseResponse([CREATED, worded]))).failure).toEqual({ kind: "stream_failed", status: 200 })
+  })
+
   it("treats a bare error event before output as a failure too", async () => {
     const { failure } = await sniffChatGptFailure(sseResponse([CREATED, frame("error")]))
 
@@ -287,7 +303,7 @@ describe("sniffChatGptFailure - what a failure record is allowed to carry", () =
 
     const { failure } = await sniffChatGptFailure(sseResponse([CREATED, leaky]))
 
-    expect(failure).toEqual({ kind: "stream_failed", status: 200 })
+    expect(failure).toEqual({ kind: "stream_failed", status: 200, code: "server_error" })
     expect(JSON.stringify(failure)).not.toContain("trace-id")
     expect(JSON.stringify(failure)).not.toContain("upstream detail")
   })
