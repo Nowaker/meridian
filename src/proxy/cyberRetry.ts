@@ -370,6 +370,18 @@ export function cyberRetryPingMs(): number {
   return retryPingMs
 }
 
+let retryFrameForTests: ((frame: string, signal: AbortSignal) => Promise<void>) | undefined
+
+/** Test-only: runs after each frame of a second attempt has gone to the client. */
+export function __setCyberRetryFrameForTests(hook: ((frame: string, signal: AbortSignal) => Promise<void>) | undefined): void {
+  retryFrameForTests = hook
+}
+
+/** A second attempt's frame reached the client; a no-op outside tests. */
+export async function cyberRetryFrameSent(frame: string, signal: AbortSignal): Promise<void> {
+  await retryFrameForTests?.(frame, signal)
+}
+
 let retryGapForTests: (() => Promise<void>) | undefined
 
 /** Test-only: runs between the refused attempt's end and the retry's start. */

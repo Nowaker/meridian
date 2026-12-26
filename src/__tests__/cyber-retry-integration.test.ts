@@ -13,12 +13,14 @@ import { installMcpToolsMock } from "./mcpToolsMock"
 import { installModelsMock } from "./modelsMock"
 import { assistantMessage, blockStop, messageDelta, messageStart, parseSSE, resolveMockSdkSessionId, streamEvent, textBlockStart, textDelta, toolUseBlockStart } from "./helpers"
 
-/** What one query plays; `holdOpen` keeps its stream open after the messages until it settles. */
-type Script = { readonly messages: readonly any[]; readonly error?: string; readonly holdOpen?: Promise<void> }
+type Script = { readonly messages: readonly any[]; readonly error?: string }
 
 /** Per token, the scripts its next queries play; an empty queue answers. */
 let scripts: Record<string, Script[]> = {}
 let served: string[] = []
+/** Tokens whose every query is refused with a 429 before anything is shown (Meridian's own retries included). */
+let limited = new Set<string>()
+const LIMIT_ERROR = "429 Too Many Requests - rate limit exceeded"
 let prompts: string[] = []
 /** Each query's account and the transcript it resumed. */
 let queries: Array<{ token: string; resume: string | undefined; sessionId: string | undefined }> = []
@@ -77,7 +79,7 @@ function answerRow() {
 /** The account's limit runs out after the message started, as a 429 inside the stream. */
 const limitInStream = (): Script => ({
   messages: [messageStart("msg_limit"), ...thinking(0, "sig-limit")],
-  error: "429 Too Many Requests - rate limit exceeded",
+  error: LIMIT_ERROR,
 })
 const failsAfterThinking = (): Script => ({
   messages: [messageStart("msg_b"), ...thinking(0, "sig-b0")],
@@ -98,12 +100,11 @@ installSdkMock(() => ({
     const token = params.options?.env?.CLAUDE_CODE_OAUTH_TOKEN ?? "none"
     served.push(token)
     queries.push({ token, resume: params.options?.resume, sessionId: params.options?.sessionId })
-    const script = scripts[token]?.shift() ?? answer()
+    const script: Script = limited.has(token) ? { messages: [], error: LIMIT_ERROR } : scripts[token]?.shift() ?? answer()
     const sessionId = resolveMockSdkSessionId(params.options, `cyber-${token}`)
     return (async function* () {
       prompts.push(await promptText(params.prompt))
       for (const message of script.messages) yield { ...message, session_id: sessionId }
-      if (script.holdOpen) await script.holdOpen
       if (script.error) throw new Error(script.error)
     })()
   },
@@ -128,7 +129,7 @@ const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const { resetActiveProfile } = await import("../proxy/profiles")
 const { clearAccountModels } = await import("../proxy/accountModels")
 const { resetCvpAccessCacheForTests } = await import("../proxy/cvpAccess")
-const { __setCyberRetryGapForTests, __setCyberRetryPingMsForTests } = await import("../proxy/cyberRetry")
+const { __setCyberRetryFrameForTests, __setCyberRetryGapForTests, __setCyberRetryPingMsForTests } = await import("../proxy/cyberRetry")
 const { createPriorityAttestation } = await import("../../plugin/priority-attestation")
 const { __setFetchOAuthUsageOverride } = await import("../proxy/oauthUsage")
 const { configPath } = await import("../configDir")
@@ -230,6 +231,7 @@ async function refusals(target: TestApp) {
 
 beforeEach(async () => {
   scripts = {}
+  limited = new Set()
   served = []
   prompts = []
   queries = []
@@ -267,6 +269,7 @@ afterEach(() => {
   }
   __setFetchOAuthUsageOverride(null)
   __setCyberRetryGapForTests(undefined)
+  __setCyberRetryFrameForTests(undefined)
   __setCyberRetryPingMsForTests(undefined)
   setSystemTime()
   resetActiveProfile()
@@ -332,10 +335,12 @@ describe("x-meridian-cyber-retry: the stream", () => {
 
   it("counts a served retry as served when the client leaves right after its message_stop", async () => {
     const server = await app()
-    let closeUpstream: () => void = () => {}
-    const holdOpen = new Promise<void>(resolve => { closeUpstream = resolve })
     scripts["token-max"] = [thinkingRefusal()]
-    scripts["token-team"] = [{ ...answer(), holdOpen }]
+    let leave: () => void = () => {}
+    const clientLeft = new Promise<void>(resolve => { leave = resolve })
+    // The relay waits after the retry's message_stop until the client is gone,
+    // so the client leaves before the relayed response ends.
+    __setCyberRetryFrameForTests(async frame => { if (frame.includes("message_stop")) await clientLeft })
 
     const response = await post(server, { headers: RETRY })
     const reader = response.body!.getReader()
@@ -346,9 +351,9 @@ describe("x-meridian-cyber-retry: the stream", () => {
       if (chunk.done) break
       text += decoder.decode(chunk.value, { stream: true })
     }
-    // The upstream is still open: the client leaves as soon as the message ends.
+    expect(text).toContain("event: message_stop")
     await reader.cancel("done reading")
-    closeUpstream()
+    leave()
 
     // The conversation's next turn waits for this one's lease, so the
     // retry has settled by the time it is served.
@@ -361,38 +366,42 @@ describe("x-meridian-cyber-retry: the stream", () => {
 
   it("counts a served retry as served when a real client closes its socket at message_stop", async () => {
     const server = await app()
-    let closeUpstream: () => void = () => {}
-    const holdOpen = new Promise<void>(resolve => { closeUpstream = resolve })
     scripts["token-max"] = [thinkingRefusal()]
-    scripts["token-team"] = [{ ...answer(), holdOpen }]
+    // The relay waits after the retry's message_stop until the server has seen
+    // the client's socket close, so the abort lands before the response ends.
+    __setCyberRetryFrameForTests(async (frame, signal) => {
+      if (!frame.includes("message_stop") || signal.aborted) return
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+    })
     const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => server.fetch(request) })
     try {
+      const port = listener.port
+      if (port === undefined) throw new Error("the loopback listener has no port")
       const body = JSON.stringify({ model: "claude-opus-5-5", max_tokens: 64, stream: true, messages: FIRST_TURN })
-      const headers = { "Content-Type": "application/json", ...SESSION, ...RETRY, Host: `127.0.0.1:${listener.port}`, "Content-Length": String(Buffer.byteLength(body)) }
-      const socket = connect(listener.port, "127.0.0.1")
-      const stopped = new Promise<void>((resolve, reject) => {
+      const headers = { "Content-Type": "application/json", ...SESSION, ...RETRY, Host: `127.0.0.1:${port}`, "Content-Length": String(Buffer.byteLength(body)) }
+      const socket = connect(port, "127.0.0.1")
+      const sawStop = new Promise<boolean>((resolve, reject) => {
         let text = ""
         socket.on("data", chunk => {
           text += chunk.toString()
-          // The upstream is still open: the client drops the connection the moment the message ends.
-          if (text.includes("event: message_stop")) { socket.destroy(); resolve() }
+          // The client drops the connection the moment the message ends.
+          if (text.includes("event: message_stop")) { socket.destroy(); resolve(true) }
         })
         socket.on("error", reject)
-        socket.on("close", () => resolve())
+        socket.on("close", () => resolve(text.includes("event: message_stop")))
       })
       socket.write(`POST /v1/messages HTTP/1.1\r\n${Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\n\r\n${body}`)
-      await stopped
-      closeUpstream()
+      expect(await sawStop).toBe(true)
 
       // The conversation's next turn waits for this one's lease, so the
-      // retry has settled by the time it is served.
+      // retry has settled by the time it is served. Served elsewhere, it
+      // would mean the abort evicted the CVP account's copy.
       await events(await post(server, { headers: RETRY, messages: afterRetry("after the socket closed") }))
       expect(served).toEqual(["token-max", "token-team", "token-team"])
       const log = await refusals(server)
       expect(log.refusals).toBe(1)
       expect(log.counts.retried_served).toBe(1)
     } finally {
-      closeUpstream()
       listener.stop(true)
     }
   })
@@ -515,7 +524,7 @@ describe("x-meridian-cyber-retry: the stream", () => {
     const tiers = await server.fetch(new Request("http://localhost/settings/api/routing", {
       method: "PUT", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ routingLoanerTiers: { version: 1, pools: { anthropic: {
-        observedAt, validUntil: observedAt + 3_600_000, profiles: ["max", "team", "team2"], prioritized: ["max"], unrestricted: ["max"],
+        observedAt, validUntil: observedAt + 120_000, profiles: ["max", "team", "team2"], prioritized: ["max"], unrestricted: ["max"],
       } } } }),
     }))
     expect(tiers.status).toBe(200)
@@ -578,10 +587,11 @@ describe("x-meridian-cyber-retry: without a stream", () => {
 })
 
 describe("x-meridian-cyber-retry: the conversation afterwards", () => {
-  async function retried(): Promise<TestApp> {
+  /** A conversation whose first turn a CVP account answered after a refusal. */
+  async function retried(session = "ses-cyber"): Promise<TestApp> {
     const server = await app()
     scripts["token-max"] = [thinkingRefusal()]
-    await events(await post(server, { headers: RETRY }))
+    await events(await post(server, { headers: { ...RETRY, "x-opencode-session": session } }))
     expect(served).toEqual(["token-max", "token-team"])
     served = []
     prompts = []
@@ -598,18 +608,22 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
     expect(prompts.join("\n")).not.toContain("A-THINKING")
   })
 
-  it("goes back without the header, for another model, and once the cache is cold", async () => {
-    const withoutHeader = await retried()
-    await events(await post(withoutHeader, { messages: afterRetry("no header") }))
+  it("goes back without the header", async () => {
+    const server = await retried()
+    await events(await post(server, { messages: afterRetry("no header") }))
     expect(served).toEqual(["token-max"])
+  })
 
-    const otherModel = await retried()
-    await events(await post(otherModel, { headers: RETRY, model: "claude-sonnet-4-5", messages: afterRetry("other model") }))
+  it("goes back for another model", async () => {
+    const server = await retried()
+    await events(await post(server, { headers: RETRY, model: "claude-sonnet-4-5", messages: afterRetry("other model") }))
     expect(served).toEqual(["token-max"])
+  })
 
-    const cold = await retried()
+  it("goes back once the cache is cold", async () => {
+    const server = await retried()
     setSystemTime(new Date(Date.now() + 61 * 60_000))
-    await events(await post(cold, { headers: RETRY, messages: afterRetry("cold") }))
+    await events(await post(server, { headers: RETRY, messages: afterRetry("cold") }))
     expect(served).toEqual(["token-max"])
   })
 
@@ -655,26 +669,31 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
     expect(log.events[0]).toMatchObject({ outcome: "retried_served", profile: "max", servedBy: "team2", afterEarlierRetry: true })
   })
 
-  it("records, and does not retry, the ordinary account's refusal after the CVP account failed on a kept turn", async () => {
-    const streamed = await retried()
+  it("records, and does not retry, the ordinary account's refusal after the CVP account failed on a kept stream", async () => {
+    const server = await retried()
     scripts["token-team"] = [limitInStream()]
     scripts["token-max"] = [thinkingRefusal()]
-    const sse = await events(await post(streamed, { headers: RETRY, messages: afterRetry("limit, then refused") }))
+    const sse = await events(await post(server, { headers: RETRY, messages: afterRetry("limit, then refused") }))
     expect(finalDelta(sse).delta.stop_reason).toBe("refusal")
     expect(served).toEqual(["token-team", "token-max"])
-    const streamedLog = await refusals(streamed)
-    expect(streamedLog.refusals).toBe(2)
-    expect(streamedLog.counts.not_retried_after_cvp_failure).toBe(1)
+    const log = await refusals(server)
+    expect(log.refusals).toBe(2)
+    expect(log.counts.not_retried_after_cvp_failure).toBe(1)
+  })
 
-    const plain = await retried()
-    scripts["token-team"] = [{ messages: [], error: "429 Too Many Requests - rate limit exceeded" }]
+  it("records, and does not retry, the ordinary account's refusal after the CVP account failed on a kept turn without a stream", async () => {
+    const server = await retried()
+    limited.add("token-team")
     scripts["token-max"] = [thinkingRefusal()]
-    const response = await post(plain, { headers: RETRY, stream: false, messages: afterRetry("limit, then refused, no stream") })
+    const response = await post(server, { headers: RETRY, stream: false, messages: afterRetry("limit, then refused, no stream") })
     expect(response.ok).toBe(false)
-    expect(served).toEqual(["token-team", "token-max"])
-    const plainLog = await refusals(plain)
-    expect(plainLog.refusals).toBe(2)
-    expect(plainLog.counts.not_retried_after_cvp_failure).toBe(1)
+    // Meridian retries a rate-limited account itself before giving up on it;
+    // after that only the ordinary account is asked, once.
+    expect(served.filter(token => token !== "token-team")).toEqual(["token-max"])
+    expect(served.at(-1)).toBe("token-max")
+    const log = await refusals(server)
+    expect(log.refusals).toBe(2)
+    expect(log.counts.not_retried_after_cvp_failure).toBe(1)
   })
 
   it("routes as usual when the CVP account's limit runs out during a kept turn, and ends the affinity", async () => {
@@ -695,11 +714,12 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
 
   it("routes as usual when a kept turn without a stream fails on the CVP account", async () => {
     const server = await retried()
-    scripts["token-team"] = [{ messages: [], error: "429 Too Many Requests - rate limit exceeded" }]
+    limited.add("token-team")
     const response = await post(server, { headers: RETRY, stream: false, messages: afterRetry("limit, no stream") })
     expect(response.status).toBe(200)
     expect(JSON.stringify(await response.json())).toContain(ANSWER_TEXT)
-    expect(served).toEqual(["token-team", "token-max"])
+    expect(served.filter(token => token !== "token-team")).toEqual(["token-max"])
+    expect(served.at(-1)).toBe("token-max")
   })
 
   it("goes back after several turns on the CVP account without losing or repeating a step", async () => {
@@ -708,17 +728,24 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
       await events(await post(server, { headers: RETRY, messages: laterTurn(turns - 1, `turn ${turns}`) }))
     }
     expect(served).toEqual(["token-team", "token-team"])
-    const lastOnTeam = queries.at(-1)!
+    // Each kept turn continues the CVP account's own copy.
+    expect(queries.every(query => query.resume !== undefined)).toBe(true)
 
     await events(await post(server, { messages: laterTurn(3, "back to max") }))
 
     expect(served).toEqual(["token-team", "token-team", "token-max"])
-    // The ordinary account resumes the CVP account's newest copy, and sends
-    // only the new step.
-    expect(queries.at(-1)!.resume).toBe(lastOnTeam.sessionId)
-    expect(prompts.at(-1)).toContain("back to max")
-    expect(prompts.at(-1)).not.toContain("turn 3")
-    expect(prompts.at(-1)).not.toContain("sig-a0")
+    // Accounts never resume each other's transcripts: the ordinary account
+    // replays the whole history, every step exactly once, and none of the
+    // refused attempt's thinking.
+    expect(queries.at(-1)!.resume).toBeUndefined()
+    const replay = prompts.at(-1)!
+    const count = (needle: string) => replay.split(needle).length - 1
+    expect(count("turn 2")).toBe(1)
+    expect(count("turn 3")).toBe(1)
+    expect(count("back to max")).toBe(1)
+    expect(count(ANSWER_TEXT)).toBe(3)
+    expect(replay).not.toContain("sig-a0")
+    expect(replay).not.toContain("A-THINKING")
   })
 
   it("leaves a durable route usable after a refused turn that showed thinking", async () => {

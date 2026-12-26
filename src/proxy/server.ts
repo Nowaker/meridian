@@ -183,7 +183,7 @@ import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, refusalCategoryOf, type AssistantRefusal, type RefusalCategory, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, nextSseFrame, relayStreamAttempt } from "./sseFailureSniff"
-import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryGap, cyberRetryPingMs, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
+import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryFrameSent, cyberRetryGap, cyberRetryPingMs, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { invalidateAuthStatusOnCredentialChange } from "./authStatusInvalidation"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
@@ -3413,7 +3413,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   /** Feed each complete SSE frame of `reader` to `onFrame`, until the body ends or `stop()` holds. */
   async function readSseFrames(
-    reader: ReadableStreamDefaultReader<Uint8Array>,
+    reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read">,
     onFrame: (frame: string) => Promise<void>,
     stop: () => boolean,
   ): Promise<void> {
@@ -3895,7 +3895,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         phase = "second"
         const secondReader = second.body!.getReader()
         sink.registerCancel(reason => { if (!answered()) void secondReader.cancel(reason).catch(() => {}) })
-        await readSseFrames(secondReader, async frame => { await send(splice.retry(frame)) }, stopReading)
+        await readSseFrames(secondReader, async frame => {
+          await send(splice.retry(frame))
+          await cyberRetryFrameSent(frame, requestAbortSignal(c, options))
+        }, stopReading)
         sink.registerCancel(() => {})
         await responseCompletions.get(second)?.catch(() => {})
         // The second attempt's normal ending went out as it arrived: it
@@ -4215,9 +4218,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         resetsAt,
       }
     }
-    // Cyber retry routing is cvp work whatever the request's own header says.
-    const routingRequire = options.cyberRoute ? ["cvp"] : routingRequireOf(c.req.header(ROUTING_REQUIRE_HEADER))
+    // Cyber retry routing, its pool hops included, is cvp work whatever the
+    // request's own header says.
     const cyberRole = requestMeta.cyberWatch?.role
+    const routingRequire = options.cyberRoute || cyberRole === "retry" || cyberRole === "affinity"
+      ? ["cvp"]
+      : routingRequireOf(c.req.header(ROUTING_REQUIRE_HEADER))
     const requestTags = {
       ...cybersecPreservationTelemetry(c.req.raw.headers),
       ...(cyberRole === "retry" || cyberRole === "affinity" ? { cyberRetry: cyberRole } : {}),
