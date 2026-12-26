@@ -13,7 +13,8 @@ export function isExplicitClaudeAccessRefusal(message: string): boolean {
 }
 
 export class InjectedClaudeAccessRefused extends Error {
-  constructor() {
+  /** `said` is what Claude Code reported, kept off the wording clients read. */
+  constructor(readonly said?: string) {
     super("HTTP 401 Unauthorized: injected Claude access was refused")
     this.name = "InjectedClaudeAccessRefused"
   }

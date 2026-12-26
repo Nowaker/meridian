@@ -11,7 +11,8 @@ import type { ClaudeAccess } from "./injectedAccessTokens"
 type UnavailableReason = "credential" | "storage" | "platform" | "process-gate" | "unsaved-renewal"
 
 export class ManagedClaudeSdkUnavailable extends Error {
-  constructor(readonly reason: UnavailableReason) {
+  /** `loginDead`: the store and the login history prove the login signed out, so waiting for its token is pointless. */
+  constructor(readonly reason: UnavailableReason, readonly loginDead = false) {
     super(reason === "unsaved-renewal"
       ? "This account's renewed login is not in its credential store yet; retry shortly."
       : "Managed Claude SDK access is temporarily unavailable; retry shortly.")

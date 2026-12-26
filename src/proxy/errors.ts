@@ -608,6 +608,8 @@ export function isExpiredTokenError(errMsg: string): boolean {
     lower.includes("oauth token has expired")
     || lower.includes("oauth access token has expired")
     || lower.includes("not logged in")
+    || lower.includes("oauth token revoked")
+    || /oauth (?:access )?token has been revoked/.test(lower)
   ) return true
   if (lower.includes("invalid_token") || lower.includes("token_expired")) return true
   if (lower.includes("401") && (lower.includes("authentication") || lower.includes("unauthorized") || lower.includes("invalid"))) return true

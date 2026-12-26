@@ -12,7 +12,7 @@ import { sanitizeClaudeEgressEnv } from "./claudeEgress"
 import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess, requireSavedClaudeLogin } from "./managedClaudeSdkAuth"
 import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
 import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAccessRefusal } from "./injectedClaudeRefresh"
-import { ClaudeSdkOAuthRefusal, ClaudeSdkOAuthRejections } from "./claudeSdkOAuthRefusal"
+import { claudeAuthRefusalOf, ClaudeSdkAuthenticationFailed, ClaudeSdkOAuthRefusal, ClaudeSdkOAuthRejections } from "./claudeSdkOAuthRefusal"
 import { injectedTokenRoutes } from "./injectedTokenRoutes"
 import { heapDiagnostics } from "./heapDiagnostics"
 import { ensureTokenRouteSecret } from "./tokenRouteSecret"
@@ -2120,6 +2120,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const admissionLifecycleOptions = { ...sessionGcOptions, admissionSignal: signal }
     const injection = custody.injectedAccess?.value
     let explicitAuthRefusal = false
+    let authRefusalText: string | undefined
     let lastRetryReported401 = false
     try {
       if (custody.loanerDispatchAllowed?.() === false) throw new LoanerTierUnavailable()
@@ -2167,7 +2168,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           }
           managedAccess = await prepareInjectedClaudeSdkAccess(injection)
         } else if (custody.managedAccess) {
-          managedAccess = await prepareManagedClaudeSdkAccess(custody.managedAccess.store)
+          managedAccess = await prepareManagedClaudeSdkAccess(custody.managedAccess.store).catch(async (error: unknown) => {
+            const { store } = custody.managedAccess!
+            const dead = store && error instanceof ManagedClaudeSdkUnavailable && error.reason === "credential"
+              && await readStoredCredentialSnapshot(store, "authoritative").then(stored => deadClaudeLogin(store, stored)).catch(() => null)
+            throw dead ? new ManagedClaudeSdkUnavailable("credential", true) : error
+          })
         }
         endCredentials?.()
         params.options ??= {}
@@ -2221,7 +2227,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           lastRetryReported401 = message.error === "authentication_failed" && message.error_status === 401 && answeredOverHttp(message)
         }
         if (managedAccess && message.type === "assistant" && message.error === "authentication_failed") {
-          if (!injection) throw new Error("HTTP 401 Unauthorized: Claude SDK authentication failed")
+          authRefusalText = message.message.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n").trim() || undefined
+          if (!injection) throw new ClaudeSdkAuthenticationFailed(authRefusalText, false)
           explicitAuthRefusal = lastRetryReported401 || message.message.content.some(block => block.type === "text" && isExplicitClaudeAccessRefusal(block.text))
           throw new Error("Claude SDK authentication failed")
         }
@@ -2249,8 +2256,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             && (explicitAuthRefusal || isExplicitClaudeAccessRefusal(error.message))
           if (confirmed) diagnosticLog.log({ level: "warn", category: "auth", message: injectedClaudeRefusalMarker(injection.id), requestId: custody.injectedAccess.requestId })
           await injectedTokens.refuse("claude", injection.id, injection.generation)
-          if (confirmed) throw new InjectedClaudeAccessRefused()
-          throw new Error("HTTP 401 Unauthorized: injected Claude SDK authentication failed")
+          const said = authRefusalText ?? error.message
+          if (confirmed) throw new InjectedClaudeAccessRefused(said)
+          throw new ClaudeSdkAuthenticationFailed(said, true)
         }
         if (error.message.includes(injection.accessToken)) throw new Error("Injected Claude SDK attempt failed")
       }
@@ -4232,8 +4240,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const requestStartAt = requestMeta.queueEnteredAt
     let refusalEvidence: ClaudeRefusalEvidence | undefined
     const recordSdkOAuthRefusal = (profileId: string | undefined, error: unknown): void => {
-      if (!profileId || !(error instanceof ClaudeSdkOAuthRefusal)) return
-      const credential = error.credential ?? refusalEvidence?.credential
+      if (!profileId || claudeAuthRefusalOf(error) !== "login") return
+      const credential = (error instanceof ClaudeSdkOAuthRefusal ? error.credential : undefined) ?? refusalEvidence?.credential
       const now = Date.now()
       const resetsAt = claudeSdkOAuthRejections.record(profileId, credential, now)
       if (options.priorityAttemptExposure) options.priorityAttemptExposure.oauthRefusal = {

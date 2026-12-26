@@ -150,7 +150,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   there the words carry it.
 - **A pool no Claude account can serve answers `no_routable_account`.** Under
   pool routing, when every candidate refused before exposure with at least one
-  quota or exact terminal SDK OAuth refusal among them (including a configured pool of one), or when nothing is sent because every candidate is
+  quota or dead-login refusal among them (including a configured pool of one), or when nothing is sent because every candidate is
   held (usage reserve, weekly reserve, Extra Usage `never`), the client gets
   `rate_limit_error` with `code: "no_routable_account"`, a message starting
   `No routable Claude account: ` and ending
@@ -161,7 +161,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   frame after it. The incident is the message's last token because client SDKs
   keep only `type` and `message` of a stream error. `reason` is `excluded`, `held`,
   `no_cvp`, `no_restricted`, `reserve_held`, `weekly_held`, `spent`,
-  `model_benched` or `extra_usage_off`, first match in that order. For a priority candidate rejected by the exact terminal SDK OAuth failure, `logged_out` describes local access and `awaiting_push` describes pushed access. A local rejection lasts at most one minute and does not apply to a different observed bearer. It neither benches quota nor speaks for account twins. No retry or park occurs after exposure, or on pinned or retain-only work for this auth failure. This SDK-originated refusal never carries a `before_inference` attestation.
+  `model_benched` or `extra_usage_off`, first match in that order. For a priority candidate whose login is dead (below), `logged_out` describes local access and `awaiting_push` describes pushed access. A local rejection lasts at most one minute and does not apply to a different observed bearer. It neither benches quota nor speaks for account twins. No retry or park occurs after exposure, or on pinned or retain-only work for this auth failure. This SDK-originated refusal never carries a `before_inference` attestation.
   `awaiting_push` names a profile with an expired or refused push and no permitted native fallback (see *Injected serving access*). Its `resets_at` is one minute out (the push cadence): the client parks for the next push instead of failing the turn. A
   profile with none of them (outside a retained route's single candidate) is
   left out. Unpinned `active`/`sticky` work every eligible profile of which is
@@ -179,6 +179,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   errors. A pool only
   billing refusals ran out keeps the last-tried account's error and status:
   waiting will not reopen it, so it is not a rate limit.
+- **A dead login is judged by Claude Code's own sentence.** Its endings for an expired, revoked, time-limited or missing login, an API 401 or 403 whose message says the token expired, was revoked or is invalid, and a 401 that gives no reason mean the login is dead (`claudeSdkOAuthRefusal.ts`, worded as in claude-code 2.1.354). They fail over like a quota refusal: before anything was shown, unpinned pool work moves to another account, and the rejected credential is passed over for one minute. A 401 or 403 that names something else - a missing scope, a disabled organization, the wrong client, an API key - is not a dead login: only a disabled organization still fails over, as the billing refusal it always was. A sentence quoted inside other text does not count. Renewing the same login goes first where Meridian can do it.
 - **A pin passes the supervisor's exclusions, never the user's.** Work pinned
   with `x-meridian-profile` to a profile that only
   `routingManagedExcludedProfiles` names is served on that profile, Claude

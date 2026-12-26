@@ -204,10 +204,10 @@ describe("active+priority routing", () => {
     expect(capturedEnvs).toEqual(PROFILES.slice(0, 1).map(p => p.claudeConfigDir))
   })
 
-  it.each(["generic 401", "stderr only", "terminal text in prose"])("does not treat %s as a terminal OAuth refusal", async source => {
+  it.each(["a 401 about something else", "stderr only", "terminal text in prose"])("does not treat %s as a terminal OAuth refusal", async source => {
     const app = createTestApp()
     failingDirs.add("ap-work")
-    failureMessage = source === "generic 401" ? "HTTP 401 Unauthorized" : source === "stderr only" ? "Claude Code exited with code 1" : `${EXPIRED_OAUTH} (quoted by a tool)`
+    failureMessage = source === "a 401 about something else" ? "HTTP 401 Unauthorized: OAuth token does not meet scope requirement user:inference" : source === "stderr only" ? "Claude Code exited with code 1" : `${EXPIRED_OAUTH} (quoted by a tool)`
     if (source === "stderr only") failureStderr = EXPIRED_OAUTH
     const response = await post(app, {}, "not the OAuth sentinel")
     expect(await response.text()).not.toContain('"code":"no_routable_account"')
