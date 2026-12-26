@@ -6540,6 +6540,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             contentBlocks: 0,
             textEvents: 0,
             error: "session_turn_conflict",
+            ...speedTelemetry(body),
             profileId: profile.id,
           })
           return new Response(
@@ -12582,6 +12583,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           contentBlocks: 0,
           textEvents: 0,
           error: classified.type,
+          ...speedTelemetry(options.body),
         })
 
         return new Response(

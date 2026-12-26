@@ -32,7 +32,8 @@ const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request
   const { model, speed } = await request.json()
   calls.push({ account: request.headers.get('authorization')?.replace('Bearer ', '') ?? null, speed: speed ?? null })
   if (speed === 'fast') {
-    const { claim, reason } = refusal
+    const { claim, reason, real } = refusal
+    if (real) return Response.json({ type: 'error', error: real.error }, { status: real.status, headers: { 'x-should-retry': 'false', ...real.headers } })
     return Response.json({ type: 'error', error: { type: 'rate_limit_error', message: 'Fast mode requires usage credits' } }, { status: 429, headers: {
       'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-representative-claim': claim, 'anthropic-ratelimit-unified-reset': inOneHour(),
       'anthropic-ratelimit-unified-overage-status': 'rejected', ...(reason ? { 'anthropic-ratelimit-unified-overage-disabled-reason': reason } : {}),
@@ -81,9 +82,18 @@ try {
     assert(text.includes('"speed":"standard"'), 'The answer does not say it ran at standard speed: ' + text)
   }
 
-  for (const claim of ['overage', 'five_hour']) for (const reason of ['out_of_credits', 'org_level_disabled', '']) for (const stream of [true, false]) {
-    const label = `${claim}, ${reason || 'no reason'}, ${stream ? 'stream' : 'JSON'}`
-    refusal = { claim, reason }
+  // What Anthropic answered two subscription accounts without credits on 2026-12-26.
+  const recorded = [
+    { status: 429, headers: { 'anthropic-ratelimit-unified-overage-disabled-reason': 'out_of_credits', 'anthropic-ratelimit-unified-reset': inOneHour() },
+      error: { type: 'rate_limit_error', message: 'Usage credits are required for fast mode.' } },
+    { status: 400, headers: {}, error: { type: 'invalid_request_error', message: 'Fast mode is not enabled for your organization. An organization admin must enable this feature.' } },
+  ]
+  // And harsher ones, with headers that name a plan window.
+  const harsh = ['overage', 'five_hour'].flatMap(claim => ['out_of_credits', 'org_level_disabled', ''].map(reason => ({ claim, reason })))
+  for (const variant of [...recorded.map(real => ({ real })), ...harsh]) for (const stream of [true, false]) {
+    const { real, claim, reason } = variant
+    const label = `${real ? `recorded ${real.status}` : `${claim}, ${reason || 'no reason'}`}, ${stream ? 'stream' : 'JSON'}`
+    refusal = variant
     calls.length = 0
     reported.length = 0
     const session = randomUUID()

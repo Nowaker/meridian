@@ -17,11 +17,13 @@ type Settings = { fastMode?: boolean }
 let sent: (boolean | undefined)[] = []
 /** What Anthropic answers a fast request at; "standard" is an account without usage credits. */
 let answersFastAt: "fast" | "standard" = "fast"
+let fails = false
 
 installSdkMock(() => ({
   query: ({ options = {} }: { options?: Record<string, unknown> }) => {
     const { fastMode } = options.settings as Settings
     sent.push(fastMode)
+    if (fails) throw new Error("API Error: 500 upstream broke")
     const usage = { input_tokens: 1_000_000, output_tokens: 0, speed: fastMode ? answersFastAt : "standard" }
     const session_id = resolveMockSdkSessionId(options, "sdk-fast")
     const message = { id: `msg-${sent.length}`, type: "message", role: "assistant", model: "claude-opus-5-5", stop_reason: null }
@@ -77,6 +79,7 @@ describe("Claude fast mode through the proxy", () => {
     telemetryStore.clear()
     sent = []
     answersFastAt = "fast"
+    fails = false
   })
 
   afterAll(() => {
@@ -139,6 +142,22 @@ describe("Claude fast mode through the proxy", () => {
       const { row } = await ask(createApp(), { model, speed: "fast" }, `sess-${model}`)
       expect(sent).toEqual([false])
       expect(row).toMatchObject({ requestModel: model, requestedSpeed: "fast", effectiveSpeed: "standard" })
+    }
+  })
+
+  it("keeps the request on record when it fails", async () => {
+    fails = true
+    const app = createApp()
+    for (const stream of [false, true]) {
+      const response = await app.fetch(new Request("http://localhost/v1/messages", {
+        method: "POST", headers: { "Content-Type": "application/json", "x-opencode-session": `sess-fails-${stream}` },
+        body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 64, stream, speed: "fast", messages: [{ role: "user", content: "hello" }] }),
+      }))
+      await response.text()
+      const [row] = await (await app.fetch(new Request("http://localhost/telemetry/requests?limit=1"))).json() as Record<string, unknown>[]
+      expect(row).toMatchObject({ requestedSpeed: "fast", mode: stream ? "stream" : "non-stream" })
+      expect(row).not.toHaveProperty("effectiveSpeed")
+      expect(row!.error).toBeTruthy()
     }
   })
 
