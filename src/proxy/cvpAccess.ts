@@ -14,10 +14,8 @@
  * Leaf module: no imports from server.ts or session/.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { dirname } from "node:path"
 import { z } from "zod"
-import { configPath } from "../configDir"
+import { createJsonStore } from "./jsonStore"
 
 /** CVP tiers as Anthropic names them: a specialized, b red team, c defense. */
 export type CvpTier = "a" | "b" | "c"
@@ -112,52 +110,7 @@ export function cvpTierFromBadge(message: string): CvpTier | null {
   return null
 }
 
-let cached: { file: string; mtimeMs: number; data: StoreFile } | undefined
-
-function storePath(): string {
-  return configPath("cvp-access.json")
-}
-
-function load(): StoreFile {
-  const file = storePath()
-  try {
-    if (!existsSync(file)) {
-      cached = { file, mtimeMs: 0, data: { profiles: {} } }
-      return cached.data
-    }
-    const mtimeMs = statSync(file).mtimeMs
-    if (cached?.file === file && cached.mtimeMs === mtimeMs) return cached.data
-    const parsed = storeFile.safeParse(JSON.parse(readFileSync(file, "utf-8")))
-    const data = parsed.success ? parsed.data : { profiles: {} }
-    if (!parsed.success) console.warn(`[meridian] Ignoring malformed ${file}`)
-    cached = { file, mtimeMs, data }
-    return data
-  } catch (err) {
-    console.warn(`[meridian] Failed to read ${file}: ${err instanceof Error ? err.message : err}`)
-    return cached?.file === file ? cached.data : { profiles: {} }
-  }
-}
-
-function save(data: StoreFile): void {
-  const file = storePath()
-  // Written beside the file and renamed over it, so another instance never
-  // reads half a file.
-  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
-  try {
-    mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(temporary, JSON.stringify(data, null, 2) + "\n", { mode: 0o600, flag: "wx" })
-    renameSync(temporary, file)
-    cached = { file, mtimeMs: statSync(file).mtimeMs, data }
-  } catch (err) {
-    console.warn(`[meridian] Failed to write ${file}: ${err instanceof Error ? err.message : err}`)
-    try {
-      rmSync(temporary, { force: true })
-    } catch (cleanupErr) {
-      console.warn(`[meridian] Failed to remove ${temporary}: ${cleanupErr instanceof Error ? cleanupErr.message : cleanupErr}`)
-    }
-    cached = { file, mtimeMs: -1, data }
-  }
-}
+const store = createJsonStore<StoreFile>("cvp-access.json", raw => storeFile.safeParse(raw).data, () => ({ profiles: {} }))
 
 /** The profile's records under model ids that can key the map; a stored `<synthetic>` one is left out. */
 function ownRecords(data: StoreFile, profileId: string): Record<string, ModelRecord> {
@@ -165,12 +118,12 @@ function ownRecords(data: StoreFile, profileId: string): Record<string, ModelRec
 }
 
 function update(profileId: string, change: (models: Record<string, ModelRecord>) => Record<string, ModelRecord>): void {
-  const data = load()
+  const data = store.read()
   const models = change(ownRecords(data, profileId))
   const profiles = { ...data.profiles }
   if (Object.keys(models).length > 0) profiles[profileId] = models
   else delete profiles[profileId]
-  save({ profiles })
+  store.write({ profiles })
 }
 
 /**
@@ -269,7 +222,7 @@ function inferredEntry(data: StoreFile, organizations: ReturnType<CvpOrganizatio
 
 /** Every model the profile's map knows, each with the reading that decides it: its own, else its organization's. */
 export function cvpAccessFor(profileId: string, now = Date.now()): CvpEntry[] {
-  const data = load()
+  const data = store.read()
   const organizations = organizationsOf()
   const own = ownRecords(data, profileId)
   const organization = organizations[profileId]
@@ -286,13 +239,13 @@ export function cvpAccessFor(profileId: string, now = Date.now()): CvpEntry[] {
 export function cvpAccessOn(profileId: string, model: string, now = Date.now()): CvpEntry | undefined {
   const id = normalizeCvpModel(model)
   if (!isCvpModelId(id)) return undefined
-  const data = load()
+  const data = store.read()
   return ownEntry(id, ownRecords(data, profileId)[id], now) ?? inferredEntry(data, organizationsOf(), profileId, id, now)
 }
 
 /** When the profile's latest claude.ai reading arrived, whether or not it decides any model now; null when none has. */
 export function lastClaudeAiReadingAt(profileId: string): number | null {
-  const times = Object.values(ownRecords(load(), profileId)).flatMap(record => record.claude_ai ? [record.claude_ai.at] : [])
+  const times = Object.values(ownRecords(store.read(), profileId)).flatMap(record => record.claude_ai ? [record.claude_ai.at] : [])
   return times.length > 0 ? Math.max(...times) : null
 }
 
@@ -364,11 +317,11 @@ export function routingRequireOf(header: string | undefined): string[] | undefin
 
 /** Forget a profile's map: a new login may be another account. */
 export function forgetCvpAccess(profileId: string): void {
-  if (!load().profiles[profileId]) return
+  if (!store.read().profiles[profileId]) return
   update(profileId, () => ({}))
 }
 
 /** Test-only: drop the in-memory copy so the next read hits the file. */
 export function resetCvpAccessCacheForTests(): void {
-  cached = undefined
+  store.forget()
 }
