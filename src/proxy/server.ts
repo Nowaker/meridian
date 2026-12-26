@@ -5643,8 +5643,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // x-meridian-cache-ttl.
         const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : cacheTtl.env
         const requestEnvOverrides = cacheTtlEnv
-          ? { ...explicitModelPin(requestedModel), ...cacheTtlEnv }
-          : explicitModelPin(requestedModel)
+          ? { ...explicitModelPin(requestedModel, unknownModels.listed(requestedModel)), ...cacheTtlEnv }
+          : explicitModelPin(requestedModel, unknownModels.listed(requestedModel))
         // A cold side-call fork resumes without the 5-minute pin (forkCold).
         let envOverrides = requestEnvOverrides
         // workingDirectory = SDK subprocess cwd (must exist on the proxy host).
@@ -6933,7 +6933,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       // Decided only now, once every check that turns a fork into a fresh
       // replay has run: a replay keeps the pin its 5-minute breakpoint needs.
-      if (forkCold && isResume && !cacheTtl.env) envOverrides = explicitModelPin(requestedModel)
+      if (forkCold && isResume && !cacheTtl.env) envOverrides = explicitModelPin(requestedModel, unknownModels.listed(requestedModel))
 
       // What this turn leaves if the client stops it mid-stream after output
       // reached it: the published session it resumed, kept behind the

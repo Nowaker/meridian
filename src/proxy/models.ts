@@ -122,12 +122,18 @@ export function servedClaudeModel(model: string, ...envs: ReadonlyArray<Record<s
  * undefined and keep the canonical pins. Mythos rides the fable tier
  * (claude-mythos-5/-5-1/-5-2 share it — see mapModelToClaudeModel). A trailing
  * [1m] suffix is stripped; extended context stays alias-level.
+ *
+ * `served` says that Anthropic has this model, whatever its name. One of a
+ * family without a tier here then rides the sonnet tier under its own id, so
+ * it is answered as itself or refused by Anthropic, never by Sonnet. Without
+ * that evidence such a name keeps falling to the sonnet pin.
  */
-export function explicitModelPin(requestedModel: string): Record<string, string> | undefined {
+export function explicitModelPin(requestedModel: string, served = false): Record<string, string> | undefined {
   const base = requestedModel.trim().toLowerCase().replace(/\[1m\]$/, "")
-  const match = /^claude-(sonnet|opus|haiku|fable|mythos)-\d[\w.-]*$/.exec(base)
-  if (!match) return undefined
-  const tier = match[1] === "mythos" ? "FABLE" : match[1]!.toUpperCase()
+  const family = /^claude-(sonnet|opus|haiku|fable|mythos)-\d[\w.-]*$/.exec(base)?.[1]
+  const newFamily = served && /^claude-[\w.-]+$/.test(base) && !/sonnet|opus|haiku|fable|mythos/.test(base)
+  if (!family && !newFamily) return undefined
+  const tier = family === "mythos" ? "FABLE" : family?.toUpperCase() ?? "SONNET"
   return {
     [`ANTHROPIC_DEFAULT_${tier}_MODEL`]: base,
     CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",

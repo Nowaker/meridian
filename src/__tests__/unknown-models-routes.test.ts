@@ -23,6 +23,8 @@ afterAll(() => rmSync(root, { recursive: true, force: true }))
 
 /** Models of the turns that ran; questions to the executable are not turns. */
 let turns: string[] = []
+/** The id each turn's tier is pinned to, which is the one Claude Code sends. */
+let servedAs: Array<string | undefined> = []
 /** The model Anthropic names on its answer, or null when it knows none by that name. */
 let answeredAs: string | null = null
 /** Rows the executable lists when asked about a model. */
@@ -37,6 +39,7 @@ installSdkMock(() => ({
     }
     return (async function* () {
       turns.push(options.model)
+      servedAs.push(options.env[`ANTHROPIC_DEFAULT_${options.model.replace("[1m]", "").toUpperCase()}_MODEL`])
       if (answeredAs === null) throw new Error('API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-opus-55"}}')
       const session_id = resolveMockSdkSessionId(options, "unknown-models")
       const answer = assistantMessage([{ type: "text", text: "ok" }]) as any
@@ -60,6 +63,7 @@ installModelsMock(() => ({
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const { clearAccountModels } = await import("../proxy/accountModels")
+const { CANONICAL_SONNET_MODEL } = await import("../proxy/models")
 const { resetActiveProfile } = await import("../proxy/profiles")
 const { forgetUnknownModelsForTests } = await import("../proxy/unknownModels")
 const { __setFetchOAuthUsageOverride } = await import("../proxy/oauthUsage")
@@ -86,6 +90,7 @@ beforeEach(async () => {
   resetActiveProfile()
   __setFetchOAuthUsageOverride(async () => null)
   turns = []
+  servedAs = []
   answeredAs = "claude-sonnet-4-5-20250929"
   rowsFor = model => ANSWERS[model]
   onAnswer = undefined
@@ -150,6 +155,27 @@ describe("what puts a model on the list", () => {
     expect((await send("/v1/messages", message("claude-opus-6"))).status).toBe(200)
     expect(turns.length).toBeGreaterThan(2)
     expect((await list()).models).toEqual([])
+  })
+})
+
+describe("a model of a family Meridian has no tier for", () => {
+  it("goes out as itself once an account lists it, streamed or not and through OpenAI's routes", async () => {
+    catalogs["token-one"] = catalog("claude-opus-5-6", "claude-novel-1")
+    expect(await models("one")).toContain("claude-novel-1")
+    for (const stream of [false, true]) for (const [path, body] of [
+      ["/v1/messages", message("claude-novel-1", { stream })], ["/v1/chat/completions", message("claude-novel-1", { stream })],
+      ["/v1/responses", { model: "claude-novel-1", input: "hello", stream }],
+    ] as const) {
+      const response = await call(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
+      await response.text()
+      expect({ path, stream, status: response.status }).toEqual({ path, stream, status: 200 })
+    }
+    expect(servedAs).toEqual(Array.from({ length: 6 }, () => "claude-novel-1"))
+  })
+
+  it("leaves names no account lists where they were", async () => {
+    for (const model of ["claude-novel-2", "gpt-4o", "my-model", "sonnet"]) expect((await send("/v1/messages", message(model))).status).toBe(200)
+    expect(new Set(servedAs)).toEqual(new Set([CANONICAL_SONNET_MODEL]))
   })
 })
 

@@ -73,6 +73,8 @@ function entries(): Record<string, StoredModel> {
 export interface UnknownModels {
   /** Models a catalog listed or Anthropic answered as. Cheap when they are all known. */
   notice(models: Iterable<string>): void
+  /** Whether Anthropic is known to have this model: an account's catalog lists it, or it has answered. */
+  listed(model: string): boolean
   /** Whether requests for this model are refused and lists leave it out. */
   withheld(model: string): boolean
   /** `sdkVersion` is the version of the Claude Code executable asked, "unknown" when it cannot be read. */
@@ -201,6 +203,9 @@ export function createUnknownModels({ knowledge, now = Date.now, later = unrefTi
       if (!store.write({ models: current })) return
       claudeLog("unknown_models.seen", { models: [...fresh] })
       ask()
+    },
+    listed(model) {
+      return Object.hasOwn(entries(), normalizeClaudeModelId(model))
     },
     withheld(model) {
       const id = normalizeClaudeModelId(model)

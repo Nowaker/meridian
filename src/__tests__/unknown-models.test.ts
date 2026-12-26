@@ -73,6 +73,7 @@ describe("the list", () => {
     await models.idle()
     expect(await models.list()).toEqual({ sdkVersion: "2.1.354", models: [{ id: NEW, knownToSdk: false, firstSeenAt: 1_800_000_000_000, decision: null }] })
     expect(asked).toEqual([NEW])
+    expect([NEW, `${NEW}[1m]`, "claude-opus-5-6", "claude-opus-55"].map(id => models.listed(id))).toEqual([true, true, false, false])
   })
 
   it("asks once per version and model, not per sighting or listing", async () => {
