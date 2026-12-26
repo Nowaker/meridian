@@ -11,15 +11,49 @@
 //   E2E_OPENCODE_BIN=opencode bun scripts/e2e-cyber-refusal-retry.mjs
 //
 // Needs `bun run build` first (OpenCode loads the plugin from dist/meridian).
+//
+// The Meridian this starts runs in this process and is no test process, so
+// nothing guards it from the machine's own logins: with the real HOME it
+// could refresh ~/.claude. The script therefore runs itself again with an
+// empty environment and a scratch HOME and TMPDIR before it does anything
+// else, OpenCode's `--version` included; only PATH, the locale and
+// E2E_OPENCODE_BIN (resolved to an absolute path) are carried over. The
+// scratch directory (meridian-cyber-retry-env-*) is removed after a green run
+// and its path printed after a red one.
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { spyOn } from 'bun:test'
 import * as sdk from '@anthropic-ai/claude-agent-sdk'
+
+const ISOLATED = 'E2E_CYBER_RETRY_ISOLATED'
+if (process.env[ISOLATED] !== '1') {
+  const bin = Bun.which(process.env.E2E_OPENCODE_BIN || 'opencode')
+  assert(bin, 'Set E2E_OPENCODE_BIN to the OpenCode executable')
+  const scratch = mkdtempSync(join(tmpdir(), 'meridian-cyber-retry-env-'))
+  for (const dir of ['home', 'tmp']) mkdirSync(join(scratch, dir))
+  const path = [...new Set([dirname(process.execPath), '/usr/bin', '/bin', '/usr/sbin', '/sbin'])].join(':')
+  const env = {
+    HOME: join(scratch, 'home'), TMPDIR: join(scratch, 'tmp'), PATH: path,
+    LANG: process.env.LANG || 'C.UTF-8', USER: process.env.USER || 'e2e', LOGNAME: process.env.USER || 'e2e', SHELL: '/bin/sh',
+    E2E_OPENCODE_BIN: bin, [ISOLATED]: '1',
+  }
+  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], { cwd: process.cwd(), env, stdio: 'inherit' })
+  if (child.error) throw child.error
+  // A green run leaves nothing behind; a red one keeps its evidence (the
+  // client's output under tmp/meridian-cyber-retry-*) and says where.
+  if (child.status === 0) rmSync(scratch, { recursive: true, force: true })
+  else console.error(`e2e evidence kept in ${scratch}`)
+  process.exit(child.status ?? 1)
+}
+// Running isolated: nothing of the caller's environment is left to inherit.
+for (const key of Object.keys(process.env)) if (/^(MERIDIAN_|CLAUDE_|ANTHROPIC_|OPENCODE_|VIBETERM_|OPENAI_|XDG_)/.test(key)) delete process.env[key]
+assert(process.env.HOME?.includes('meridian-cyber-retry-env-'), 'The E2E must run with a scratch HOME')
 
 const root = mkdtempSync(join(tmpdir(), 'meridian-cyber-retry-'))
 const config = join(root, 'config'), project = join(root, 'project'), proxyConfig = join(root, 'proxy')
@@ -27,7 +61,6 @@ for (const dir of [config, project, proxyConfig]) mkdirSync(dir)
 const bin = process.env.E2E_OPENCODE_BIN || 'opencode'
 const version = spawnSync(bin, ['--version'], { encoding: 'utf8' })
 assert.equal(version.status, 0, 'OpenCode version command failed')
-for (const key of Object.keys(process.env)) if (/^(MERIDIAN_|CLAUDE_PROXY_)/.test(key)) delete process.env[key]
 Object.assign(process.env, {
   MERIDIAN_CONFIG_DIR: proxyConfig,
   MERIDIAN_SESSION_DIR: join(root, 'sessions'),
@@ -157,7 +190,7 @@ try {
     } },
   }))
   const env = { ...process.env, OPENCODE_CONFIG_DIR: config, OPENCODE_DISABLE_AUTOUPDATE: '1' }
-  for (const key of Object.keys(env)) if (/^(MERIDIAN_|CLAUDE_PROXY_|CLAUDE_|ANTHROPIC_|OPENAI_)/.test(key)) delete env[key]
+  for (const key of Object.keys(env)) if (/^(MERIDIAN_|CLAUDE_PROXY_|CLAUDE_|ANTHROPIC_|OPENAI_|VIBETERM_)/.test(key)) delete env[key]
   // Scratch everything the client writes, Vibeterm's plugin stores included.
   for (const kind of ['CONFIG', 'DATA', 'CACHE', 'STATE']) env['XDG_' + kind + '_HOME'] = join(root, kind.toLowerCase())
   env.OPENCODE_TOOLS_DATA_DIR = join(root, 'opencode-tools-data')
