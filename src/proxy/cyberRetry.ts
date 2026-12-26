@@ -105,6 +105,20 @@ export function stopsAtFirstRefusal(watch: CyberWatch | undefined, profileId: st
   return watch?.role === "first" && watch.shown === undefined && !watch.stoppedAtFirst && watch.canRetry?.(profileId) === true
 }
 
+/**
+ * The cyber refusal `message` ends the attempt with, or null. The message is
+ * looked at first, since that costs a type check; only a refusal asks the
+ * watch, so `canRetry` (which reads settings and profiles) runs at most once
+ * per refusal, never per thinking delta.
+ */
+export function takeFirstCyberRefusal(watch: CyberWatch | undefined, message: unknown, profileId: string): { stopDetails: object; text: string | undefined } | null {
+  if (watch?.role !== "first") return null
+  const found = firstCyberRefusalOf(message)
+  if (!found || !stopsAtFirstRefusal(watch, profileId)) return null
+  watch.stoppedAtFirst = true
+  return found
+}
+
 /** The error an attempt ended at its first cyber refusal fails with: the CLI's own wording when the row carried it. */
 export function firstRefusalError(text: string | undefined): Error {
   const said = text?.trim() || "API Error: the safeguards flagged this message (https://www.anthropic.com/legal/aup)."

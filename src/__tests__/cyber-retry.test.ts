@@ -12,6 +12,7 @@ import {
   firstRefusalError,
   noteCyberShown,
   stopsAtFirstRefusal,
+  takeFirstCyberRefusal,
   parseCyberRetryHeader,
   resetCyberWatch,
   type CyberWatch,
@@ -119,6 +120,23 @@ describe("the first cyber refusal", () => {
     expect(stopsAtFirstRefusal({ role: "first" }, "a")).toBe(false)
     expect(stopsAtFirstRefusal({ ...watch, shown: "text" }, "a")).toBe(false)
     expect(stopsAtFirstRefusal({ ...watch, stoppedAtFirst: true }, "a")).toBe(false)
+  })
+
+  it("asks whether a CVP account can retry only once a refusal arrives, never per thinking delta", () => {
+    let asked = 0
+    const watch: CyberWatch = { role: "first", canRetry: () => { asked++; return true } }
+    const thinkingDelta = { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "x" } } }
+    for (let i = 0; i < 500; i++) expect(takeFirstCyberRefusal(watch, thinkingDelta, "a")).toBeNull()
+    expect(takeFirstCyberRefusal(watch, delta(cyberDetails, "end_turn"), "a")).toBeNull()
+    expect(asked).toBe(0)
+    expect(takeFirstCyberRefusal(watch, delta(cyberDetails), "a")).toEqual({ stopDetails: cyberDetails, text: undefined })
+    expect(asked).toBe(1)
+    expect(watch.stoppedAtFirst).toBe(true)
+    // Claude Code's second try, if any message of it still arrives, is not taken again.
+    expect(takeFirstCyberRefusal(watch, delta(cyberDetails), "a")).toBeNull()
+    expect(asked).toBe(1)
+    expect(takeFirstCyberRefusal({ role: "retry", canRetry: () => { asked++; return true } }, delta(cyberDetails), "a")).toBeNull()
+    expect(asked).toBe(1)
   })
 
   it("fails with an error the CLI's Details line marks as cyber", () => {

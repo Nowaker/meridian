@@ -183,7 +183,7 @@ import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, refusalCategoryOf, type AssistantRefusal, type RefusalCategory, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, nextSseFrame, relayStreamAttempt } from "./sseFailureSniff"
-import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryFrameSent, cyberRetryGap, cyberRetryPingMs, firstCyberRefusalOf, firstRefusalError, stopsAtFirstRefusal, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
+import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryFrameSent, cyberRetryGap, cyberRetryPingMs, firstRefusalError, takeFirstCyberRefusal, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { invalidateAuthStatusOnCredentialChange } from "./authStatusInvalidation"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
@@ -3514,7 +3514,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const reserves = usageReserves()
     return getEffectiveProfiles(finalConfig.profiles).some(({ id }) =>
       id !== refusing && !twin(id) && !out.has(id) && cvpActive(id, model)
-      && !priorityExhaustion.isExhausted(id, family) && claudeReserveHold(id, reserves) === null)
+      // A question about the profile, not work for it: no usage read.
+      && !priorityExhaustion.isExhausted(id, family) && claudeReserveHold(id, reserves, Date.now(), false) === null)
   }
 
   /** The request as it routes without affinity; a cyber refusal it ends in is retried once. */
@@ -4617,12 +4618,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // joins the SDK child like any failed query and ends the answer as a
         // refusal, so nothing of Claude Code's second attempt reaches the
         // client, the transcript, the affinity or the counts.
-        const takeFirstCyberRefusal = (message: unknown, profileId: string): { refusal: AssistantRefusal; error: Error } | null => {
+        const endAtFirstCyberRefusal = (message: unknown, profileId: string): { refusal: AssistantRefusal; error: Error } | null => {
           const watch = requestMeta.cyberWatch
-          if (!stopsAtFirstRefusal(watch, profileId)) return null
-          const found = firstCyberRefusalOf(message)
-          if (!found || !watch) return null
-          watch.stoppedAtFirst = true
+          const found = takeFirstCyberRefusal(watch, message, profileId)
+          if (!found) return null
           const refusal: AssistantRefusal = { stopDetails: found.stopDetails }
           noteCyberRefusal(watch, refusal)
           noteCvpRefusal(profileId, { message: { stop_reason: "refusal", stop_details: found.stopDetails } }, body.model)
@@ -8226,7 +8225,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
             for await (const message of response) {
               observePriorityAttemptMessage(message)
-              const firstRefusal = takeFirstCyberRefusal(message, profile.id)
+              const firstRefusal = endAtFirstCyberRefusal(message, profile.id)
               if (firstRefusal) {
                 assistantRefusal = firstRefusal.refusal
                 throw firstRefusal.error
@@ -10014,7 +10013,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               try {
                 for await (const message of response) {
                   observePriorityAttemptMessage(message)
-                  const firstRefusal = takeFirstCyberRefusal(message, profile.id)
+                  const firstRefusal = endAtFirstCyberRefusal(message, profile.id)
                   if (firstRefusal) {
                     assistantRefusal = firstRefusal.refusal
                     throw firstRefusal.error

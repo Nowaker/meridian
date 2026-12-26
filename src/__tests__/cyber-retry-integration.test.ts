@@ -77,12 +77,12 @@ const answer = (): Script => ({
  * the same account again with its refusal reminder, which is refused again or
  * answered (a declined or watered-down version).
  */
-const cliRetriesItself = (second: "refused" | "answered"): Script => ({
+const cliRetriesItself = (second: "refused" | "answered", details: unknown = A_DETAILS): Script => ({
   messages: [
     messageStart("msg_a"), ...thinking(0, "sig-a0", "A-THINKING"), ...thinking(1, "sig-a1"),
-    streamEvent({ type: "message_delta", delta: { stop_reason: "refusal", stop_sequence: null, stop_details: A_DETAILS }, usage: { output_tokens: 0 } }),
+    streamEvent({ type: "message_delta", delta: { stop_reason: "refusal", stop_sequence: null, stop_details: details }, usage: { output_tokens: 0 } }),
     streamEvent({ type: "message_stop" }),
-    refusalRow(A_DETAILS),
+    refusalRow(details),
     messageStart("msg_a2"), ...thinking(0, "sig-a2", "A2-THINKING"),
     ...(second === "refused"
       ? [
@@ -476,6 +476,15 @@ describe("x-meridian-cyber-retry: the stream", () => {
     expect(JSON.stringify(await events(await post(noCvp, { headers: { ...RETRY, "x-opencode-session": "ses-no-cvp" }, messages: [user("no cvp account")] })))).toContain("WATERED-DOWN")
     expect(served).toEqual(["token-max"])
     expect((await refusals(noCvp)).refusals).toBe(0)
+  })
+
+  it("leaves Claude Code's own second try alone for a refusal of another category", async () => {
+    const server = await app()
+    scripts["token-max"] = [cliRetriesItself("answered", { type: "refusal", category: "bio" })]
+    const sse = await events(await post(server, { headers: RETRY }))
+    expect(JSON.stringify(sse)).toContain("WATERED-DOWN")
+    expect(served).toEqual(["token-max"])
+    expect((await refusals(server)).refusals).toBe(0)
   })
 
   it("leaves a refusal alone without the header, with a pin, and with x-meridian-require", async () => {
