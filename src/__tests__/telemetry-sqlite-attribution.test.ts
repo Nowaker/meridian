@@ -48,6 +48,7 @@ it("preserves request attribution and legacy rows when a migrated database is re
       migrated.telemetry.record({ ...metric, requestId: "attributed", timestamp: 2000, ...attribution })
       migrated.telemetry.record({ ...metric, requestId: "name-only", timestamp: 3000, ...namedClient })
       migrated.telemetry.record({ ...metric, requestId: "purpose-only", timestamp: 4000, ...onlyPurpose })
+      migrated.telemetry.record({ ...metric, requestId: "fast-asked", timestamp: 5000, requestedSpeed: "fast", effectiveSpeed: "standard" })
     } finally {
       migrated.close()
     }
@@ -63,6 +64,9 @@ it("preserves request attribution and legacy rows when a migrated database is re
       expect(rows.get("name-only")).not.toHaveProperty("purpose")
       expect(rows.get("purpose-only")).toHaveProperty("purpose", "other")
       expect(rows.get("purpose-only")).not.toHaveProperty("client")
+      expect(rows.get("fast-asked")).toMatchObject({ requestedSpeed: "fast", effectiveSpeed: "standard" })
+      expect(rows.get("legacy")).not.toHaveProperty("requestedSpeed")
+      expect(rows.get("legacy")).not.toHaveProperty("effectiveSpeed")
     } finally {
       reopened.close()
     }

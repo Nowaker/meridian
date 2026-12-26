@@ -800,6 +800,7 @@ describe("buildQueryOptions", () => {
       autoMemoryEnabled: true,
       autoDreamEnabled: false,
       skipWebFetchPreflight: false,
+      fastMode: false,
     })
   })
 
