@@ -210,4 +210,6 @@ const MeridianPlugin: Plugin = async (pluginInput) => {
   }
 }
 
-export default MeridianPlugin
+// The id lets OpenCode tell this plugin from OMO. One loaded plugin it cannot
+// identify keeps the whole process from proving its background work idle.
+export default { id: "@rynfar/meridian", server: MeridianPlugin }

@@ -12,7 +12,7 @@
  * spoofed control headers regardless of header casing.
  *
  * NOTE: OpenCode-specific. Keep this separate from plugin/meridian.ts: V1
- * expects a default plugin function and V2 expects an id/setup object.
+ * expects an id/server object and V2 expects an id/setup object.
  */
 
 import type * as Plugin from "@opencode-ai/plugin/promise/plugin"
