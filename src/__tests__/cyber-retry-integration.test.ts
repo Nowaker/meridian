@@ -466,13 +466,16 @@ describe("x-meridian-cyber-retry: the stream", () => {
     expect((await refusals(server)).events[0]).toMatchObject({ outcome: "retried_served", takenAtFirst: true })
   })
 
-  it("leaves Claude Code's own second try alone without the header or without a CVP account to retry on", async () => {
+  // Two tests, not one: the CVP readings app() stores are on disk and only
+  // beforeEach clears them, so an app([]) after app() still sees CVP holders.
+  it("leaves Claude Code's own second try alone without the header", async () => {
     const plain = await app()
     scripts["token-max"] = [cliRetriesItself("answered")]
     expect(JSON.stringify(await events(await post(plain, { messages: [user("no header")] })))).toContain("WATERED-DOWN")
     expect(served).toEqual(["token-max"])
+  })
 
-    served = []
+  it("leaves Claude Code's own second try alone without a CVP account to retry on", async () => {
     const noCvp = await app([])
     scripts["token-max"] = [cliRetriesItself("answered")]
     expect(JSON.stringify(await events(await post(noCvp, { headers: { ...RETRY, "x-opencode-session": "ses-no-cvp" }, messages: [user("no cvp account")] })))).toContain("WATERED-DOWN")
