@@ -20,6 +20,8 @@ import { assistantMessage, resolveMockSdkSessionId } from "./helpers"
 
 let failingDirs = new Set<string>()
 let sdkCalls = 0
+/** When set, every query refuses as Claude Code does on a 429: its rejected rate_limit_event, then this error. */
+let refuseAs: { message: string; info: Record<string, unknown> } | undefined
 const SESSION_LIMIT = "Claude Code returned an error result: You've hit your session limit · resets 12:30am (America/Chicago)"
 
 installSdkMock(() => ({
@@ -28,6 +30,10 @@ installSdkMock(() => ({
     const dir = params.options?.env?.CLAUDE_CONFIG_DIR ?? "default"
     const sessionId = resolveMockSdkSessionId(params.options, "test-session")
     return (async function* () {
+      if (refuseAs) {
+        yield { type: "rate_limit_event", rate_limit_info: refuseAs.info, session_id: sessionId }
+        throw new Error(refuseAs.message)
+      }
       if ([...failingDirs].some((f) => dir.includes(f))) {
         throw Object.assign(new Error(SESSION_LIMIT), { headers: new Headers({ "x-meridian-route-refusal": "1" }) })
       }
@@ -161,10 +167,11 @@ function expectContractShape(error: NoRoutableError): void {
 }
 
 const savedEnv: Record<string, string | undefined> = {}
-const ENV_KEYS = ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_WEEKLY_RESERVE", "MERIDIAN_CLAUDE_EXTRA_USAGE", "MERIDIAN_MACHINE", "MERIDIAN_INSTANCE"]
+const ENV_KEYS = ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_WEEKLY_RESERVE", "MERIDIAN_CLAUDE_EXTRA_USAGE", "MERIDIAN_MACHINE", "MERIDIAN_INSTANCE", "MERIDIAN_RATE_LIMIT_BASE_DELAY_MS"]
 
 beforeEach(async () => {
   failingDirs = new Set()
+  refuseAs = undefined
   sdkCalls = 0
   await clearSessionCache()
   resetActiveProfile()
@@ -293,20 +300,57 @@ describe("early refusal for fresh, spent plan windows", () => {
   })
 })
 
-it("attests quota_exhausted from the refusals Claude Code records, which state no utilization", async () => {
-  process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = "never"
-  const resetsAt = Math.floor((Date.now() + 3_600_000) / 1000)
-  for (const id of ["work", "personal", "spare"]) {
-    rateLimitStore.record(id, { status: "rejected", resetsAt, rateLimitType: "five_hour",
-      overageStatus: "rejected", overageDisabledReason: "org_level_disabled", isUsingOverage: false })
+describe("a Claude Code refusal as a spent window", () => {
+  /**
+   * Every account refuses one request the way Claude Code reports a 429: a
+   * rejected event that states no utilization, then its error. The next
+   * request asks for the route-refusal attestation.
+   */
+  async function refuseEverywhere(message: string) {
+    process.env.MERIDIAN_CLAUDE_EXTRA_USAGE = "never"
+    // A bare 429 is retried on the same account first; no waiting in a test.
+    process.env.MERIDIAN_RATE_LIMIT_BASE_DELAY_MS = "1"
+    const root = await mkdtemp(join(tmpdir(), "meridian-refused-"))
+    const profiles = ["work", "personal", "spare"].map(id => ({ id, claudeConfigDir: join(root, id) }))
+    tokens.setCredentialStorePlatformForTests("linux")
+    const storeOverride = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(options =>
+      createOwnedCredentialStore(root, options?.claudeConfigDir))
+    for (const { id, claudeConfigDir } of profiles) {
+      await mkdir(claudeConfigDir)
+      await writeFile(join(claudeConfigDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
+        accessToken: `fixture-${id}`, refreshToken: "fixture", expiresAt: Date.now() + DAY } }))
+    }
+    const app = createProxyServer({ port: 0, host: "127.0.0.1", profiles, defaultProfile: "work" }).app
+    refuseAs = { message, info: { status: "rejected", resetsAt: Math.floor((Date.now() + 3_600_000) / 1000),
+      rateLimitType: "five_hour", overageStatus: "rejected", overageDisabledReason: "org_level_disabled", isUsingOverage: false } }
+    expect((await post(app, { content: "refused everywhere" })).status).toBe(429)
+    const dispatched = sdkCalls
+    expect(dispatched).toBeGreaterThanOrEqual(3)
+    const attested = await post(app, { stream: true, requestId: "aba6ca87-82f1-49ed-8905-329ff6b25931", attest: true })
+    const cleanup = async () => {
+      storeOverride.mockRestore()
+      tokens.setCredentialStorePlatformForTests(null)
+      await rm(root, { recursive: true, force: true })
+    }
+    return { attested, dispatchedAfter: sdkCalls - dispatched, cleanup }
   }
-  const app = createTestApp()
 
-  const res = await post(app, { stream: true, requestId: "aba6ca87-82f1-49ed-8905-329ff6b25931", attest: true })
+  it("attests quota_exhausted when each refusal names the five-hour limit", async () => {
+    const { attested, dispatchedAfter, cleanup } = await refuseEverywhere(SESSION_LIMIT)
+    try {
+      expect(attested.status).toBe(429)
+      expect((await errorOf(attested)).route_refusal).toMatchObject({ sent: false, reason: "quota_exhausted" })
+      expect(dispatchedAfter).toBe(0)
+    } finally { await cleanup() }
+  })
 
-  expect(res.status).toBe(429)
-  expect((await errorOf(res)).route_refusal).toMatchObject({ sent: false, reason: "quota_exhausted" })
-  expect(sdkCalls).toBe(0)
+  it("does not attest from a throttle 429 that names no limit", async () => {
+    const { attested, dispatchedAfter, cleanup } = await refuseEverywhere("Claude Code returned an error result: API Error: 429 rate limit exceeded")
+    try {
+      expect((await attested.text()).includes('"quota_exhausted"')).toBe(false)
+      expect(dispatchedAfter).toBeGreaterThan(0)
+    } finally { await cleanup() }
+  })
 })
 
 describe("restricted work", () => {

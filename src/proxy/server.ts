@@ -29,7 +29,7 @@ import { computeSummary } from '../telemetry/percentiles'
 import { CATALOG_CLIENT_VERSION, chatGptModelList, createChatGptModelCatalog, type CatalogModel } from './chatgpt/catalog'
 import { createHash } from 'node:crypto'
 import { claudeReturnEvidence, isExactClaudeWireModel, routeAvailability } from './routeAvailability'
-import { freshPlanExhaustion } from './freshPlanExhaustion'
+import { freshPlanExhaustion, type PlanRefusal } from './freshPlanExhaustion'
 import { capacityObservationIsFresh, CYBERSEC_PRESERVATION_HEADER, parseManagedExclusionEvidence, POLICY_PRESERVED_REASON, resolveCybersecPreservation, type ManagedExclusionEvidence } from './managedExclusionEvidence'
 import { CHATGPT_MANAGED_PROTECTION_REASONS, chatGptRefusalPoolKey, proveChatGptRouteRefusal } from './chatgpt/routeRefusal'
 import { createCodexClientVersion } from './chatgpt/clientVersion'
@@ -2822,6 +2822,27 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
+  /**
+   * The refusal recorded for `profileId`, when its `rejected` event is still
+   * the newest for that window and the credential that got it is the one the
+   * profile holds now (freshPlanExhaustion). Reads the credential store only
+   * for a profile with such a refusal.
+   */
+  async function currentPlanRefusal(profileId: string): Promise<PlanRefusal | undefined> {
+    const spent = spentProfiles.get(profileId)
+    const evidence = spent && claudeRefusalEvidence.get(spent)
+    const rejection = evidence?.sdkRejection
+    if (!spent || !evidence || !rejection || !rateLimitStore.getAll(profileId).includes(rejection)) return undefined
+    const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, profileId)
+    const current = evidence.credential.kind === "injected"
+      ? (await claudeInjection(profile)).injection?.generation
+      : await (async () => {
+          const store = credentialStoreForProfile(profile)
+          return store ? (await readStoredCredentialSnapshot(store, "authoritative")).accessTokenDigest : undefined
+        })()
+    return current !== undefined && current === evidence.credential.id ? { message: spent.message, sdkRejection: rejection } : undefined
+  }
+
   /** A Claude account answered work: the pool has capacity again, so an open incident closes. A debug capture answers nothing. */
   function noteClaudeServed(profileId: string, requestId: string, routing: RoutingMode | undefined): void {
     claudeAnsweredAt.set(profileId, Date.now())
@@ -4445,6 +4466,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 const held = new Set(routingHeldProfileIds())
                 const eligible = new Set(eligibleOrder)
                 const now = Date.now()
+                const refusals = new Map(await Promise.all(effectivePool.map(async profile => [profile.id, await currentPlanRefusal(profile.id)] as const)))
                 const profiles = effectivePool.flatMap((profile): NoRoutableProfile[] => {
                   if (manual.has(profile.id) || held.has(profile.id)) return []
                   if (managed.has(profile.id) && !eligible.has(profile.id) && fleetEvidence?.profiles.has(profile.id)) {
@@ -4453,7 +4475,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   }
                   if (!eligible.has(profile.id) || (profile.type ?? "claude-max") !== "claude-max") return []
                   const resetsAt = freshPlanExhaustion({ now, policy: extraUsagePolicy,
-                    oauth: peekOAuthUsage(profile.id), sdk: rateLimitStore.getAll(profile.id) })
+                    oauth: peekOAuthUsage(profile.id), sdk: rateLimitStore.getAll(profile.id),
+                    refusal: refusals.get(profile.id), answeredAt: claudeAnsweredAt.get(profile.id) })
                   return resetsAt === null ? [] : [{ id: profile.id, reason: "spent", resetsAt }]
                 })
                 if (profiles.length === effectivePool.length && profiles.some(profile => profile.reason === "spent")) {
