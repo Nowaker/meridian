@@ -168,6 +168,21 @@ export function firstCyberRefusalOf(message: unknown): { stopDetails: object; te
   return (details as { category?: unknown }).category === "cyber" ? { stopDetails: details, text } : null
 }
 
+/**
+ * The environment that asks Claude Code not to send a refused request again
+ * by itself. After a refusal Claude Code 2.1.354 asks the same model again
+ * with its reminder (REFUSAL_RETRY) and then an older model without it
+ * (REFUSAL_FALLBACK, claude-opus-4-8 for claude-opus-5-5); only both
+ * variables together leave one request (cyber-refusal-real-cli.test.ts). A
+ * versioned model id's pin already sets the second (explicitModelPin); a bare
+ * alias does not. Neither is documented, so an attempt that sets them still
+ * ends at its first refusal.
+ */
+export const CLAUDE_CODE_REFUSAL_RETRY_OFF: Readonly<Record<string, string>> = {
+  CLAUDE_CODE_DISABLE_REFUSAL_RETRY: "1",
+  CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
+}
+
 /** Whether this attempt ends at its first cyber refusal instead of letting Claude Code ask the same account again. */
 export function stopsAtFirstRefusal(watch: CyberWatch | undefined, profileId: string): boolean {
   return watch?.role === "first" && watch.shown === undefined && !watch.stoppedAtFirst && watch.canRetry?.(profileId) === true

@@ -23,7 +23,7 @@ let limited = new Set<string>()
 const LIMIT_ERROR = "429 Too Many Requests - rate limit exceeded"
 let prompts: string[] = []
 /** Each query's account and the transcript it resumed. */
-let queries: Array<{ token: string; resume: string | undefined; sessionId: string | undefined }> = []
+let queries: Array<{ token: string; resume: string | undefined; sessionId: string | undefined; refusalOff: [string | undefined, string | undefined] }> = []
 
 const A_DETAILS = { type: "refusal", category: "cyber", cyber_verification: { type: "inactive", reason: "not_enrolled" } }
 const B_DETAILS = { type: "refusal", category: "cyber", cyber_verification: { type: "active", tier: "c" } }
@@ -125,7 +125,7 @@ installSdkMock(() => ({
   query: (params: any) => {
     const token = params.options?.env?.CLAUDE_CODE_OAUTH_TOKEN ?? "none"
     served.push(token)
-    queries.push({ token, resume: params.options?.resume, sessionId: params.options?.sessionId })
+    queries.push({ token, resume: params.options?.resume, sessionId: params.options?.sessionId, refusalOff: [params.options?.env?.CLAUDE_CODE_DISABLE_REFUSAL_RETRY, params.options?.env?.CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK] })
     const script: Script = limited.has(token) ? { messages: [], error: LIMIT_ERROR } : scripts[token]?.shift() ?? answer()
     const sessionId = resolveMockSdkSessionId(params.options, `cyber-${token}`)
     return (async function* () {
@@ -506,6 +506,27 @@ describe("x-meridian-cyber-retry: the stream", () => {
     expect("cyber_retry" in error).toBe(false)
     expect(error.message).not.toContain("[cyber-retry:")
     expect((await refusals(server)).refusals).toBe(0)
+  })
+
+  // [CLAUDE_CODE_DISABLE_REFUSAL_RETRY, CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK]: a versioned
+  // model id's pin sets the second on every query (explicitModelPin).
+  it("asks Claude Code not to retry a refusal itself only on a first attempt a CVP account could take over", async () => {
+    const server = await app()
+    scripts["token-max"] = [thinkingRefusal()]
+    await events(await post(server, { headers: RETRY }))
+    expect(queries.map(q => [q.token, q.refusalOff])).toEqual([["token-max", ["1", "1"]], ["token-team", [undefined, "1"]]])
+
+    queries = []
+    scripts["token-max"] = [cliRetriesItself("answered")]
+    await events(await post(server, { headers: { "x-opencode-session": "ses-flag-plain" }, messages: [user("no header")] }))
+    expect(queries.map(q => [q.token, q.refusalOff])).toEqual([["token-max", [undefined, "1"]]])
+  })
+
+  it("leaves Claude Code's own retry switched on without a CVP account to take over", async () => {
+    const server = await app([])
+    scripts["token-max"] = [cliRetriesItself("answered")]
+    await events(await post(server, { headers: { ...RETRY, "x-opencode-session": "ses-flag-no-cvp" }, messages: [user("no cvp account")] }))
+    expect(queries.map(q => [q.token, q.refusalOff])).toEqual([["token-max", [undefined, "1"]]])
   })
 
   it("leaves Claude Code's own second try alone for a refusal of another category", async () => {

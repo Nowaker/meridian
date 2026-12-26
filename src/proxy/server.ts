@@ -190,7 +190,7 @@ import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, refusalCategoryOf, type AssistantRefusal, type RefusalCategory, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, type ClassifiedError, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, nextSseFrame, relayStreamAttempt } from "./sseFailureSniff"
-import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CYBER_RETRY_OUTCOME_CAPABILITY, cyberRetryOutcomeOf, restateCyberRetryBody, restateCyberRetryFrames, withCyberRetryOutcome, type CyberRetryOutcome, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryFrameSent, cyberRetryGap, cyberRetryPingMs, firstRefusalError, takeFirstCyberRefusal, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
+import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CYBER_RETRY_OUTCOME_CAPABILITY, cyberRetryOutcomeOf, restateCyberRetryBody, restateCyberRetryFrames, withCyberRetryOutcome, type CyberRetryOutcome, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryFrameSent, cyberRetryGap, cyberRetryPingMs, firstRefusalError, stopsAtFirstRefusal, CLAUDE_CODE_REFUSAL_RETRY_OFF, takeFirstCyberRefusal, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { invalidateAuthStatusOnCredentialChange } from "./authStatusInvalidation"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
@@ -6805,8 +6805,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // below). Other requests may also opt in to the same pin with
         // x-meridian-cache-ttl.
         const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : cacheTtl.env
-        const requestEnvOverrides = cacheTtlEnv
-          ? { ...explicitModelPin(requestedModel, unknownModels.listed(requestedModel)), ...cacheTtlEnv }
+        // An attempt that will end at its first cyber refusal for a CVP retry
+        // asks Claude Code not to send the request again itself, to the same
+        // model or an older one (cyberRetry.ts, CLAUDE_CODE_REFUSAL_RETRY_OFF).
+        // The flags are undocumented, so the stop at the first refusal stays.
+        const refusalRetryEnv = stopsAtFirstRefusal(requestMeta.cyberWatch, profile.id) ? CLAUDE_CODE_REFUSAL_RETRY_OFF : undefined
+        const requestEnvOverrides = cacheTtlEnv || refusalRetryEnv
+          ? { ...explicitModelPin(requestedModel, unknownModels.listed(requestedModel)), ...cacheTtlEnv, ...refusalRetryEnv }
           : explicitModelPin(requestedModel, unknownModels.listed(requestedModel))
         // A cold side-call fork resumes without the 5-minute pin (forkCold).
         let envOverrides = requestEnvOverrides
@@ -8099,7 +8104,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       // Decided only now, once every check that turns a fork into a fresh
       // replay has run: a replay keeps the pin its 5-minute breakpoint needs.
-      if (forkCold && isResume && !cacheTtl.env) envOverrides = explicitModelPin(requestedModel, unknownModels.listed(requestedModel))
+      if (forkCold && isResume && !cacheTtl.env) envOverrides = { ...explicitModelPin(requestedModel, unknownModels.listed(requestedModel)), ...refusalRetryEnv }
 
       // What this turn leaves if the client stops it mid-stream after output
       // reached it: the published session it resumed, kept behind the
