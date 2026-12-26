@@ -15,7 +15,8 @@ Record what Meridian did and show it to the operator:
   with `MERIDIAN_TELEMETRY_PERSIST=1`) and the diagnostic log ring buffer;
 - the telemetry JSON API, `/metrics` (Prometheus view of retained records) and
   API-equivalent cost estimates (static Claude rates, generated OpenAI rates,
-  user overrides);
+  user overrides; a Claude model without rates is valued at those of its
+  nearest relative, `claudeModelId.ts`, and named as such in `ratesOf`);
 - the server-rendered HTML pages (except `/plugins`, owned by `plugins`) — landing, `/telemetry`, `/profiles`,
   `/providers`, `/settings`, `/login`, login callback, the terminal landing — and the
   shared site header (`profileBar.ts`), which is the single home of the color

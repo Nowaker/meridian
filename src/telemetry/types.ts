@@ -279,6 +279,8 @@ export interface ModelCostBreakdown {
   cacheCreationTokens: number
   /** Estimated USD for this model's requests; null when the model has no pricing entry */
   estimatedUsd: number | null
+  /** The model whose rates were used because this one has none of its own yet. */
+  ratesOf?: string
 }
 
 /** Aggregate cost estimate across a window. Estimates only: Claude Max

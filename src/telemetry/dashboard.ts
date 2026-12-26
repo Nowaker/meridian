@@ -506,7 +506,8 @@ function render(s, reqs, logs, routes, health) {
       + '<th>Cache Read</th><th>Cache Write</th><th>Est. Cost</th></tr></thead><tbody>';
     for (const [model, m] of costRows) {
       html += '<tr>'
-        + '<td>' + esc(model) + (m.estimatedUsd == null ? ' <span style="font-size:10px;color:var(--yellow)">no pricing</span>' : '') + '</td>'
+        + '<td>' + esc(model) + (m.estimatedUsd == null ? ' <span style="font-size:10px;color:var(--yellow)">no pricing</span>'
+          : m.ratesOf ? ' <span style="font-size:10px;color:var(--yellow)">at ' + esc(m.ratesOf) + ' rates</span>' : '') + '</td>'
         + '<td class="mono">' + m.requests + '</td>'
         + '<td class="mono">' + fmtTok(m.inputTokens) + '</td>'
         + '<td class="mono">' + fmtTok(m.outputTokens) + '</td>'

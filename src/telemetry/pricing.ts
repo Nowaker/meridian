@@ -34,6 +34,7 @@
  */
 
 import type { RequestMetric, CostEstimate, ModelCostBreakdown } from "./types"
+import { findClaudeModel } from "../claudeModelId"
 import { OPENAI_MODEL_PRICING } from "./openaiPricingData"
 
 export interface FlatModelPricing {
@@ -113,15 +114,15 @@ const SONNET_5_INTRO = rates(2, 10)
 // Keep the public table/override schema flat; built-in tier selection is internal.
 const HAIKU_55: ModelPricing = { ...rates(0.1, 0.5), cacheReadPerMTok: 0.01 }
 const HAIKU_55_LONG = rates(0.5, 2.5) // strictly more than 100,000 prompt tokens
-const HAIKU = rates(1, 5) // Haiku 4.5 and conservative unknown-family fallback
+const HAIKU = rates(1, 5) // Haiku 4.5
 const HAIKU_35 = rates(0.8, 4)
 const HAIKU_3 = rates(0.25, 1.25)
 
 /**
  * Exact-match table. Keys are lowercase, checked after stripping the [1m]
  * suffix. Covers the SDK aliases meridian itself uses (opus, sonnet, ...)
- * plus concrete API model IDs that clients commonly send. Dated snapshot
- * IDs (e.g. claude-haiku-4-5-20251001) fall through to the family rules.
+ * plus concrete API model IDs that clients commonly send. Other spellings of
+ * these models (dated snapshots, provider prefixes) resolve to their entry.
  *
  * Exported for the settings page, which lists these models with their
  * default rates so users can override them. Haiku 5.5 lists its short-prompt
@@ -167,52 +168,54 @@ export const BUILTIN_MODEL_PRICING: Record<string, ModelPricing> = {
  */
 const OPENAI_SELECTOR_SUFFIX = /-(none|minimal|low|medium|high|xhigh|max|ultra|\d{4}-\d{2}-\d{2}|\d{8})$/
 
-/**
- * Resolve a model string to pricing. User-defined overrides win, then the
- * exact built-in table, then family fallback so versioned/dated IDs
- * (claude-opus-4-8, claude-haiku-4-5-20251001) and future releases still
- * price at their family's current rate. GPT ids fall back to their base
- * model after dropping an effort or snapshot suffix; unknown GPT models stay
- * unpriced because OpenAI tiers do not share one family rate.
- * Returns null for unrecognized models; callers must not treat that as $0.
- */
-export function resolveModelPricing(
-  model: string,
-  overrides?: Record<string, ModelPricing>,
-): ModelPricing | null {
+const PRICED_CLAUDE_MODELS = Object.keys(BUILTIN_MODEL_PRICING).filter(id => id.startsWith("claude-"))
+
+/** A price, and whose it is when the model has none of its own. */
+interface PricingLookup {
+  readonly pricing: ModelPricing
+  /** The known Claude model whose rates stand in, so the cost is a guess rather than a list price. */
+  readonly ratesOf?: string
+}
+
+function lookupModelPricing(model: string, overrides?: Record<string, ModelPricing>): PricingLookup | null {
   const normalized = normalizeModelKey(model)
 
   if (overrides) {
     const override = overrides[normalized]
     // Identity marks the built-in tier policy without adding pricing JSON fields.
     // Even an override reusing the exported built-in object must stay flat.
-    if (override) return override === HAIKU_55 ? { ...override } : override
+    if (override) return { pricing: override === HAIKU_55 ? { ...override } : override }
   }
 
   const exact = BUILTIN_MODEL_PRICING[normalized]
-  if (exact) return exact
+  if (exact) return { pricing: exact }
 
   if (normalized.startsWith("gpt-")) {
     const base = normalized.replace(OPENAI_SELECTOR_SUFFIX, "")
-    return overrides?.[base] ?? BUILTIN_MODEL_PRICING[base] ?? null
+    const pricing = overrides?.[base] ?? BUILTIN_MODEL_PRICING[base]
+    return pricing ? { pricing } : null
   }
 
-  if (normalized.includes("fable") || normalized.includes("mythos")) return FABLE
-  if (normalized.includes("haiku")) {
-    // The official ID is dateless; accept dated family IDs defensively, but
-    // do not assign 5.5's discount/tier policy to unknown future Haiku versions.
-    if (/^(?:anthropic\.)?claude-haiku-5-5(?:-\d{8})?$/.test(normalized)) return HAIKU_55
-    if (normalized.includes("3-5") || normalized.includes("3.5")) return HAIKU_35
-    if (/haiku-3\b|3-haiku/.test(normalized)) return HAIKU_3
-    return HAIKU
-  }
-  if (normalized.includes("opus")) {
-    if (/opus-4-1\b|opus-4-1-|opus-4-0|opus-4-2025|3-opus/.test(normalized)) return OPUS_LEGACY
-    return OPUS
-  }
-  if (normalized.includes("sonnet")) return SONNET
+  const found = findClaudeModel(normalized, PRICED_CLAUDE_MODELS)
+  const pricing = found ? BUILTIN_MODEL_PRICING[found.id] : undefined
+  if (!found || !pricing) return null
+  return found.exact ? { pricing } : { pricing, ratesOf: found.id }
+}
 
-  return null
+/**
+ * Resolve a model string to pricing. User-defined overrides win, then the
+ * built-in entry for the model however it is spelled, then the rates of its
+ * nearest relative (claudeModelId.ts), which for a new release is the newest
+ * of its family; computeCostEstimate marks those costs. GPT ids fall back to
+ * their base model after dropping an effort or snapshot suffix; unknown GPT
+ * models stay unpriced because OpenAI tiers do not share one family rate.
+ * Returns null for unrecognized models; callers must not treat that as $0.
+ */
+export function resolveModelPricing(
+  model: string,
+  overrides?: Record<string, ModelPricing>,
+): ModelPricing | null {
+  return lookupModelPricing(model, overrides)?.pricing ?? null
 }
 
 function isOpenAiModel(model: string): boolean {
@@ -233,22 +236,29 @@ export function resolveRequestPricing(
   metric: Pick<RequestMetric, "model" | "requestModel" | "resolvedModel">,
   overrides?: Record<string, ModelPricing>,
 ): ModelPricing | null {
-  if (isOpenAiModel(metric.model)) return resolveModelPricing(metric.model, overrides)
+  return lookupRequestPricing(metric, overrides)?.pricing ?? null
+}
+
+function lookupRequestPricing(
+  metric: Pick<RequestMetric, "model" | "requestModel" | "resolvedModel">,
+  overrides?: Record<string, ModelPricing>,
+): PricingLookup | null {
+  if (isOpenAiModel(metric.model)) return lookupModelPricing(metric.model, overrides)
   const requestKey = metric.requestModel || metric.model
   const normalizedKey = normalizeModelKey(requestKey)
   // An explicit request-key override remains authoritative, even when a
   // recorded effective pin would select another model's rates.
-  if (overrides?.[normalizedKey]) return resolveModelPricing(requestKey, overrides)
+  if (overrides?.[normalizedKey]) return lookupModelPricing(requestKey, overrides)
   const openAiOverride = isOpenAiModel(requestKey) ? overrides?.[normalizedKey.replace(OPENAI_SELECTOR_SUFFIX, "")] : undefined
-  if (openAiOverride) return openAiOverride
+  if (openAiOverride) return { pricing: openAiOverride }
   if (metric.resolvedModel) {
-    const resolvedPricing = resolveModelPricing(metric.resolvedModel, overrides)
+    const resolvedPricing = lookupModelPricing(metric.resolvedModel, overrides)
     if (resolvedPricing !== null) return resolvedPricing
   }
   if (isOpenAiModel(requestKey)) return null
   // Legacy records lack pin evidence. Preserve current alias valuation rather
   // than guessing a historical served model; unknown pins use this fallback too.
-  return resolveModelPricing(requestKey, overrides)
+  return lookupModelPricing(requestKey, overrides)
 }
 
 /** The rates a request with this many prompt tokens bills at; see ContextTierPricing. */
@@ -321,7 +331,7 @@ export function computeCostEstimate(
 
   for (const metric of metrics) {
     const modelKey = metric.requestModel || metric.model
-    const pricing = resolveRequestPricing(metric, overrides)
+    const lookup = lookupRequestPricing(metric, overrides)
     const profileEntry = byProfile[metric.profileId ?? "default"] ??= { requests: 0, estimatedUsd: 0 }
     profileEntry.requests++
     const entry = byModel[modelKey] ??= {
@@ -330,7 +340,7 @@ export function computeCostEstimate(
       outputTokens: 0,
       cacheReadTokens: 0,
       cacheCreationTokens: 0,
-      estimatedUsd: pricing === null ? null : 0,
+      estimatedUsd: lookup === null ? null : 0,
     }
 
     entry.requests++
@@ -339,11 +349,12 @@ export function computeCostEstimate(
     entry.cacheReadTokens += metric.cacheReadInputTokens ?? 0
     entry.cacheCreationTokens += metric.cacheCreationInputTokens ?? 0
 
-    if (pricing === null) {
+    if (lookup === null) {
       unpricedRequestCount++
       continue
     }
-    const cost = estimateRequestCostUsd(metric, pricing)
+    if (lookup.ratesOf) entry.ratesOf = lookup.ratesOf
+    const cost = estimateRequestCostUsd(metric, lookup.pricing)
     entry.estimatedUsd = (entry.estimatedUsd ?? 0) + cost
     profileEntry.estimatedUsd += cost
     totalUsd += cost

@@ -38,8 +38,8 @@ describe("resolveModelPricing", () => {
     }
   })
 
-  it("keeps explicit historical and unknown future Haiku rates conservative", () => {
-    for (const model of ["claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-haiku-6", "claude-haiku-5-50", "claude-haiku-5-5-preview"]) {
+  it("keeps historical Haiku rates apart from the newest one's", () => {
+    for (const model of ["claude-haiku-4-5", "claude-haiku-4-5-20251001"]) {
       expect(resolveModelPricing(model)).toEqual({
         inputPerMTok: 1, outputPerMTok: 5, cacheReadPerMTok: 0.1, cacheWritePerMTok: 1.25,
       })
