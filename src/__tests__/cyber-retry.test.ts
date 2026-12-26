@@ -127,6 +127,7 @@ describe("CyberSplice: the refused attempt", () => {
     const plain = new CyberSplice()
     expect(feedFirst(plain, answer)).toEqual(answer)
     expect(plain.firstVerdict()).toMatchObject({ refused: false, category: null, released: true, error: null })
+    expect(plain.firstReleased()).toBe(true)
     expect(plain.firstHeld()).toEqual([])
 
     // max_tokens is also how a failure ends, so it waits for what follows.
@@ -175,6 +176,7 @@ describe("CyberSplice: the retry continues the same answer", () => {
     // The client kept the refused attempt's message_start; the retry's input
     // and cache tokens reach it on the final usage.
     expect(data(sent[6]!).usage).toEqual({ output_tokens: 20, input_tokens: 4, cache_read_input_tokens: 9000, cache_creation_input_tokens: 300 })
+    expect(splice.retryReleased()).toBe(true)
     expect(splice.retryEnd()).toEqual({ outcome: "served", frames: [] })
   })
 
@@ -190,6 +192,8 @@ describe("CyberSplice: the retry continues the same answer", () => {
     const splice = new CyberSplice()
     feedFirst(splice, thinkingRefusal)
     feedRetry(splice, [messageStart("msg_b"), blockStart(0, { type: "thinking", thinking: "" }), blockStop(0), refusalDelta(), cliRefusal(), messageStop])
+    expect(splice.retryReleased()).toBe(false)
+    expect(splice.retryRefusal()).toEqual({ category: "cyber", source: "structured" })
     expect(splice.retryEnd()).toEqual({ outcome: "refused", frames: thinkingRefusal.slice(6) })
   })
 

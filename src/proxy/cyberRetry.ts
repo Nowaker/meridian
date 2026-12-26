@@ -287,6 +287,22 @@ export class CyberSplice {
     return this.shownB
   }
 
+  /** A's ending already went out (a normal end, or content after it). */
+  firstReleased(): boolean {
+    return this.released
+  }
+
+  /** B's normal ending already went out: B answered, whatever the client does next. */
+  retryReleased(): boolean {
+    return this.releasedB
+  }
+
+  /** B's refusal, when it ended in one. */
+  retryRefusal(): RefusalCategory | null | undefined {
+    const { refused, category } = refusalOf(this.terminalB)
+    return refused ? category : undefined
+  }
+
   /**
    * How B ended, and the frames that end the answer. A refused B ends with A's
    * original ending, unless `ownRefusal`: B was not a retry of A's refusal but
@@ -447,11 +463,12 @@ export type CyberRefusalOutcome =
   | "not_retried_shown"
   | "not_retried_category"
   | "not_retried_on_cvp"
+  | "not_retried_after_cvp_failure"
   | "cancelled"
 
 export const CYBER_REFUSAL_OUTCOMES: readonly CyberRefusalOutcome[] = [
   "retried_served", "retried_refused", "retried_failed", "retried_cut", "no_cvp_candidate",
-  "not_retried_shown", "not_retried_category", "not_retried_on_cvp", "cancelled",
+  "not_retried_shown", "not_retried_category", "not_retried_on_cvp", "not_retried_after_cvp_failure", "cancelled",
 ]
 
 export interface CyberRefusalEvent {
