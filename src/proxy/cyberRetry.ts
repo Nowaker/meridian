@@ -43,6 +43,14 @@ export interface CyberWatch {
   refusal?: RefusalCategory
   /** The SDK child started: the attempt is no longer a routing refusal. */
   sdkStarted?: boolean
+  /**
+   * The request's own first attempt: whether a CVP account other than the
+   * refusing one could take a retry now. When it could, the attempt ends at
+   * its first cyber refusal (takeFirstCyberRefusal).
+   */
+  canRetry?: (refusingProfile: string) => boolean
+  /** The attempt was ended at its first cyber refusal. */
+  stoppedAtFirst?: boolean
 }
 
 /** A new attempt on an account resets what the previous one saw. */
@@ -51,6 +59,56 @@ export function resetCyberWatch(watch: CyberWatch, profileId: string): void {
   watch.shown = undefined
   watch.refusal = undefined
   watch.sdkStarted = undefined
+  watch.stoppedAtFirst = undefined
+}
+
+/**
+ * Claude Code answers a safeguard refusal itself: within the same query,
+ * 55 to 120 ms later, it sends the request again to the same account with a
+ * reminder added to the last user message (seen with Claude Code 2.1.354,
+ * CLAUDE_CODE_REFUSAL_RETRY_REMINDER below). A second refusal shows the client
+ * the refused thinking twice; an answer to it is the refusing account's
+ * declined or watered-down version, and the CVP account is never asked. So an
+ * attempt a CVP account could retry ends at its first cyber refusal: the
+ * refused message's own message_delta, or its assistant row when no stream
+ * events come. A subagent's refusal never counts.
+ */
+export const CLAUDE_CODE_REFUSAL_RETRY_REMINDER = "Your response above was stopped by a safety classifier — this is not a tool or API error. The rest of it was withheld, and tool calls in it that had not finished did not run. Do not produce that content again, even reworded."
+
+/** The cyber refusal one SDK message ends with, if it is one. */
+export function firstCyberRefusalOf(message: unknown): { stopDetails: object; text: string | undefined } | null {
+  if (typeof message !== "object" || message === null) return null
+  const row = message as { type?: unknown; parent_tool_use_id?: unknown; event?: any; message?: any }
+  if (row.parent_tool_use_id) return null
+  let stopReason: unknown
+  let details: unknown
+  let text: string | undefined
+  if (row.type === "stream_event" && row.event?.type === "message_delta") {
+    stopReason = row.event.delta?.stop_reason
+    details = row.event.delta?.stop_details
+  } else if (row.type === "assistant") {
+    stopReason = row.message?.stop_reason
+    details = row.message?.stop_details
+    const content = row.message?.content
+    if (Array.isArray(content)) {
+      text = content.filter((block: any) => block?.type === "text" && typeof block.text === "string").map((block: any) => block.text).join("\n") || undefined
+    }
+  } else {
+    return null
+  }
+  if (stopReason !== "refusal" || typeof details !== "object" || details === null) return null
+  return (details as { category?: unknown }).category === "cyber" ? { stopDetails: details, text } : null
+}
+
+/** Whether this attempt ends at its first cyber refusal instead of letting Claude Code ask the same account again. */
+export function stopsAtFirstRefusal(watch: CyberWatch | undefined, profileId: string): boolean {
+  return watch?.role === "first" && watch.shown === undefined && !watch.stoppedAtFirst && watch.canRetry?.(profileId) === true
+}
+
+/** The error an attempt ended at its first cyber refusal fails with: the CLI's own wording when the row carried it. */
+export function firstRefusalError(text: string | undefined): Error {
+  const said = text?.trim() || "API Error: the safeguards flagged this message (https://www.anthropic.com/legal/aup)."
+  return new Error(`Claude Code returned an error result: ${said}${said.includes("[cyber]") ? "" : "\n\nDetails: `[cyber]`"}`)
 }
 
 export function noteCyberShown(watch: CyberWatch | undefined, shown: CyberShown): void {
@@ -498,6 +556,8 @@ export interface CyberRefusalEvent {
   readonly servedBy: string | null
   /** The conversation had a retry answered earlier: its refused content went back to the general accounts. */
   readonly afterEarlierRetry: boolean
+  /** The refused attempt was ended at its first refusal, before Claude Code asked the same account again. */
+  readonly takenAtFirst: boolean
 }
 
 const CYBER_REFUSAL_EVENT_LIMIT = 200

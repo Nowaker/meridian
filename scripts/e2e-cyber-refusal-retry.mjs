@@ -44,6 +44,9 @@ const details = { type: 'refusal', category: 'cyber', cyber_verification: { type
 /** Every upstream call of the conversation's own turns: which key, and the body it carried. */
 const upstreamCalls = []
 let answers = 0
+/** The second case: the general account answers Claude Code's own second request (the one with its refusal reminder). */
+let generalAnswersReminder = false
+const REMINDER = 'stopped by a safety classifier'
 
 const sse = frames => new Response(frames.map(f => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } })
 const start = model => ({ type: 'message_start', message: { id: 'msg_' + randomUUID(), type: 'message', role: 'assistant', content: [], model, stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, output_tokens: 0 } } })
@@ -62,6 +65,16 @@ const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request
   // OpenCode's title agent carries the user's words too; only the conversation's own turns count.
   const own = text.includes(MARKER) && !JSON.stringify(body.system ?? '').toLowerCase().includes('title generator')
   if (own) upstreamCalls.push({ key, body: text })
+  if (own && key === GENERAL_KEY && generalAnswersReminder && text.includes(REMINDER)) {
+    return sse([
+      start(body.model),
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'GENERAL-WATERED-DOWN' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } },
+      { type: 'message_stop' },
+    ])
+  }
   if (own && key === GENERAL_KEY) {
     return sse([
       start(body.model),
@@ -147,7 +160,10 @@ try {
   assert.equal(first.exit, 0, 'Turn 1 failed')
   assert.equal(first.events.filter(e => e.type === 'error').length, 0, 'Turn 1 reached the client as an error')
   assert(first.stdout.includes('CVP-ANSWER-1'), 'Turn 1 did not show the CVP account\'s answer')
+  // Claude Code asks the refusing account again by itself (with its refusal
+  // reminder); Meridian must take the first refusal and never let it.
   assert.deepEqual(upstreamCalls.map(c => c.key), [GENERAL_KEY, CVP_KEY], 'Turn 1 did not ask the general account, then the CVP account')
+  assert(!upstreamCalls.some(c => c.body.includes(REMINDER)), 'Claude Code\'s own second request went out')
   const sessionID = first.events.find(e => typeof e.sessionID === 'string')?.sessionID
   assert(sessionID, 'No OpenCode session id in the run output')
 
@@ -174,8 +190,19 @@ try {
   const ownQueries = queries.slice(queriesBefore).filter(q => q.key === CVP_KEY)
   assert(ownQueries.some(q => q.resume), 'Turn 2 did not resume the CVP account\'s transcript')
 
+  // Second conversation: the general account would answer Claude Code's own
+  // second request with a watered-down version. The CVP account must answer.
+  generalAnswersReminder = true
+  const callsBeforeThird = upstreamCalls.length
+  const third = await run(['run', '--format', 'json', `${MARKER} A second conversation about the sample.`], 'conversation2')
+  assert.equal(third.exit, 0, 'The second conversation failed')
+  assert(third.stdout.includes('CVP-ANSWER-3'), 'The second conversation did not show the CVP account\'s answer')
+  assert(!third.stdout.includes('GENERAL-WATERED-DOWN'), 'The general account\'s answer to Claude Code\'s own retry reached the client')
+  assert.deepEqual(upstreamCalls.slice(callsBeforeThird).map(c => c.key), [GENERAL_KEY, CVP_KEY], 'The second conversation did not ask the general account, then the CVP account')
+
   const log = await (await fetch(`${url}/profiles/cyber-refusals`)).json()
-  assert.equal(log.counts.retried_served, 1, 'The refusal log does not show one served retry')
+  assert.equal(log.counts.retried_served, 2, 'The refusal log does not show two served retries')
+  assert(log.events.every(e => e.takenAtFirst === true), 'A refusal was not taken at the first message')
   console.log(JSON.stringify({
     result: 'PASS', opencode: version.stdout.trim(), platform: `${process.platform}/${process.arch}`,
     upstream: upstreamCalls.map(c => c.key), storedParts: kinds, turn2Resume: ownQueries.map(q => !!q.resume),

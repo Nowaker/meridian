@@ -183,7 +183,7 @@ import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, refusalCategoryOf, type AssistantRefusal, type RefusalCategory, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, nextSseFrame, relayStreamAttempt } from "./sseFailureSniff"
-import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryFrameSent, cyberRetryGap, cyberRetryPingMs, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
+import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryFrameSent, cyberRetryGap, cyberRetryPingMs, firstCyberRefusalOf, firstRefusalError, stopsAtFirstRefusal, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { invalidateAuthStatusOnCredentialChange } from "./authStatusInvalidation"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
@@ -3496,9 +3496,30 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return firstCyberAttempt(c, requestMeta, options, plan)
   }
 
+  /**
+   * Whether a CVP account other than `refusing` and the profiles signed in to
+   * its account could take a retry of `model` now: CVP access on the model,
+   * not excluded from cvp work or held, not benched for the model, not held
+   * by its usage reserve. Only then does the first attempt end at its first
+   * cyber refusal; otherwise Claude Code's own retry on the same account runs
+   * as it always did.
+   */
+  function cyberRetryCandidateExists(model: string, refusing: string): boolean {
+    const out = new Set([...userRoutingExcludedProfileIds(), ...cvpManagedExcludedProfileIds(), ...routingHeldProfileIds()])
+    const records = organizationNames()
+    const own = records[refusing]
+    const twin = (id: string): boolean => Boolean(own?.accountUuid && own.organizationUuid
+      && records[id]?.accountUuid === own.accountUuid && records[id]?.organizationUuid === own.organizationUuid)
+    const family = claudeModelFamily(model)
+    const reserves = usageReserves()
+    return getEffectiveProfiles(finalConfig.profiles).some(({ id }) =>
+      id !== refusing && !twin(id) && !out.has(id) && cvpActive(id, model)
+      && !priorityExhaustion.isExhausted(id, family) && claudeReserveHold(id, reserves) === null)
+  }
+
   /** The request as it routes without affinity; a cyber refusal it ends in is retried once. */
   async function firstCyberAttempt(c: Context, requestMeta: RequestMeta, options: HandleMessagesOptions, plan: CyberPlan): Promise<Response> {
-    const watch: CyberWatch = { role: "first" }
+    const watch: CyberWatch = { role: "first", canRetry: refusing => cyberRetryCandidateExists(plan.model, refusing) }
     requestMeta.cyberWatch = watch
     const first = await handleMessages(c, requestMeta, options)
     if (options.body.stream === true && !isEventStream(first)) return first
@@ -3532,7 +3553,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const fields = {
       outcome: event.outcome, session: event.sessionKey, profile: event.profile, servedBy: event.servedBy,
       model: event.model, mode: event.mode, shown: event.shown, category: event.category,
-      categorySource: event.categorySource, afterEarlierRetry: event.afterEarlierRetry,
+      categorySource: event.categorySource, afterEarlierRetry: event.afterEarlierRetry, takenAtFirst: event.takenAtFirst,
     }
     claudeLog("cyber_retry.refusal", fields)
     diagnosticLog.log({
@@ -3568,6 +3589,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       outcome: event.outcome,
       servedBy: event.servedBy ?? null,
       afterEarlierRetry: event.afterEarlierRetry ?? false,
+      takenAtFirst: watch.stoppedAtFirst === true,
     }
   }
 
@@ -4587,6 +4609,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           if (!exposure || exposure.committed) return
           exposure.committed = true
           exposure.reason = reason
+        }
+        // Claude Code asks the same account again after a refusal, within the
+        // query (cyberRetry.ts, CLAUDE_CODE_REFUSAL_RETRY_REMINDER). A cyber
+        // refusal the retry will take to a CVP account ends the query at the
+        // first one instead: the caller throws the error, which closes and
+        // joins the SDK child like any failed query and ends the answer as a
+        // refusal, so nothing of Claude Code's second attempt reaches the
+        // client, the transcript, the affinity or the counts.
+        const takeFirstCyberRefusal = (message: unknown, profileId: string): { refusal: AssistantRefusal; error: Error } | null => {
+          const watch = requestMeta.cyberWatch
+          if (!stopsAtFirstRefusal(watch, profileId)) return null
+          const found = firstCyberRefusalOf(message)
+          if (!found || !watch) return null
+          watch.stoppedAtFirst = true
+          const refusal: AssistantRefusal = { stopDetails: found.stopDetails }
+          noteCyberRefusal(watch, refusal)
+          noteCvpRefusal(profileId, { message: { stop_reason: "refusal", stop_details: found.stopDetails } }, body.model)
+          claudeLog("cyber_retry.first_refusal_taken", { profile: profileId, from: (message as { type?: string }).type ?? null })
+          return { refusal, error: firstRefusalError(found.text) }
         }
         const observePriorityAttemptMessage = (message: any): void => {
           const watch = requestMeta.cyberWatch
@@ -8185,6 +8226,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
             for await (const message of response) {
               observePriorityAttemptMessage(message)
+              const firstRefusal = takeFirstCyberRefusal(message, profile.id)
+              if (firstRefusal) {
+                assistantRefusal = firstRefusal.refusal
+                throw firstRefusal.error
+              }
               // Capture session ID from SDK messages
               const observedSessionId = (message as { session_id?: unknown }).session_id
               if (typeof observedSessionId === "string" && observedSessionId) {
@@ -9968,6 +10014,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               try {
                 for await (const message of response) {
                   observePriorityAttemptMessage(message)
+                  const firstRefusal = takeFirstCyberRefusal(message, profile.id)
+                  if (firstRefusal) {
+                    assistantRefusal = firstRefusal.refusal
+                    throw firstRefusal.error
+                  }
                   if (streamClosed && !awaitingEarlyStopDrain) {
                     exitedBeforeCanonicalTerminal = true
                     break

@@ -72,6 +72,32 @@ const answer = (): Script => ({
     answerRow(),
   ],
 })
+/**
+ * What Claude Code 2.1.354 does with a refusal: within the same query it asks
+ * the same account again with its refusal reminder, which is refused again or
+ * answered (a declined or watered-down version).
+ */
+const cliRetriesItself = (second: "refused" | "answered"): Script => ({
+  messages: [
+    messageStart("msg_a"), ...thinking(0, "sig-a0", "A-THINKING"), ...thinking(1, "sig-a1"),
+    streamEvent({ type: "message_delta", delta: { stop_reason: "refusal", stop_sequence: null, stop_details: A_DETAILS }, usage: { output_tokens: 0 } }),
+    streamEvent({ type: "message_stop" }),
+    refusalRow(A_DETAILS),
+    messageStart("msg_a2"), ...thinking(0, "sig-a2", "A2-THINKING"),
+    ...(second === "refused"
+      ? [
+          streamEvent({ type: "message_delta", delta: { stop_reason: "refusal", stop_sequence: null, stop_details: A_DETAILS }, usage: { output_tokens: 0 } }),
+          streamEvent({ type: "message_stop" }),
+          refusalRow(A_DETAILS),
+        ]
+      : [
+          textBlockStart(1), textDelta(1, "WATERED-DOWN"), blockStop(1), messageDelta("end_turn"), streamEvent({ type: "message_stop" }),
+          { ...assistantMessage([{ type: "text", text: "WATERED-DOWN" }]), message: { ...assistantMessage([]).message, content: [{ type: "text", text: "WATERED-DOWN" }], model: "claude-opus-5-5" } },
+        ]),
+  ],
+  ...(second === "refused" ? { error: REFUSAL_ERROR } : {}),
+})
+
 function answerRow() {
   const row = assistantMessage([{ type: "thinking", thinking: "", signature: "sig-b0" }, { type: "text", text: ANSWER_TEXT }])
   return { ...row, message: { ...row.message, model: "claude-opus-5-5", usage: B_USAGE } }
@@ -404,6 +430,52 @@ describe("x-meridian-cyber-retry: the stream", () => {
     } finally {
       listener.stop(true)
     }
+  })
+
+  for (const second of ["refused", "answered"] as const) {
+    it(`takes the first refusal before Claude Code asks the same account again (its second try ${second})`, async () => {
+      const server = await app()
+      scripts["token-max"] = [cliRetriesItself(second)]
+
+      const sse = await events(await post(server, { headers: RETRY }))
+      const text = JSON.stringify(sse)
+
+      expect(served).toEqual(["token-max", "token-team"])
+      expect(sse.filter(e => e.event === "message_start")).toHaveLength(1)
+      expect(sse.filter(e => e.event === "content_block_start").map(e => [e.data.index, (e.data.content_block as any).type]))
+        .toEqual([[0, "thinking"], [1, "thinking"], [2, "thinking"], [3, "text"]])
+      expect(text).toContain("A-THINKING")
+      expect(text).not.toContain("A2-THINKING")
+      expect(text).not.toContain("WATERED-DOWN")
+      expect(finalDelta(sse).delta.stop_reason).toBe("end_turn")
+      expect((await refusals(server)).events[0]).toMatchObject({ outcome: "retried_served", servedBy: "team", takenAtFirst: true })
+    })
+  }
+
+  it("takes the first refusal without a stream too", async () => {
+    const server = await app()
+    scripts["token-max"] = [cliRetriesItself("answered")]
+    const response = await post(server, { headers: RETRY, stream: false })
+    expect(response.status).toBe(200)
+    const body = JSON.stringify(await response.json())
+    expect(body).toContain(ANSWER_TEXT)
+    expect(body).not.toContain("WATERED-DOWN")
+    expect(served).toEqual(["token-max", "token-team"])
+    expect((await refusals(server)).events[0]).toMatchObject({ outcome: "retried_served", takenAtFirst: true })
+  })
+
+  it("leaves Claude Code's own second try alone without the header or without a CVP account to retry on", async () => {
+    const plain = await app()
+    scripts["token-max"] = [cliRetriesItself("answered")]
+    expect(JSON.stringify(await events(await post(plain, { messages: [user("no header")] })))).toContain("WATERED-DOWN")
+    expect(served).toEqual(["token-max"])
+
+    served = []
+    const noCvp = await app([])
+    scripts["token-max"] = [cliRetriesItself("answered")]
+    expect(JSON.stringify(await events(await post(noCvp, { headers: { ...RETRY, "x-opencode-session": "ses-no-cvp" }, messages: [user("no cvp account")] })))).toContain("WATERED-DOWN")
+    expect(served).toEqual(["token-max"])
+    expect((await refusals(noCvp)).refusals).toBe(0)
   })
 
   it("leaves a refusal alone without the header, with a pin, and with x-meridian-require", async () => {

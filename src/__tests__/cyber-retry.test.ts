@@ -8,7 +8,10 @@ import {
   CyberAffinity,
   CyberRefusalLog,
   CyberSplice,
+  firstCyberRefusalOf,
+  firstRefusalError,
   noteCyberShown,
+  stopsAtFirstRefusal,
   parseCyberRetryHeader,
   resetCyberWatch,
   type CyberWatch,
@@ -86,7 +89,41 @@ describe("CyberWatch", () => {
     noteCyberShown(watch, "text")
     expect(watch.shown).toBe("sdk_tool")
     resetCyberWatch(watch, "b")
-    expect(watch).toEqual({ role: "first", profileId: "b", shown: undefined, refusal: undefined, sdkStarted: undefined })
+    expect(watch).toEqual({ role: "first", profileId: "b", shown: undefined, refusal: undefined, sdkStarted: undefined, stoppedAtFirst: undefined })
+  })
+})
+
+describe("the first cyber refusal", () => {
+  const delta = (details: unknown, stop = "refusal") => ({ type: "stream_event", event: { type: "message_delta", delta: { stop_reason: stop, stop_details: details } } })
+  const row = (details: unknown, parent: string | null = null) => ({
+    type: "assistant", parent_tool_use_id: parent,
+    message: { stop_reason: "refusal", stop_details: details, content: [{ type: "text", text: "API Error: flagged.\n\nDetails: `[cyber]`" }] },
+  })
+
+  it("is read from the message_delta or the assistant row, cyber only, never a subagent's", () => {
+    expect(firstCyberRefusalOf(delta(cyberDetails))).toEqual({ stopDetails: cyberDetails, text: undefined })
+    expect(firstCyberRefusalOf(row(cyberDetails))?.text).toContain("Details: `[cyber]`")
+    expect(firstCyberRefusalOf(delta({ type: "refusal", category: "bio" }))).toBeNull()
+    expect(firstCyberRefusalOf(delta(cyberDetails, "end_turn"))).toBeNull()
+    expect(firstCyberRefusalOf(delta(null))).toBeNull()
+    expect(firstCyberRefusalOf(row(cyberDetails, "toolu_1"))).toBeNull()
+    expect(firstCyberRefusalOf({ type: "stream_event", event: { type: "content_block_start" } })).toBeNull()
+  })
+
+  it("ends only a first attempt with nothing shown that a CVP account could retry", () => {
+    const watch: CyberWatch = { role: "first", canRetry: id => id !== "only-cvp" }
+    expect(stopsAtFirstRefusal(watch, "a")).toBe(true)
+    expect(stopsAtFirstRefusal(watch, "only-cvp")).toBe(false)
+    expect(stopsAtFirstRefusal(undefined, "a")).toBe(false)
+    expect(stopsAtFirstRefusal({ role: "retry", canRetry: () => true }, "a")).toBe(false)
+    expect(stopsAtFirstRefusal({ role: "first" }, "a")).toBe(false)
+    expect(stopsAtFirstRefusal({ ...watch, shown: "text" }, "a")).toBe(false)
+    expect(stopsAtFirstRefusal({ ...watch, stoppedAtFirst: true }, "a")).toBe(false)
+  })
+
+  it("fails with an error the CLI's Details line marks as cyber", () => {
+    expect(firstRefusalError(undefined).message).toMatch(/\nDetails: `\[cyber\]`$/)
+    expect(firstRefusalError("API Error: flagged.\n\nDetails: `[cyber]`").message).toBe("Claude Code returned an error result: API Error: flagged.\n\nDetails: `[cyber]`")
   })
 })
 
@@ -280,7 +317,7 @@ describe("CyberRefusalLog", () => {
     const log = new CyberRefusalLog()
     const base = {
       requestId: "r", sessionKey: "k", profile: "a", model: "claude-opus-5-6", mode: "stream" as const,
-      category: "cyber", categorySource: "structured" as const, shown: "thinking" as const, servedBy: null,
+      category: "cyber", categorySource: "structured" as const, shown: "thinking" as const, servedBy: null, takenAtFirst: false,
     }
     log.record({ ...base, at: 1, outcome: "retried_served", servedBy: "b", afterEarlierRetry: false })
     log.record({ ...base, at: 2, outcome: "not_retried_shown", shown: "text", afterEarlierRetry: true })
