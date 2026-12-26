@@ -802,6 +802,19 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
     expect(served).toEqual(["token-team", "token-max", "token-max"])
   })
 
+  it.each([true, false])("routes as usual when the CVP account's login is dead on a kept turn, and ends the affinity (stream=%s)", async stream => {
+    const server = await retried()
+    scripts["token-team"] = [{ messages: [], error: "Claude Code returned an error result: Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again" }]
+
+    const text = await (await post(server, { headers: RETRY, stream, messages: afterRetry("dead login") })).text()
+
+    expect(served).toEqual(["token-team", "token-max"])
+    expect(text).toContain(ANSWER_TEXT)
+    expect(text).not.toContain('"type":"error"')
+    await (await post(server, { headers: RETRY, stream, messages: [...afterRetry("dead login"), { role: "assistant", content: [{ type: "text", text: ANSWER_TEXT }] }, user("after it")] })).text()
+    expect(served).toEqual(["token-team", "token-max", "token-max"])
+  })
+
   it("routes as usual when a kept turn without a stream fails on the CVP account", async () => {
     const server = await retried()
     limited.add("token-team")
