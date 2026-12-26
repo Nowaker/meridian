@@ -104,6 +104,9 @@ function post(app: any, messages: any[], headers: Record<string, string> = {}, s
   )
 }
 
+/** What a model with a 200k window, or any model without its 1M, may replay. */
+const BUDGET_200K = replayBudgetFor("claude-sonnet-4-6")
+
 describe("bounded fresh replay", () => {
   const envKeys = ["ANTHROPIC_DEFAULT_SONNET_MODEL", "MERIDIAN_DEFAULT_SONNET_MODEL", "MERIDIAN_REPLAY_BUDGET_TOKENS", "CLAUDE_CODE_DISABLE_1M_CONTEXT"]
   let savedEnv: Array<string | undefined> = []
@@ -173,7 +176,7 @@ describe("bounded fresh replay", () => {
         expect(res.status).toBe(200)
         expect(capturedPrompts).toHaveLength(1)
         expect(capturedPrompts[0]).toContain("were omitted from this replay")
-        expect(estimateTokens(capturedPromptTexts[0])).toBeLessThanOrEqual(replayBudgetFor("sonnet"))
+        expect(estimateTokens(capturedPromptTexts[0])).toBeLessThanOrEqual(BUDGET_200K)
       })
     }
   }
@@ -188,8 +191,8 @@ describe("bounded fresh replay", () => {
     expect(capturedOptions[0].model).toBe("opus[1m]")
     expect(capturedOptions[1].model).toBe("opus")
     expect(capturedOptions[1].env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("claude-opus-5-6")
-    expect(estimateTokens(capturedPromptTexts[0])).toBeGreaterThan(replayBudgetFor("opus"))
-    expect(estimateTokens(capturedPromptTexts[1])).toBeLessThanOrEqual(replayBudgetFor("opus"))
+    expect(estimateTokens(capturedPromptTexts[0])).toBeGreaterThan(BUDGET_200K)
+    expect(estimateTokens(capturedPromptTexts[1])).toBeLessThanOrEqual(BUDGET_200K)
     expect(capturedPromptTexts[1]).toContain("were omitted from this replay")
   })
 
@@ -223,8 +226,8 @@ describe("bounded fresh replay", () => {
         expect(capturedPrompts).toHaveLength(2)
         expect(capturedOptions[0].model).toBe("opus[1m]")
         expect(capturedOptions[1].model).toBe("opus")
-        expect(estimateTokens(capturedPromptTexts[0])).toBeGreaterThan(replayBudgetFor("opus"))
-        expect(estimateTokens(capturedPromptTexts[1])).toBeLessThanOrEqual(replayBudgetFor("opus"))
+        expect(estimateTokens(capturedPromptTexts[0])).toBeGreaterThan(BUDGET_200K)
+        expect(estimateTokens(capturedPromptTexts[1])).toBeLessThanOrEqual(BUDGET_200K)
         expect(capturedPromptTexts[1]).toContain("were omitted from this replay")
       })
     }
@@ -235,8 +238,8 @@ describe("bounded fresh replay", () => {
       // Derive the tail from the budget instead of a literal: the estimator bills
       // non-ASCII at 1.5 chars per token, so a fixed 200_000 stopped overflowing
       // the moment the budget rose and the case quietly tested nothing.
-      const indivisible = "я".repeat(Math.ceil(replayBudgetFor("sonnet") * 1.5) + 1_000)
-      expect(estimateTokens(indivisible)).toBeGreaterThan(replayBudgetFor("sonnet"))
+      const indivisible = "я".repeat(Math.ceil(BUDGET_200K * 1.5) + 1_000)
+      expect(estimateTokens(indivisible)).toBeGreaterThan(BUDGET_200K)
       const res = await post(app, [...history(), { role: "user", content: indivisible }], {}, streaming)
       const body = await res.text()
       expect(capturedPrompts).toHaveLength(1)
@@ -257,7 +260,7 @@ describe("bounded fresh replay", () => {
       expect(capturedOptions[0].resume).toBe("sdk-budget-refusal")
       expect(capturedOptions[1].resume).toBeUndefined()
       expect(capturedPrompts[1]).toContain("were omitted from this replay")
-      expect(estimateTokens(capturedPromptTexts[1])).toBeLessThanOrEqual(replayBudgetFor("sonnet"))
+      expect(estimateTokens(capturedPromptTexts[1])).toBeLessThanOrEqual(BUDGET_200K)
     })
 
     it(`budgets undo without a rollback point (stream=${streaming})`, async () => {

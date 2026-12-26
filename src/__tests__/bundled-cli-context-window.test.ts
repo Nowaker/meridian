@@ -9,10 +9,11 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
-const cli = join(import.meta.dir, "../../node_modules/@anthropic-ai/claude-code/bin/claude.exe")
+const cli = join(dirname(createRequire(import.meta.url).resolve("@anthropic-ai/claude-code/package.json")), "bin/claude.exe")
 // About 350k tokens: over the 200k default, well inside 1M.
 const PROMPT = "the quick brown fox jumps over the lazy dog. ".repeat(35_000)
 
@@ -53,10 +54,14 @@ afterAll(() => {
 })
 
 describe("bundled CLI context window", () => {
-  for (const model of ["claude-opus-5-5", "claude-opus-5-6"]) {
-    it(`sends a prompt over 200k tokens to ${model} on the plain opus tier`, async () => {
+  // Sonnet, Haiku and Fable run on tiers of their own; the last of each is invented, a release this CLI has not heard of.
+  for (const [tier, model] of [
+    ["opus", "claude-opus-5-5"], ["opus", "claude-opus-5-6"], ["opus", "claude-opus-5-7"],
+    ["sonnet", "claude-sonnet-5-7"], ["haiku", "claude-haiku-5-6"], ["fable", "claude-fable-5-3"],
+  ] as const) {
+    it(`sends a prompt over 200k tokens to ${model} on the plain ${tier} tier`, async () => {
       received = []
-      const child = Bun.spawn([cli, "-p", "--model", "opus", "--output-format", "json"], {
+      const child = Bun.spawn([cli, "-p", "--model", tier, "--output-format", "json"], {
         cwd: home,
         stdin: new Blob([PROMPT]),
         stdout: "pipe",
@@ -67,7 +72,7 @@ describe("bundled CLI context window", () => {
           CLAUDE_CONFIG_DIR: join(home, ".claude"),
           ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
           ANTHROPIC_API_KEY: "sk-fixture",
-          ANTHROPIC_DEFAULT_OPUS_MODEL: model,
+          [`ANTHROPIC_DEFAULT_${tier.toUpperCase()}_MODEL`]: model,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           DISABLE_AUTO_COMPACT: "1",
         },

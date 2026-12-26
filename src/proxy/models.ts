@@ -18,6 +18,7 @@ import { authStatusOwnerContext, type AuthStatusOwnerState, type AuthRefresh } f
 import { DEFAULT_CLAUDE_EXECUTABLE_PREFERENCE, savedClaudeExecutablePreference, type ClaudeExecutablePreference } from "./claudeExecutablePreference"
 import { assertClaudeProbeActive, ownClaudeProbe } from "./claudeProbeOwnership"
 
+import { BASE_CONTEXT, claudeModelEntry } from "./claudeModels"
 import { createClaudeResolution, type ClaudeResolutionScope } from "./claudeResolverOwnership"
 
 /**
@@ -91,6 +92,18 @@ export function resolveSdkModelDefaults(
     ANTHROPIC_DEFAULT_SONNET_MODEL: env.MERIDIAN_DEFAULT_SONNET_MODEL ?? CANONICAL_SONNET_MODEL,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: env.MERIDIAN_DEFAULT_HAIKU_MODEL ?? CANONICAL_HAIKU_MODEL,
   }
+}
+
+/**
+ * The concrete id an SDK tier runs on: the first of `envs` that pins the tier
+ * (the request's own pin, then the subprocess environment), else Meridian's
+ * canonical one. A model that is not a tier is returned as it is.
+ */
+export function servedClaudeModel(model: string, ...envs: ReadonlyArray<Record<string, string | undefined> | undefined>): string {
+  const tier = /^(opus|sonnet|haiku|fable)(?:\[1m\])?$/.exec(model)?.[1]
+  if (!tier) return model
+  const variable = `ANTHROPIC_DEFAULT_${tier.toUpperCase()}_MODEL`
+  return envs.map(pins => pins?.[variable]).find(Boolean) ?? resolveSdkModelDefaults()[variable] ?? model
 }
 
 /**
@@ -246,20 +259,14 @@ export function resetWarnedTierOverrides(): void {
   warnedTierOverrides.clear()
 }
 
-/**
- * Only Claude 4.6 models support the 1M extended context window.
- * Older models (4.5 and earlier) do not.
- */
+/** Whether the model has a window beyond 200k; a name that is no Claude model runs on a tier's pin, which does. */
 function supports1mContext(model: string): boolean {
   // Global opt-out: MERIDIAN_1M_CONTEXT_SUPPORT=0 (or false/no) disables 1M
   // auto-selection entirely, downgrading every model to its base variant.
   // Accepts the CLAUDE_PROXY_ alias and all falsy spellings via env().
   const override = env("1M_CONTEXT_SUPPORT")
   if (override === "0" || override === "false" || override === "no") return false
-  // Explicit older versions (4-5, 4.5, etc.) do not support 1M
-  if (model.includes("4-5") || model.includes("4.5")) return false
-  // Everything else (bare names, 4-6, unknown) defaults to latest (1M capable)
-  return true
+  return (claudeModelEntry(model)?.window ?? Number.POSITIVE_INFINITY) > BASE_CONTEXT
 }
 
 /** The SDK tier a requested model runs on, without the `[1m]` variant. */
@@ -362,7 +369,7 @@ export function mapModelToClaudeModel(model: string, subscriptionType?: string |
   // sonnet (200k) to avoid unexpected charges. Users opt in via
   // MERIDIAN_SONNET_MODEL=sonnet[1m]. Sonnet 5+ (the canonical pin) serves
   // its native 1M window on plain `sonnet` with no Extra Usage, so the [1m]
-  // tier is a no-op there; see sonnetHasNative1mContext (#1212).
+  // tier is a no-op there; see claudeModels.ts (#1212).
   const sonnetOverride = process.env.MERIDIAN_SONNET_MODEL ?? process.env.CLAUDE_PROXY_SONNET_MODEL
   if (sonnetOverride === "sonnet[1m]") {
     if (!use1m || isSubagent || isExtendedContextKnownUnavailable(profileId, sessionKey, parentSessionKey)) return "sonnet"
@@ -556,30 +563,6 @@ export function stripExtendedContext(model: ClaudeModel): ClaudeModel {
  */
 export function hasExtendedContext(model: ClaudeModel): boolean {
   return model.endsWith("[1m]")
-}
-
-/**
- * Whether the concrete Sonnet id behind the `sonnet` alias runs with a native
- * 1M window on every plan, with no [1m] variant and no Extra Usage (#1212).
- * Sonnet 5 and later do, per
- * https://code.claude.com/docs/en/model-config#extended-context; Sonnet 4.x
- * keeps the MERIDIAN_SONNET_MODEL=sonnet[1m] opt-in. `sonnetModel` is what
- * ANTHROPIC_DEFAULT_SONNET_MODEL resolves to, since the alias alone does not
- * say which generation is served. Any non-Sonnet id returns false.
- */
-export function sonnetHasNative1mContext(sonnetModel?: string): boolean {
-  const match = /^claude-sonnet-(\d+)(?:[-.[]|$)/.exec(sonnetModel?.trim().toLowerCase() ?? "")
-  return match !== null && Number(match[1]) >= 5
-}
-
-/**
- * Whether the concrete Opus id behind the `opus` alias runs with a native 1M
- * window without requiring the `[1m]` suffix. Scoped to Opus 5.6 so legacy
- * Opus 5.5 and earlier pins keep existing 200K downgrade behavior.
- */
-export function opusHasNative1mContext(opusModel?: string): boolean {
-  const normalized = opusModel?.trim().toLowerCase().replace(/\[1m\]$/, "") ?? ""
-  return /^claude-opus-5-6(?:-|$)/.test(normalized)
 }
 
 /**

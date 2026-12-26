@@ -15,7 +15,9 @@
 
 import { z } from "zod"
 import { createHash } from "node:crypto"
+import { findClaudeModel } from "../claudeModelId"
 import { claudeLog } from "../logger"
+import { BASE_CONTEXT, claudeModelEntry } from "./claudeModels"
 import { oauthUserAgent } from "./oauthUsage"
 import type { ModelCapabilities, OpenAiModel } from "./openai"
 
@@ -25,7 +27,6 @@ const ANTHROPIC_VERSION = "2023-06-01"
 export const ACCOUNT_MODELS_TTL_MS = 10 * 60_000
 /** Floor between two attempts for a profile whose last one failed. */
 const FAILURE_RETRY_AFTER_MS = 60_000
-const CAPPED_CONTEXT_WINDOW = 200_000
 
 const anthropicModel = z.object({
   id: z.string().min(1),
@@ -61,6 +62,8 @@ export interface AccountModelsFailure {
 }
 
 const cache = new Map<string, CacheEntry>()
+/** The last list each profile answered, kept when a later read fails or the cache entry expires. */
+const lastListed = new Map<string, readonly AnthropicModel[]>()
 const inflight = new Map<string, Promise<AnthropicModel[] | null>>()
 const failures = new Map<string, { readonly failure: AccountModelsFailure; readonly at: number }>()
 
@@ -103,6 +106,7 @@ export async function fetchAccountModels(opts: FetchAccountModelsOpts): Promise<
   const request = readModels(opts)
     .then(({ models, failure, tokenDigest }) => {
       if (inflight.get(opts.cacheKey) === request) {
+        if (models) lastListed.set(opts.cacheKey, models)
         if (failure) failures.set(opts.cacheKey, { failure, at: now() })
         else failures.delete(opts.cacheKey)
         if (models || !opts.force || !cache.get(opts.cacheKey)?.models) cache.set(opts.cacheKey, { models, at: now(), tokenDigest })
@@ -158,28 +162,42 @@ function callModels(auth: Record<string, string>, fetchImpl: FetchLike): Promise
 }
 
 /**
- * Map the account's models to Meridian's `/v1/models` entries. A model the
- * static list already describes keeps its static capabilities, name and
- * window fallback; the account's own limits win where Anthropic gives them.
+ * What the account's own list says about `model`, from memory: undefined when
+ * the list was never read or does not name it. An old list is used too; what
+ * it says about a model does not change, and the alternative is a guess.
+ */
+export function listedAccountModel(profile: string, model: string): AnthropicModel | undefined {
+  const models = lastListed.get(profile) ?? []
+  const found = findClaudeModel(model, models.map(({ id }) => id))
+  return found?.exact ? models.find(({ id }) => id === found.id) : undefined
+}
+
+/**
+ * Map the account's models to Meridian's `/v1/models` entries. The account's
+ * own limits win. A model the static list names keeps its static capabilities;
+ * any other has the account's. What Anthropic leaves out comes from the static
+ * entry of the model, or of its nearest relative there (claudeModelId.ts).
  */
 export function toAccountModelList(
   models: readonly AnthropicModel[],
   staticModels: readonly OpenAiModel[],
   opts: { readonly disable1mContext: boolean; readonly now: number },
 ): AccountModel[] {
-  const known = new Map(staticModels.map(model => [model.id, model]))
+  const staticIds = staticModels.map(model => model.id)
   return models.map((model): AccountModel => {
-    const staticModel = known.get(model.id)
+    const found = findClaudeModel(model.id, staticIds)
+    const relative = found && staticModels.find(({ id }) => id === found.id)
+    const staticModel = found?.exact ? relative : undefined
     const createdMs = model.created_at ? Date.parse(model.created_at) : Number.NaN
-    const window = model.max_input_tokens ?? staticModel?.context_window ?? CAPPED_CONTEXT_WINDOW
-    const capabilities = staticModel?.capabilities ?? model.capabilities
+    const window = model.max_input_tokens ?? staticModel?.context_window ?? claudeModelEntry(model.id)?.window ?? BASE_CONTEXT
+    const capabilities = (relative?.id === model.id ? relative.capabilities : undefined) ?? model.capabilities ?? relative?.capabilities
     return {
       id: model.id,
       object: "model",
       created: Number.isFinite(createdMs) ? Math.floor(createdMs / 1000) : opts.now,
       owned_by: "anthropic",
       display_name: model.display_name ?? staticModel?.display_name ?? model.id,
-      context_window: opts.disable1mContext ? Math.min(window, CAPPED_CONTEXT_WINDOW) : window,
+      context_window: opts.disable1mContext ? Math.min(window, BASE_CONTEXT) : window,
       ...(model.max_tokens === undefined ? {} : { max_output_tokens: model.max_tokens }),
       ...(capabilities === undefined ? {} : { capabilities }),
     }
@@ -211,9 +229,11 @@ export function clearAccountModels(cacheKey?: string): void {
     cache.clear()
     inflight.clear()
     failures.clear()
+    lastListed.clear()
     return
   }
   cache.delete(cacheKey)
   inflight.delete(cacheKey)
   failures.delete(cacheKey)
+  lastListed.delete(cacheKey)
 }

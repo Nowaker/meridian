@@ -14,6 +14,7 @@ import { stopAfterForwardedBatch } from "./passthroughDenial"
 import { env, envInt } from "../env"
 import type { Effort } from "./effort"
 import { thinkingCompatibilityError } from "./haikuCompatibility"
+import { servedClaudeModel } from "./models"
 
 /**
  * Env defaults that quiet the subprocess's own outbound traffic.
@@ -672,13 +673,7 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
   // does not disable installed plugins, and their names are not client tools.
   // Keep client-provided instructions and explicit SDK settings/hooks instead.
   const sdkSettingSources = passthrough ? [] : (settingSources ?? [])
-  const resolvedModel = model === "haiku"
-    ? ctx.envOverrides?.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? cleanEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? "claude-haiku-5-5"
-    : model === "opus" || model === "opus[1m]"
-      ? ctx.envOverrides?.ANTHROPIC_DEFAULT_OPUS_MODEL ?? cleanEnv.ANTHROPIC_DEFAULT_OPUS_MODEL ?? "claude-opus-5-5"
-      : model === "sonnet" || model === "sonnet[1m]"
-        ? ctx.envOverrides?.ANTHROPIC_DEFAULT_SONNET_MODEL ?? cleanEnv.ANTHROPIC_DEFAULT_SONNET_MODEL ?? "claude-sonnet-5-5"
-        : model
+  const resolvedModel = servedClaudeModel(model, ctx.envOverrides, cleanEnv)
   const thinkingError = thinkingCompatibilityError(resolvedModel, thinking)
   if (thinkingError) throw new Error(thinkingError)
   const cwdNote = buildCwdNote(workingDirectory, clientWorkingDirectory, {

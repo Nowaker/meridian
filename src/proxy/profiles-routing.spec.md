@@ -300,8 +300,10 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   `object`, `created`, `owned_by: "anthropic"`, `display_name`,
   `context_window` from `max_input_tokens`, capped at 200k under
   `CLAUDE_CODE_DISABLE_1M_CONTEXT`) plus `max_output_tokens` from
-  `max_tokens`; a model the static list knows keeps its static
-  capabilities. The list is cached per profile for 10 minutes, a failed read
+  `max_tokens`; a model the static list names keeps its static
+  capabilities, any other has Anthropic's. What the account's list leaves out
+  comes from the static entry of the model, or of its nearest relative there
+  (`claudeModelId.ts`). The list is cached per profile for 10 minutes, a failed read
   for 1 minute, and dropped when the profile's credential is cleared. A read
   that fails answers the static list. `x-meridian-models-source` reads
   `account` or `static`. An unknown pin answers 400 `unknown_profile`;

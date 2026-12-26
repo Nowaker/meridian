@@ -308,6 +308,7 @@ src/
 │   ├── compactionNote.ts      ← Compaction headers and opt-in notes from SDK compact_boundary messages (PURE)
 │   ├── sseFailureSniff.ts     ← SSE framing/classification and bounded priority stream transport (leaf)
 │   ├── models.ts              ← Model mapping, Claude executable resolution
+│   ├── claudeModels.ts        ← What each Claude model can do, and the context window of a request (PURE)
 │   ├── authStatusProcess.ts   ← Bounded auth/resolver children and explicit process/pipe joins
 │   ├── claudeAuthProbe.ts      ← Classifies completed Claude auth subprocess replies
 │   ├── claudeResolverOwnership.ts ← Independent leases for shared async resolver custody
@@ -371,6 +372,7 @@ src/
 ├── fileChanges.ts             ← PostToolUse hook: tracks write/edit ops, formats summary
 ├── mcpTools.ts                ← MCP tool definitions (read, write, edit, bash, glob, grep)
 ├── logger.ts                  ← Logging with AsyncLocalStorage context
+├── claudeModelId.ts           ← Which Claude model an id names, and which known one stands in for a new release (PURE; proxy and telemetry)
 ├── errorReporting/            ← Opt-in crash reporting to a GlitchTip/Sentry DSN (off without one)
 │   ├── event.ts               ← Thrown value → scrubbed Sentry event/envelope (PURE)
 │   ├── deliver.ts             ← Spool → collector; self-contained so a dying process can run it detached
@@ -444,7 +446,7 @@ server.ts (HTTP layer)
 
 2. **`session/cache.ts` owns all mutable session state.** No other module should create or manage LRU caches for sessions.
 
-3. **`errors.ts`, `retryAfter.ts`, `toolInputJson.ts`, `toolResultLimits.ts`, `compactionNote.ts`, `models.ts`, `tools.ts`, `messages.ts`, `profiles.ts`, `profileCli.ts`, `buildInfo.ts`, `updateCheck.ts`, `pluginUpdateCheck.ts`, `sseFailureSniff.ts`, `sessionGcLimits.ts`, `refusal.ts` are leaf modules.** They must not import from `server.ts`, `session/`, or `adapter.ts`. `buildInfo.ts`, `retryAfter.ts`, `toolInputJson.ts`, `toolResultLimits.ts`, `compactionNote.ts`, `sessionGcLimits.ts` and `refusal.ts` are additionally pure — every export is a function of its arguments (plus `process.env` for `buildInfo.ts`), so the registry I/O lives in `updateCheck.ts` and `pluginUpdateCheck.ts` instead. `sseFailureSniff.ts` keeps pure framing separate from reader/queue lifecycle helpers; account selection, publication and durable settlement remain in `server.ts`.
+3. **`errors.ts`, `retryAfter.ts`, `toolInputJson.ts`, `toolResultLimits.ts`, `compactionNote.ts`, `models.ts`, `claudeModels.ts`, `tools.ts`, `messages.ts`, `profiles.ts`, `profileCli.ts`, `buildInfo.ts`, `updateCheck.ts`, `pluginUpdateCheck.ts`, `sseFailureSniff.ts`, `sessionGcLimits.ts`, `refusal.ts` are leaf modules.** They must not import from `server.ts`, `session/`, or `adapter.ts`. `buildInfo.ts`, `retryAfter.ts`, `toolInputJson.ts`, `toolResultLimits.ts`, `compactionNote.ts`, `sessionGcLimits.ts` and `refusal.ts` are additionally pure — every export is a function of its arguments (plus `process.env` for `buildInfo.ts`), so the registry I/O lives in `updateCheck.ts` and `pluginUpdateCheck.ts` instead. `sseFailureSniff.ts` keeps pure framing separate from reader/queue lifecycle helpers; account selection, publication and durable settlement remain in `server.ts`.
 
 4. **`server.ts` owns Hono route registration and orchestration.** Hono
    middleware stays at the proxy boundary. Standard `Request`/`Response`

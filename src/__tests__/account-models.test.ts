@@ -195,11 +195,14 @@ describe("toAccountModelList", () => {
     })
   })
 
-  it("keeps the static capabilities of a model Meridian already knows", () => {
-    const [sonnet] = toAccountModelList([SONNET], staticModels, { disable1mContext: false, now: 5 })
-    const known = staticModels.find(model => model.id === "claude-sonnet-4-6")
+  it("keeps the static capabilities of a model Meridian already lists, and fills another's gaps from its entry", () => {
+    const [sonnet, bare, dated] = toAccountModelList([{ ...SONNET, capabilities: MYTHOS.capabilities }, { id: "claude-haiku-4-5-20251001" },
+      { id: "claude-haiku-4-5-20251001", capabilities: MYTHOS.capabilities }], staticModels, { disable1mContext: false, now: 5 })
+    const known = (id: string) => staticModels.find(model => model.id === id)!
 
-    expect(sonnet!.capabilities).toEqual(known!.capabilities!)
+    expect(sonnet!.capabilities).toEqual(known("claude-sonnet-4-6").capabilities!)
+    expect(bare).toMatchObject({ id: "claude-haiku-4-5-20251001", display_name: "Claude Haiku 4.5", context_window: 200_000, capabilities: known("claude-haiku-4-5").capabilities })
+    expect(dated!.capabilities).toEqual(MYTHOS.capabilities)
     expect(sonnet!.context_window).toBe(1_000_000)
     expect(sonnet!.max_output_tokens).toBe(64_000)
   })

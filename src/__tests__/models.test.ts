@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, it, expect, mock } from "bun:test"
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 
-import { bundledClaudeCodeVersion, mapModelToClaudeModel, claudeModelFamily, isClosedControllerError, resetCachedClaudeAuthStatus, stripExtendedContext, hasExtendedContext, sonnetHasNative1mContext, recordExtendedContextUnavailable, recordExtendedContextRateLimited, isExtendedContextKnownUnavailable, resetExtendedContextUnavailable, resetWarnedTierOverrides, resolveSdkModelDefaults, subscriptionIncludesExtendedContext, CANONICAL_FABLE_MODEL, CANONICAL_OPUS_MODEL, CANONICAL_SONNET_MODEL, CANONICAL_HAIKU_MODEL } from "../proxy/models"
+import { bundledClaudeCodeVersion, mapModelToClaudeModel, claudeModelFamily, isClosedControllerError, resetCachedClaudeAuthStatus, stripExtendedContext, hasExtendedContext, servedClaudeModel, recordExtendedContextUnavailable, recordExtendedContextRateLimited, isExtendedContextKnownUnavailable, resetExtendedContextUnavailable, resetWarnedTierOverrides, resolveSdkModelDefaults, subscriptionIncludesExtendedContext, CANONICAL_FABLE_MODEL, CANONICAL_OPUS_MODEL, CANONICAL_SONNET_MODEL, CANONICAL_HAIKU_MODEL } from "../proxy/models"
 
 describe("mapModelToClaudeModel", () => {
   const originalSonnetModel = process.env.CLAUDE_PROXY_SONNET_MODEL
@@ -27,6 +27,7 @@ describe("mapModelToClaudeModel", () => {
 
   it("maps opus 4.5 models to opus (no 1M)", () => {
     expect(mapModelToClaudeModel("claude-opus-4-5")).toBe("opus")
+    expect(mapModelToClaudeModel("claude-opus-4-1-20250805")).toBe("opus")
   })
 
   it("maps haiku models to haiku", () => {
@@ -456,23 +457,16 @@ describe("hasExtendedContext", () => {
   })
 })
 
-describe("sonnetHasNative1mContext (#1212)", () => {
-  it("is true for Sonnet 5 and later, including the canonical pin", () => {
-    expect(sonnetHasNative1mContext(CANONICAL_SONNET_MODEL)).toBe(true)
-    expect(sonnetHasNative1mContext("claude-sonnet-5-5")).toBe(true)
-    expect(sonnetHasNative1mContext("claude-sonnet-5")).toBe(true)
-    expect(sonnetHasNative1mContext("claude-sonnet-5[1m]")).toBe(true)
-    expect(sonnetHasNative1mContext(" Claude-Sonnet-6-0 ")).toBe(true)
-  })
-
-  it("is false for Sonnet 4.x, other tiers, aliases and unknown ids", () => {
-    expect(sonnetHasNative1mContext("claude-sonnet-4-6")).toBe(false)
-    expect(sonnetHasNative1mContext("claude-sonnet-4-5-20250929")).toBe(false)
-    expect(sonnetHasNative1mContext("claude-sonnet-4-20250514")).toBe(false)
-    expect(sonnetHasNative1mContext("claude-opus-5-5")).toBe(false)
-    expect(sonnetHasNative1mContext("sonnet")).toBe(false)
-    expect(sonnetHasNative1mContext("")).toBe(false)
-    expect(sonnetHasNative1mContext(undefined)).toBe(false)
+describe("servedClaudeModel", () => {
+  it("takes the first pin of the tier, whatever its variant, then Meridian's own", () => {
+    const request = { ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-6" }
+    const profile = { ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-4-5", ANTHROPIC_DEFAULT_FABLE_MODEL: "claude-mythos-5-2", ANTHROPIC_DEFAULT_SONNET_MODEL: "" }
+    expect(servedClaudeModel("opus", request, profile)).toBe("claude-opus-5-6")
+    expect(servedClaudeModel("opus[1m]", undefined, profile)).toBe("claude-opus-4-5")
+    expect(servedClaudeModel("fable", request, profile)).toBe("claude-mythos-5-2")
+    expect(servedClaudeModel("sonnet", request, profile)).toBe(CANONICAL_SONNET_MODEL)
+    expect(servedClaudeModel("haiku")).toBe(CANONICAL_HAIKU_MODEL)
+    expect(servedClaudeModel("claude-opus-5-5", request)).toBe("claude-opus-5-5")
   })
 })
 

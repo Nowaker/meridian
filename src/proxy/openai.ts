@@ -23,6 +23,7 @@
 // Types
 // ---------------------------------------------------------------------------
 
+import { CLAUDE_MODELS, contextWindowFor, type ClaudeModelEntry, type KnownClaudeModel } from "./claudeModels"
 import { CANONICAL_SONNET_MODEL } from "./models"
 import { recoveryFor, recoveryOf } from "./refusal"
 
@@ -1220,157 +1221,48 @@ const FULL_CAPABILITIES: ModelCapabilities = Object.freeze({
   thinking: { supported: true, types: { adaptive: yes, enabled: yes } },
 })
 
+const ADAPTIVE_ONLY_CAPABILITIES: ModelCapabilities = Object.freeze({
+  ...FULL_CAPABILITIES,
+  thinking: { supported: true, types: { adaptive: yes, enabled: { supported: false } } },
+})
+
+/** The models `/v1/models` lists without an account's own list, in the order clients see. What each can do is in claudeModels.ts. */
+const LISTED_MODELS: readonly KnownClaudeModel[] = [
+  "claude-sonnet-5-6", "claude-opus-5-6",
+  "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
+  "claude-opus-5-5", "claude-opus-5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8",
+  "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
+  "claude-haiku-5-5", "claude-haiku-4-5",
+]
+
+/** `claude-opus-5-6` as people write it: "Claude Opus 5.6". */
+function claudeDisplayName(id: KnownClaudeModel): string {
+  const [, family = "", ...version] = id.split("-")
+  return `Claude ${family[0]?.toUpperCase()}${family.slice(1)} ${version.join(".")}`
+}
+
 /**
  * Return the static list of available Claude models in OpenAI format.
  *
- * @param extendedContextIncluded - whether legacy Opus 4.6's [1m] variant is
- *   included in the caller's subscription (Max, Team, Enterprise). Native 1M
- *   Sonnet 5+, Opus 4.7+, Fable, and Haiku 5.5 windows do not depend on that
- *   legacy entitlement; Sonnet 4.6 stays 200k because its 1M variant is billed
- *   as Extra Usage.
+ * @param extendedContextIncluded - whether a `plan` model's [1m] tier (legacy
+ *   Opus 4.6) is included in the caller's subscription (Max, Team,
+ *   Enterprise). An `extra-usage` one (Sonnet 4.6) stays at 200k because its
+ *   1M tier is billed, and every other window does not depend on the plan.
  * @param disable1mContext - the effective SDK opt-out caps every advertised
  *   window at 200k, including models whose ordinary window is natively 1M.
  */
 export function buildModelList(extendedContextIncluded: boolean, now = Math.floor(Date.now() / 1000), disable1mContext = false): OpenAiModel[] {
-  extendedContextIncluded = extendedContextIncluded && !disable1mContext
-  return [
-    ...["Sonnet", "Opus"].map((family): OpenAiModel => ({
-      id: `claude-${family.toLowerCase()}-5-6`,
+  return LISTED_MODELS.map((id): OpenAiModel => {
+    const entry: ClaudeModelEntry = CLAUDE_MODELS[id]
+    const tier = entry.longContextTier === "plan" && extendedContextIncluded ? `${id}[1m]` : id
+    return {
+      id,
       object: "model",
       created: now,
       owned_by: "anthropic",
-      display_name: `Claude ${family} 5.6`,
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: {
-        ...FULL_CAPABILITIES,
-        thinking: { supported: true, types: { adaptive: { supported: true }, enabled: { supported: false } } },
-      },
-    })),
-    {
-      id: "claude-sonnet-5-5",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Sonnet 5.5",
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: FULL_CAPABILITIES,
-    },
-    {
-      id: "claude-sonnet-5",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Sonnet 5",
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: FULL_CAPABILITIES,
-    },
-    {
-      id: "claude-sonnet-4-6",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Sonnet 4.6",
-      context_window: 200_000,
-      capabilities: FULL_CAPABILITIES,
-    },
-    {
-      id: "claude-opus-5-5",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Opus 5.5",
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: {
-        ...FULL_CAPABILITIES,
-        thinking: { supported: true, types: { adaptive: { supported: true }, enabled: { supported: false } } },
-      },
-    },
-    {
-      id: "claude-opus-5",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Opus 5",
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: FULL_CAPABILITIES,
-    },
-    {
-      id: "claude-opus-4-6",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Opus 4.6",
-      context_window: extendedContextIncluded ? 1_000_000 : 200_000,
-      capabilities: FULL_CAPABILITIES,
-    },
-    {
-      id: "claude-opus-4-7",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Opus 4.7",
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: FULL_CAPABILITIES,
-    },
-    {
-      id: "claude-opus-4-8",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Opus 4.8",
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: FULL_CAPABILITIES,
-    },
-    {
-      id: "claude-fable-5-2",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Fable 5.2",
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: {
-        ...FULL_CAPABILITIES,
-        thinking: { supported: true, types: { adaptive: { supported: true }, enabled: { supported: false } } },
-      },
-    },
-    {
-      id: "claude-fable-5-1",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Fable 5.1",
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: FULL_CAPABILITIES,
-    },
-    {
-      id: "claude-fable-5",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Fable 5",
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: FULL_CAPABILITIES,
-    },
-    {
-      id: "claude-haiku-5-5",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Haiku 5.5",
-      context_window: disable1mContext ? 200_000 : 1_000_000,
-      capabilities: {
-        ...FULL_CAPABILITIES,
-        thinking: { supported: true, types: { adaptive: { supported: true }, enabled: { supported: false } } },
-      },
-    },
-    {
-      id: "claude-haiku-4-5",
-      object: "model",
-      created: now,
-      owned_by: "anthropic",
-      display_name: "Claude Haiku 4.5",
-      context_window: 200_000,
-      capabilities: FULL_CAPABILITIES,
-    },
-  ]
+      display_name: claudeDisplayName(id),
+      context_window: contextWindowFor(tier, id, { disable1mContext }),
+      capabilities: entry.adaptiveOnly ? ADAPTIVE_ONLY_CAPABILITIES : FULL_CAPABILITIES,
+    }
+  })
 }

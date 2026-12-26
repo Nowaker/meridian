@@ -133,7 +133,8 @@ export type {
 // transforms through the same runner meridian uses internally.
 export { runTransformHook, runObserveHook, buildPipeline, createRequestContext } from "./transform"
 import { claudeLog } from "../logger"
-import { contextWindowFor, replayBudgetFor, trimReplayHistory } from "./replayBudget"
+import { contextWindowFor } from "./claudeModels"
+import { replayBudgetFor, trimReplayHistory } from "./replayBudget"
 import {
   capClientToolResults,
   formatBytes,
@@ -210,13 +211,13 @@ import { buildRuntime } from "./buildRuntime"
 import { checkPluginsNow, getLatestVersion, isUpdateCheckEnabled, startUpdateCheck, stopUpdateCheck } from "./updateCheck"
 import { getPluginUpdates, trackPlugins } from "./pluginUpdateCheck"
 import { createAuthStatusOwner } from "./authStatusOwnership"
-import { mapModelToClaudeModel, claudeModelFamily, type ClaudeModelFamily, resolveClaudeExecutableAsync, resolveSdkModelDefaults, explicitModelPin, CANONICAL_SONNET_MODEL, isClosedControllerError, getClaudeAuthStatusAsync, recheckClaudeAuthStatus, getAuthCacheInfo, expireAuthStatusCache, invalidateClaudeAuthStatus, noteClaudeAuthRejected, getResolvedClaudeExecutableInfo, hasExtendedContext, stripExtendedContext, recordExtendedContextUnavailable, recordExtendedContextRateLimited, isExtendedContextKnownUnavailable, subscriptionIncludesExtendedContext } from "./models"
+import { mapModelToClaudeModel, claudeModelFamily, type ClaudeModelFamily, resolveClaudeExecutableAsync, resolveSdkModelDefaults, servedClaudeModel, explicitModelPin, CANONICAL_SONNET_MODEL, isClosedControllerError, getClaudeAuthStatusAsync, recheckClaudeAuthStatus, getAuthCacheInfo, expireAuthStatusCache, invalidateClaudeAuthStatus, noteClaudeAuthRejected, getResolvedClaudeExecutableInfo, hasExtendedContext, stripExtendedContext, recordExtendedContextUnavailable, recordExtendedContextRateLimited, isExtendedContextKnownUnavailable, subscriptionIncludesExtendedContext } from "./models"
 import { livenessReport, readinessReport, renderProbe } from "./probes"
 import { UpstreamReachability, DEFAULT_OVERRIDE_TTL_MS, MAX_OVERRIDE_TTL_MS, answeredOverHttp, unreachableDetail, withReachability } from "./upstreamReachability"
 import { resolveReachabilityThresholds } from "./upstreamReachabilityConfig"
 import type { AnthropicSseEvent } from "./openai"
 import { translateOpenAiToAnthropic, translateAnthropicToOpenAi, buildModelList, createSseTranslator, translateAnthropicSseError } from "./openai"
-import { accountModelReadDue, accountModelsState, accountModelEffortValidUntil, clearAccountModels, fetchAccountModels, toAccountModelList, type AccountModel } from "./accountModels"
+import { accountModelReadDue, accountModelsState, accountModelEffortValidUntil, clearAccountModels, fetchAccountModels, listedAccountModel, toAccountModelList, type AccountModel } from "./accountModels"
 import { cvpAccessFor, cvpReadingBody, cvpAccessOn, lastClaudeAiReadingAt, cvpActive, cyberVerificationField, cyberVerificationOf, forgetCvpAccess, holdsCvpAccess, isCvpModelId, normalizeCvpModel, parseRoutingRequirements, recordCvpReading, routingRequireOf, recordCvpRefusal, ROUTING_REQUIRE_HEADER, setCvpOrganizationLookup, type CyberVerificationField } from "./cvpAccess"
 import { DEBUG_CAPTURE_HEADER, estimateMessagesTokens, parseDebugCapture, rewriteLocalRefusal, startClaudeCapture, type CaptureContext } from "./debugCapture"
 import { normalizeJcodeSessionId } from "./adapters/jcode"
@@ -5710,14 +5711,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             CLAUDE_SECURESTORAGE_CONFIG_DIR: configPath("injected-claude"),
           } : {}),
         }
-        // The Sonnet the SDK will actually serve (query.ts spreads the explicit
-        // pin last). Plain `sonnet` on Sonnet 5+ has a native 1M window, so the
-        // replay budget must not assume 200k from the alias alone (#1212).
-        const resolvedOpusModel = envOverrides?.ANTHROPIC_DEFAULT_OPUS_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_OPUS_MODEL
-        const resolvedSonnetModel = envOverrides?.ANTHROPIC_DEFAULT_SONNET_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_SONNET_MODEL
-        const resolvedHaikuModel = () => model === "haiku"
-          ? envOverrides?.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? profileEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL
-          : undefined
+        // The model the SDK will actually serve (query.ts spreads the explicit
+        // pin last). The alias alone says nothing about its limits (#1212).
+        const servedModel = () => servedClaudeModel(model, envOverrides, profileEnv)
+        const resolvedHaikuModel = () => model === "haiku" ? servedModel() : undefined
         const disable1mContext = (envOverrides?.CLAUDE_CODE_DISABLE_1M_CONTEXT ?? profileEnv.CLAUDE_CODE_DISABLE_1M_CONTEXT) === "1"
         let extendedContextDowngraded = false
         const accessOnlyEnabled = managedClaudeSdkAccessOnly()
@@ -5957,12 +5954,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
         // Thinking Passthrough forwards the blocks, so default them to readable.
         thinking = passthroughThinking(thinking, sdkFeatures.thinkingPassthrough)
-        const resolvedThinkingModel = model === "opus" || model === "opus[1m]"
-          ? resolvedOpusModel
-          : model === "sonnet" || model === "sonnet[1m]"
-            ? resolvedSonnetModel
-            : resolvedHaikuModel()
-        const thinkingError = thinkingCompatibilityError(resolvedThinkingModel, thinking)
+        const thinkingError = thinkingCompatibilityError(servedModel(), thinking)
         if (thinkingError) {
           if (options.priorityAttemptExposure) options.priorityAttemptExposure.rejectedBeforeSdk = true
           return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: thinkingError, recovery: recoveryFor("invalid_request") }), 400)
@@ -6930,16 +6922,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         messages: lineageMessages,
       })
 
-      const resolvedBudgetModel = () => model === "sonnet"
-        ? resolvedSonnetModel
-        : model === "opus"
-          ? resolvedOpusModel
-          : resolvedHaikuModel()
+      // Read from the list already in memory; no request waits for one.
+      const contextOptions = () => ({
+        disable1mContext: disable1mContext || extendedContextDowngraded,
+        listedWindow: listedAccountModel(profile.id, servedModel())?.max_input_tokens,
+      })
       // Opt-in client tool result bounds (disabled by default): applied before
       // replay budgeting or rendering so withheld results neither drop history
       // nor overflow the live turn, while fresh replays stay consistent per turn.
       const toolResultLimits = resolveToolResultLimits(
-        contextWindowFor(model, resolvedBudgetModel(), disable1mContext || extendedContextDowngraded),
+        contextWindowFor(model, servedModel(), contextOptions()),
       )
       const toolLimitsActive = isToolResultLimitsActive(toolResultLimits)
       const cappedToolResults = toolLimitsActive
@@ -6998,7 +6990,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       // Client usage describes its resumed context, not the fresh transcript;
       // derive replay capacity from the actual SDK model's window instead.
-      const modelReplayBudget = () => replayBudgetFor(model, resolvedBudgetModel(), disable1mContext || extendedContextDowngraded)
+      const modelReplayBudget = () => replayBudgetFor(model, servedModel(), contextOptions())
       let currentReplayBudget = modelReplayBudget()
       let replayTrimRetries = 0
       let replayOmittedMessages = 0

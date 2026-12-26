@@ -57,6 +57,16 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 
 ## Decisions
 
+- **A model's limits have one source, and the next model works before Meridian knows it.** On 2026-12-21 every OpenCode compaction on Opus 5.6 failed, because something on the way took an id it did not know for a 200k model. Meridian had the same habit in its own code, id by id. `claudeModels.ts` is now the only place that says what a Claude model can do, and no other module names a model version to decide something (`next-claude-model.test.ts` runs an invented next release of every family through each decision and fails on a version named elsewhere). For the model a tier really runs on (`servedClaudeModel`: the request's pin, the profile's or shell's, else the canonical one) the context window is, in this order:
+  1. `max_input_tokens` in the account's own model list (`listedAccountModel`). Only the list already in memory counts: no request fetches one or waits for one. An expired list, or one whose later read failed, still answers; signing the profile in again forgets it.
+  2. The model's entry in `CLAUDE_MODELS`, found by name and not by spelling (`claudeModelId.ts`: snapshot dates, `[1m]`, provider prefixes and effort suffixes are the same model).
+  3. The entry of its nearest relative: the newest known model of its family that is not newer than the model. That is the newest one for a new release, while an unlisted old model never inherits a window it did not have.
+
+  An id of no known family has 200k, or 1M on a `[1m]` tier. With `CLAUDE_CODE_DISABLE_1M_CONTEXT`, and after a refused `[1m]` attempt within the same request, every model has 200k.
+- **The list says how large a model's window is, the entry says on which tier.** Accounts list 1,000,000 for Opus 4.6 and Sonnet 4.6 as well, whose plain tier has 200k and whose 1M needs `[1m]` (`longContextTier`; read from 22 accounts on 2026-12-26). Every other 1M model has it on the plain tier too, which is what subagent requests run on, so `MERIDIAN_OPUS_MODEL=opus`, `MERIDIAN_FABLE_MODEL=fable` and `MERIDIAN_1M_CONTEXT_SUPPORT=0` do not shrink those. Between 2026-12-14 and 2026-12-26 Anthropic served 217 plain Opus 5.5 requests of 160k to 988k tokens.
+- **Only a model's own entry refuses a request.** `thinkingCompatibilityError` refuses what evidence shows this very model or Claude Code cannot honor (`refusedThinking`). A relative's refusal is not inherited: a wrong guess would block a request Anthropic accepts, and a right one only saves Anthropic saying so. The account's list is no ground either: it calls `thinking.type: enabled` unsupported on Opus 5.5, where Claude Code turns it into adaptive.
+- **What a window decides here.** How much history a fresh replay may carry (`replayBudget.ts`) and the optional tool result limits. A window taken too small cuts history that fits and leaves one line saying so; one taken too large is corrected by the overflow retry. The last user message is never cut, so a compaction sent as one message is whole either way.
+
 - **Advertise Opus and Sonnet 5.6 as explicit native 1M models.** Both are
   subject to the existing context opt-out; bare `opus` and `sonnet` aliases
   stay on 5.5. Both `server.ts` and `buildQueryOptions` share
