@@ -542,6 +542,14 @@ describe("x-meridian-cyber-retry: the stream", () => {
     expect(served).toEqual(["token-max"])
     expect((sse.filter(e => e.event === "message_delta").at(-1)!.data as any).delta.stop_details).toEqual(A_DETAILS)
     expect((await refusals(server)).counts.no_cvp_candidate).toBe(1)
+
+    // Frame for frame what the same refusal is without the header, and its error says the request is the reason.
+    scripts["token-max"] = [thinkingRefusal()]
+    const plain = await events(await post(server, { headers: { "x-opencode-session": "ses-plain" } }))
+    expect(sse.filter(e => e.event !== "ping")).toEqual(plain.filter(e => e.event !== "ping"))
+    const error = plain.find(e => e.event === "error")!.data as any
+    expect(error.error.recovery).toEqual({ kind: "request", retry_at: null, reason: "safeguard_refusal" })
+    expect(Object.keys(error.error).sort()).toEqual(["message", "recovery", "type"])
   })
 
   it("ends honestly when the retry fails after its thinking was shown", async () => {

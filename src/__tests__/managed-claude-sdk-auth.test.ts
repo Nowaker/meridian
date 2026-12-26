@@ -384,6 +384,7 @@ test("a snapshot replaced before dispatch uses the existing retryable admission 
   const response = await request()
 
   expect(response.status).toBe(503)
+  expect(JSON.parse(response.text).error.recovery).toEqual({ kind: "retry", retry_at: null, reason: "meridian_busy" })
   expect(launches).toEqual([])
   expect(existsSync(join(root, "demands"))).toBe(false)
   const metric = telemetryStore.getRecent({ limit: 1 })[0]
@@ -591,9 +592,30 @@ test.each(["unknown", "expired", "absent"] as const)("expired pushed access wait
   expect(body.error.code).toBe("no_routable_account")
   expect(body.error.message.startsWith("No routable Claude account: ")).toBe(true)
   expect(body.error.profiles).toEqual([expect.objectContaining({ id: "fixture-profile", reason: "awaiting_push" })])
+  expect(body.error).toMatchObject({ recovery: { kind: "wait", retry_at: null, reason: "awaiting_push" } })
   expect(launches).toEqual([])
   expect(existsSync(join(root, "demands"))).toBe(false)
   expect(requests).toBe(0)
+})
+
+test.each([
+  { pushing: true, own: "none", recovery: { kind: "wait", retry_at: null, reason: "awaiting_push" } },
+  { pushing: false, own: "none", recovery: { kind: "person", retry_at: null, reason: "signed_out" } },
+  { pushing: false, own: "renewable", recovery: { kind: "wait", retry_at: null, reason: "awaiting_push" } },
+] as const)("refused or lapsed pushed access waits only while something brings it back (pushing=$pushing, own login=$own)", async ({ pushing, own, recovery }) => {
+  process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+  const generatedAt = new Date(Date.now() - (pushing ? 35 : 45) * 60_000).toISOString()
+  writeFileSync(join(root, "injected-tokens.json"), JSON.stringify({ ...injectedPush(initial, Date.now() - 1), generatedAt, generation: randomUUID() }), { mode: 0o600 })
+  // Its access has run out; the process that owns the login renews it.
+  if (own === "renewable") writeFileSync(join(profile, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
+    accessToken: renewed, refreshToken: "synthetic-native-grant", expiresAt: Date.now() - 1,
+  } }))
+  for (const pinned of [true, false]) {
+    const response = await request(false, pinned)
+    expect(response.status).toBe(429)
+    expect(JSON.parse(response.text).error).toMatchObject({ code: "no_routable_account", recovery })
+  }
+  expect(launches).toEqual([])
 })
 
 test.each(["pin", "priority pool", "read-only with a live native login"] as const)("expired pushed access dispatches natively via %s", async route => {

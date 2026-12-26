@@ -25,6 +25,7 @@
 
 import type { LimitDiagnosis } from "./limitDetection"
 import type { WeeklyModelFamily } from "./routing"
+import { recoveryFor, type RecoveryReason, type RefusalError, type RefusalRecovery } from "./refusal"
 import { decidedByNote, type RefusalOrigin } from "./refusalOrigin"
 
 export interface SpentRecord {
@@ -164,6 +165,55 @@ export interface NoRoutableProfile {
   reason: NoRoutableReason
   /** When this profile is expected to take work again (epoch ms), when known. */
   resetsAt: number | null
+  /** The same as far as a reading or the provider says, where `resetsAt` may be Meridian's own default wait. Never published. */
+  provenAt?: number | null
+  /** How this profile comes back, where `reason` alone does not say (the user's own exclusion, say, against the supervisor's). Never published. */
+  ends?: RecoveryReason
+}
+
+const ENDS_OF: Record<NoRoutableReason, RecoveryReason> = {
+  spent: "no_capacity",
+  reserve_held: "no_capacity",
+  weekly_held: "no_capacity",
+  model_benched: "no_capacity",
+  extra_usage_off: "no_capacity",
+  // The supervisor's list; the user's own says `ends: "account_excluded"`.
+  excluded: "no_capacity",
+  awaiting_push: "awaiting_push",
+  logged_out: "signed_out",
+  held: "account_excluded",
+  no_cvp: "access_refused",
+  no_restricted: "access_refused",
+}
+
+/** What somebody has to do, the most useful first. */
+const PERSON_ORDER = ["signed_out", "account_excluded", "access_refused"] as const
+
+const provenAt = (profile: NoRoutableProfile): number | null => profile.provenAt === undefined ? profile.resetsAt : profile.provenAt
+
+const endOf = (profile: NoRoutableProfile): RecoveryReason => profile.ends ?? ENDS_OF[profile.reason]
+
+/**
+ * How a pool refusal ends. One profile that frees by itself makes it a wait,
+ * timed by the soonest of those that something proves; a pool in which every
+ * profile needs somebody is `person`, a missing sign-in named first.
+ */
+export function poolRecovery(profiles: readonly NoRoutableProfile[]): RefusalRecovery {
+  const freeing = profiles.filter(profile => recoveryFor(endOf(profile)).kind !== "person")
+  if (profiles.length > 0 && freeing.length === 0) {
+    const ends = profiles.map(endOf)
+    return recoveryFor(PERSON_ORDER.find(reason => ends.includes(reason)) ?? ends[0]!)
+  }
+  const pushOnly = freeing.length > 0 && freeing.every(profile => endOf(profile) === "awaiting_push")
+  return recoveryFor(pushOnly ? "awaiting_push" : "no_capacity", earliestOpening(freeing.map(profile => ({ ...profile, resetsAt: provenAt(profile) }))))
+}
+
+/** The same for the one profile a pinned request may use. */
+export function boundRecovery(profile: NoRoutableProfile): RefusalRecovery {
+  const end = endOf(profile)
+  const held = profile.reason === "reserve_held" || profile.reason === "weekly_held"
+  return recoveryFor(end === "no_capacity" ? held ? "account_held" : "account_spent" : end,
+    provenAt(profile))
 }
 
 /** A profile on a `pool_exhausted` event: the error body's entry, camelCase. */
@@ -348,7 +398,7 @@ export function noRoutableAccountError(input: {
   requestId: string
   profiles: readonly NoRoutableProfile[]
   decidedBy: RefusalOrigin
-}): Record<string, unknown> {
+}): RefusalError & Record<string, unknown> {
   return {
     type: "rate_limit_error",
     code: NO_ROUTABLE_ACCOUNT_CODE,
@@ -358,6 +408,7 @@ export function noRoutableAccountError(input: {
     request_id: input.requestId,
     profiles: input.profiles.map(p => ({ id: p.id, reason: p.reason, resets_at: isoOrNull(p.resetsAt) })),
     decided_by: input.decidedBy,
+    recovery: poolRecovery(input.profiles),
   }
 }
 

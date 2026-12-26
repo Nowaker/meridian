@@ -127,7 +127,7 @@ describe("/v1/responses (#475)", () => {
           expect(res.status).toBe(400)
           expect(res.headers.get("content-type")).toContain("application/json")
           expect(await res.json()).toEqual({
-            error: { type: "invalid_request_error", message: "Request body must be valid JSON", code: null },
+            error: { type: "invalid_request_error", message: "Request body must be valid JSON", code: null, recovery: { kind: "request", retry_at: null, reason: "invalid_request" } },
           })
         } finally {
           await listener.stop(true)
@@ -152,7 +152,7 @@ describe("/v1/responses (#475)", () => {
     const res = await postResponses(createTestApp(), body)
     expect(capturedOptions).toHaveLength(0)
     expect(res.status).toBe(400)
-    expect(await res.json()).toEqual({ error: { type: "invalid_request_error", message, code: null } })
+    expect(await res.json()).toEqual({ error: { type: "invalid_request_error", message, code: null, recovery: { kind: "request", retry_at: null, reason: "invalid_request" } } })
   })
 
   it("400s when input is missing", async () => {

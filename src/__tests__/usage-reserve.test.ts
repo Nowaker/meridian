@@ -150,6 +150,7 @@ describe("what a card and a client are told", () => {
     const response = usageReserveResponse("held", NOW + 90_000, NOW)
     expect(response.status).toBe(429)
     expect(response.headers.get("retry-after")).toBe("90")
-    expect(await response.json()).toEqual({ type: "error", error: { type: "rate_limit_error", message: "held", retry_after: 90 } })
+    expect(await response.json()).toEqual({ type: "error", error: { type: "rate_limit_error", message: "held", retry_after: 90,
+      recovery: { kind: "wait", retry_at: new Date(NOW + 90_000).toISOString(), reason: "account_held" } } })
   })
 })

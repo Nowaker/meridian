@@ -476,6 +476,7 @@ describe("proxy coordination across OS processes", () => {
       error: {
         type: "invalid_request_error",
         message: "This session advanced while the request was waiting. Retry with the latest conversation history or use a distinct session ID.",
+        recovery: { kind: "request", retry_at: null, reason: "stale_history" },
       },
     })
     expect((await readEvents(paths.events)).some(

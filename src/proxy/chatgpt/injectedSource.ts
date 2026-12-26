@@ -37,6 +37,7 @@ export function withInjectedChatGptSeats(own: ChatGptCredentialSource | undefine
     rejectInjected: (seat, generation) => tokens.refuse("chatgpt", seat, generation),
     isServing: () => own?.isServing() === true || injectedOnly(own?.seats() ?? []).length > 0,
     usagePool: () => own?.usagePool() ?? { error: null, pool: { path: "injected-access", accounts: [] } },
+    expectsPush: () => tokens.hasChatGptInventory() && tokens.expectsPush(),
     describeUnavailable: reasons => own?.describeUnavailable(reasons) ?? "No usable injected ChatGPT access token; wait for a new push or connect a local seat.",
     acquire: async () => { await own?.acquire() },
     release: () => { own?.release() },

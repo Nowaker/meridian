@@ -4,12 +4,15 @@
  */
 
 import type { AbortCauseSnapshot } from "./requestAbort"
+import type { RecoveryReason } from "./refusal"
 import { parseToolInputObject } from "./toolInputJson"
 
 export interface ClassifiedError {
   status: number
   type: string
   message: string
+  /** What the failure says by itself; the caller knows which account it was and says the rest (`error.recovery`). */
+  reason: RecoveryReason
 }
 
 /**
@@ -343,7 +346,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 401,
       type: "authentication_error",
-      message: "Claude OAuth token has expired and could not be refreshed automatically. Run 'claude login' in your terminal to re-authenticate."
+      message: "Claude OAuth token has expired and could not be refreshed automatically. Run 'claude login' in your terminal to re-authenticate.",
+      reason: "signed_out"
     }
   }
 
@@ -358,7 +362,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 402,
       type: "billing_error",
-      message: "This account's organization has disabled Claude subscription access for Claude Code. Ask the organization admin to re-enable it, or serve this request from an API-key profile — an identical retry on this account fails the same way."
+      message: "This account's organization has disabled Claude subscription access for Claude Code. Ask the organization admin to re-enable it, or serve this request from an API-key profile — an identical retry on this account fails the same way.",
+      reason: "access_refused"
     }
   }
 
@@ -367,7 +372,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 401,
       type: "authentication_error",
-      message: "Claude authentication expired or invalid. Run 'claude login' in your terminal to re-authenticate, then restart the proxy."
+      message: "Claude authentication expired or invalid. Run 'claude login' in your terminal to re-authenticate, then restart the proxy.",
+      reason: "access_refused"
     }
   }
 
@@ -375,7 +381,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 429,
       type: "rate_limit_error",
-      message: "Claude reported a model usage limit. Switch to another model or manage usage credits."
+      message: "Claude reported a model usage limit. Switch to another model or manage usage credits.",
+      reason: "account_spent"
     }
   }
 
@@ -401,7 +408,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 429,
       type: "rate_limit_error",
-      message: `Claude Max rate limit reached. Wait a moment and try again.${hint}`
+      message: `Claude Max rate limit reached. Wait a moment and try again.${hint}`,
+      reason: "account_spent"
     }
   }
 
@@ -418,13 +426,15 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
       return {
         status: 402,
         type: "billing_error",
-        message: `Claude returned an Extra Usage refusal: "${extraUsage}"`
+        message: `Claude returned an Extra Usage refusal: "${extraUsage}"`,
+        reason: "billing"
       }
     }
     return {
       status: 402,
       type: "billing_error",
-      message: "Claude Max subscription issue. Check your subscription status at https://claude.ai/settings/subscription"
+      message: "Claude Max subscription issue. Check your subscription status at https://claude.ai/settings/subscription",
+      reason: "billing"
     }
   }
 
@@ -445,7 +455,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 400,
       type: "invalid_request_error",
-      message: "Prompt is too long for the model's context window. Compact or trim the conversation before retrying — an identical retry fails the same way."
+      message: "Prompt is too long for the model's context window. Compact or trim the conversation before retrying — an identical retry fails the same way.",
+      reason: "prompt_too_long"
     }
   }
 
@@ -467,7 +478,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 400,
       type: "invalid_request_error",
-      message: `${errMsg.trim()} (Meridian: the Claude Code CLI it resolved is older than the requested model. Update that installation, or choose a newer one under Settings, Claude Code Executable. MERIDIAN_CLAUDE_PATH, when set, overrides that choice.)`
+      message: `${errMsg.trim()} (Meridian: the Claude Code CLI it resolved is older than the requested model. Update that installation, or choose a newer one under Settings, Claude Code Executable. MERIDIAN_CLAUDE_PATH, when set, overrides that choice.)`,
+      reason: "claude_code_outdated"
     }
   }
 
@@ -485,7 +497,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
       return {
         status: 503,
         type: "api_error",
-        message: `Service temporarily unavailable: the Claude Code process serving this request was stopped by a signal (${reason}), as happens when Meridian restarts or the process is killed for memory. Retry the request.`
+        message: `Service temporarily unavailable: the Claude Code process serving this request was stopped by a signal (${reason}), as happens when Meridian restarts or the process is killed for memory. Retry the request.`,
+        reason: "restarting"
       }
     }
 
@@ -498,7 +511,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
       return {
         status: 401,
         type: "authentication_error",
-        message: "Claude authentication expired or invalid. Run 'claude login' in your terminal to re-authenticate, then restart the proxy."
+        message: "Claude authentication expired or invalid. Run 'claude login' in your terminal to re-authenticate, then restart the proxy.",
+        reason: "access_refused"
       }
     }
 
@@ -509,14 +523,16 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
       return {
         status: 401,
         type: "authentication_error",
-        message: `Claude Code process exited (code 1). This is often an authentication issue — try 'claude login' and restart the proxy.${stderrHint}`
+        message: `Claude Code process exited (code 1). This is often an authentication issue — try 'claude login' and restart the proxy.${stderrHint}`,
+        reason: "claude_code_exited"
       }
     }
 
     return {
       status: 502,
       type: "api_error",
-      message: `Claude Code process exited unexpectedly (code ${code}). Check proxy logs for details. If this persists, try 'claude login' to refresh authentication.`
+      message: `Claude Code process exited unexpectedly (code ${code}). Check proxy logs for details. If this persists, try 'claude login' to refresh authentication.`,
+      reason: "claude_code_exited"
     }
   }
 
@@ -544,7 +560,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 503,
       type: "overloaded_error",
-      message: `Meridian's session bookkeeping is saturated: ${reason}. This is proxy load, not the request; retry shortly.`
+      message: `Meridian's session bookkeeping is saturated: ${reason}. This is proxy load, not the request; retry shortly.`,
+      reason: "meridian_busy"
     }
   }
 
@@ -553,7 +570,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 504,
       type: "timeout_error",
-      message: "Request timed out. The operation may have been too complex. Try a simpler request."
+      message: "Request timed out. The operation may have been too complex. Try a simpler request.",
+      reason: "upstream_timeout"
     }
   }
 
@@ -562,7 +580,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 502,
       type: "api_error",
-      message: "Claude API returned a server error. This is usually temporary — try again in a moment."
+      message: "Claude API returned a server error. This is usually temporary — try again in a moment.",
+      reason: "upstream_error"
     }
   }
 
@@ -571,7 +590,8 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     return {
       status: 503,
       type: "overloaded_error",
-      message: "Claude is temporarily overloaded. Try again in a few seconds."
+      message: "Claude is temporarily overloaded. Try again in a few seconds.",
+      reason: "upstream_error"
     }
   }
 
@@ -579,9 +599,15 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
   return {
     status: 500,
     type: "api_error",
-    message: errMsg || "Unknown error"
+    message: errMsg || "Unknown error",
+    reason: SESSION_CONFLICT.test(lower) ? "session_conflict" : SAFEGUARD_REFUSAL.test(errMsg) ? "safeguard_refusal" : "unclassified"
   }
 }
+
+/** Meridian's own guards on a conversation's record: another writer got there first, or its transcript is still being written. Nothing of the refused turn was recorded. */
+const SESSION_CONFLICT = /^(?:(?:shared )?session mapping changed\b|sdk writer could not be joined\b|fork \S+ was not prepared\b|transcript \S+ already has an active sdk writer\b)/
+/** A refusal of the content itself, which any account would repeat. */
+const SAFEGUARD_REFUSAL = /safeguards flagged this message|^Details: `\[[a-z_]+\]`$/m
 
 /**
  * Detect errors caused by an expired or missing OAuth access token.

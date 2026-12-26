@@ -6,6 +6,8 @@
  * request, as auxiliary requests already are. See proxy-core SPEC, Decisions.
  */
 
+import { errorEnvelope, recoveryFor } from "./refusal"
+
 export const CACHE_TTL_HEADER = "x-meridian-cache-ttl"
 
 export type CacheTtlRequest =
@@ -22,11 +24,9 @@ export function cacheTtlFromHeader(value: string | undefined): CacheTtlRequest {
 
 /** The answer to a request whose header asks for a lifetime this proxy does not offer. */
 export function invalidCacheTtlResponse(): Response {
-  return new Response(JSON.stringify({
-    type: "error",
-    error: {
-      type: "invalid_request_error",
-      message: `${CACHE_TTL_HEADER} accepts only "5m". Omit it to use the default cache lifetime.`,
-    },
-  }), { status: 400, headers: { "Content-Type": "application/json" } })
+  return new Response(JSON.stringify(errorEnvelope("anthropic", {
+    type: "invalid_request_error",
+    message: `${CACHE_TTL_HEADER} accepts only "5m". Omit it to use the default cache lifetime.`,
+    recovery: recoveryFor("invalid_request"),
+  })), { status: 400, headers: { "Content-Type": "application/json" } })
 }

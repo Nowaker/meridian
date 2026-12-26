@@ -101,6 +101,8 @@ export interface ChatGptCredentialSource {
   usagePool(): CodexPoolResult
   /** Strict, non-refreshing credential witness for every seat, waiving only plan exhaustion. */
   refusalPool?(model: string): CodexPoolResult | undefined
+  /** True while another machine pushes access to this instance's seats: one that ran out or was refused comes back with the next push. */
+  expectsPush?(): boolean
   /** What to tell a client when every seat was unavailable for these reasons. */
   describeUnavailable(reasons: ReadonlySet<SeatUnavailableReason>): string
   /** Take whatever authority this mode needs. No-op for follow-external. */

@@ -155,7 +155,8 @@ describe("exact loaner tier HTTP routing", () => {
       return response.json()
     }
     const generic = { type: "error", error: { type: "overloaded_error", code: "loaner_tier_unavailable",
-      message: "No currently eligible profile in the requested loaner tier" } }
+      message: "No currently eligible profile in the requested loaner tier",
+      recovery: { kind: "wait", retry_at: null, reason: "loaner_tier" } } }
     try {
       expect(await probe()).toEqual(generic)
       expect((await update(app, { routingLoanerTiers: tierState })).status).toBe(200)
@@ -691,6 +692,7 @@ describe("work routing exclusions", () => {
         type: "profile_excluded",
         message: WORK_EXCLUDED,
         decided_by: DECIDED_BY,
+        recovery: { kind: "person", retry_at: null, reason: "account_excluded" },
       },
     })
     expect(queryCalls).toHaveLength(0)
@@ -796,6 +798,7 @@ describe("work routing exclusions", () => {
         type: "profile_excluded",
         message: WORK_EXCLUDED,
         decided_by: DECIDED_BY,
+        recovery: { kind: "person", retry_at: null, reason: "account_excluded" },
       },
       // Additive: why, in words, for the page's dialog.
       refusal: expect.objectContaining({ kind: "excluded", profile: "work", forceable: false }),
@@ -820,8 +823,9 @@ describe("work routing exclusions", () => {
       type: "error",
       error: {
         type: "profile_excluded",
-        // The OpenAI translation keeps the type and message; the message names the deciding Meridian.
+        // The OpenAI translation keeps the type, message and recovery; the message names the deciding Meridian.
         message: WORK_EXCLUDED,
+        recovery: { kind: "person", retry_at: null, reason: "account_excluded" },
       },
     })
     expect(queryCalls).toHaveLength(0)
@@ -846,6 +850,7 @@ describe("work routing exclusions", () => {
         type: "profile_excluded",
         message: WORK_EXCLUDED,
         code: null,
+        recovery: { kind: "person", retry_at: null, reason: "account_excluded" },
       },
     })
     expect(queryCalls).toHaveLength(0)

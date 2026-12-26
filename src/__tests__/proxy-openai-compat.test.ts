@@ -154,7 +154,8 @@ describe("POST /v1/chat/completions — non-streaming", () => {
     }))
     expect(capturedOptionHistory).toHaveLength(queryCount)
     expect(res.status).toBe(400)
-    expect(await res.json()).toEqual({ type: "error", error: { type: "invalid_request_error", message } })
+    expect(await res.json()).toEqual({ type: "error", error: { type: "invalid_request_error", message,
+      recovery: { kind: "request", retry_at: null, reason: "invalid_request" } } })
   })
 
   it("returns 400 for missing messages field", async () => {
@@ -1170,6 +1171,7 @@ describe("POST /v1/chat/completions — streaming", () => {
       type: "invalid_request_error",
       code: "invalid_request_error",
       message: refusal,
+      recovery: { kind: "retry", retry_at: null, reason: "unclassified" },
     })
     // The error must reach the client after the length finish it qualifies.
     const lengthIndex = frames.findIndex(frame =>
@@ -1229,7 +1231,7 @@ describe("POST /v1/chat/completions — streaming", () => {
 
       expect(finishReasons).toEqual([])
       expect(frames.filter(frame => frame.error !== undefined).map(frame => frame.error)).toEqual([
-        { type: "upstream_timeout", code: "upstream_timeout", message: stall },
+        { type: "upstream_timeout", code: "upstream_timeout", message: stall, recovery: { kind: "retry", retry_at: null, reason: "unclassified" } },
       ])
       expect(content).toBe("Partial")
       expect(text).toContain("data: [DONE]")

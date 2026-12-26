@@ -40,10 +40,12 @@ import { seatWindows } from "../chatgpt/profiles"
 import type { ChatGptCredentialSource, SeatUnavailableReason } from "../chatgpt/source"
 import type { RequestAttribution, StageSpan } from "../../telemetry/types"
 import { currentStageClock, noteUpstreamFirstToken, noteUpstreamTotal, timeUpstreamFetch } from "../stageClock"
-import { retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
+import { errorEnvelope, recoveryFor, type RecoveryReason, type RefusalRecovery } from "../refusal"
+import { parseRetryAfterMs, retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
+import { annotateRefusal, annotateRefusalText, annotateResponsesStream } from "../chatgpt/refusalBody"
 import { chatGptNoRoutableResponse, chatGptRefusalBinding, chatGptRefusalPoolKey, type ChatGptRefusalInput, type ChatGptRouteRefusalReason } from "../chatgpt/routeRefusal"
 import { loanerTierResponse, stripLoanerTierRefusalHeader, type LoanerTier } from "../loanerTiers"
-import type { NoRoutableProfile, NoRoutableReason } from "../profileHealth"
+import { boundRecovery, poolRecovery, type NoRoutableProfile, type NoRoutableReason } from "../profileHealth"
 import { decidedByNote, refusalOrigin, type RefusalOrigin } from "../refusalOrigin"
 import { chatGptCaptureResponse, DEBUG_CAPTURE_HEADER, parseDebugCapture } from "../debugCapture"
 import {
@@ -195,6 +197,8 @@ export interface ChatGptBackendOptions<Ctx> {
   planLacksModel?: (seat: string, model: string) => boolean
   /** The profile id a seat is known by, for the seats a refusal names. */
   profileId?: (seat: string) => string
+  /** Why a seat routing keeps out comes back only when somebody acts: no login, or the user's own list. Undefined for the supervisor's. */
+  seatNeeds?: (seat: string) => "signed_out" | "account_excluded" | undefined
   /** The Meridian a refusal names as deciding it; without it, this machine and instance with no port. */
   refusalOrigin?: () => RefusalOrigin
   /** A seat's plan windows from the last usage read, with when it was taken; null when never read. */
@@ -267,9 +271,9 @@ const MAX_CONVERSATIONS = 5_000
 
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "cache-control", "retry-after"] as const
 
-function errorResponse(status: number, type: string, message: string, headers: Record<string, string> = {}, origin?: RefusalOrigin): Response {
-  const error = origin ? { type, message: `${message} ${decidedByNote(origin)}`, code: null, decided_by: origin } : { type, message, code: null }
-  return new Response(JSON.stringify({ error }), {
+function errorResponse(status: number, type: string, message: string, recovery: RefusalRecovery, headers: Record<string, string> = {}, origin?: RefusalOrigin): Response {
+  const error = origin ? { type, message: `${message} ${decidedByNote(origin)}`, decided_by: origin, recovery } : { type, message, recovery }
+  return new Response(JSON.stringify(errorEnvelope("openai", error)), {
     status,
     headers: { "content-type": "application/json", ...headers },
   })
@@ -317,10 +321,12 @@ function inSavedOrder(seats: readonly string[], order: readonly string[]): strin
  * The Codex backend states such refusals as `{"detail": "..."}`, which an
  * OpenAI client does not read: it looks for `error.message` and would show a
  * generic failure instead of the reason. That one shape is re-enveloped, with
- * the backend's status and its own words; anything else is returned verbatim.
+ * the backend's status and its own words; anything else keeps what the backend
+ * sent and gains `error.recovery` (chatgpt/refusalBody.ts).
  * This touches the RESPONSE only, and only on a refusal.
  */
-function refusalResponse(status: number, text: string, headers: Headers): Response {
+function refusalResponse(status: number, text: string, headers: Headers, reason: RecoveryReason): Response {
+  const recovery = recoveryFor(status === 408 || status === 409 || status === 425 ? "upstream_error" : reason)
   let detail: string | undefined
   try {
     const parsed = asRecord(JSON.parse(text) as unknown)
@@ -329,8 +335,8 @@ function refusalResponse(status: number, text: string, headers: Headers): Respon
     detail = undefined
   }
   return detail === undefined
-    ? new Response(text, { status, headers })
-    : errorResponse(status, "invalid_request_error", detail)
+    ? annotateRefusalText(status, text, headers, recovery)
+    : errorResponse(status, "invalid_request_error", detail, recovery)
 }
 
 export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): ChatGptBackend<Ctx> {
@@ -477,7 +483,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       const imageOperation = isImageEndpoint(request.endpoint) ? request.endpoint : undefined
       if (request.endpoint !== "responses" && !imageOperation) {
         return errorResponse(404, "not_found_error",
-          `This model is served by ChatGPT, which Meridian reaches through the Responses and Images APIs only. ${request.route} is not available for it.`)
+          `This model is served by ChatGPT, which Meridian reaches through the Responses and Images APIs only. ${request.route} is not available for it.`, recoveryFor("invalid_request"))
       }
 
       const inbound = await options.inboundRequest(request.context)
@@ -488,12 +494,12 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       } catch {
         parsed = undefined
       }
-      if (!parsed) return errorResponse(400, "invalid_request_error", "Request body must be a JSON object")
+      if (!parsed) return errorResponse(400, "invalid_request_error", "Request body must be a JSON object", recoveryFor("invalid_request"))
       // A debug capture takes every step below and is answered by the capture
       // at the one point the request would leave for OpenAI (src/proxy/SPEC.md).
       const debugCapture = parseDebugCapture(inbound.headers.get(DEBUG_CAPTURE_HEADER) ?? undefined)
-      if (debugCapture.error !== null) return errorResponse(400, "invalid_request_error", debugCapture.error)
-      if (debugCapture.capture && imageOperation) return errorResponse(400, "invalid_request_error", "Meridian debug capture covers the Responses API only")
+      if (debugCapture.error !== null) return errorResponse(400, "invalid_request_error", debugCapture.error, recoveryFor("invalid_request"))
+      if (debugCapture.capture && imageOperation) return errorResponse(400, "invalid_request_error", "Meridian debug capture covers the Responses API only", recoveryFor("invalid_request"))
 
       const model = typeof parsed.model === "string" ? parsed.model : undefined
       const requestSource = inbound.headers.get("x-meridian-source")?.slice(0, 64) || undefined
@@ -652,7 +658,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       }
       const failDispatch = (error: "cancelled" | "upstream_unreachable", diagnostic?: ChatGptDispatchDiagnostic) => {
         settle(null)
-        const response = errorResponse(502, "api_error", "The ChatGPT upstream could not be reached.")
+        const response = errorResponse(502, "api_error", "The ChatGPT upstream could not be reached.",
+          recoveryFor(error === "cancelled" ? "cancelled" : "upstream_error"))
         report({ status: response.status, error, ...diagnostic })
         return response
       }
@@ -679,7 +686,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       const enqueue = (seat: string, onCredits: boolean) => (refusesModel(seat, model) ? sittingOut : queue).push({ seat, onCredits })
       for (const seat of seats) enqueue(seat, onCreditsNow.has(seat))
       const dispatched = new Set<string>()
-      const credentialRefused = new Set<string>()
+      const credentialRefused = new Map<string, SeatUnavailableReason>()
+      const pushRefused = new Set<string>()
       const askSittingOut = !loanerAllows && !anotherSeatHasModel()
       let reserveQueued = false
       for (let next = 0; ; next++) {
@@ -696,7 +704,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         // An expired token may have been rotated by its owner since the last
         // read: look once more before giving up on the seat.
         if (!credential.ok && credential.reason === "expired") credential = await source.credentials(seat, { model, reread: true, spendCredits: onCredits })
-        if (!credential.ok) { reasons.add(credential.reason); credentialRefused.add(seat); continue }
+        if (!credential.ok) { reasons.add(credential.reason); credentialRefused.set(seat, credential.reason); continue }
         clock?.end("meridian.account")
         let authAttemptStartedAt = now()
         dispatched.add(seat)
@@ -750,7 +758,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
             }
             settle(null)
             report({ status: upstream.status, seat, error: "request_refused" })
-            return refusalResponse(upstream.status, text, headersOut)
+            return refusalResponse(upstream.status, text, headersOut, "invalid_request")
           }
 
           if (!sniffed.failure) {
@@ -778,10 +786,10 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
               error: summary.interrupted ?? (summary.outcome && summary.outcome !== "completed" ? `response_${summary.outcome}` : null),
               })
             }
-            const tapped = tapResponsesStream(sniffed.body, onDone, now)
+            const tapped = tapResponsesStream(annotateResponsesStream(sniffed.body, route.kind === "pinned"), onDone, now)
             if (adapted.clientWantsStream) return new Response(tapped, { status: upstream.status, headers: headersOut })
             const final = await aggregateResponsesStream(tapped)
-            if (!final) return errorResponse(502, "api_error", "The ChatGPT stream ended without a final response.")
+            if (!final) return errorResponse(502, "api_error", "The ChatGPT stream ended without a final response.", recoveryFor("upstream_error"))
             return new Response(JSON.stringify(final), { status: 200, headers: { "content-type": "application/json" } })
           }
 
@@ -791,11 +799,14 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           if (failureKind === "transient") {
             settle(null)
             report({ status: upstream.status, seat, error: "transient" })
-            return new Response(sniffed.body, { status: upstream.status, headers: headersOut })
+            const statedWaitMs = parseRetryAfterMs(upstream.headers.get("retry-after"), now())
+            return annotateRefusal(new Response(sniffed.body, { status: upstream.status, headers: headersOut }),
+              recoveryFor("upstream_error", statedWaitMs === null ? null : now() + statedWaitMs))
           }
 
           if (failureKind === "requires_reauth" && credential.account.injectedGeneration) {
             await source.rejectInjected?.(seat, credential.account.injectedGeneration)
+            pushRefused.add(seat)
             reasons.add("requires_reauth")
             void sniffed.body.cancel().catch(() => undefined)
             break
@@ -831,9 +842,9 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       if (loanerAllows) {
         if (modelRefusal) {
           void spent?.body?.cancel().catch(() => {})
-          return fail(refusalResponse(modelRefusal.status, modelRefusal.text, modelRefusal.headers), "request_refused")
+          return fail(refusalResponse(modelRefusal.status, modelRefusal.text, modelRefusal.headers, "model_unavailable"), "request_refused")
         }
-        if (spent && spentKind !== "requires_reauth") return fail(spent, spentKind ?? "refused")
+        if (spent && spentKind !== "requires_reauth") return fail(await annotateRefusal(spent, recoveryFor("loaner_tier")), spentKind ?? "refused")
         void spent?.body?.cancel().catch(() => {})
         return fail(loanerTierResponse(true), "loaner_tier_unavailable")
       }
@@ -843,17 +854,23 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       const benchedMarks = new Map(exhaustion.snapshot().map(mark => [mark.id, mark]))
       const refusedSeats = new Map(refusals.map(refusal => [refusal.seat, refusal]))
       const unroutable = listed.map((seat): NoRoutableProfile => {
-        const named = (reason: NoRoutableReason, resetsAt: number | null) => ({ id: options.profileId?.(seat) ?? seat, reason, resetsAt })
-        if (lacksModel.has(seat)) return named("model_benched", null)
-        if (route.kind === "pool" && route.excluded.has(seat)) return named("excluded", planResetOf(seat))
+        const named = (reason: NoRoutableReason, resetsAt: number | null, end: Pick<NoRoutableProfile, "ends" | "provenAt"> = {}) =>
+          ({ id: options.profileId?.(seat) ?? seat, reason, resetsAt, ...end })
+        // A bench stands until the seat's own reset or Meridian's default wait.
+        const provenAt = planResetOf(seat)
+        if (lacksModel.has(seat)) return named("model_benched", null, { ends: "access_refused" })
+        if (route.kind === "pool" && route.excluded.has(seat)) return named("excluded", planResetOf(seat), { ends: options.seatNeeds?.(seat) })
         const refusal = refusedSeats.get(seat)
-        if (refusal) return named(refusal.kind === "requires_reauth" ? "logged_out" : "spent", refusal.until)
-        if (refusesModel(seat, model)) return named("model_benched", modelRefusedUntil.get(reserveKey(seat, model)) ?? null)
-        if (credentialRefused.has(seat)) return named("logged_out", null)
+        if (refusal) return named(refusal.kind === "requires_reauth" ? "logged_out" : "spent", refusal.until, { provenAt })
+        if (refusesModel(seat, model)) return named("model_benched", modelRefusedUntil.get(reserveKey(seat, model)) ?? null, { provenAt: null })
+        if (pushRefused.has(seat)) return named("spent", planResetOf(seat), { ends: source.expectsPush?.() ? "awaiting_push" : "signed_out" })
+        const refusedCredential = credentialRefused.get(seat)
+        // The credential's owner renews an expired token; only a refused or missing login needs somebody.
+        if (refusedCredential) return named("logged_out", null, refusedCredential === "expired" || refusedCredential === "no_authority" ? { ends: "account_unavailable" } : {})
         const hold = reserveHeld.get(seat)
         if (hold) return named("reserve_held", hold.opensAt)
         const mark = benchedMarks.get(seat)
-        if (mark) return named(mark.reason === "requires_reauth" ? "logged_out" : "spent", mark.until)
+        if (mark) return named(mark.reason === "requires_reauth" ? "logged_out" : "spent", mark.until, { provenAt })
         return named("spent", planResetOf(seat))
       })
       if (route.kind === "pool") {
@@ -862,25 +879,35 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           const reason: NoRoutableReason = view.reason === "disabled" || view.reason === "excluded" ? "excluded"
             : view.reason === undefined || view.reason === "cooling_down" || view.reason === "quota_exhausted" || view.reason === "reserved" ? "spent"
               : "logged_out"
-          unroutable.push({ id: options.profileId?.(view.id) ?? view.id, reason, resetsAt: reason === "spent" ? planResetOf(view.id) : null })
+          const ends = reason === "excluded" ? options.seatNeeds?.(view.id) ?? (view.reason === "disabled" ? "account_excluded" : undefined)
+            : reason === "logged_out" && (view.reason === "expired" || view.reason === "no_authority") ? "account_unavailable" : undefined
+          unroutable.push({ id: options.profileId?.(view.id) ?? view.id, reason, resetsAt: reason === "spent" ? planResetOf(view.id) : null, ends })
         }
       }
       // A pool turn that a seat could take once one frees parks the client:
       // only a pool needing sign-ins everywhere is an error to show instead.
       const parks = route.kind === "pool" && !inbound.signal.aborted && unroutable.some(profile => profile.reason !== "logged_out")
 
+      const statedWaitMs = spent && spentKind !== "requires_reauth" ? parseRetryAfterMs(spent.headers.get("retry-after"), now()) : null
+      /** What ends a refusal that is not the pool's own: no seat at all, the pinned seat, or a pool of sign-ins. */
+      const ending = (): RefusalRecovery => {
+        if (route.kind === "pool" && source.seats().length === 0) return recoveryFor(source.expectsPush?.() ? "awaiting_push" : "no_account")
+        const known = route.kind === "pinned" && unroutable[0] ? boundRecovery(unroutable[0]) : poolRecovery(unroutable)
+        return known.retry_at === null && statedWaitMs !== null ? recoveryFor(known.reason, now() + statedWaitMs) : known
+      }
+
       // A quota refusal of a pinned seat is returned as the provider sent it,
       // keeping its status and stated wait. A refused credential is not: its
       // body means nothing actionable to the client, the reason below does.
       if (spent && spentKind !== "requires_reauth" && !parks) {
         report({ status: spent.status, error: spentKind ?? "refused" })
-        return spent
+        return annotateRefusal(spent, ending())
       }
       void spent?.body?.cancel().catch(() => {})
 
       if (modelRefusal && !(parks && anotherSeatHasModel())) {
         report({ status: modelRefusal.status, seat: modelRefusal.seat, error: "request_refused" })
-        return refusalResponse(modelRefusal.status, modelRefusal.text, modelRefusal.headers)
+        return refusalResponse(modelRefusal.status, modelRefusal.text, modelRefusal.headers, "model_unavailable")
       }
 
       const fallback = await hooks?.onPoolExhausted?.({ ...turn, reasons })
@@ -919,11 +946,11 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         const benchedUntil = exhaustion.snapshot().filter(mark => routable.includes(mark.id)).map(mark => mark.until)
         const opens = [soonestOpening([...reserveHeld.values()]), ...benchedUntil].filter((at): at is number => at !== null)
         const seconds = retryAfterSeconds({ status: 429, resetAtMs: opens.length > 0 ? Math.min(...opens) : null, now: now() })
-        return fail(errorResponse(429, "rate_limit_error", `${message} ${reserveDetail}`, retryAfterHeaders(seconds), decidedBy()), "chatgpt_usage_reserve")
+        return fail(errorResponse(429, "rate_limit_error", `${message} ${reserveDetail}`, ending(), retryAfterHeaders(seconds), decidedBy()), "chatgpt_usage_reserve")
       }
       const response = auth
-        ? errorResponse(401, "authentication_error", message, {}, decidedBy())
-        : quota ? errorResponse(429, "rate_limit_error", message, {}, decidedBy()) : errorResponse(503, "overloaded_error", message, {}, decidedBy())
+        ? errorResponse(401, "authentication_error", message, ending(), {}, decidedBy())
+        : quota ? errorResponse(429, "rate_limit_error", message, ending(), {}, decidedBy()) : errorResponse(503, "overloaded_error", message, ending(), {}, decidedBy())
       return fail(response, auth ? "chatgpt_auth_unavailable" : quota ? "chatgpt_quota_exhausted" : "chatgpt_unavailable")
     },
   }

@@ -19,6 +19,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { configPath, defaultConfigDir } from "../configDir"
 import { setSetting, getSetting, loadSettings } from "../settings"
+import { errorEnvelope, recoveryFor } from "./refusal"
 import { pickStickyProfile, type RoutingMode } from "./routing"
 import { adoptedProfiles, followedActiveProfile, isFollowEnabled } from "./followActive"
 import { liveForcedProfile } from "./forcedProfile"
@@ -429,13 +430,11 @@ export function unknownPinnedProfile(
 
 /** The answer to a request pinned to a profile this instance does not have. */
 export function unknownProfileResponse(profileId: string): Response {
-  return new Response(JSON.stringify({
-    type: "error",
-    error: {
-      type: "unknown_profile",
-      message: `Profile "${profileId}" does not exist on this Meridian; a pinned request is never sent to another account`,
-    },
-  }), { status: 400, headers: { "Content-Type": "application/json" } })
+  return new Response(JSON.stringify(errorEnvelope("anthropic", {
+    type: "unknown_profile",
+    message: `Profile "${profileId}" does not exist on this Meridian; a pinned request is never sent to another account`,
+    recovery: recoveryFor("unknown_profile"),
+  })), { status: 400, headers: { "Content-Type": "application/json" } })
 }
 
 /**

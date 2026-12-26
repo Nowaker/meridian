@@ -25,6 +25,7 @@ import type {
   AnthropicUsage,
 } from "./openai"
 import { mergeAnthropicUsage, parseDataUrlImage, parseDataUrlPdf, totalAnthropicInputTokens } from "./openai"
+import { recoveryFor, recoveryOf } from "./refusal"
 import { createHash } from "node:crypto"
 
 // ---------------------------------------------------------------------------
@@ -770,6 +771,7 @@ export interface AnthropicSseEvent {
   content_block?: { type?: string; id?: string; name?: string; input?: unknown }
   delta?: { type?: string; text?: string; partial_json?: string; thinking?: string; stop_reason?: string }
   usage?: AnthropicUsage
+  error?: { type?: unknown; message?: unknown; recovery?: unknown }
 }
 
 export interface ResponsesSseEmission {
@@ -787,6 +789,7 @@ export function createResponsesSseTranslator(ctx: ResponsesCtx) {
   let usage: AnthropicUsage | undefined
   let createdEmitted = false
   let stopReason: string | undefined
+  let failed = false
 
   // Per-open-block state, keyed by Anthropic block index.
   interface BlockState {
@@ -949,7 +952,26 @@ export function createResponsesSseTranslator(ctx: ResponsesCtx) {
         break
       }
 
+      // A turn that fails after its headers closes with `max_tokens` and an
+      // error; without the error Codex reads a refusal as a truncated answer.
+      case "error": {
+        const { type, message } = event.error ?? {}
+        failed = true
+        out.push(emit("response.failed", {
+          response: responseEnvelope("failed", {
+            output: finalOutput,
+            error: {
+              code: typeof type === "string" ? type : "api_error",
+              message: typeof message === "string" ? message : "Upstream stream error",
+              recovery: recoveryOf(event) ?? recoveryFor("unclassified"),
+            },
+          }),
+        }))
+        break
+      }
+
       case "message_stop": {
+        if (failed) break
         const status = toResponsesStatus(stopReason)
         out.push(emit(status === "incomplete" ? "response.incomplete" : "response.completed", {
           response: responseEnvelope(status, {

@@ -42,8 +42,8 @@ The server and the default Claude request path:
 - `signInFence.ts` owns the process-local sign-in barrier independently of the generation hold. The worker acquires it before observing sign-in idleness so a new claim cannot slip between observation and restart. The aggregate contains no provider, flow or account identity; see the [operator protocol](../../docs/configuration.md#fencing-sign-ins-before-a-restart).
 - Leaf modules (`errors`, `retryAfter`, `toolChanges`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `models`, `tools`,
   `messages`, `profiles`, `profileCli`, `buildInfo`, `updateCheck`,
-  `pluginUpdateCheck`, `sseFailureSniff`) never import `server.ts`, `session/` or `adapter.ts`;
-  `buildInfo`, `retryAfter`, `toolChanges`, `toolInputJson`, `toolResultLimits`, `compactionNote` are additionally pure.
+  `pluginUpdateCheck`, `sseFailureSniff`, `refusal`) never import `server.ts`, `session/` or `adapter.ts`;
+  `buildInfo`, `retryAfter`, `toolChanges`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `refusal` are additionally pure.
 - `query.ts` builds SDK options **through the adapter interface**, never from
   tool constants directly.
 - Meridian attribution headers stay local, including on translated and tool-passthrough requests. Before SDK dispatch, `claudeEgress.ts` removes case-insensitive `x-meridian-*` entries from the effective subprocess `ANTHROPIC_CUSTOM_HEADERS` (one `name: value` per line), preserving unrelated configured headers and profile env.
@@ -114,10 +114,13 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 
 - **Terminal OAuth refusal.** The SDK boundary recognizes the thrown `Claude Code returned an error result: ` followed by one of Claude Code's dead-login sentences, before stderr is appended (`claudeSdkOAuthRefusal.ts`). Wordings Meridian can answer with a renewal of its own (`isExpiredTokenError`) are renewed first and count only when that fails. It does not infer this decision from stderr, from a sentence quoted in other text, or from a refusal about permission, organization or client; a credential precheck counts only when the stored login is proven dead. For pushed access, it first offers the rejected generation to the existing one-shot replacement path. If no safe replacement is used, the refusal remains available to priority routing, subject to the existing no-replay exposure barrier. See [profile routing](./profiles-routing.spec.md).
 
+- **Every error envelope is built with its recovery.** `errorEnvelope` and `errorFrame` (`refusal.ts`) require `recovery`, and `refusal-producers.test.ts` fails on any error literal without one outside the management routes it names. The meaning of the field is in [profile routing](./profiles-routing.spec.md). Errors nothing else handled answer JSON 500 `api_error` in the route's envelope instead of plain text.
+
 - **OpenAI Responses (`/v1/responses`) for Codex** is pure translation
   forwarded in-process to `/v1/messages`, reusing auth, model mapping, sessions
   and the tool loop.
   - The Claude translation path rejects malformed JSON before forwarding. It matches the Messages 400 status, `invalid_request_error` type and `Request body must be valid JSON` message, but uses the OpenAI `{"error":{"type":...,"message":...,"code":null}}` envelope. Bodies must be JSON objects. A non-null `input` must be a string or array, and a non-null `tools` field must be an array. Shape errors use the same 400 envelope and are rejected before SDK dispatch.
+  - A turn that fails after its headers ends with `response.failed` carrying the error and its recovery, not with `response.incomplete`, which Codex reads as a truncated answer.
   - Only developer messages **before** the conversation starts fold into
     `system`; later ones stay in history, because rewriting `system` invalidated
     the whole prompt cache (observed 14/14 collapses).

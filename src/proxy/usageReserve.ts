@@ -19,6 +19,7 @@
  * Pure leaf module: no I/O, and no imports from `server.ts` or `session/`.
  */
 
+import { errorEnvelope, recoveryFor } from "./refusal"
 import { retryAfterBodyFields, retryAfterHeaders, retryAfterSeconds } from "./retryAfter"
 
 export const USAGE_RESERVE_WINDOWS = ["five_hour", "seven_day"] as const
@@ -285,10 +286,9 @@ export function usageReserveView(
  */
 export function usageReserveResponse(message: string, opensAt: number | null, now: number): Response {
   const seconds = retryAfterSeconds({ status: 429, resetAtMs: opensAt, now })
-  return new Response(JSON.stringify({
-    type: "error",
-    error: { type: "rate_limit_error", message, ...retryAfterBodyFields(seconds) },
-  }), {
+  return new Response(JSON.stringify(errorEnvelope("anthropic", {
+    type: "rate_limit_error", message, ...retryAfterBodyFields(seconds), recovery: recoveryFor("account_held", opensAt),
+  })), {
     status: 429,
     headers: { "Content-Type": "application/json", ...retryAfterHeaders(seconds) },
   })

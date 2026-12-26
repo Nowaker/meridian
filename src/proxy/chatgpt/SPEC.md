@@ -30,7 +30,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
 - **Never enters the Claude pipeline:** no Agent SDK, adapter detection, system
   prompt, or plugin hooks, so a Claude-oriented plugin cannot rewrite a GPT
   request. Bodies are adapted only where the Codex backend requires it; the
-  response streams back byte for byte. A GPT model is never answered by Claude
+  response streams back byte for byte, except for `error.recovery` in a failure. A GPT model is never answered by Claude
   (`/v1/messages` returns 404 when ChatGPT is configured).
 - **Client attribution stays local.** Turn events retain the optional client and purpose for request telemetry, including retries and Images requests. Codex request headers are assembled separately and never contain a Meridian header.
 - **Normalize the observed Responses stream label.** ChatGPT has sent successful Responses streams with no media type or as `text/plain; charset=UTF-8`. Label those bodies `text/event-stream` before inspecting them for seat failover, reasoning-summary filtering or output budget enforcement. Other media types, bodyless or unsuccessful responses, and Images replies are not relabeled.
@@ -79,6 +79,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   never live in Claude's profile config. All additions are absent unless
   ChatGPT is enabled, and existing fields keep their meaning
   ([`api-contract`](../../../.agents/references/api-contract.md)).
+- **A provider refusal is handed on with Meridian's reading of it** (`refusalBody.ts`): [`recovery`](../profiles-routing.spec.md#decisions) inside the provider's own `error`, at `response.error.recovery` in a stream's `response.failed`, also one that comes after output. Status, forwarded headers and every other field and frame stay the provider's. A `recovery` in the provider's own body is replaced. A refusal that is no OpenAI error, such as a gateway's page, is told in that shape with its text as the message.
 - Direct Responses requests can opt in to [pre-dispatch route refusal evidence](../profiles-routing.spec.md#cross-provider-evidence). The ChatGPT backend waits until ordinary seat policy has yielded no dispatch; the provider-specific HTTP proof excludes proxy fallback and billing policies, sits outside streaming, and never authenticates an upstream error body as Meridian-local evidence.
 - `chatgpt/migrate/` and `instanceImport/` are CLI-only — **the server never
   imports them**.

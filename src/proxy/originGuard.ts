@@ -39,6 +39,7 @@ import { env } from "../env"
 import { getSetting } from "../settings"
 import { isLoopbackHost } from "./inflight"
 import { normalizePublicUrl } from "./oauthCallbacks"
+import { errorEnvelope, recoveryFor } from "./refusal"
 
 const PROBE_PATHS = ["/profiles/login/status"]
 const PROBE_PREFIXES = ["/sign-in/claude/probe/"]
@@ -151,7 +152,7 @@ export function originAllowed(c: Context, origin: string): boolean {
 }
 
 function refuse(c: Context, code: string, why: string): Response {
-  return c.json({ type: "error", code, error: { type: "permission_error", message: why } }, 403, { "Cache-Control": "no-store" })
+  return c.json({ ...errorEnvelope("anthropic", { type: "permission_error", message: why, recovery: recoveryFor("origin_not_allowed") }), code }, 403, { "Cache-Control": "no-store" })
 }
 
 function isCallbackNavigation(c: Context): boolean {

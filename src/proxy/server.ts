@@ -13,6 +13,8 @@ import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManaged
 import { InjectedAccessTokens, ownChatGptAccess, ownClaudeAccess, type ClaudeAccess, type Injected } from "./injectedAccessTokens"
 import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAccessRefusal } from "./injectedClaudeRefresh"
 import { claudeAuthRefusalOf, ClaudeSdkAuthenticationFailed, ClaudeSdkOAuthRefusal, ClaudeSdkOAuthRejections } from "./claudeSdkOAuthRefusal"
+import { unclassifiedRefusal } from "./unclassifiedRefusal"
+import { errorEnvelope, errorFrame, errorFrameOf, REFUSAL_RECOVERY_CAPABILITY, recoveryFor, recoveryOf, withRecovery, type ErrorShape, type RecoveryReason, type RefusalError, type RefusalRecovery } from "./refusal"
 import { injectedTokenRoutes } from "./injectedTokenRoutes"
 import { heapDiagnostics } from "./heapDiagnostics"
 import { ensureTokenRouteSecret } from "./tokenRouteSecret"
@@ -181,7 +183,7 @@ import { LRUMap } from "../utils/lruMap"
 import { telemetryStore, diagnosticLog, createTelemetryRoutes, landingHtml, renderPrometheusMetrics, resolveTelemetryConfig, telemetryEnvSources, diagnosticLogCapacity, injectedClaudeRefusalMarker } from "../telemetry"
 import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
-import { assistantRefusalOf, refusalCategoryOf, type AssistantRefusal, type RefusalCategory, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
+import { assistantRefusalOf, refusalCategoryOf, type AssistantRefusal, type RefusalCategory, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, type ClassifiedError, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, nextSseFrame, relayStreamAttempt } from "./sseFailureSniff"
 import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryFrameSent, cyberRetryGap, cyberRetryPingMs, firstRefusalError, takeFirstCyberRefusal, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
@@ -344,6 +346,7 @@ import {
 import { decidedByNote, refusalOrigin } from "./refusalOrigin"
 import {
   retryAfterSeconds,
+  extractRetryAfterSeconds,
   retryAfterHeaders,
   retryAfterBodyFields,
   OVERLOADED_RETRY_AFTER_SECONDS,
@@ -611,10 +614,19 @@ interface RequestMeta {
   /** The store the SDK child reads by itself, with access-only custody off. */
   claudeSdkNativeStore?: CredentialStore
   injectedClaude?: Injected<ClaudeAccess>
+  /** What brings `injectedClaude` back once it is refused (claudeInjection). */
+  injectedClaudeEnds?: PushEnds
+  /** Claude Code runs the tools of this request itself, instead of the client (passthrough off). */
+  runsOwnTools?: boolean
+  /** One of them was handed to it: the same request sent again would run it again. */
+  ownToolRan?: boolean
   injectedClaudeRetryRefusal?: InjectedClaudeAccessRefused | ClaudeSdkOAuthRefusal
   /** Set for an `x-meridian-debug: capture` request: the SDK runs against a recorder. */
   debugCapture?: CaptureContext
 }
+
+/** Pushed access that cannot serve: another push is to be expected, or somebody has to sign in. */
+type PushEnds = "awaiting_push" | "signed_out"
 
 interface CacheKeepaliveRegistration {
   key: string
@@ -630,9 +642,17 @@ interface PriorityAttemptExposure {
   rejectedBeforeSdk?: boolean
 }
 
+/** The error of a request no account could take, and its `Retry-After`. */
+interface NoRoutableRefusal {
+  readonly error: RefusalError & Record<string, unknown>
+  readonly retryAfter: number | null
+}
+
 interface HandleMessagesOptions {
   body: any
   forcedProfileId?: string
+  /** The only account this attempt's request may use (a retained route): its failure is not another account's turn. */
+  soleAccount?: boolean
   turnWatchdogSignal?: AbortSignal
   /**
    * The request-wide abort link created by the outer handler. Adopted (not
@@ -1089,13 +1109,13 @@ type PriorityDispatchOptions = {
   }
 }
 
-function classifyBookkeepingFailure(error: unknown, message: string, model?: string) {
-  if (error instanceof LoanerTierUnavailable) return { status: 503, type: "overloaded_error", code: LOANER_TIER_UNAVAILABLE_CODE, message: error.message }
+function classifyBookkeepingFailure(error: unknown, message: string, model?: string): ClassifiedError & { code?: string } {
+  if (error instanceof LoanerTierUnavailable) return { status: 503, type: "overloaded_error", code: LOANER_TIER_UNAVAILABLE_CODE, message: error.message, reason: "loaner_tier" }
   if (error instanceof ManagedClaudeSdkUnavailable) {
-    return { status: 503, type: "overloaded_error", message: error.message }
+    return { status: 503, type: "overloaded_error", message: error.message, reason: "meridian_busy" }
   }
   return error instanceof SessionLifecycleLockError || error instanceof BookkeepingCommitUncertainError
-    ? { status: 503, type: "overloaded_error", message: "Session bookkeeping is unavailable; retry shortly." }
+    ? { status: 503, type: "overloaded_error", message: "Session bookkeeping is unavailable; retry shortly.", reason: "meridian_busy" }
     : classifyError(message, model)
 }
 
@@ -1143,7 +1163,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     ? undefined : withInjectedChatGptSeats(ownChatGptSource, injectedTokens)
   const chatGptEnabled = () => Boolean(ownChatGptSource || (chatGptSource && injectedTokens.hasChatGptInventory()))
   const claudeInjection = async (profile: ResolvedProfile) => {
-    const native = { known: false, injection: undefined }
+    const native = { known: false, injection: undefined, ends: undefined }
     if (profile.type !== "claude-max" || injectedTokens.claude(profile.id).state === "missing") return native
     const store = credentialStoreForProfile(profile)
     const own = store ? await ownClaudeCredentialEvidence(store) : undefined
@@ -1151,7 +1171,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const useNative = candidate.state === "expired"
       ? (isCredentialsReadOnly() ? own?.unexpired : own?.presence !== "absent")
       : own?.live
-    return useNative || candidate.state === "missing" ? native : { known: true, injection: candidate.injection }
+    if (useNative || candidate.state === "missing") return native
+    // On a read-only process a lapsed login of its own comes back too: the process that owns it renews it.
+    const ends: PushEnds = injectedTokens.expectsPush() || own?.live ? "awaiting_push" : "signed_out"
+    return { known: true, injection: candidate.injection, ends }
   }
   setProxyLogSilent(finalConfig.silent)
   const serverVersion = finalConfig.version ?? "unknown"
@@ -1813,12 +1836,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   scheduleForcedExpiry()
 
   const suppressProxyNotesHeader = "x-meridian-suppress-proxy-notes"
-  /** Which error envelope a public route speaks. */
-  type ErrorShape = "anthropic" | "openai"
-  const errorEnvelope = (shape: ErrorShape, type: string, message: string) =>
-    shape === "anthropic"
-      ? { type: "error", error: { type, message } }
-      : { error: { type, message, code: null } }
   const DRAIN_MESSAGE = "Meridian is shutting down and is not accepting new requests. Retry against another instance."
   /** Every transient 503/529 Meridian raises itself — drain, unavailable
    *  durable state, a contended cross-process turn — clears in seconds rather
@@ -1829,7 +1846,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // Anthropic one here would make the drain 503 the single reply on that route
   // a Codex-style client cannot parse the way it parses everything else.
   const drainingResponse = (shape: ErrorShape = "anthropic"): Response =>
-    new Response(JSON.stringify(errorEnvelope(shape, "overloaded_error", DRAIN_MESSAGE)), {
+    new Response(JSON.stringify(errorEnvelope(shape, { type: "overloaded_error", message: DRAIN_MESSAGE, recovery: recoveryFor("restarting") })), {
       status: 503,
       headers: {
         "Content-Type": "application/json",
@@ -1841,7 +1858,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     })
 
   const cancelledResponse = (shape: ErrorShape = "anthropic") => new Response(
-    JSON.stringify(errorEnvelope(shape, "request_cancelled", "The request was cancelled")),
+    JSON.stringify(errorEnvelope(shape, { type: "request_cancelled", message: "The request was cancelled", recovery: recoveryFor("cancelled") })),
     { status: 499, headers: { "Content-Type": "application/json" } },
   )
 
@@ -1974,7 +1991,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
    * collapsed two contracts a caller must be able to act on: the drain 503
    * lost its `x-meridian-draining` header, and the session-conflict 400 —
    * "your history is stale, refetch it" — arrived as an opaque upstream fault
-   * that a gateway would retry or fail over instead of resolving.
+   * that a gateway would retry or fail over instead of resolving. `recovery`
+   * goes along for the same reason; the other fields stay behind.
    */
   async function relayInnerError(
     internalRes: Response,
@@ -1983,17 +2001,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const errBody = await internalRes.text()
     let innerType: string | undefined
     let innerMessage: string | undefined
+    let recovery: RefusalRecovery | undefined
     try {
       const parsed = JSON.parse(errBody) as { error?: { type?: string; code?: string; message?: string; reason?: unknown } }
+      recovery = recoveryOf(parsed)
       if (parsed?.error?.code === LOANER_TIER_UNAVAILABLE_CODE) {
         const confirmedEmpty = internalRes.status === 503 && parsed.error.reason === "tier_empty" &&
           internalRes.headers.get(LOANER_TIER_REFUSAL_HEADER) === "tier_empty"
-        return loanerTierResponse(shape === "openai", confirmedEmpty ? "tier_empty" : undefined)
+        return loanerTierResponse(shape === "openai", confirmedEmpty ? "tier_empty" : undefined, recovery?.kind === "request" ? "invalid_request" : "loaner_tier")
       }
       innerType = parsed?.error?.type
       innerMessage = parsed?.error?.message
     } catch { /* not JSON — fall back to the raw text */ }
-    const payload = errorEnvelope(shape, innerType ?? "upstream_error", innerMessage ?? errBody)
+    const payload = errorEnvelope(shape, { type: innerType ?? "upstream_error", message: innerMessage ?? errBody, recovery: recovery ?? unclassifiedRefusal(errBody) })
     const headers: Record<string, string> = { "Content-Type": "application/json" }
     const drainingHeader = internalRes.headers.get("x-meridian-draining")
     if (drainingHeader) headers["x-meridian-draining"] = drainingHeader
@@ -2037,11 +2057,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const store = requestMeta.claudeSdkCredentialStore
     const injection = requestMeta.injectedClaude
     const stageClock = currentStageClock()
-    const loanerDispatchAllowed = requestMeta.loanerDispatchAllowed
+    const common = {
+      stageClock, loanerDispatchAllowed: requestMeta.loanerDispatchAllowed,
+      onOwnTool: requestMeta.runsOwnTools ? () => { requestMeta.ownToolRan = true } : undefined,
+    }
     // A debug capture never hands the child a real credential.
-    const custody = requestMeta.debugCapture ? { debugCapture: requestMeta.debugCapture, stageClock, loanerDispatchAllowed }
-      : injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined }, stageClock, loanerDispatchAllowed }
-      : store ? { managedAccess: { store }, stageClock, loanerDispatchAllowed } : { nativeStore: requestMeta.claudeSdkNativeStore, stageClock, loanerDispatchAllowed }
+    const custody = requestMeta.debugCapture ? { debugCapture: requestMeta.debugCapture, ...common }
+      : injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined }, ...common }
+      : store ? { managedAccess: { store }, ...common } : { nativeStore: requestMeta.claudeSdkNativeStore, ...common }
     if (!keepalive) {
       try {
         yield* runGatedSdkQuery(params, signal, lease, mode, activeLocators, custody)
@@ -2103,7 +2126,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly nativeStore?: CredentialStore; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock; readonly loanerDispatchAllowed?: () => boolean } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly nativeStore?: CredentialStore; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock; readonly loanerDispatchAllowed?: () => boolean; readonly onOwnTool?: () => void } = {},
   ) {
     // Explicit, not read from AsyncLocalStorage: a keepalive beat's timer
     // inherits the context of the turn that scheduled it.
@@ -2232,6 +2255,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           explicitAuthRefusal = lastRetryReported401 || message.message.content.some(block => block.type === "text" && isExplicitClaudeAccessRefusal(block.text))
           throw new Error("Claude SDK authentication failed")
         }
+        // Claude Code hands a call over before it runs it. Searching its own tool list or stating a structured answer changes nothing.
+        if (custody.onOwnTool && message.type === "assistant" && message.message.content.some(block =>
+          block.type === "tool_use" && block.name !== "ToolSearch" && block.name !== "StructuredOutput")) custody.onOwnTool()
         yield message
       }
     } catch (error) {
@@ -2497,12 +2523,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const path = new URL(c.req.url).pathname
     const canonical = loanerCanonicalPath(c.req.method, path)
     if ((canonical || c.req.header(LOANER_TIER_HEADER) !== undefined) && !loanerTierFor(c.req.raw)) {
-      const error = { type: "invalid_request_error", message: `Use ${LOANER_TIER_HEADER}: prioritized or unrestricted on a supported ${LOANER_TIER_PREFIX} path` }
-      return c.json(canonical?.endsWith("/messages") || path.endsWith("/messages") ? { type: "error", error } : { error }, 400)
+      const error = { type: "invalid_request_error", message: `Use ${LOANER_TIER_HEADER}: prioritized or unrestricted on a supported ${LOANER_TIER_PREFIX} path`, recovery: recoveryFor("invalid_request") }
+      return c.json(canonical?.endsWith("/messages") || path.endsWith("/messages") ? errorEnvelope("anthropic", error) : { error }, 400)
     }
-    if (canonical && c.req.header("x-meridian-profile") !== undefined) return loanerTierResponse(!canonical.endsWith("/messages"))
+    if (canonical && c.req.header("x-meridian-profile") !== undefined) return loanerTierResponse(!canonical.endsWith("/messages"), undefined, "invalid_request")
     await next()
     if (!canonical && c.res.headers.has(LOANER_TIER_REFUSAL_HEADER)) c.header(LOANER_TIER_REFUSAL_HEADER, undefined)
+  })
+
+  // What nothing else answered: Hono's own 500, in the envelope a client can read.
+  app.onError((error, c) => {
+    if ("getResponse" in error) return error.getResponse()
+    console.error(error)
+    const shape: ErrorShape = /\/(?:responses|images\/\w+)$/.test(c.req.path) ? "openai" : "anthropic"
+    return c.json(errorEnvelope(shape, { type: "api_error", message: "Internal Server Error", recovery: unclassifiedRefusal(String(error)) }), 500)
   })
 
   // Separate provider routes; Claude retains all existing paths and semantics.
@@ -2750,6 +2784,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return findCooldownReset(profileCooldownWindows(profileId), now)
   }
 
+  /**
+   * When the account's last refusal ends, as far as anything but Meridian's
+   * own default says: the reset Anthropic named or reported for the refused
+   * window, else the reset of a window known to be spent.
+   */
+  function provenReset(profileId: string, now: number): number | null {
+    const diagnosis = spentProfiles.get(profileId)?.diagnosis
+    return diagnosis?.reported && (diagnosis.resetsAt ?? 0) > now ? diagnosis.resetsAt : knownUsageReset(profileId, now)
+  }
+
   /** `observedResetAtMs`, else the reset of a spent window in the cached usage snapshot. */
   function knownUsageReset(profileId: string, now: number): number | null {
     const cached = (peekOAuthUsage(profileId)?.windows ?? []).map(w => ({
@@ -2849,6 +2893,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const excluded = new Set(input.excluded ?? routingExcludedProfileIds())
     const held = new Set(routingHeldProfileIds())
     const preserved = cybersecPreservedProfileIds()
+    const byUser = new Set(canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), userRoutingExcludedProfileIds()))
     const now = Date.now()
     const benchedUntil = new Map(priorityExhaustion.snapshot().map(e => [e.id, e.until]))
     const modelBenchedUntil = new Map(priorityExhaustion.modelSnapshot()
@@ -2856,7 +2901,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       .map(e => [e.id, e.until]))
     return getEffectiveProfiles(finalConfig.profiles).flatMap(({ id }): NoRoutableProfile[] => {
       if (input.outside?.(id)) return []
-      if (excluded.has(id)) return [{ id, reason: "excluded", resetsAt: preserved.has(id) ? null : knownUsageReset(id, now) }]
+      if (excluded.has(id)) return [{ id, reason: "excluded", resetsAt: preserved.has(id) ? null : knownUsageReset(id, now),
+        ...(byUser.has(id) ? { ends: "account_excluded" as const } : {}) }]
       if (held.has(id)) return [{ id, reason: "held", resetsAt: knownUsageReset(id, now) }]
       if (input.noCvp?.(id)) return [{ id, reason: "no_cvp", resetsAt: null }]
       const reserve = input.reserveHold(id)
@@ -2864,9 +2910,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const weekly = input.weeklyHolds?.get(id)
       if (weekly) return [{ id, reason: "weekly_held", resetsAt: weekly.until ?? null }]
       const spentUntil = benchedUntil.get(id)
-      if (spentUntil !== undefined) return [{ id, reason: "spent", resetsAt: spentUntil }]
+      if (spentUntil !== undefined) return [{ id, reason: "spent", resetsAt: spentUntil, provenAt: provenReset(id, now) }]
       const modelUntil = modelBenchedUntil.get(id)
-      if (modelUntil !== undefined) return [{ id, reason: "model_benched", resetsAt: modelUntil }]
+      if (modelUntil !== undefined) return [{ id, reason: "model_benched", resetsAt: modelUntil, provenAt: provenReset(id, now) }]
       if (input.extraUsageOff?.(id)) return [{ id, reason: "extra_usage_off", resetsAt: earliestPlanReset([id], now) }]
       return []
     })
@@ -2885,7 +2931,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     reason: string
     lastTried: string | null
     profiles: NoRoutableProfile[]
-  }): { error: Record<string, unknown>; retryAfter: number | null } {
+  }): NoRoutableRefusal {
     const spent = input.lastTried && input.reason !== "authentication_error" ? spentProfiles.get(input.lastTried) : undefined
     const event = failoverEvents.poolExhausted({
       profile: input.lastTried ?? input.profiles[0]?.id ?? "",
@@ -2929,8 +2975,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (recovered) claudeLog("routing.pool_recovered", { incidentId: recovered.incidentId, profile: profileId })
   }
 
-  function noRoutableAccountResponse(refusal: { error: Record<string, unknown>; retryAfter: number | null }): Response {
-    return new Response(JSON.stringify({ type: "error", error: refusal.error }), {
+  function noRoutableAccountResponse(refusal: NoRoutableRefusal): Response {
+    return new Response(JSON.stringify(errorEnvelope("anthropic", refusal.error)), {
       status: 429,
       headers: { "content-type": "application/json", ...retryAfterHeaders(refusal.retryAfter) },
     })
@@ -3067,10 +3113,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const retryAt = claudeSdkOAuthRejections.retryAt(candidate, credential, Date.now())
       const signal = requestAbortLink?.controller.signal ?? options.context.req.raw.signal
       if (retryAt !== undefined && !signal.aborted) {
-        exposure.oauthRefusal = { id: candidate, reason: access.known ? "awaiting_push" : "logged_out", resetsAt: retryAt }
-        const inner = options.context.json({ type: "error", error: {
+        exposure.oauthRefusal = { id: candidate, reason: access.known ? "awaiting_push" : "logged_out", resetsAt: retryAt, provenAt: null, ends: access.ends }
+        const inner = options.context.json(errorEnvelope("anthropic", {
           type: "authentication_error", message: "Claude SDK OAuth session expired and could not be refreshed",
-        } }, 401)
+          recovery: recoveryFor(!options.retainOnly ? "account_ruled_out" : access.ends ?? "signed_out"),
+        }), 401)
         return { inner, exposure }
       }
     }
@@ -3096,6 +3143,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           || (options.currentProfileId !== undefined && candidate !== options.currentProfileId)),
       priorityPublication,
       priorityAttemptExposure: exposure,
+      soleAccount: options.retainOnly,
     })
     return { inner, exposure }
   }
@@ -3220,12 +3268,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     },
   ): Promise<Response> {
     const encoder = new TextEncoder()
-    const errorFrame = (payload: unknown): Uint8Array =>
-      encoder.encode(`event: error\ndata: ${JSON.stringify(payload)}\n\n`)
-    const unavailableFrame = () => errorFrame({
-      type: "error",
-      error: { type: "overloaded_error", message: "Durable priority attempt state is unavailable", retry_after: OVERLOADED_RETRY_AFTER_SECONDS },
-    })
+    const unavailableFrame = () => encoder.encode(errorFrame({
+      type: "overloaded_error", message: "Durable priority attempt state is unavailable", retry_after: OVERLOADED_RETRY_AFTER_SECONDS,
+      recovery: recoveryFor("meridian_busy"),
+    }))
 
     // Abort the request-wide link, not just a reader that may not exist yet.
     const requestAbort = options.requestAbortLink ?? linkRequestAbort(options.context.req.raw.signal)
@@ -3351,7 +3397,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             return
           }
           if (!isCancelled() && lastError !== null) {
-            await enqueue(errorFrame(refusal ? { type: "error", error: refusal.error } : lastError))
+            await enqueue(encoder.encode(errorFrameOf(refusal ? errorEnvelope("anthropic", refusal.error) : endOfPool(options, lastError))))
           }
         } catch (error) {
           failedUnexpectedly = true
@@ -3361,11 +3407,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           claudeLog("error.unhandled", { error: errMsg })
           if (!isCancelled()) {
             const classified = classifyBookkeepingFailure(error, errMsg)
-            await enqueue(errorFrame({
-              type: "error",
-              error: { type: classified.type, message: classified.message,
-                ...retryAfterBodyFields(retryAfterSeconds({ status: classified.status })) },
-            }))
+            await enqueue(encoder.encode(errorFrame({
+              type: classified.type, message: classified.message,
+              ...retryAfterBodyFields(retryAfterSeconds({ status: classified.status })),
+              recovery: classified.reason === "unclassified" ? unclassifiedRefusal(errMsg, options.requestMeta.requestId) : recoveryFor(classified.reason),
+            })))
           }
         } finally {
           if (failedUnexpectedly) requestAbort.abort("priority relay failed")
@@ -3397,6 +3443,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     })
     responseCompletions.set(response, outerCompletion)
     return response
+  }
+
+  /**
+   * The last account's error, for a pool that ran out without a pool refusal.
+   * Each attempt could only say that the next account was to be tried; a
+   * retained route has said what its one account needs. What else ends here
+   * is a loaner tier, or accounts that all refused for billing.
+   */
+  function endOfPool(options: PriorityDispatchOptions, lastError: unknown): unknown {
+    return options.retainOnly ? lastError : withRecovery(lastError, recoveryFor(options.loanerAllows ? "loaner_tier" : "billing"))
   }
 
   function mergeOAuthRefusals(profiles: NoRoutableProfile[], oauthRefusals: ReadonlyMap<string, NoRoutableProfile>): NoRoutableProfile[] {
@@ -3956,7 +4012,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (!sink.isCancelled()) {
           await send(phase === "gap" ? splice.firstHeld()
             : phase === "second" ? splice.retryEnd().frames
-            : [`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "api_error", message: "The answer could not be completed" } })}`])
+            : [errorFrame({ type: "api_error", message: "The answer could not be completed",
+                recovery: unclassifiedRefusal(String(error), requestMeta.requestId) }).trimEnd()])
         }
         settle(phase === "second" ? "cut" : "crashed")
         requestAbort?.abort("cyber retry relay failed")
@@ -3994,6 +4051,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return options.requestAbortLink?.controller.signal ?? c.req.raw.signal
   }
 
+  /** The durable routing record cannot take this turn: busy or unreadable, or it never will (`needs_new_message`). */
+  function durableStateUnavailable(c: Context, part: "attempt" | "session" | "routing", reason: "meridian_busy" | "needs_new_message" | "account_unavailable"): Response {
+    return c.json(errorEnvelope("anthropic", {
+      type: "overloaded_error", message: `Durable priority ${part} state is unavailable`, recovery: recoveryFor(reason),
+    }), 503, TRANSIENT_RETRY_AFTER_HEADERS)
+  }
+
   async function dispatchPriority(options: PriorityDispatchOptions): Promise<Response> {
     let attemptOwnerToken: string | undefined
     if (options.durableRoute && options.publicationTurn) {
@@ -4007,10 +4071,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           admissionSignal: options.requestAbortLink?.controller.signal ?? options.context.req.raw.signal,
         })
         if (!claim) {
-          return options.context.json({
-            type: "error",
-            error: { type: "overloaded_error", message: "Durable priority attempt state is unavailable" },
-          }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
+          // An attempt on record refuses this same signed turn for good; only
+          // a newer human message may start another (claimPriorityAttempt).
+          const route = lookupPriorityAssignmentResult(options.durableRoute.routeKey)
+          const attempted = route.status !== "error" && route.attempt !== undefined
+          return durableStateUnavailable(options.context, "attempt", attempted ? "needs_new_message" : "meridian_busy")
         }
         attemptOwnerToken = claim.ownerToken
       } catch (error) {
@@ -4018,10 +4083,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           routeKey: options.durableRoute.routeKey,
           error: error instanceof Error ? error.message : String(error),
         })
-        return options.context.json({
-          type: "error",
-          error: { type: "overloaded_error", message: "Durable priority attempt state is unavailable" },
-        }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
+        return durableStateUnavailable(options.context, "attempt", "meridian_busy")
       }
     }
     const settleAttempt = async (disposition: "release" | "block"): Promise<boolean> => {
@@ -4039,10 +4101,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return false
       }
     }
-    const unavailableAttemptResponse = (): Response => options.context.json({
-      type: "error",
-      error: { type: "overloaded_error", message: "Durable priority attempt state is unavailable" },
-    }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
+    const unavailableAttemptResponse = (): Response => durableStateUnavailable(options.context, "attempt", "meridian_busy")
 
     let lastError: unknown = null
     let lastStatus = 429
@@ -4165,7 +4224,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       status: lastStatus,
       resetAtMs: earliestPoolReset,
     })
-    return new Response(JSON.stringify(lastError), {
+    return new Response(JSON.stringify(endOfPool(options, lastError)), {
       status: lastStatus,
       headers: { "content-type": "application/json", ...retryAfterHeaders(poolRetryAfter) },
     })
@@ -4202,7 +4261,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   app.post("/login", async (c) => {
     c.header("Cache-Control", "no-store")
     if (authEnabled() && !isSameOriginCookieWrite(c.req.raw)) {
-      return c.json({ type: "error", error: { type: "forbidden_error", message: "Sign-in requires a same-origin request" } }, 403)
+      return c.json(errorEnvelope("anthropic", { type: "forbidden_error", message: "Sign-in requires a same-origin request", recovery: recoveryFor("origin_not_allowed") }), 403)
     }
     let form: Record<string, unknown> = {}
     try {
@@ -4225,7 +4284,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   app.post("/logout", (c) => {
     c.header("Cache-Control", "no-store")
     if (!isSameOriginCookieWrite(c.req.raw)) {
-      return c.json({ type: "error", error: { type: "forbidden_error", message: "Sign-out requires a same-origin request" } }, 403)
+      return c.json(errorEnvelope("anthropic", { type: "forbidden_error", message: "Sign-out requires a same-origin request", recovery: recoveryFor("origin_not_allowed") }), 403)
     }
     adminSessions.revoke(c.req.header("cookie"))
     deleteCookie(c, LOGIN_COOKIE, logoutCookieOptions(isSecureCookieRequest(c.req.raw)))
@@ -4246,8 +4305,54 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const resetsAt = claudeSdkOAuthRejections.record(profileId, credential, now)
       if (options.priorityAttemptExposure) options.priorityAttemptExposure.oauthRefusal = {
         id: profileId, reason: credential?.kind === "injected" ? "awaiting_push" : "logged_out",
-        resetsAt,
+        resetsAt, provenAt: null,
+        ...(credential?.kind === "injected" ? { ends: requestMeta.injectedClaudeEnds } : {}),
       }
+    }
+    /**
+     * What a failed attempt means for the client. A failure of the account
+     * itself is settled by who chose it: pool work goes to another account on
+     * its next request, while a pin, a retained route and the modes without a
+     * pool stay on the one that failed. Whatever comes back by itself invites
+     * the same request again, which a tool Claude Code already ran forbids.
+     */
+    const failureRecovery = (failure: Parameters<typeof attemptRecovery>[0]): RefusalRecovery => {
+      const recovery = attemptRecovery(failure)
+      return requestMeta.ownToolRan && (recovery.kind === "retry" || recovery.kind === "wait") ? recoveryFor("tool_already_ran") : recovery
+    }
+    const attemptRecovery = (failure: {
+      readonly error: unknown
+      readonly message: string
+      readonly classified: { readonly type: string; readonly reason?: RecoveryReason }
+      readonly profileId: string | undefined
+      readonly safeguardRefusal?: boolean
+    }): RefusalRecovery => {
+      const { error, classified, profileId } = failure
+      if (classified.type === "request_cancelled") return recoveryFor("cancelled")
+      const exposure = options.priorityAttemptExposure
+      const pooled = exposure !== undefined && !options.soleAccount
+      const login = claudeAuthRefusalOf(error)
+      const pushed = requestMeta.injectedClaude !== undefined &&
+        (error instanceof ClaudeSdkOAuthRefusal || error instanceof ClaudeSdkAuthenticationFailed || error instanceof InjectedClaudeAccessRefused)
+      const accountFailure = login === "login" || pushed || isAccountFailoverError(classified.type)
+      // A signed turn's attempt stays on record unless the pool moves it on,
+      // and refuses the same turn sent again (claimPriorityAttempt).
+      if (options.priorityPublication && !exposure?.rejectedBeforeSdk && (exposure?.committed || !accountFailure)) {
+        return recoveryFor("needs_new_message")
+      }
+      if (failure.safeguardRefusal) return recoveryFor("safeguard_refusal")
+      if (accountFailure && pooled) return recoveryFor("account_ruled_out")
+      if (pushed) return recoveryFor(requestMeta.injectedClaudeEnds ?? "awaiting_push")
+      if (login === "login") return recoveryFor("signed_out")
+      if (login === "transient") return recoveryFor("upstream_error")
+      if (isQuotaRefusal(classified.type)) {
+        const now = Date.now()
+        const statedWait = extractRetryAfterSeconds(failure.message)
+        return recoveryFor("account_spent", (profileId ? provenReset(profileId, now) : null) ?? (statedWait === null ? null : now + statedWait * 1000))
+      }
+      if (login === "access" && classified.reason === "unclassified") return recoveryFor("access_refused")
+      return classified.reason === undefined || classified.reason === "unclassified"
+        ? unclassifiedRefusal(failure.message, requestMeta.requestId) : recoveryFor(classified.reason)
     }
     // Cyber retry routing, its pool hops included, is cvp work whatever the
     // request's own header says.
@@ -4675,7 +4780,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Validate required fields
         if (!Array.isArray(body.messages)) {
           return c.json(
-            { type: "error", error: { type: "invalid_request_error", message: "messages: Field required" } },
+            errorEnvelope("anthropic", { type: "invalid_request_error", message: "messages: Field required", recovery: recoveryFor("invalid_request") }),
             400
           )
         }
@@ -4686,7 +4791,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // with a cryptic 500. See issue #450.
         if (body.messages.length === 0) {
           return c.json(
-            { type: "error", error: { type: "invalid_request_error", message: "messages: Cannot be empty — at least one message is required" } },
+            errorEnvelope("anthropic", { type: "invalid_request_error", message: "messages: Cannot be empty — at least one message is required", recovery: recoveryFor("invalid_request") }),
             400
           )
         }
@@ -4706,7 +4811,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const serverTools = detectServerTools(body.tools)
         if (serverTools.length > 0) {
           return c.json(
-            { type: "error", error: { type: "invalid_request_error", message: serverToolErrorMessage(serverTools) } },
+            errorEnvelope("anthropic", { type: "invalid_request_error", message: serverToolErrorMessage(serverTools), recovery: recoveryFor("invalid_request") }),
             400
           )
         }
@@ -4714,7 +4819,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const parsedOutputFormat = parseOutputFormat(body.output_config, body.tools)
         if (!parsedOutputFormat.ok) {
           return c.json(
-            { type: "error", error: { type: "invalid_request_error", message: parsedOutputFormat.message } },
+            errorEnvelope("anthropic", { type: "invalid_request_error", message: parsedOutputFormat.message, recovery: recoveryFor("invalid_request") }),
             400
           )
         }
@@ -4750,19 +4855,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // lists; a pin to a holder is refused below.
         const requirements = options.cyberRoute ? CYBER_ROUTE_REQUIREMENTS : parseRoutingRequirements(c.req.header(ROUTING_REQUIRE_HEADER))
         if (requirements.error !== null) {
-          return c.json({ type: "error", error: { type: "invalid_request_error", message: requirements.error } }, 400)
+          return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: requirements.error, recovery: recoveryFor("invalid_request") }), 400)
         }
         const cyberRetryHeader = parseCyberRetryHeader(c.req.header(CYBER_RETRY_HEADER))
         if (!cyberRetryHeader.ok) {
-          return c.json({ type: "error", error: { type: "invalid_request_error", message: cyberRetryHeader.error } }, 400)
+          return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: cyberRetryHeader.error, recovery: recoveryFor("invalid_request") }), 400)
         }
         const debugCapture = parseDebugCapture(c.req.header(DEBUG_CAPTURE_HEADER))
         if (debugCapture.error !== null) {
-          return c.json({ type: "error", error: { type: "invalid_request_error", message: debugCapture.error } }, 400)
+          return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: debugCapture.error, recovery: recoveryFor("invalid_request") }), 400)
         }
         const preservation = resolveCybersecPreservation(c.req.header(CYBERSEC_PRESERVATION_HEADER), cybersecPreservationDefault())
         if (preservation.error !== null) {
-          return c.json({ type: "error", error: { type: "invalid_request_error", message: preservation.error } }, 400)
+          return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: preservation.error, recovery: recoveryFor("invalid_request") }), 400)
         }
         const cvpModel = typeof body.model === "string" ? body.model : ""
         // Cyber retry routing, its pool hops included, is plain cvp work: the
@@ -4772,12 +4877,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const applyLocalReserves = loanerTier !== "unrestricted"
         const requestReserveHold: typeof claudeReserveHold = (id, reserves, now, refresh) =>
           applyLocalReserves ? claudeReserveHold(id, reserves, now, refresh) : null
-        const refuseLoanerTier = () => {
+        const refuseLoanerTier = (recovery: "loaner_tier" | "invalid_request" = "loaner_tier") => {
           if (options.priorityAttemptExposure) options.priorityAttemptExposure.loanerRefused = true
-          return loanerTierResponse(false)
+          return loanerTierResponse(false, undefined, recovery)
         }
         const rawPin = c.req.header("x-meridian-profile")
-        if (loanerTier && (warmProfileId || rawPin !== undefined)) return refuseLoanerTier()
+        if (loanerTier && (warmProfileId || rawPin !== undefined)) return refuseLoanerTier("invalid_request")
         const unpinnedWork = !warmProfileId && !options.forcedProfileId && !c.req.header("x-meridian-profile")
         const requireCvp = requirements.cvp && unpinnedWork
         const requireRestricted = requirements.restricted && unpinnedWork
@@ -4845,7 +4950,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             profiles,
           }))
         }
-        const refuseInjectionExpired = (profileIds: readonly string[]): Response => {
+        const refuseInjectionExpired = async (profileIds: readonly string[]): Promise<Response> => {
           claudeLog("injected_access.unavailable", { reason: "no_usable_snapshot", profiles: profileIds })
           const resetsAt = Date.now() + INJECTION_PUSH_WAIT_MS
           return noRoutableAccountResponse(noRoutableAccount({
@@ -4855,7 +4960,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             lead: "the access token pushed for each profile has expired or was refused, and no newer push has arrived",
             reason: "awaiting_push",
             lastTried: null,
-            profiles: profileIds.map(id => ({ id, reason: "awaiting_push", resetsAt })),
+            profiles: await Promise.all(profileIds.map(async (id): Promise<NoRoutableProfile> => ({ id, reason: "awaiting_push", resetsAt, provenAt: null,
+              ends: (await claudeInjection(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id))).ends }))),
           }))
         }
         if (restrictedIds && restrictedIds.size === 0) {
@@ -5045,12 +5151,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // retaining or adopting an OpenCode route with a colliding ID.
                 const routeKey = `${adapter.name}:${adapterSessionId}`
                 const routeResult = lookupPriorityAssignmentResult(routeKey)
-                if (routeResult.status === "error") {
-                  return c.json({
-                    type: "error",
-                    error: { type: "overloaded_error", message: "Durable priority routing state is unavailable" },
-                  }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
-                }
+                if (routeResult.status === "error") return durableStateUnavailable(c, "routing", "meridian_busy")
                 if (routeResult.status === "found") {
                   durableRoute = { routeKey, expectedGeneration: routeResult.generation }
                   assignment = {
@@ -5087,33 +5188,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     }
                   }
                   const mapped = lookupSharedSessionResult(routeResult.assignment.mappingKey)
-                  if (mapped.status === "error") {
-                    return c.json({
-                      type: "error",
-                      error: { type: "overloaded_error", message: "Durable priority session state is unavailable" },
-                    }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
-                  }
+                  if (mapped.status === "error") return durableStateUnavailable(c, "session", "meridian_busy")
                   routeMappingIsCurrent = mapped.status === "found"
                     && mapped.generation === routeResult.assignment.mappingGeneration
                   if (!routeMappingIsCurrent) {
                     // Never resume an unproved mapping generation. Only a fresh,
                     // trusted human-turn proof may atomically repair authority;
                     // unsigned/internal work retains the route and fails closed.
-                    if (!promotionTurn) {
-                      return c.json({
-                        type: "error",
-                        error: { type: "overloaded_error", message: "Durable priority session state is unavailable" },
-                      }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
-                    }
+                    if (!promotionTurn) return durableStateUnavailable(c, "session", "needs_new_message")
                     durableRoute = { ...durableRoute, forceFreshReplay: true }
                   }
                 } else if (routeResult.attempt && !trustedTurn) {
                   // An absent route can still carry a durable uncertain-attempt
                   // blocker. Missing/invalid identity cannot bypass it.
-                  return c.json({
-                    type: "error",
-                    error: { type: "overloaded_error", message: "Durable priority attempt state is unavailable" },
-                  }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
+                  return durableStateUnavailable(c, "attempt", "needs_new_message")
                 } else if (trustedTurn) {
                   durableRoute = { routeKey, expectedGeneration: routeResult.generation }
                   publicationTurn = trustedTurn
@@ -5129,12 +5217,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     for (const id of configuredOrder) {
                       for (const sessionId of new Set([rootSessionId ?? adapterSessionId, adapterSessionId])) {
                         const mapped = lookupSharedSessionResult(mappingKeyOn(id, sessionId))
-                        if (mapped.status === "error") {
-                          return c.json({
-                            type: "error",
-                            error: { type: "overloaded_error", message: "Durable priority session state is unavailable" },
-                          }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
-                        }
+                        if (mapped.status === "error") return durableStateUnavailable(c, "session", "meridian_busy")
                         if (mapped.status === "found") {
                           lastUsed.set(id, Math.max(lastUsed.get(id) ?? 0, mapped.session.lastUsedAt))
                         }
@@ -5182,10 +5265,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               }
               if (retainOnlyProfile !== undefined && !eligibleOrder.includes(retainOnlyProfile)) {
                 if (loanerTier) return refuseLoanerTier()
-                return c.json({
-                  type: "error",
-                  error: { type: "overloaded_error", message: "Durable priority routing state is unavailable" },
-                }, 503, TRANSIENT_RETRY_AFTER_HEADERS)
+                return durableStateUnavailable(c, "routing", "account_unavailable")
               }
               // An account-shaped error after dispatch cannot attest that the request was unsent.
               const attestPool = retainOnlyProfile === undefined ? attestedModel : undefined
@@ -5461,6 +5541,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           }
         }
         requestMeta.injectedClaude = injected.injection
+        requestMeta.injectedClaudeEnds = injected.ends
         const authStatus = await getInstanceAuthStatus(
           profile.id !== "default" ? profile.id : undefined,
           Object.keys(profile.env).length > 0 ? profile.env : undefined
@@ -5679,7 +5760,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }), adapterBase)
         const executionHistory = inspectExecutionHistory(body.messages, pipelineCtx.messages)
         if (!executionHistory.ok) {
-          return c.json({ type: "error", error: { type: "invalid_request_error", message: "messages: Plugin history must contain at least one message with role and content" } }, 400)
+          return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: "messages: Plugin history must contain at least one message with role and content", recovery: recoveryFor("invalid_request") }), 400)
         }
         const executionMessages = executionHistory.messages
 
@@ -5878,7 +5959,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const thinkingError = thinkingCompatibilityError(resolvedThinkingModel, thinking)
         if (thinkingError) {
           if (options.priorityAttemptExposure) options.priorityAttemptExposure.rejectedBeforeSdk = true
-          return c.json({ type: "error", error: { type: "invalid_request_error", message: thinkingError } }, 400)
+          return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: thinkingError, recovery: recoveryFor("invalid_request") }), 400)
         }
         const requestedDisplay = thinking && thinking.type !== "disabled" ? thinking.display : undefined
         if (requestedDisplay !== undefined && !isCliThinkingDisplay(requestedDisplay)) {
@@ -6157,6 +6238,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             : pipelineCtx.passthrough !== undefined
               ? pipelineCtx.passthrough
               : envBool("PASSTHROUGH")
+        requestMeta.runsOwnTools = !passthrough
         // An auxiliary request is still independent: it never takes the turn
         // lease, publishes or invalidates the mapping. An adapter whose side
         // calls share the conversation's system prompt and tools
@@ -6434,7 +6516,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             profileId: profile.id,
           })
           return new Response(
-            JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }),
+            JSON.stringify(errorEnvelope("anthropic", { type: "invalid_request_error", message, recovery: recoveryFor("stale_history") })),
             {
               // Keep the public response within the Anthropic-compatible
               // Messages API contract. The diagnostic event above retains the
@@ -9646,10 +9728,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               }
               // Error precedes message_stop because clients stop reading there.
               // A failed publication must never authorize tool execution.
-              safeEnqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({
-                type: "error", error: { type: classified.type, message: classified.message,
-                  ...retryAfterBodyFields(retryAfter) },
-              })}\n\n`), "handler_error_event")
+              safeEnqueue(encoder.encode(errorFrame({
+                type: classified.type, message: classified.message,
+                ...retryAfterBodyFields(retryAfter),
+                recovery: failureRecovery({ error, message, classified, profileId: profile.id }),
+              })), "handler_error_event")
               if (messageStartEmitted) {
                 sendTerminalStop("handler_error_message_stop")
               }
@@ -11492,7 +11575,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 error: errMsg,
                 ...(stderrOutput ? { stderr: stderrOutput } : {})
               }
-              let streamErr: { status: number; type: string; message: string; code?: string }
+              let streamErr: { status: number; type: string; message: string; code?: string; reason?: RecoveryReason }
               if (error instanceof UpstreamIdleError) {
                 // Stop advertising retries when this request reaches the ceiling.
                 // Subsequent identical requests also fail before opening SSE.
@@ -11509,7 +11592,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   ceiling: UPSTREAM_IDLE_MAX_CONSECUTIVE,
                   terminal: verdict.terminal,
                 })
-                streamErr = { status: verdict.status, type: verdict.type, message: verdict.message }
+                streamErr = { status: verdict.status, type: verdict.type, message: verdict.message, reason: verdict.terminal ? "repeated_stall" : "upstream_timeout" }
               } else {
                 streamErr = classifyBookkeepingFailure(error, errMsg, model)
               }
@@ -12211,6 +12294,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 error: streamErr.type,
               })
 
+              const streamErrorFrame = () => errorFrame({
+                type: streamErr.type, code: streamErr.code, message: streamErr.message, ...retryAfterBodyFields(streamRetryAfter),
+                recovery: failureRecovery({
+                  error, message: errMsg, classified: streamErr, profileId: profile.id, safeguardRefusal: assistantRefusal !== null,
+                }),
+              })
+
               // If we already emitted message_start, close the message cleanly so
               // clients that access usage.input_tokens don't crash on the incomplete response.
               //
@@ -12270,18 +12360,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // incompleteness existed in the SSE, one frame too late to be
                 // seen. Ordering it first is what makes the failure reach the
                 // client at all.
-                safeEnqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({
-                  type: "error",
-                  error: { type: streamErr.type, code: streamErr.code, message: streamErr.message, ...retryAfterBodyFields(streamRetryAfter) }
-                })}\n\n`), "error_event_before_stop")
+                safeEnqueue(encoder.encode(streamErrorFrame()), "error_event_before_stop")
                 sendTerminalStop("error_message_stop")
               } else {
                 // No message_start was ever emitted, so there is no message to
                 // close — the error event is the whole response.
-                safeEnqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({
-                  type: "error",
-                  error: { type: streamErr.type, code: streamErr.code, message: streamErr.message, ...retryAfterBodyFields(streamRetryAfter) }
-                })}\n\n`), "error_event")
+                safeEnqueue(encoder.encode(streamErrorFrame()), "error_event")
               }
               if (!streamClosed) {
                 try { controller.close() } catch {}
@@ -12378,11 +12462,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
         // Detect specific error types and return helpful messages
         const classified = requestAbort.controller.signal.aborted
-          ? { status: 499, type: "request_cancelled", message: "The request was cancelled" }
+          ? { status: 499, type: "request_cancelled", message: "The request was cancelled", reason: "cancelled" as const }
           : error instanceof IdleStallCeilingError
-            ? error.verdict
+            ? { ...error.verdict, reason: error.verdict.terminal ? "repeated_stall" as const : "upstream_timeout" as const }
             : error instanceof UnparseableToolJsonError
-              ? error.classified
+              ? { ...error.classified, reason: "upstream_error" as const }
               : classifyBookkeepingFailure(error, errMsg)
 
         if (resolvedProfileId && !requestAbort.controller.signal.aborted) {
@@ -12466,16 +12550,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         })
 
         return new Response(
-          JSON.stringify({
-            type: "error",
-            error: {
-              type: classified.type,
-              message: classified.message,
-              // Mirrored in the body so one field name means one thing on both
-              // the JSON and SSE paths; the header above is the contract.
-              ...retryAfterBodyFields(retryAfter),
-            },
-          }),
+          JSON.stringify(errorEnvelope("anthropic", {
+            type: classified.type,
+            message: classified.message,
+            // Mirrored in the body so one field name means one thing on both
+            // the JSON and SSE paths; the header above is the contract.
+            ...retryAfterBodyFields(retryAfter),
+            recovery: failureRecovery({ error, message: errMsg, classified, profileId: attributedProfileId ?? resolvedProfileId }),
+          })),
           {
             status: classified.status,
             headers: { "Content-Type": "application/json", ...retryAfterHeaders(retryAfter) },
@@ -12640,16 +12722,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       } catch (error) {
         if (requestAbortLink.controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
           finishRequest()
-          return trackedResponse(new Response(JSON.stringify({
-            type: "error",
-            error: { type: "request_cancelled", message: "The request was cancelled" },
-          }), { status: 499, headers: { "Content-Type": "application/json" } }))
+          return trackedResponse(cancelledResponse())
         }
         finishRequest()
-        return trackedResponse(new Response(JSON.stringify({
-          type: "error",
-          error: { type: "invalid_request_error", message: "Request body must be valid JSON" },
-        }), { status: 400, headers: { "Content-Type": "application/json" } }))
+        return trackedResponse(new Response(JSON.stringify(errorEnvelope("anthropic", {
+          type: "invalid_request_error", message: "Request body must be valid JSON", recovery: recoveryFor("invalid_request"),
+        })), { status: 400, headers: { "Content-Type": "application/json" } }))
       }
       const earlyRefusal = admissionRefusal(owner, "anthropic")
       if (earlyRefusal) {
@@ -12805,23 +12883,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               error: "request_cancelled",
             })
             finishRequest()
-            return trackedResponse(new Response(JSON.stringify({
-              type: "error",
-              error: { type: "request_cancelled", message: "The request was cancelled" },
-            }), { status: 499, headers: { "Content-Type": "application/json" } }))
+            return trackedResponse(cancelledResponse())
           }
           // The local lease may already be held when the cross-process
           // acquisition fails. Never leave it wedged until the watchdog.
           releaseSessionTurn(false)
           if (error instanceof CrossProcessTurnAcquireTimeoutError) {
             finishRequest()
-            return trackedResponse(new Response(JSON.stringify({
-              type: "error",
-              error: {
-                type: "overloaded_error",
-                message: "Timed out waiting for another process to finish this session turn",
-              },
-            }), { status: 529, headers: { "Content-Type": "application/json", ...TRANSIENT_RETRY_AFTER_HEADERS } }))
+            return trackedResponse(new Response(JSON.stringify(errorEnvelope("anthropic", {
+              type: "overloaded_error",
+              message: "Timed out waiting for another process to finish this session turn",
+              recovery: recoveryFor("meridian_busy"),
+            })), { status: 529, headers: { "Content-Type": "application/json", ...TRANSIENT_RETRY_AFTER_HEADERS } }))
           }
           throw error
         }
@@ -13203,6 +13276,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const features = getChatGptFeatures()
     return JSON.stringify(profiles.map(profile => [profile.id, profile.seat, effectiveCreditsPolicy(features, profile.seat).policy]))
   }
+  /** Why a ChatGPT seat outside work comes back only by somebody's hand; undefined while the supervisor alone keeps it out. */
+  const chatGptSeatNeeds = (seat: string): "signed_out" | "account_excluded" | undefined => {
+    const profile = chatGptProfiles?.resolve(seat)
+    if (!profile) return undefined
+    if (chatGptProfiles?.loginState(seat) === "needs_login") return "signed_out"
+    const byUser = new Set([...userRoutingExcludedProfileIds(), ...configuredRoutingHeldProfileIds()])
+    return [profile.id, profile.seat, ...profile.aliases].some(id => byUser.has(id)) ? "account_excluded" : undefined
+  }
   const chatGptBackend = chatGptSource ? createChatGptBackend<Context>({
     source: chatGptSource,
     // Rebuilt rather than forwarded: dispatch has already read this body to
@@ -13233,6 +13314,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     creditsPolicy: (seat) => effectiveCreditsPolicy(getChatGptFeatures(), seat).policy,
     planLacksModel: (seat, model) => chatGptCatalog?.seatLacksModel(seat, model) ?? false,
     profileId: (seat) => chatGptProfiles?.profileIdFor(seat) ?? seat,
+    seatNeeds: chatGptSeatNeeds,
     refusalOrigin: decidedBy,
     routeRefusalProof: (input, c) => {
       if (chatGptBodyOverrides.has(c) || !chatGptSource.isServing() || !chatGptProfiles || !chatGptCatalog || !chatGptUsage) return
@@ -13287,8 +13369,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const warm = isMeridianWarm(turn.headers)
       const tier = loanerTierFor(context.req.raw)
       if (tier) {
-        const refuse = (reason?: LoanerTierRefusalReason) => ({ kind: "refuse" as const, error: "loaner_tier_unavailable", response: loanerTierResponse(true, reason) })
-        if (warm || turn.headers.has("x-meridian-profile") || turn.headers.has(ROUTING_REQUIRE_HEADER)) return refuse()
+        const refuse = (reason?: LoanerTierRefusalReason, recovery?: "invalid_request") => ({ kind: "refuse" as const, error: "loaner_tier_unavailable", response: loanerTierResponse(true, reason, recovery) })
+        if (warm || turn.headers.has("x-meridian-profile") || turn.headers.has(ROUTING_REQUIRE_HEADER)) return refuse(undefined, "invalid_request")
         const initial = chatGptLoanerOrder(tier, Date.now())
         if (!initial) return refuse()
         let byId = chatGptLoanerAdmissions.get(context)
@@ -13321,7 +13403,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return {
           kind: "refuse",
           error: "profile_held",
-          response: new Response(JSON.stringify({ error: { type: "profile_held", message: `Profile "${route.profile.id}" is held out of rotation; only requests pinned to it reach it ${decidedByNote(decidedBy())}`, code: null, decided_by: decidedBy() } }), {
+          response: new Response(JSON.stringify(errorEnvelope("openai", { type: "profile_held", message: `Profile "${route.profile.id}" is held out of rotation; only requests pinned to it reach it ${decidedByNote(decidedBy())}`, decided_by: decidedBy(), recovery: recoveryFor("account_excluded") })), {
             status: 409, headers: { "content-type": "application/json" },
           }),
         }
@@ -13329,7 +13411,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       return {
         kind: "refuse",
         error: "profile_excluded",
-        response: new Response(JSON.stringify({ error: { type: "profile_excluded", message: `Profile "${route.profile.id}" is excluded from work routing ${decidedByNote(decidedBy())}`, code: null, decided_by: decidedBy() } }), {
+        response: new Response(JSON.stringify(errorEnvelope("openai", { type: "profile_excluded", message: `Profile "${route.profile.id}" is excluded from work routing ${decidedByNote(decidedBy())}`, decided_by: decidedBy(), recovery: recoveryFor(chatGptSeatNeeds(route.profile.seat) ?? "account_excluded") })), {
           status: 409, headers: { "content-type": "application/json" },
         }),
       }
@@ -13661,8 +13743,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         ? `${route} is served by ChatGPT, which this Meridian has no configured upstream for.`
         : `Model "${model ?? "unknown"}" is served by the "${provider}" provider, which this Meridian has no configured upstream for.`
       return shape === "openai"
-        ? c.json({ error: { type: "not_found_error", message, code: null } }, 404)
-        : c.json({ type: "error", error: { type: "not_found_error", message } }, 404)
+        ? c.json(errorEnvelope("openai", { type: "not_found_error", message, recovery: recoveryFor("no_account") }), 404)
+        : c.json(errorEnvelope("anthropic", { type: "not_found_error", message, recovery: recoveryFor("no_account") }), 404)
     }
   }
 
@@ -13682,7 +13764,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   app.post("/v1/sessions/:key/cancel", (c) => {
     const key = c.req.param("key")
     if (!key) {
-      return c.json({ type: "error", error: { type: "invalid_request_error", message: "Session key is required" } }, 400)
+      return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: "Session key is required", recovery: recoveryFor("invalid_request") }), 400)
     }
     const cancelled = processSessionTree.cancelSubtree(key, new Error("Session cancelled by request"))
     if (cancelled.requestIds.length > 0) {
@@ -13710,7 +13792,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   app.post("/v1/sessions/:key/system-prompt-reset", (c) => {
     const key = c.req.param("key")
     if (!key) {
-      return c.json({ type: "error", error: { type: "invalid_request_error", message: "Session key is required" } }, 400)
+      return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: "Session key is required", recovery: recoveryFor("invalid_request") }), 400)
     }
     pendingSystemPromptResets.arm(key)
     claudeLog("session.system_prompt_reset_armed", { session: truncateSessionKey(key) })
@@ -13729,7 +13811,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   app.post("/v1/sessions/:key/cache-beat", async (c) => {
     const key = c.req.param("key")
     if (!key) {
-      return c.json({ type: "error", error: { type: "invalid_request_error", message: "Session key is required" } }, 400)
+      return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: "Session key is required", recovery: recoveryFor("invalid_request") }), 400)
     }
     if (cacheKeepaliveMode() !== "client") return c.json({ session: key, outcome: "disabled" })
     const trackedKeys = cacheKeepalive.keysForSession(key)
@@ -13816,7 +13898,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -16839,10 +16921,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return cancelledResponse()
       }
       if (!(error instanceof SyntaxError)) throw error
-      return c.json(errorEnvelope("anthropic", "invalid_request_error", "Request body must be valid JSON"), 400)
+      return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: "Request body must be valid JSON", recovery: recoveryFor("invalid_request") }), 400)
     }
     if (typeof parsedBody !== "object" || parsedBody === null || Array.isArray(parsedBody)) {
-      return c.json(errorEnvelope("anthropic", "invalid_request_error", "Request body must be a JSON object"), 400)
+      return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: "Request body must be a JSON object", recovery: recoveryFor("invalid_request") }), 400)
     }
     const rawBody = parsedBody as Record<string, unknown>
     if (chatGptEnabled() && providerForModel(typeof rawBody.model === "string" ? rawBody.model : undefined) === "chatgpt") {
@@ -16850,6 +16932,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         error: {
           type: "not_found_error",
           message: "This model is served by ChatGPT, which Meridian reaches through the Responses and Images APIs only. /v1/chat/completions is not available for it.",
+          recovery: recoveryFor("invalid_request"),
         },
       }, 404)
     }
@@ -16903,7 +16986,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
     if (!anthropicBody) {
       return c.json(
-        { type: "error", error: { type: "invalid_request_error", message: "messages: Field required" } },
+        errorEnvelope("anthropic", { type: "invalid_request_error", message: "messages: Field required", recovery: recoveryFor("invalid_request") }),
         400
       )
     }
@@ -16937,7 +17020,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const parsed = parseOutputFormat(anthropicBody.output_config, anthropicBody.tools, "openai")
       if (!parsed.ok) {
         return c.json(
-          { type: "error", error: { type: "invalid_request_error", message: parsed.message } },
+          errorEnvelope("anthropic", { type: "invalid_request_error", message: parsed.message, recovery: recoveryFor("invalid_request") }),
           400
         )
       }
@@ -17169,31 +17252,31 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return cancelledResponse("openai")
       }
       if (!(error instanceof SyntaxError)) throw error
-      return c.json(errorEnvelope("openai", "invalid_request_error", "Request body must be valid JSON"), 400)
+      return c.json(errorEnvelope("openai", { type: "invalid_request_error", message: "Request body must be valid JSON", recovery: recoveryFor("invalid_request") }), 400)
     }
     const refused = admissionRefusal(owner, "openai")
     if (refused) return refused
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return c.json(errorEnvelope("openai", "invalid_request_error", "Request body must be a JSON object"), 400)
+      return c.json(errorEnvelope("openai", { type: "invalid_request_error", message: "Request body must be a JSON object", recovery: recoveryFor("invalid_request") }), 400)
     }
     const rawBody = parsed as ResponsesRequest
     if (rawBody.input != null && typeof rawBody.input !== "string" && !Array.isArray(rawBody.input)) {
-      return c.json(errorEnvelope("openai", "invalid_request_error", "input: Expected a string or an array"), 400)
+      return c.json(errorEnvelope("openai", { type: "invalid_request_error", message: "input: Expected a string or an array", recovery: recoveryFor("invalid_request") }), 400)
     }
     if (rawBody.tools != null && !Array.isArray(rawBody.tools)) {
-      return c.json(errorEnvelope("openai", "invalid_request_error", "tools: Expected an array"), 400)
+      return c.json(errorEnvelope("openai", { type: "invalid_request_error", message: "tools: Expected an array", recovery: recoveryFor("invalid_request") }), 400)
     }
     const anthropicBody = translateResponsesToAnthropic(rawBody)
 
     if (!anthropicBody) {
       return c.json(
-        { error: { type: "invalid_request_error", message: "input: Field required", code: null } },
+        errorEnvelope("openai", { type: "invalid_request_error", message: "input: Field required", recovery: recoveryFor("invalid_request") }),
         400
       )
     }
     if (!anthropicBody.model) {
       return c.json(
-        { error: { type: "invalid_request_error", message: "model: Field required", code: null } },
+        errorEnvelope("openai", { type: "invalid_request_error", message: "model: Field required", recovery: recoveryFor("invalid_request") }),
         400
       )
     }
@@ -17301,7 +17384,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // Emit a Responses-shaped failure so Codex doesn't hang.
           const message = err instanceof Error ? err.message : String(err)
           controller.enqueue(encoder.encode(
-            `event: response.failed\ndata: ${JSON.stringify({ response: { id: responseId, status: "failed", error: { message } } })}\n\n`
+            `event: response.failed\ndata: ${JSON.stringify({ response: { id: responseId, status: "failed", error: { message, recovery: unclassifiedRefusal(message) } } })}\n\n`
           ))
         } finally {
           controller.close()
@@ -17349,7 +17432,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // preservation header changes nothing here but is refused when malformed.
     const invalid = requirements.error ?? resolveCybersecPreservation(c.req.header(CYBERSEC_PRESERVATION_HEADER), cybersecPreservationDefault()).error
     if (invalid !== null) {
-      return c.json({ type: "error", error: { type: "invalid_request_error", message: invalid } }, 400)
+      return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: invalid, recovery: recoveryFor("invalid_request") }), 400)
     }
     const pin = c.req.header("x-meridian-profile")?.trim() || undefined
     const claudePin = pin !== undefined && !chatGptProfiles?.resolve(pin) ? pin : undefined
@@ -17908,7 +17991,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // Catch-all: log unhandled requests
   app.all("*", (c) => {
     plog(`[PROXY] UNHANDLED ${c.req.method} ${c.req.url}`)
-    return c.json({ error: { type: "not_found", message: `Endpoint not supported: ${c.req.method} ${new URL(c.req.url).pathname}` } }, 404)
+    return c.json({ error: { type: "not_found", message: `Endpoint not supported: ${c.req.method} ${new URL(c.req.url).pathname}`, recovery: recoveryFor("invalid_request") } }, 404)
   })
 
   async function initPluginsAsync(): Promise<void> {

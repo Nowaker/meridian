@@ -286,6 +286,17 @@ describe("keyed turn publication", () => {
       })
       expect(second.text).toContain("Shared session mapping changed before publication")
       expect(lookupSharedSession(key(id))?.claudeSessionId).toBe("sdk-winner")
+
+      // Sent again as it says, the turn neither resumes the other writer's
+      // transcript nor its own failed one, and tells every step once.
+      expect(second.text).toContain('"recovery":{"kind":"retry","retry_at":null,"reason":"session_conflict"}')
+      const failed = lastQuery.options?.sessionId
+      const again = await turnWith(app, turn(id, SECOND_TURN, stream))
+      expect(again.status).toBe(200)
+      expect(again.text).not.toContain('"type":"error"')
+      expect(lastQuery.options?.resume).toBeUndefined()
+      expect(lastQuery.options?.sessionId).not.toBe(failed)
+      expect((await promptText()).split("again").length - 1).toBe(1)
     }, 20_000)
   }
 

@@ -6,6 +6,8 @@ import { isCredentialsReadOnly } from "./credentialsMode"
 import { publishFileSnapshot, withFileLock } from "./lockedFile"
 
 export const MAX_TOKEN_PUSH_BYTES = 1024 * 1024
+/** A pusher sends its set when it changes and at least every half hour (api-contract.md); past that and a missed round, nobody is pushing. */
+const PUSH_SILENCE_MS = 40 * 60_000
 const label = z.string().min(1).max(512).refine(value => !/[\x00-\x1f\x7f]/.test(value))
 const access = {
   accessToken: z.string().min(1).max(8192),
@@ -97,6 +99,12 @@ export class InjectedAccessTokens {
     const snapshot = this.current()
     const at = Date.now()
     return snapshot !== undefined && [...snapshot.claude, ...snapshot.chatgpt].some(entry => entry.expiresAt > at)
+  }
+
+  /** Whether the machine these accesses come from is still pushing, so that a newer one is to be expected. */
+  expectsPush(): boolean {
+    const snapshot = this.current()
+    return snapshot !== undefined && Date.now() - Date.parse(snapshot.generatedAt) < PUSH_SILENCE_MS
   }
 
   hasChatGptInventory(): boolean {

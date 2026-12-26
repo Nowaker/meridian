@@ -24,6 +24,7 @@
 // ---------------------------------------------------------------------------
 
 import { CANONICAL_SONNET_MODEL } from "./models"
+import { recoveryFor, recoveryOf } from "./refusal"
 
 export type OpenAiRole = "system" | "user" | "assistant" | "tool"
 
@@ -1185,7 +1186,8 @@ export function translateAnthropicSseError(
   const message = typeof upstream.message === "string" && upstream.message
     ? upstream.message
     : "Upstream stream error"
-  return { error: { ...upstream, message, type, code: type } }
+  const recovery = recoveryOf(event) ?? recoveryFor("unclassified")
+  return { error: { ...upstream, message, type, code: type, recovery } }
 }
 
 // ---------------------------------------------------------------------------

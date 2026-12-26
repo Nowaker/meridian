@@ -1313,6 +1313,7 @@ describe("priority routing", () => {
       error: {
         type: "invalid_request_error",
         message: "This session advanced while the request was waiting. Retry with the latest conversation history or use a distinct session ID.",
+        recovery: { kind: "request", retry_at: null, reason: "stale_history" },
       },
     })
   })
@@ -1422,7 +1423,8 @@ describe("priority routing", () => {
     expect(cancelledResponse.status).toBe(499)
     expect(cancelledBody).toEqual({
       type: "error",
-      error: { type: "request_cancelled", message: "The request was cancelled" },
+      error: { type: "request_cancelled", message: "The request was cancelled",
+        recovery: { kind: "retry", retry_at: null, reason: "cancelled" } },
     })
     expect(thirdResponse.status).toBe(400)
     expect(thirdBody).toEqual({
@@ -1430,6 +1432,7 @@ describe("priority routing", () => {
       error: {
         type: "invalid_request_error",
         message: "This session advanced while the request was waiting. Retry with the latest conversation history or use a distinct session ID.",
+        recovery: { kind: "request", retry_at: null, reason: "stale_history" },
       },
     })
   })

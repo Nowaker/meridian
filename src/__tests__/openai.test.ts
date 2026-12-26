@@ -1900,24 +1900,24 @@ describe("translateAnthropicSseError", () => {
     expect(translateAnthropicSseError({
       type: "error",
       error: { type: "overloaded_error", message: "Overloaded" },
-    })).toEqual({ error: { type: "overloaded_error", code: "overloaded_error", message: "Overloaded" } })
+    })).toEqual({ error: { type: "overloaded_error", code: "overloaded_error", message: "Overloaded", recovery: { kind: "retry", retry_at: null, reason: "unclassified" } } })
   })
 
   it("preserves extra upstream fields such as retry hints", () => {
     expect(translateAnthropicSseError({
       type: "error",
-      error: { type: "rate_limit_error", message: "Slow down", retry_after: 12 },
+      error: { type: "rate_limit_error", message: "Slow down", retry_after: 12, recovery: { kind: "wait", retry_at: null, reason: "no_capacity" } },
     })).toEqual({
-      error: { type: "rate_limit_error", code: "rate_limit_error", message: "Slow down", retry_after: 12 },
+      error: { type: "rate_limit_error", code: "rate_limit_error", message: "Slow down", retry_after: 12, recovery: { kind: "wait", retry_at: null, reason: "no_capacity" } },
     })
   })
 
   it("fills defaults when the upstream error is missing or malformed", () => {
     expect(translateAnthropicSseError({ type: "error" })).toEqual({
-      error: { type: "api_error", code: "api_error", message: "Upstream stream error" },
+      error: { type: "api_error", code: "api_error", message: "Upstream stream error", recovery: { kind: "retry", retry_at: null, reason: "unclassified" } },
     })
     expect(translateAnthropicSseError({ type: "error", error: "boom" })).toEqual({
-      error: { type: "api_error", code: "api_error", message: "Upstream stream error" },
+      error: { type: "api_error", code: "api_error", message: "Upstream stream error", recovery: { kind: "retry", retry_at: null, reason: "unclassified" } },
     })
   })
 })

@@ -66,7 +66,7 @@ const PROFILES = [
 ]
 const DAY = 24 * 3_600_000
 const PREFIX = "No routable Claude account: "
-const CONTRACT_FIELDS = ["type", "code", "message", "reset_at", "incident_id", "request_id", "profiles", "decided_by"]
+const CONTRACT_FIELDS = ["type", "code", "message", "reset_at", "incident_id", "request_id", "profiles", "decided_by", "recovery"]
 const REASONS = ["spent", "reserve_held", "weekly_held", "model_benched", "excluded", "held", "extra_usage_off", "logged_out"]
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/
 

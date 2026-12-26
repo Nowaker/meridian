@@ -178,6 +178,7 @@ describe("graceful shutdown", () => {
       error: {
         type: "overloaded_error",
         message: "Meridian is shutting down and is not accepting new requests. Retry against another instance.",
+        recovery: { kind: "retry", retry_at: null, reason: "restarting" },
       },
     })
     expect(queryCalls).toBe(0)

@@ -12,6 +12,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import type { Context, Next } from "hono"
 import { isSameOriginCookieWrite } from "../sameOrigin"
+import { errorEnvelope, recoveryFor } from "./refusal"
 
 /** Name of the browser session cookie set by POST /login. */
 export const LOGIN_COOKIE = "meridian_session"
@@ -247,13 +248,11 @@ function isBrowserNavigation(c: Context): boolean {
 }
 
 function unauthorizedJson(c: Context) {
-  return c.json({
-    type: "error",
-    error: {
-      type: "authentication_error",
-      message: "Invalid or missing API key",
-    },
-  }, 401)
+  return c.json(errorEnvelope("anthropic", {
+    type: "authentication_error",
+    message: "Invalid or missing API key",
+    recovery: recoveryFor("client_unauthorized"),
+  }), 401)
 }
 
 /**
@@ -294,6 +293,7 @@ export function createAdminAuthMiddleware(sessions: AdminSessionStore, options?:
           error: {
             type: "forbidden_error",
             message: "Cross-origin cookie writes are not allowed",
+            recovery: recoveryFor("origin_not_allowed"),
           },
         }, 403)
       }

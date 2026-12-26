@@ -2,6 +2,7 @@ import type { ProfileConfig } from "./profiles"
 import { findProfileByIdOrAlias } from "./profiles"
 import { resolvePriorityOrder } from "./routing"
 import { filterEligibleProfileIds, resolveRoutingAccess, type RoutingAccess, type RoutingPurpose } from "./routingExclusions"
+import { errorEnvelope, recoveryFor, type RecoveryReason } from "./refusal"
 import { decidedByNote, type RefusalOrigin } from "./refusalOrigin"
 
 export interface RoutingProfileAccess {
@@ -92,33 +93,32 @@ export function replacementForExcludedActive(input: {
 }
 
 /** A refusal body: its message ends by naming the Meridian that decided it, and `decided_by` carries the same. */
-function refusalResponse(status: number, type: string, message: string, origin: RefusalOrigin, extra?: Record<string, unknown>): Response {
+function refusalResponse(status: number, type: string, message: string, reason: RecoveryReason, origin: RefusalOrigin, extra?: Record<string, unknown>): Response {
   return new Response(JSON.stringify({
-    type: "error",
-    error: { type, message: `${message} ${decidedByNote(origin)}`, decided_by: origin },
+    ...errorEnvelope("anthropic", { type, message: `${message} ${decidedByNote(origin)}`, decided_by: origin, recovery: recoveryFor(reason) }),
     ...extra,
   }), { status, headers: { "Content-Type": "application/json" } })
 }
 
 /** `extra` adds fields beside the error, such as the activation route's `refusal`. */
 export function profileExcludedResponse(profileId: string, origin: RefusalOrigin, extra?: Record<string, unknown>): Response {
-  return refusalResponse(409, "profile_excluded", `Profile "${profileId}" is excluded from work routing`, origin, extra)
+  return refusalResponse(409, "profile_excluded", `Profile "${profileId}" is excluded from work routing`, "account_excluded", origin, extra)
 }
 
 export function profileHeldResponse(profileId: string, origin: RefusalOrigin, extra?: Record<string, unknown>): Response {
   return refusalResponse(409, "profile_held",
-    `Profile "${profileId}" is held out of rotation; only requests pinned to it reach it`, origin, extra)
+    `Profile "${profileId}" is held out of rotation; only requests pinned to it reach it`, "account_excluded", origin, extra)
 }
 
 export function profileNoCvpResponse(profileId: string, model: string, origin: RefusalOrigin): Response {
-  return refusalResponse(403, "profile_no_cvp", `Profile "${profileId}" holds no CVP access on ${model}`, origin)
+  return refusalResponse(403, "profile_no_cvp", `Profile "${profileId}" holds no CVP access on ${model}`, "access_refused", origin)
 }
 
 export function profileHasCvpResponse(profileId: string, origin: RefusalOrigin): Response {
   return refusalResponse(403, "profile_has_cvp",
-    `Profile "${profileId}" holds CVP access, which restricted work never reaches`, origin)
+    `Profile "${profileId}" holds CVP access, which restricted work never reaches`, "access_refused", origin)
 }
 
 export function noEligibleProfilesResponse(origin: RefusalOrigin): Response {
-  return refusalResponse(503, "no_eligible_profiles", "No profiles are eligible for work routing", origin)
+  return refusalResponse(503, "no_eligible_profiles", "No profiles are eligible for work routing", "account_excluded", origin)
 }

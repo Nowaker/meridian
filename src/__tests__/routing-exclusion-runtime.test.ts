@@ -127,6 +127,7 @@ describe("routing exclusion runtime", () => {
       error: {
         type: "profile_excluded",
         message: "Profile \"reserved\" is excluded from work routing (decided by Meridian on mini, port 3456)",
+        recovery: { kind: "person", retry_at: null, reason: "account_excluded" },
         decided_by: ORIGIN,
       },
     })

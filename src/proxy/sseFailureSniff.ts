@@ -1,5 +1,7 @@
 import { isAccountFailoverError } from "./errors"
+import { errorEnvelope, errorFrame, errorFrameOf } from "./refusal"
 import { parseRetryAfterMs } from "./retryAfter"
+import { unclassifiedRefusal } from "./unclassifiedRefusal"
 
 /**
  * SSE prelude scanning and transport for priority account failover.
@@ -306,10 +308,8 @@ export async function relayStreamAttempt(
             // account replay; stop reading and join its cancellation first.
             await discard()
             opts.onMeaningfulForwarded()
-            await opts.enqueue(new TextEncoder().encode(`event: error\ndata: ${JSON.stringify({
-              type: "error",
-              error: { type: "api_error", message: "Non-SSE fallback response exceeds the 64 KiB inspection limit" },
-            })}\n\n`))
+            const message = "Non-SSE fallback response exceeds the 64 KiB inspection limit"
+            await opts.enqueue(new TextEncoder().encode(errorFrame({ type: "api_error", message, recovery: unclassifiedRefusal(message) })))
             return { kind: "relayed" }
           }
           chunks.push(value)
@@ -329,9 +329,10 @@ export async function relayStreamAttempt(
         Object.assign(error, { retry_after: Math.max(1, Math.ceil(waitMs / 1000)) })
       }
       if (inner.ok || error === null) {
-        payload = { type: "error", error: { type: "api_error", message: `Expected an SSE response; upstream returned status ${inner.status}` } }
+        const message = `Expected an SSE response; upstream returned status ${inner.status}`
+        payload = errorEnvelope("anthropic", { type: "api_error", message, recovery: unclassifiedRefusal(message) })
       }
-      const frame = new TextEncoder().encode(`event: error\ndata: ${JSON.stringify(payload)}\n\n`)
+      const frame = new TextEncoder().encode(errorFrameOf(payload))
       if (!inner.ok && (isAccountFailoverError(errorType) || terminalOAuthRefused?.())) {
         transferred = true
         return { kind: "suppressed", errorPayload: payload, errorType: errorType ?? "api_error", held: [frame], discard }

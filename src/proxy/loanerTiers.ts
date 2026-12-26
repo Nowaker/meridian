@@ -1,4 +1,5 @@
 import { CAPACITY_OBSERVATION_MAX_AGE_MS } from "./managedExclusionEvidence"
+import { errorEnvelope, recoveryFor } from "./refusal"
 
 export const LOANER_TIER_PREFIX = "/loaner-tiers/v1"
 export const LOANER_TIER_HEADER = "x-meridian-loaner-tier"
@@ -156,9 +157,10 @@ export class LoanerTierUnavailable extends Error {
 export const LOANER_TIER_UNAVAILABLE_CODE = "loaner_tier_unavailable"
 export type LoanerTierRefusalReason = "tier_empty"
 
-export function loanerTierResponse(openai: boolean, reason?: LoanerTierRefusalReason): Response {
-  const error = { type: "overloaded_error", code: LOANER_TIER_UNAVAILABLE_CODE, message: new LoanerTierUnavailable().message, reason }
-  return Response.json(openai ? { error } : { type: "error", error }, {
+/** `recovery`: `invalid_request` for a request that names a tier and an account at once, which no tier will ever take. */
+export function loanerTierResponse(openai: boolean, reason?: LoanerTierRefusalReason, recovery: "loaner_tier" | "invalid_request" = "loaner_tier"): Response {
+  const error = { type: "overloaded_error", code: LOANER_TIER_UNAVAILABLE_CODE, message: new LoanerTierUnavailable().message, reason, recovery: recoveryFor(recovery) }
+  return Response.json(openai ? { error } : errorEnvelope("anthropic", error), {
     status: 503, headers: reason ? { [LOANER_TIER_REFUSAL_HEADER]: reason } : undefined,
   })
 }

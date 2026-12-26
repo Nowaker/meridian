@@ -32,6 +32,7 @@
  */
 import type { ChatGptTurnEvent, ChatGptTurnInfo } from "../backends/chatgpt"
 import type { UpstreamBackend } from "../upstream/backend"
+import { errorEnvelope, recoveryFor } from "../refusal"
 import { retryAfterSeconds } from "../retryAfter"
 import { estimateRequestCostUsd, ratesForPrompt, type ModelPricing } from "../../telemetry/pricing"
 import type { ChatGptFeatures } from "./features"
@@ -130,13 +131,6 @@ export class ChatGptTurnLedger<Ctx extends object> {
 
 // --- Max Budget: admission -------------------------------------------------
 
-function errorResponse(status: number, type: string, message: string, code: string | null = null): Response {
-  return new Response(JSON.stringify({ error: { type, message, code } }), {
-    status,
-    headers: { "content-type": "application/json" },
-  })
-}
-
 export function estimatePromptTokens(body: Readonly<Record<string, unknown>>): number {
   return Math.ceil(JSON.stringify(body).length / BYTES_PER_TOKEN)
 }
@@ -170,13 +164,13 @@ export function createChatGptAdmission<Ctx extends object>(options: {
     }
     if (inputUsd <= features.maxBudgetUsd) return undefined
     if (notes) notes.refusedByBudget = true
-    return errorResponse(
-      400,
-      "invalid_request_error",
-      `This request's input alone is estimated at $${inputUsd.toFixed(4)}, over Meridian's Max Budget of `
+    return Response.json(errorEnvelope("openai", {
+      type: "invalid_request_error",
+      message: `This request's input alone is estimated at $${inputUsd.toFixed(4)}, over Meridian's Max Budget of `
         + `$${features.maxBudgetUsd} per request. It was not sent to ChatGPT.`,
-      MAX_BUDGET_ERROR_CODE,
-    )
+      code: MAX_BUDGET_ERROR_CODE,
+      recovery: recoveryFor("over_budget"),
+    }), { status: 400 })
   }
 }
 
@@ -322,6 +316,7 @@ function budgetFailedFrame(responseId: string | null, budget: StreamBudget): str
       error: {
         code: MAX_BUDGET_ERROR_CODE,
         message: `Meridian stopped this response: its estimated cost passed the Max Budget of $${budget.limitUsd} per request.`,
+        recovery: recoveryFor("over_budget"),
       },
     },
   }

@@ -1,9 +1,10 @@
 import type { CodexUsageEntry } from "../codex/types"
 import type { CodexPoolResult } from "../codex/pool"
 import { createHash } from "node:crypto"
-import { NO_ROUTABLE_ACCOUNT_CODE, earliestOpening, noRoutableSummary, type NoRoutableProfile } from "../profileHealth"
+import { NO_ROUTABLE_ACCOUNT_CODE, earliestOpening, noRoutableSummary, poolRecovery, type NoRoutableProfile } from "../profileHealth"
 import { capacityObservationIsFresh, type ManagedExclusionEvidence } from "../managedExclusionEvidence"
-import { retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
+import { recoveryFor } from "../refusal"
+import { parseRetryAfterMs, retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
 import { decidedByNote, type RefusalOrigin } from "../refusalOrigin"
 import type { UsageReserveState } from "../usageReserve"
 import type { CodexAccountUsage } from "../codex/usage"
@@ -132,10 +133,14 @@ export function chatGptNoRoutableResponse(input: {
 }): Response {
   const { attested, profiles } = input
   const resetAtMs = attested ? attested.proof.resetAt : earliestOpening(profiles)
+  const pool = attested ? recoveryFor("no_capacity", attested.proof.resetAt) : poolRecovery(profiles)
+  const statedWaitMs = parseRetryAfterMs(input.retryAfter, input.now)
+  const recovery = pool.retry_at === null && statedWaitMs !== null ? recoveryFor(pool.reason, input.now + statedWaitMs) : pool
   return Response.json({ error: {
     type: "rate_limit_error", code: NO_ROUTABLE_ACCOUNT_CODE, request_id: attested?.binding.requestId ?? input.requestId,
     message: `${NO_ROUTABLE_CHATGPT_PREFIX}${noRoutableSummary("no seat can take this request", profiles)}${input.detail ? ` ${input.detail}` : ""} ${decidedByNote(input.decidedBy)}`,
     decided_by: input.decidedBy,
+    recovery,
     reset_at: resetAtMs === null ? null : new Date(resetAtMs).toISOString(),
     profiles: profiles.map(p => ({ id: p.id, reason: p.reason, resets_at: p.resetsAt === null ? null : new Date(p.resetsAt).toISOString() })),
     ...(attested ? { route_refusal: { version: 1, phase: "before_inference", sent: false, provider: "chatgpt",

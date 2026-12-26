@@ -13,6 +13,8 @@
  */
 
 import { refusalCategoryOf, type AssistantRefusal, type RefusalCategory } from "./errors"
+import { errorEnvelope } from "./refusal"
+import { unclassifiedRefusal } from "./unclassifiedRefusal"
 
 export const CYBER_RETRY_HEADER = "x-meridian-cyber-retry"
 export const CYBER_RETRY_CAPABILITY = "cyber-refusal-retry-v1"
@@ -399,7 +401,7 @@ export class CyberSplice {
         frames: [
           ...closeOpen,
           ...(open ? [serialize("message_delta", { type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null }, usage: { output_tokens: 0 } })] : []),
-          serialize("error", { type: "error", error: { type: "api_error", message: "The retried answer ended before it was complete" } }),
+          serialize("error", errorEnvelope("anthropic", { type: "api_error", message: "The retried answer ended before it was complete", recovery: unclassifiedRefusal("The retried answer ended before it was complete") })),
           ...(open ? [serialize("message_stop", { type: "message_stop" })] : []),
         ],
       }

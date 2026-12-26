@@ -318,7 +318,8 @@ describe("ChatGPT gateway routing", () => {
       expect(response.headers.get("x-meridian-loaner-tier-refusal")).toBe(marker)
       return response.json()
     }
-    const error = { type: "overloaded_error", code: "loaner_tier_unavailable", message: "No currently eligible profile in the requested loaner tier" }
+    const error = { type: "overloaded_error", code: "loaner_tier_unavailable", message: "No currently eligible profile in the requested loaner tier",
+      recovery: { kind: "wait", retry_at: null, reason: "loaner_tier" } }
     try {
       expect(await probe()).toEqual({ error })
       const updated = await app.fetch(new Request("http://localhost/settings/api/routing", {
@@ -338,7 +339,8 @@ describe("ChatGPT gateway routing", () => {
       }))
       expect(forwarded.status).toBe(503)
       expect(forwarded.headers.get("x-meridian-loaner-tier-refusal")).toBeNull()
-      expect(await forwarded.json()).toEqual(upstreamBody)
+      // What the provider's body says of recovery is not Meridian's: its own reading replaces it.
+      expect(await forwarded.json()).toEqual({ error: { ...upstreamBody.error, recovery: { kind: "retry", retry_at: null, reason: "upstream_error" } } })
       clock.mockReturnValue(validUntil)
       expect(await probe()).toEqual({ error })
       expect(upstreamCalls.map(call => call.accountId)).toEqual(["workspace-0"])
@@ -534,7 +536,8 @@ describe("ChatGPT gateway routing", () => {
     for (const stream of [false, true]) {
       const res = await app.fetch(responses({ ...LUNA, model: "gpt-5.4-nano", stream }))
       expect(res.status).toBe(400)
-      expect(await res.json()).toEqual({ error: { type: "invalid_request_error", message: detail, code: null } })
+      expect(await res.json()).toEqual({ error: { type: "invalid_request_error", message: detail, code: null,
+        recovery: { kind: "request", retry_at: null, reason: "model_unavailable" } } })
     }
     // The second turn finds both seats sitting the model out and asks one, for the backend's own answer.
     expect(upstreamCalls.map(call => call.accountId)).toEqual(["workspace-0", "workspace-1", "workspace-0"])
@@ -561,14 +564,14 @@ describe("ChatGPT gateway routing", () => {
     ])
   })
 
-  it("passes a refusal already in OpenAI's shape through unchanged", async () => {
+  it("adds only the recovery to a refusal already in OpenAI's shape", async () => {
     writePool([account(0)])
-    const body = JSON.stringify({ error: { type: "invalid_request_error", message: "bad field", code: "unknown_parameter" } })
-    respond = () => new Response(body, { status: 400, headers: { "content-type": "application/json" } })
+    const error = { type: "invalid_request_error", message: "bad field", code: "unknown_parameter" }
+    respond = () => new Response(JSON.stringify({ error }), { status: 400, headers: { "content-type": "application/json" } })
     const { app } = await server("follow-external")
     const res = await app.fetch(responses({ ...LUNA, stream: false }))
     expect(res.status).toBe(400)
-    expect(await res.text()).toBe(body)
+    expect(await res.json()).toEqual({ error: { ...error, recovery: { kind: "request", retry_at: null, reason: "invalid_request" } } })
   })
 
   it("leaves GPT names on Claude when no ChatGPT source is configured", async () => {
@@ -2902,5 +2905,77 @@ describe("owned mode signs its own seats in", () => {
     expect(res.status).toBe(409)
     expect(await res.json()).toMatchObject({ code: "chatgpt_signin_unavailable" })
     expect(codeExchanges).toBe(0)
+  })
+})
+
+describe("what a ChatGPT refusal says of its end", () => {
+  const pin = { "x-meridian-profile": "seat0-pace-0" }
+  const recoveryOf = async (response: Response) => (await response.json() as { error: { recovery: unknown } }).error.recovery
+  const spent = (resetInS?: number) => () => new Response(JSON.stringify({ error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }),
+    { status: 429, headers: { "content-type": "application/json", ...(resetInS ? codexWindows([{ minutes: 10080, used: 100, resetInS }]) : {}) } })
+
+  it("waits for a spent pool or pin, timed only by a reset the provider named", async () => {
+    writePool([account(0), account(1)])
+    respond = spent(3600)
+    const { app } = await server("follow-external")
+    expect(await recoveryOf(await app.fetch(responses(LUNA)))).toEqual({ kind: "wait", retry_at: expect.any(String), reason: "no_capacity" })
+    expect(await recoveryOf(await app.fetch(responses(LUNA, pin)))).toEqual({ kind: "wait", retry_at: expect.any(String), reason: "account_spent" })
+    respond = spent()
+    writePool([account(0)])
+    const untimed = (await server("follow-external")).app
+    const response = await untimed.fetch(responses(LUNA))
+    expect(response.headers.get("retry-after")).not.toBeNull()
+    expect(await recoveryOf(response)).toEqual({ kind: "wait", retry_at: null, reason: "no_capacity" })
+  })
+
+  it("asks for a person when every login is refused, excluded by hand or missing", async () => {
+    writePool([account(0), account(1)])
+    respond = refused
+    const { app } = await server("follow-external")
+    expect(await recoveryOf(await app.fetch(responses(LUNA)))).toEqual({ kind: "person", retry_at: null, reason: "signed_out" })
+    saveSettings({ routingExcludedProfiles: ["seat0-pace-0", "seat1-pace-1"] })
+    expect(await recoveryOf(await (await server("follow-external")).app.fetch(responses(LUNA)))).toEqual({ kind: "person", retry_at: null, reason: expect.stringMatching(/^(account_excluded|signed_out)$/) })
+    saveSettings({ routingExcludedProfiles: undefined })
+    writePool([])
+    expect(await recoveryOf(await (await server("follow-external")).app.fetch(responses(LUNA)))).toEqual({ kind: "person", retry_at: null, reason: "no_account" })
+  })
+
+  it("waits for the owner's renewal while the followed tokens have only expired", async () => {
+    writePool([account(0, { expiresAt: NOW - 1 })])
+    const { app } = await server("follow-external")
+    expect(await recoveryOf(await app.fetch(responses(LUNA)))).toEqual({ kind: "wait", retry_at: null, reason: "no_capacity" })
+    expect(await recoveryOf(await app.fetch(responses(LUNA, pin)))).toEqual({ kind: "wait", retry_at: null, reason: "account_unavailable" })
+  })
+
+  const failedEvent = (code: string) => ({ type: "response.failed", response: { id: "r1", status: "failed", error: { code, message: "try later" } } })
+  const failedStream = (code: string, before = "") => () => new Response(`${before}event: response.failed\ndata: ${JSON.stringify(failedEvent(code))}\n\n`,
+    { status: 200, headers: { "content-type": "text/event-stream" } })
+
+  it.each([
+    ["server_error", {}, { kind: "retry", retry_at: null, reason: "upstream_error" }],
+    ["rate_limit_exceeded", {}, { kind: "retry", retry_at: null, reason: "account_ruled_out" }],
+    ["rate_limit_exceeded", pin, { kind: "wait", retry_at: null, reason: "account_spent" }],
+    ["context_length_exceeded", {}, { kind: "request", retry_at: null, reason: "prompt_too_long" }],
+  ] as const)("says it in a stream that fails after output: %s", async (code, headers, recovery) => {
+    writePool([account(0)])
+    const shown = `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "response.failed is only a word: é" })}\n\n`
+    respond = failedStream(code, shown)
+    const { app } = await server("follow-external")
+    const text = await (await app.fetch(responses(LUNA, headers))).text()
+    const failed = failedEvent(code)
+    expect(text).toBe(`${shown}event: response.failed\ndata: ${JSON.stringify({ ...failed, response: { ...failed.response, error: { ...failed.response.error, recovery } } })}\n\n`)
+    expect(upstreamCalls).toHaveLength(1)
+  })
+
+  it("says it in the failed stream a pinned seat answers with, and in JSON for a gateway's page", async () => {
+    writePool([account(0)])
+    respond = failedStream("server_error")
+    const { app } = await server("follow-external")
+    expect(await (await app.fetch(responses(LUNA, pin))).text()).toContain('"recovery":{"kind":"wait","retry_at":null,"reason":"account_spent"}')
+    respond = () => new Response("<html>bad gateway</html>", { status: 502, headers: { "content-type": "text/html", "retry-after": "7" } })
+    const page = await (await server("follow-external")).app.fetch(responses(LUNA))
+    expect(page.status).toBe(502)
+    expect(await page.json()).toEqual({ error: { type: "api_error", code: null, message: "<html>bad gateway</html>",
+      recovery: { kind: "retry", retry_at: expect.any(String), reason: "upstream_error" } } })
   })
 })
