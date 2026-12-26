@@ -3,7 +3,7 @@ import { AgOpenaiMedia } from './antigravityOpenaiMedia'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { createSseTranslator, translateOpenAiToAnthropic, translateAnthropicToOpenAi, type AnthropicResponse, type AnthropicSseEvent } from '../openai'
-import { createResponsesSseTranslator, translateResponsesToAnthropic, translateAnthropicToResponses, buildResponsesToolAliases, responsesToolAlias, resolveCodexThreadIdentity } from '../openaiResponses'
+import { createResponsesSseTranslator, translateResponsesToAnthropic, translateAnthropicToResponses, buildResponsesToolAliases, responsesToolAlias, resolveCodexThreadIdentity, type AnthropicSseEvent as ResponsesSseEvent } from '../openaiResponses'
 import type { AgResponseJobs, AgResponseEvent } from './antigravityJobs'
 import { AntigravityError, parseAgRequest } from './antigravityProtocol'
 import { AgResponseStore, agResponseScope } from './antigravityResponses'
@@ -187,7 +187,7 @@ export async function agOpenai(request: Request, raw: unknown, responses: boolea
         const frame = pending.slice(0, boundary); pending = pending.slice(boundary + 2)
         const line = frame.split('\n').find(line => line.startsWith('data: '))
         if (!line) continue
-        const event = JSON.parse(line.slice(6)) as AnthropicSseEvent & { error?: unknown }
+        const event = JSON.parse(line.slice(6)) as AnthropicSseEvent & Pick<ResponsesSseEvent, 'error'>
         if (event.type === 'message_stop') finished = true
         if (event.type === 'error') {
           failed = true
