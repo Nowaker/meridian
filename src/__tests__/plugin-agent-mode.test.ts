@@ -42,13 +42,13 @@ import { PRIORITY_ATTESTATION_HEADER } from "../../plugin/priority-attestation"
 import { openCodeAdapter } from "../proxy/adapters/opencode"
 import { verifyPriorityAttestation } from "../proxy/priorityAttestation"
 
-type Hooks = Awaited<ReturnType<typeof MeridianPlugin>>
+type Hooks = Awaited<ReturnType<typeof MeridianPlugin.server>>
 type ChatHeadersHook = NonNullable<Hooks["chat.headers"]>
 type AgentInputForTest = Parameters<ChatHeadersHook>[0]["agent"]
 type ChatHeadersOutput = Parameters<ChatHeadersHook>[1]
 
 async function instance(cfgAgents?: Record<string, { mode?: string; hidden?: boolean }>): Promise<Hooks> {
-  const hooks = await MeridianPlugin({})
+  const hooks = await MeridianPlugin.server({})
   if (cfgAgents) await hooks.config?.({ agent: cfgAgents })
   return hooks
 }
@@ -277,7 +277,7 @@ describe("plugin/meridian.ts trusted routing attestation", () => {
     initial?: Record<string, string>
     config?: Record<string, { mode?: string; hidden?: boolean }>
   }): Promise<Record<string, string>> {
-    const hooks = await MeridianPlugin({
+    const hooks = await MeridianPlugin.server({
       client: {
         session: {
           get: async ({ path }: { path: { id: string } }) => ({
@@ -353,7 +353,7 @@ describe("plugin/meridian.ts trusted routing attestation", () => {
 
   test("passes the abort signal inside the V1 session.get options object", async () => {
     let lookupInput: unknown
-    const hooks = await MeridianPlugin({
+    const hooks = await MeridianPlugin.server({
       client: {
         session: {
           get: async (input: unknown) => {

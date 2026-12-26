@@ -26,10 +26,12 @@ export function resolveOpenCodeClient(entrypoint, expectedVersion) {
 export async function loadOpenCodeClient(installation, sessionID) {
   assert.equal(digest(installation.path), installation.sha256, 'Client plugin changed after resolution')
   const {default:plugin} = await import(pathToFileURL(installation.path).href)
-  assert.equal(typeof plugin, 'function', 'Client plugin factory missing')
+  // Releases before the plugin named itself export the bare factory.
+  const factory = typeof plugin === 'function' ? plugin : plugin?.server
+  assert.equal(typeof factory, 'function', 'Client plugin factory missing')
   // This protocol fixture owns exactly one root session. This is its host API,
   // not evidence that the OpenCode executable has run.
-  const hooks = await plugin({client:{session:{get:async ({path}) => {
+  const hooks = await factory({client:{session:{get:async ({path}) => {
     assert.equal(path.id, sessionID, 'Plugin requested an unowned session')
     return {data:{id:sessionID}}
   }}}})
