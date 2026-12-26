@@ -18,6 +18,72 @@ import { unclassifiedRefusal } from "./unclassifiedRefusal"
 
 export const CYBER_RETRY_HEADER = "x-meridian-cyber-retry"
 export const CYBER_RETRY_CAPABILITY = "cyber-refusal-retry-v1"
+/** Every cyber refusal a client receives says what became of its retry (`error.cyber_retry`). */
+export const CYBER_RETRY_OUTCOME_CAPABILITY = "cyber-refusal-retry-v2"
+
+/**
+ * What a client is told about a cyber refusal's retry: `refused`, a CVP
+ * account was asked and refused too; `failed`, one was tried and ended
+ * without an answer; `none`, none was tried.
+ */
+export type CyberRetryOutcome = "refused" | "failed" | "none"
+
+/** What a client is told, from what became of the refusal. */
+export function cyberRetryOutcomeOf(outcome: CyberRefusalOutcome): CyberRetryOutcome {
+  switch (outcome) {
+    case "retried_refused":
+    case "not_retried_on_cvp":
+      return "refused"
+    case "retried_failed":
+    case "retried_cut":
+    case "not_retried_after_cvp_failure":
+      return "failed"
+    default:
+      return "none"
+  }
+}
+
+const OUTCOME_LINE = /\n*\[cyber-retry: (?:refused|failed|none)\]$/
+
+/**
+ * `error` with its retry outcome: the `cyber_retry` field always, and, for a
+ * request that sent the header, the fixed last line `[cyber-retry: <outcome>]`
+ * of its message (the only part some clients store). The rest of the message
+ * stays as it was; an earlier outcome line is replaced, not repeated.
+ */
+export function withCyberRetryOutcome<E extends { readonly message?: unknown }>(error: E, outcome: CyberRetryOutcome, line: boolean): E & { cyber_retry: CyberRetryOutcome } {
+  if (typeof error.message !== "string") return { ...error, cyber_retry: outcome }
+  const message = error.message.replace(OUTCOME_LINE, "")
+  return { ...error, message: line ? `${message}\n\n[cyber-retry: ${outcome}]` : message, cyber_retry: outcome }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/** An error payload (either shape) restated with `outcome`, when its error is a cyber refusal Meridian marked. */
+export function restateCyberRetryPayload(payload: unknown, outcome: CyberRetryOutcome, line: boolean): unknown {
+  if (!isObject(payload) || !isObject(payload.error) || !("cyber_retry" in payload.error)) return payload
+  return { ...payload, error: withCyberRetryOutcome(payload.error, outcome, line) }
+}
+
+/** A JSON error body restated with `outcome`; any other body is returned as it is. */
+export function restateCyberRetryBody(text: string, outcome: CyberRetryOutcome, line: boolean): string {
+  let payload: unknown
+  try { payload = JSON.parse(text) } catch { return text }
+  const restated = restateCyberRetryPayload(payload, outcome, line)
+  return restated === payload ? text : JSON.stringify(restated)
+}
+
+/** SSE frames (without their blank line) with every marked cyber refusal error restated with `outcome`. */
+export function restateCyberRetryFrames(frames: readonly string[], outcome: CyberRetryOutcome, line: boolean): string[] {
+  return frames.map(raw => {
+    const frame = parseFrame(raw)
+    if (frame.event !== "error") return raw
+    const restated = restateCyberRetryPayload(frame.data, outcome, line)
+    return restated === frame.data ? raw : serialize("error", restated)
+  })
+}
 
 export type CyberRetryHeader = { ok: true; enabled: boolean } | { ok: false; error: string }
 

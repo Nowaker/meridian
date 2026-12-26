@@ -5,7 +5,12 @@
 import { describe, it, expect } from "bun:test"
 import {
   CYBER_RETRY_MEMORY_MS,
+  CYBER_REFUSAL_OUTCOMES,
   CyberAffinity,
+  cyberRetryOutcomeOf,
+  restateCyberRetryBody,
+  restateCyberRetryFrames,
+  withCyberRetryOutcome,
   CyberRefusalLog,
   CyberSplice,
   firstCyberRefusalOf,
@@ -346,5 +351,43 @@ describe("CyberRefusalLog", () => {
     expect(snapshot.counts.no_cvp_candidate).toBe(0)
     expect(snapshot.refusedAgainAfterRetry).toBe(1)
     expect(snapshot.events.map(e => e.at)).toEqual([2, 1])
+  })
+})
+
+describe("what a cyber refusal says about its retry", () => {
+  const REFUSAL = "API Error: Opus 5.5's safeguards flagged this message.\n\nDetails: `[cyber]`"
+
+  it("tells refused, failed or none from every recorded outcome", () => {
+    expect(Object.fromEntries(CYBER_REFUSAL_OUTCOMES.map(outcome => [outcome, cyberRetryOutcomeOf(outcome)]))).toEqual({
+      retried_served: "none", retried_refused: "refused", retried_failed: "failed", retried_cut: "failed",
+      no_cvp_candidate: "none", not_retried_shown: "none", not_retried_category: "none",
+      not_retried_on_cvp: "refused", not_retried_after_cvp_failure: "failed", cancelled: "none",
+    })
+  })
+
+  it("adds the last line only for a request that sent the header, and replaces an earlier one", () => {
+    const error = { type: "invalid_request_error", message: REFUSAL }
+    expect(withCyberRetryOutcome(error, "none", false)).toEqual({ ...error, cyber_retry: "none" })
+    const told = withCyberRetryOutcome(error, "none", true)
+    expect(told.message).toBe(`${REFUSAL}\n\n[cyber-retry: none]`)
+    expect(withCyberRetryOutcome(told, "refused", true).message).toBe(`${REFUSAL}\n\n[cyber-retry: refused]`)
+    expect(withCyberRetryOutcome(told, "failed", false)).toMatchObject({ message: REFUSAL, cyber_retry: "failed" })
+  })
+
+  it("restates only errors Meridian marked as cyber refusals, in either shape", () => {
+    const marked = { type: "error", error: withCyberRetryOutcome({ type: "invalid_request_error", message: REFUSAL }, "none", true) }
+    expect(JSON.parse(restateCyberRetryBody(JSON.stringify(marked), "refused", true)).error)
+      .toMatchObject({ cyber_retry: "refused", message: `${REFUSAL}\n\n[cyber-retry: refused]` })
+    const openai = { error: { code: null, ...marked.error } }
+    expect(JSON.parse(restateCyberRetryBody(JSON.stringify(openai), "failed", true)).error).toMatchObject({ code: null, cyber_retry: "failed" })
+    const other = JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "429" } })
+    expect(restateCyberRetryBody(other, "failed", true)).toBe(other)
+    expect(restateCyberRetryBody("not json", "failed", true)).toBe("not json")
+
+    const frames = [frame("message_delta", { type: "message_delta", delta: { stop_reason: "refusal" } }), frame("error", marked), frame("message_stop", { type: "message_stop" })]
+    const restated = restateCyberRetryFrames(frames, "refused", true)
+    expect([restated[0], restated[2]]).toEqual([frames[0]!, frames[2]!])
+    expect(eventOf(restated[1]!)).toBe("error")
+    expect(data(restated[1]!).error).toMatchObject({ cyber_retry: "refused", message: `${REFUSAL}\n\n[cyber-retry: refused]` })
   })
 })

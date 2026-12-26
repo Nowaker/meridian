@@ -222,6 +222,8 @@ async function events(response: Response) {
 }
 
 const finalDelta = (sse: Awaited<ReturnType<typeof events>>) => sse.filter(e => e.event === "message_delta").at(-1)!.data as any
+const streamError = (sse: Awaited<ReturnType<typeof events>>) => (sse.find(e => e.event === "error")!.data as any).error
+const outcomeLine = (outcome: string) => `\n\n[cyber-retry: ${outcome}]`
 
 /** A conversation's history after `answers` turns the CVP account answered, ending with `next`. */
 function laterTurn(answers: number, next: string) {
@@ -274,7 +276,7 @@ beforeEach(async () => {
   setSetting("cvpActiveProfile", undefined)
   setSetting("cvpManagedExcludedProfiles", undefined)
   __setFetchOAuthUsageOverride(async () => null)
-  for (const key of ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_OPENCODE_ATTESTATION_KEY"]) savedEnv[key] = process.env[key]
+  for (const key of ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_OPENCODE_ATTESTATION_KEY", "MERIDIAN_RATE_LIMIT_BASE_DELAY_MS"]) savedEnv[key] = process.env[key]
   process.env.MERIDIAN_ROUTING = "active+priority"
   process.env.MERIDIAN_PROFILE_ORDER = "max,team,team2"
   globalThis.fetch = Object.assign(
@@ -543,13 +545,16 @@ describe("x-meridian-cyber-retry: the stream", () => {
     expect((sse.filter(e => e.event === "message_delta").at(-1)!.data as any).delta.stop_details).toEqual(A_DETAILS)
     expect((await refusals(server)).counts.no_cvp_candidate).toBe(1)
 
-    // Frame for frame what the same refusal is without the header, and its error says the request is the reason.
+    // Frame for frame what the same refusal is without the header, but for
+    // the outcome line, and its error says the request is the reason.
     scripts["token-max"] = [thinkingRefusal()]
     const plain = await events(await post(server, { headers: { "x-opencode-session": "ses-plain" } }))
-    expect(sse.filter(e => e.event !== "ping")).toEqual(plain.filter(e => e.event !== "ping"))
+    const withoutLine = (e: (typeof sse)[number]) => e.event !== "error" ? e
+      : { ...e, data: { ...e.data, error: { ...(e.data as any).error, message: (e.data as any).error.message.replace("\n\n[cyber-retry: none]", "") } } }
+    expect(sse.filter(e => e.event !== "ping").map(withoutLine)).toEqual(plain.filter(e => e.event !== "ping"))
     const error = plain.find(e => e.event === "error")!.data as any
     expect(error.error.recovery).toEqual({ kind: "request", retry_at: null, reason: "safeguard_refusal" })
-    expect(Object.keys(error.error).sort()).toEqual(["message", "recovery", "type"])
+    expect(Object.keys(error.error).sort()).toEqual(["cyber_retry", "message", "recovery", "type"])
   })
 
   it("ends honestly when the retry fails after its thinking was shown", async () => {
@@ -676,6 +681,148 @@ describe("x-meridian-cyber-retry: without a stream", () => {
   })
 })
 
+describe("x-meridian-cyber-retry: what the refusal says about its retry", () => {
+  type Outcome = "refused" | "failed" | "none"
+  type Route = "/v1/messages" | "/v1/chat/completions" | "/v1/responses"
+  const RECORDED: Record<Outcome, string> = { refused: "retried_refused", failed: "retried_failed", none: "no_cvp_candidate" }
+
+  /** A first refusal whose retry ends as `outcome`. */
+  async function arrange(outcome: Outcome): Promise<TestApp> {
+    const server = await app(outcome === "none" ? [] : ["team", "team2"])
+    scripts["token-max"] = [thinkingRefusal()]
+    if (outcome === "refused") scripts["token-team"] = [thinkingRefusal(B_DETAILS)]
+    if (outcome === "failed") __setCyberRetryGapForTests(async () => { throw new Error("the retry could not start") })
+    return server
+  }
+
+  async function send(server: TestApp, route: Route, stream: boolean, headers: Record<string, string>): Promise<Response> {
+    const body = route === "/v1/messages"
+      ? { model: "claude-opus-5-5", max_tokens: 64, stream, messages: FIRST_TURN }
+      : route === "/v1/chat/completions"
+        ? { model: "claude-opus-5-5", stream, messages: FIRST_TURN }
+        : { model: "claude-opus-5-5", stream, input: "triage this sample" }
+    return server.fetch(new Request(`http://localhost${route}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...SESSION, ...headers },
+      body: JSON.stringify(body),
+    }))
+  }
+
+  /** The refusal's error object as the client reads it on `route`. */
+  async function refusalError(response: Response, route: Route, stream: boolean): Promise<any> {
+    if (!stream) {
+      expect(response.ok).toBe(false)
+      return ((await response.json()) as any).error
+    }
+    const text = await response.text()
+    if (route === "/v1/messages") return streamError(parseSSE(text))
+    const payloads = text.split("\n").filter(line => line.startsWith("data: ") && line !== "data: [DONE]").map(line => JSON.parse(line.slice(6)))
+    if (route === "/v1/chat/completions") return payloads.find(payload => payload.error)!.error
+    return payloads.find(payload => payload.response?.status === "failed")!.response.error
+  }
+
+  const cases: Array<[Outcome, Route, boolean]> = []
+  for (const outcome of ["refused", "failed", "none"] as const) {
+    for (const route of ["/v1/messages", "/v1/chat/completions"] as const) {
+      for (const stream of [true, false]) cases.push([outcome, route, stream])
+    }
+    cases.push([outcome, "/v1/responses", true])
+  }
+
+  for (const [outcome, route, stream] of cases) {
+    it(`says ${outcome} on ${route}${stream ? " streamed" : " without a stream"}`, async () => {
+      const server = await arrange(outcome)
+      const error = await refusalError(await send(server, route, stream, RETRY), route, stream)
+      expect(error.cyber_retry).toBe(outcome)
+      expect(error.message.endsWith(outcomeLine(outcome))).toBe(true)
+      expect(error.message.split("[cyber-retry:")).toHaveLength(2)
+      expect(error.message).toContain("safeguards flagged this message")
+      expect((await refusals(server)).counts[RECORDED[outcome]]).toBe(1)
+    })
+  }
+
+  for (const [route, stream] of [["/v1/messages", true], ["/v1/messages", false], ["/v1/chat/completions", true], ["/v1/chat/completions", false]] as const) {
+    it(`says none without the message line when the request did not send the header (${route}${stream ? " streamed" : ""})`, async () => {
+      const server = await app()
+      scripts["token-max"] = [thinkingRefusal()]
+      const error = await refusalError(await send(server, route, stream, {}), route, stream)
+      expect(error.cyber_retry).toBe("none")
+      expect(error.message).not.toContain("[cyber-retry:")
+      expect(served).toEqual(["token-max"])
+    })
+  }
+
+  it("says none with the line for a pinned request, which the retry leaves alone", async () => {
+    const server = await app()
+    scripts["token-max"] = [thinkingRefusal()]
+    const error = await refusalError(await send(server, "/v1/messages", true, { ...RETRY, "x-meridian-profile": "max" }), "/v1/messages", true)
+    expect(error).toMatchObject({ cyber_retry: "none" })
+    expect(error.message.endsWith(outcomeLine("none"))).toBe(true)
+  })
+
+  it("says nothing about a retry on a refusal of another category", async () => {
+    const server = await app()
+    scripts["token-max"] = [{ ...thinkingRefusal({ type: "refusal", category: "bio" }), error: REFUSAL_ERROR.replace("[cyber]", "[bio]") }]
+    const error = await refusalError(await send(server, "/v1/messages", true, RETRY), "/v1/messages", true)
+    expect("cyber_retry" in error).toBe(false)
+    expect(error.message).not.toContain("[cyber-retry:")
+  })
+
+  describe("from the refusal row when the CLI's text names no category", () => {
+    const UNMARKED_ERROR = "Claude Code returned an error result: API Error: this request was declined."
+    const unmarked = (details: unknown = A_DETAILS): Script => ({ ...thinkingRefusal(details), error: UNMARKED_ERROR })
+    const told = async (response: Response) => {
+      expect(response.ok).toBe(false)
+      return ((await response.json()) as any).error
+    }
+
+    it("says refused when the CVP account a conversation stays on refuses, without a stream", async () => {
+      const server = await app()
+      scripts["token-max"] = [thinkingRefusal()]
+      await events(await post(server, { headers: RETRY }))
+      expect(served).toEqual(["token-max", "token-team"])
+      scripts["token-team"] = [unmarked(B_DETAILS)]
+      const error = await told(await post(server, { headers: RETRY, stream: false, messages: afterRetry("refused on team") }))
+      expect(served).toEqual(["token-max", "token-team", "token-team"])
+      expect(error.cyber_retry).toBe("refused")
+      expect(error.message.endsWith(outcomeLine("refused"))).toBe(true)
+      expect(error.message).toContain("this request was declined")
+    })
+
+    it("says failed when the retry could not start, without a stream", async () => {
+      const server = await app()
+      scripts["token-max"] = [unmarked()]
+      __setCyberRetryGapForTests(async () => { throw new Error("the retry could not start") })
+      const error = await told(await post(server, { headers: RETRY, stream: false }))
+      expect(error.cyber_retry).toBe("failed")
+      expect(error.message.endsWith(outcomeLine("failed"))).toBe(true)
+    })
+
+    it("says none, with the line only for the header, when no CVP account can take it", async () => {
+      const server = await app([])
+      scripts["token-max"] = [unmarked(), unmarked()]
+      const withHeader = await told(await post(server, { headers: RETRY, stream: false }))
+      expect(withHeader.cyber_retry).toBe("none")
+      expect(withHeader.message.endsWith(outcomeLine("none"))).toBe(true)
+      const plain = await told(await post(server, { headers: { "x-opencode-session": "ses-plain" }, stream: false }))
+      expect(plain.cyber_retry).toBe("none")
+      expect(plain.message).not.toContain("[cyber-retry:")
+    })
+  })
+
+  it("says failed, as without a stream, when every CVP account fails before its answer starts", async () => {
+    process.env.MERIDIAN_RATE_LIMIT_BASE_DELAY_MS = "1"
+    const server = await app()
+    scripts["token-max"] = [thinkingRefusal()]
+    limited.add("token-team")
+    limited.add("token-team2")
+    const sse = await events(await post(server, { headers: RETRY }))
+    expect(finalDelta(sse).delta).toMatchObject({ stop_reason: "refusal", stop_details: A_DETAILS })
+    expect(streamError(sse)).toMatchObject({ cyber_retry: "failed" })
+    expect((await refusals(server)).events[0]).toMatchObject({ outcome: "retried_failed" })
+  })
+})
+
 describe("x-meridian-cyber-retry: the conversation afterwards", () => {
   /** A conversation whose first turn a CVP account answered after a refusal. */
   async function retried(session = "ses-cyber"): Promise<TestApp> {
@@ -759,6 +906,16 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
     expect(log.events[0]).toMatchObject({ outcome: "retried_served", profile: "max", servedBy: "team2", afterEarlierRetry: true })
   })
 
+  it("says refused when the CVP account a conversation stays on refuses, and asks no other account", async () => {
+    const server = await retried()
+    scripts["token-team"] = [thinkingRefusal(B_DETAILS)]
+    const sse = await events(await post(server, { headers: RETRY, messages: afterRetry("refused on team") }))
+    expect(served).toEqual(["token-team"])
+    expect(streamError(sse)).toMatchObject({ cyber_retry: "refused" })
+    expect(streamError(sse).message.endsWith(outcomeLine("refused"))).toBe(true)
+    expect((await refusals(server)).counts.not_retried_on_cvp).toBe(1)
+  })
+
   it("records, and does not retry, the ordinary account's refusal after the CVP account failed on a kept stream", async () => {
     const server = await retried()
     scripts["token-team"] = [limitInStream()]
@@ -766,6 +923,8 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
     const sse = await events(await post(server, { headers: RETRY, messages: afterRetry("limit, then refused") }))
     expect(finalDelta(sse).delta.stop_reason).toBe("refusal")
     expect(served).toEqual(["token-team", "token-max"])
+    expect(streamError(sse)).toMatchObject({ cyber_retry: "failed" })
+    expect(streamError(sse).message.endsWith(outcomeLine("failed"))).toBe(true)
     const log = await refusals(server)
     expect(log.refusals).toBe(2)
     expect(log.counts.not_retried_after_cvp_failure).toBe(1)
@@ -777,6 +936,9 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
     scripts["token-max"] = [thinkingRefusal()]
     const response = await post(server, { headers: RETRY, stream: false, messages: afterRetry("limit, then refused, no stream") })
     expect(response.ok).toBe(false)
+    const error = ((await response.json()) as any).error
+    expect(error.cyber_retry).toBe("failed")
+    expect(error.message.endsWith(outcomeLine("failed"))).toBe(true)
     // Meridian retries a rate-limited account itself before giving up on it;
     // after that only the ordinary account is asked, once.
     expect(served.filter(token => token !== "token-team")).toEqual(["token-max"])
