@@ -15,6 +15,7 @@ import {
   CyberSplice,
   firstCyberRefusalOf,
   firstRefusalError,
+  noteCyberRefusal,
   noteCyberShown,
   stopsAtFirstRefusal,
   takeFirstCyberRefusal,
@@ -389,5 +390,22 @@ describe("what a cyber refusal says about its retry", () => {
     expect([restated[0], restated[2]]).toEqual([frames[0]!, frames[2]!])
     expect(eventOf(restated[1]!)).toBe("error")
     expect(data(restated[1]!).error).toMatchObject({ cyber_retry: "refused", message: `${REFUSAL}\n\n[cyber-retry: refused]` })
+  })
+})
+
+describe("noteCyberRefusal", () => {
+  const row = (stop_reason: string | null, details?: unknown, parent: string | null = null) =>
+    ({ parent_tool_use_id: parent, message: { stop_reason, ...(details ? { stop_details: details } : {}) } })
+
+  it("follows the attempt's newest top-level row, and ignores a subagent's", () => {
+    const watch: CyberWatch = { role: "first" }
+    noteCyberRefusal(watch, row("refusal", cyberDetails))
+    expect(watch.refusal).toEqual({ category: "cyber", source: "structured" })
+    noteCyberRefusal(watch, row("end_turn", undefined, "toolu_subagent"))
+    noteCyberRefusal(watch, row("refusal", { type: "refusal", category: "bio" }, "toolu_subagent"))
+    expect(watch.refusal).toEqual({ category: "cyber", source: "structured" })
+    // Claude Code's own second try went on and ended otherwise (a 429).
+    noteCyberRefusal(watch, row("stop_sequence"))
+    expect(watch.refusal).toBeUndefined()
   })
 })

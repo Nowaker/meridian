@@ -4810,7 +4810,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           const found = takeFirstCyberRefusal(watch, message, profileId)
           if (!found) return null
           const refusal: AssistantRefusal = { stopDetails: found.stopDetails }
-          noteCyberRefusal(watch, refusal)
+          noteCyberRefusal(watch, { parent_tool_use_id: null, message: { stop_reason: "refusal", stop_details: found.stopDetails } })
           noteCvpRefusal(profileId, { message: { stop_reason: "refusal", stop_details: found.stopDetails } }, body.model)
           claudeLog("cyber_retry.first_refusal_taken", { profile: profileId, from: (message as { type?: string }).type ?? null })
           return { refusal, error: firstRefusalError(found.text) }
@@ -8556,7 +8556,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 noteAnsweredModel(message, requestMeta)
                 assistantRefusal = assistantRefusalOf(message)
                 rowRefusal = refusalCategoryOf(assistantRefusal, undefined)
-                noteCyberRefusal(requestMeta.cyberWatch, assistantRefusal)
+                noteCyberRefusal(requestMeta.cyberWatch, message)
                 if (!sawTurnBoundarySignal) releaseHeldDenies("assistant_message")
                 assistantMessages += 1
                 const hasVisibleToolUse = passthrough && contentBlocks.some(b => b.type === "tool_use")
@@ -10262,7 +10262,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     rowRefusal = refusalCategoryOf(assistantRefusal, undefined)
                     noteCvpRefusal(profile.id, message, body.model)
                     noteAnsweredModel(message, requestMeta)
-                    noteCyberRefusal(requestMeta.cyberWatch, assistantRefusal)
+                    noteCyberRefusal(requestMeta.cyberWatch, message)
                   }
                   if (message.type === "assistant" && !messageStartEmitted) {
                     const unstreamed = (message as { message?: (typeof unstreamedAssistants)[number] }).message

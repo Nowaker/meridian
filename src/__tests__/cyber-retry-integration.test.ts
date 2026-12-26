@@ -480,6 +480,31 @@ describe("x-meridian-cyber-retry: the stream", () => {
     expect((await refusals(noCvp)).refusals).toBe(0)
   })
 
+  it("says nothing about a retry when Claude Code's own second try ends in a 429 the client receives", async () => {
+    process.env.MERIDIAN_RATE_LIMIT_BASE_DELAY_MS = "1"
+    const server = await app([])
+    const limitRow = {
+      type: "assistant", parent_tool_use_id: null, error: "rate_limit", uuid: crypto.randomUUID(),
+      message: {
+        id: "msg_limit", type: "message", role: "assistant", model: "<synthetic>",
+        content: [{ type: "text", text: "API Error: 429 rate limit exceeded" }],
+        stop_reason: "stop_sequence", usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    }
+    const refused = cliRetriesItself("refused")
+    // The second try's thinking went out, then its limit ran out.
+    const firstTry = refused.messages.slice(0, refused.messages.findIndex(m => (m as any).message?.id === "msg_refused") + 1)
+    scripts["token-max"] = [{ messages: [...firstTry, messageStart("msg_a2"), ...thinking(0, "sig-a2", "A2-THINKING"), limitRow], error: LIMIT_ERROR }]
+
+    const sse = await events(await post(server, { headers: { ...RETRY, "x-opencode-session": "ses-cli-429" }, messages: [user("refused, then a limit")] }))
+
+    expect(served[0]).toBe("token-max")
+    const error = streamError(sse)
+    expect("cyber_retry" in error).toBe(false)
+    expect(error.message).not.toContain("[cyber-retry:")
+    expect((await refusals(server)).refusals).toBe(0)
+  })
+
   it("leaves Claude Code's own second try alone for a refusal of another category", async () => {
     const server = await app()
     scripts["token-max"] = [cliRetriesItself("answered", { type: "refusal", category: "bio" })]

@@ -12,7 +12,7 @@
  * Leaf module: no imports from server.ts or session/.
  */
 
-import { refusalCategoryOf, type AssistantRefusal, type RefusalCategory } from "./errors"
+import { assistantRefusalOf, refusalCategoryOf, type RefusalCategory } from "./errors"
 import { errorEnvelope } from "./refusal"
 import { unclassifiedRefusal } from "./unclassifiedRefusal"
 
@@ -197,11 +197,18 @@ export function noteCyberShown(watch: CyberWatch | undefined, shown: CyberShown)
   if (watch && watch.shown === undefined) watch.shown = shown
 }
 
-/** A refusal row's structured category; the CLI's wording is read later, from the answer. */
-export function noteCyberRefusal(watch: CyberWatch | undefined, refusal: AssistantRefusal | null): void {
-  if (!watch || !refusal) return
-  const category = refusalCategoryOf(refusal, undefined)
-  if (category) watch.refusal = category
+/**
+ * The attempt's refusal, from its newest top-level assistant row: that row's
+ * structured category, or none when it is not a refusal (Claude Code's own
+ * second try went on after a refusal and ended otherwise). A subagent's row
+ * never counts. The CLI's wording is read later, from the answer.
+ */
+export function noteCyberRefusal(
+  watch: CyberWatch | undefined,
+  row: Parameters<typeof assistantRefusalOf>[0],
+): void {
+  if (!watch || row.parent_tool_use_id) return
+  watch.refusal = refusalCategoryOf(assistantRefusalOf(row), undefined) ?? undefined
 }
 
 /** What a client saw of an attempt, from the frames themselves. */
