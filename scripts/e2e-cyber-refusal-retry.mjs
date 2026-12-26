@@ -48,6 +48,27 @@ let answers = 0
 let generalAnswersReminder = false
 const REMINDER = 'stopped by a safety classifier'
 
+/**
+ * One refused turn's calls as Meridian guarantees them: the general account
+ * first, the CVP account last and once. Meridian ends the attempt at the first
+ * refusal, but Claude Code may already have sent its own second request (seen
+ * 97 ms after the first, 38 ms after Meridian took the refusal, on a loaded
+ * hania-arch): at most one such call, and only with its refusal reminder.
+ * Returns whether that extra call happened.
+ */
+function assertRetriedTurn(calls, label) {
+  const keys = calls.map(c => c.key)
+  assert.equal(keys[0], GENERAL_KEY, `${label}: the general account was not asked first (${keys.join(',')})`)
+  assert.equal(keys.at(-1), CVP_KEY, `${label}: the CVP account did not answer last (${keys.join(',')})`)
+  assert.equal(keys.filter(k => k === CVP_KEY).length, 1, `${label}: the CVP account was asked more than once (${keys.join(',')})`)
+  assert(!calls[0].body.includes(REMINDER), `${label}: the first general call already carried Claude Code's refusal reminder`)
+  const extra = calls.slice(1, -1)
+  assert(extra.length <= 1, `${label}: ${extra.length} extra calls to the general account`)
+  if (extra.length === 1) assert(extra[0].body.includes(REMINDER), `${label}: an extra general call without Claude Code's refusal reminder: a defect, not the race`)
+  console.log(JSON.stringify({ turn: label, extraGeneralCall: extra.length === 1 }))
+  return extra.length === 1
+}
+
 const sse = frames => new Response(frames.map(f => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } })
 const start = model => ({ type: 'message_start', message: { id: 'msg_' + randomUUID(), type: 'message', role: 'assistant', content: [], model, stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, output_tokens: 0 } } })
 const thinkingBlock = (index, text, signature) => [
@@ -161,9 +182,9 @@ try {
   assert.equal(first.events.filter(e => e.type === 'error').length, 0, 'Turn 1 reached the client as an error')
   assert(first.stdout.includes('CVP-ANSWER-1'), 'Turn 1 did not show the CVP account\'s answer')
   // Claude Code asks the refusing account again by itself (with its refusal
-  // reminder); Meridian must take the first refusal and never let it.
-  assert.deepEqual(upstreamCalls.map(c => c.key), [GENERAL_KEY, CVP_KEY], 'Turn 1 did not ask the general account, then the CVP account')
-  assert(!upstreamCalls.some(c => c.body.includes(REMINDER)), 'Claude Code\'s own second request went out')
+  // reminder); Meridian takes the first refusal, and nothing of a second
+  // request that already went out may reach the client or the next turn.
+  const turn1Extra = assertRetriedTurn([...upstreamCalls], 'Turn 1')
   const sessionID = first.events.find(e => typeof e.sessionID === 'string')?.sessionID
   assert(sessionID, 'No OpenCode session id in the run output')
 
@@ -177,6 +198,9 @@ try {
   assert.equal(assistants[0].info.error, undefined, 'The stored message carries an error')
   const kinds = assistants[0].parts.map(p => p.type).filter(t => t === 'reasoning' || t === 'text')
   assert.deepEqual(kinds, ['reasoning', 'reasoning', 'reasoning', 'text'], `Stored parts: ${kinds.join(',')}`)
+  const refusedThinking = assistants[0].parts.filter(p => p.type === 'reasoning' && String(p.text ?? '').includes('A-THINKING-REFUSED'))
+  assert.equal(refusedThinking.length, 1, `OpenCode stored the refused thinking ${refusedThinking.length} times`)
+  assert(!exported.stdout.includes(REMINDER), 'Claude Code\'s refusal reminder reached OpenCode')
 
   // Turn 2: straight to the CVP account, on its own transcript.
   const queriesBefore = queries.length, callsBefore = upstreamCalls.length
@@ -187,6 +211,7 @@ try {
   assert.deepEqual(turn2.map(c => c.key), [CVP_KEY], 'Turn 2 did not go straight to the CVP account')
   assert(turn2[0].body.includes('CVP-ANSWER-1'), 'Turn 2 lost the CVP account\'s previous answer')
   assert(!turn2[0].body.includes('sig-a0-' + MARKER) && !turn2[0].body.includes('A-THINKING-REFUSED'), 'The refused attempt\'s thinking reached the CVP account')
+  assert(!turn2[0].body.includes(REMINDER), 'Claude Code\'s refusal reminder reached the next turn')
   const ownQueries = queries.slice(queriesBefore).filter(q => q.key === CVP_KEY)
   assert(ownQueries.some(q => q.resume), 'Turn 2 did not resume the CVP account\'s transcript')
 
@@ -198,14 +223,14 @@ try {
   assert.equal(third.exit, 0, 'The second conversation failed')
   assert(third.stdout.includes('CVP-ANSWER-3'), 'The second conversation did not show the CVP account\'s answer')
   assert(!third.stdout.includes('GENERAL-WATERED-DOWN'), 'The general account\'s answer to Claude Code\'s own retry reached the client')
-  assert.deepEqual(upstreamCalls.slice(callsBeforeThird).map(c => c.key), [GENERAL_KEY, CVP_KEY], 'The second conversation did not ask the general account, then the CVP account')
+  const conversation2Extra = assertRetriedTurn(upstreamCalls.slice(callsBeforeThird), 'Second conversation')
 
   const log = await (await fetch(`${url}/profiles/cyber-refusals`)).json()
   assert.equal(log.counts.retried_served, 2, 'The refusal log does not show two served retries')
   assert(log.events.every(e => e.takenAtFirst === true), 'A refusal was not taken at the first message')
   console.log(JSON.stringify({
     result: 'PASS', opencode: version.stdout.trim(), platform: `${process.platform}/${process.arch}`,
-    upstream: upstreamCalls.map(c => c.key), storedParts: kinds, turn2Resume: ownQueries.map(q => !!q.resume),
+    upstream: upstreamCalls.map(c => c.key), extraGeneralCall: { turn1: turn1Extra, conversation2: conversation2Extra }, storedParts: kinds, turn2Resume: ownQueries.map(q => !!q.resume),
     refusals: log.counts, privateArtifacts: root, upstreamKind: 'controlled-local-API-not-live-model',
   }))
 } finally {
