@@ -23,6 +23,11 @@ export function normalizeClaudeModelId(model: string): string {
   return id.replace(/(\d)\.(?=\d)/g, "$1-").replace(/^(claude-[a-z]+-\d+)-0$/, "$1")
 }
 
+/** Whether a normalized id can name a Claude model. Claude Code's own messages carry `<synthetic>`. */
+export function isClaudeModelId(id: string): boolean {
+  return id.length <= 64 && /^claude-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)
+}
+
 /** `claude-opus-5-6` and the older `claude-3-opus` order alike; a bare `opus` has no version. */
 const FAMILY_AND_VERSION = /(?:(?:^|-)(\d+(?:-\d+)*)-)?\b(opus|sonnet|haiku|fable|mythos)\b(?:-(\d+(?:-\d+)*))?/
 

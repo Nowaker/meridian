@@ -16,7 +16,8 @@ Own the operator's **Claude accounts** and decide which one serves a request:
   `tokenRefresh.ts`, `oauth*.ts`,
   `planAllowance.ts`, `credentialsMode.ts`), the account each profile is
   signed in to (`organizationName.ts`), the models that account may use
-  (`accountModels.ts`), the models it holds Cyber Verification Program
+  (`accountModels.ts`), the models Meridian has no entry for
+  (`unknownModels.ts`), the models it holds Cyber Verification Program
   access on (`cvpAccess.ts`), profiles signed in to one account
   (`duplicateProfiles.ts`) the post-sign-in re-read state
   (`profileFactsRefresh.ts`) and each credential's login history
@@ -183,7 +184,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   - `retry`: the same request may be sent again, at `retry_at` or now. An account that failed after output or a tool call is ruled out for a while, so the next request goes to another one (`account_ruled_out`); a provider fault (`upstream_error`, `upstream_timeout`); Meridian's own passing load, a lost race for the conversation's record, a restart or a Claude Code process that ended (`meridian_busy`, `session_conflict`, `restarting`, `claude_code_exited`); `cancelled`; and `unclassified`.
   - `wait`: nothing to do until an account is free (`no_capacity`, `account_spent`, `account_held`, `account_unavailable`, `awaiting_push`, `loaner_tier`). Whether one is free is answered by `GET /profiles/route-availability` for the same route.
   - `person`: it ends when somebody signs in or changes a setting (`signed_out`, `no_account`, `account_excluded`, `access_refused`, `billing`, `unknown_profile`, `client_unauthorized`, `claude_code_outdated`). A push from another machine can end it as well, so the same availability question turns positive then.
-  - `request`: the request itself cannot succeed; do not repeat it unchanged (`invalid_request`, `stale_history`, `prompt_too_long`, `safeguard_refusal`, `model_unavailable`, `over_budget`, `repeated_stall`, `needs_new_message`, `tool_already_ran`, `origin_not_allowed`).
+  - `request`: the request itself cannot succeed; do not repeat it unchanged (`invalid_request`, `stale_history`, `prompt_too_long`, `safeguard_refusal`, `model_unavailable`, `model_withheld`, `over_budget`, `repeated_stall`, `needs_new_message`, `tool_already_ran`, `origin_not_allowed`).
 - **`retry_at` is evidence, never a default.** It is a reset the provider named or reported, a usage reading's, or the provider's own `Retry-After`; otherwise null, and always null for `person` and `request`. `reset_at`, `retry_after` and `Retry-After` keep their meaning and may still be Meridian's own default waits.
 - **A pool is `person` only when every account in it needs somebody.** One account that frees by itself makes it a `wait`. The supervisor's exclusions count as freeing by themselves, the user's own and holds do not. Work bound to one account - a pin, a retained route, the modes without a pool - gets that account's own ending and never another account.
 - **`awaiting_push` needs somebody who pushes.** A pusher sends its set at least every half hour (`api-contract.md`), so pushed access that has run out or was refused is a `wait` while the last push is under 40 minutes old, or while the process that owns the login beside it can still renew it. Otherwise it is `signed_out`.
@@ -311,6 +312,24 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   exclusion. Without the header, or with one naming a ChatGPT seat, the
   answer is unchanged. The credential is never logged or returned.
   `GET /settings/api/routing` lists `profile-model-list` in `capabilities`.
+- **A model Meridian has no entry for is offered, and a person may withhold it.** Meridian has an entry for a Claude model when `CLAUDE_MODELS` (`claudeModels.ts`) names it, which includes every model it lists, prices or pins a tier to. Ids are compared as models, not as text (`claudeModelId.ts`): case, a provider or region prefix, a dot in the version, `[1m]`, a snapshot date, a Bedrock `-v1:0`, `-latest` and an effort or speed suffix name the same model, so none of them makes a new one. Everything else that names a Claude model is new, is kept once in `unknown-models.json` beside settings, and works like any other model until somebody decides.
+  - **Evidence, not names.** A model gets on the list when an account's own catalog names it or when Anthropic names it on an answer. A request's `model` alone never does: it may be a typo, and Claude Code's own error rows carry `<synthetic>`. An entry disappears once a Meridian update knows the model.
+  - **`GET /settings/api/unknown-models`** answers `{sdkVersion, models: [{id, knownToSdk, firstSeenAt, decision, decidedAt?}]}`, times in epoch ms. `sdkVersion` is the version of the Claude Code executable that turns run on (system, bundled or custom), because that is what was asked; the npm package's version says nothing about it. It is `"unknown"` when it cannot be read within two seconds. `knownToSdk` is true, false, or null while this version has not been asked or could not answer.
+  - **`PUT /settings/api/unknown-models/<id>`** takes `{decision: "use" | "withhold"}` and answers the entry; 404 for a model not on the list, 400 for another decision or for withholding a model Claude Code knows, 500 when it could not be saved.
+  - **Withheld** means missing from every `GET /v1/models` answer, no positive `GET /profiles/route-availability`, and HTTP 400 `invalid_request_error`, code `model_withheld`, recovery kind `request`, before an account is chosen, on every route and for every spelling. It ends by itself, and the decision with it, once the executable knows the model. `GET /settings/api/routing` lists `unknown-models-v1` in `capabilities`.
+- **Claude Code is asked about one model by name, and its display text is the answer.** The SDK has no question for this. `Query.supportedModels()` lists aliases and the newest model of each tier only, so a model missing there may well be known. With the model chosen in the question's options the list has a row for it (measured 2026-12-26 on SDK 0.2.141; full rows in `src/__tests__/fixtures/sdk-model-answers.json`):
+
+  | Asked about | Claude Code 2.1.354 says | 2.1.141 says | Read as |
+  |---|---|---|---|
+  | `claude-opus-5-5` | "Opus 5.5" | | known |
+  | `claude-mythos-5-2` | "Mythos 5.2" | | known |
+  | `claude-fable-5-1` | "Fable 5.1", "Fable 5.1 · For your toughest challenges" | | known |
+  | `claude-opus-5-6` | no row of its own; `opus` has `resolvedModel` `claude-opus-5-6` | "claude-opus-5-6", "Custom model" | known by 2.1.354 |
+  | `claude-opus-5-7`, `claude-haiku-5-6`, `claude-mythos-5-3` (invented) | the id itself, "Custom model" | | not known |
+  | `claude-fable-5-3`, `claude-fable-6` (invented) | "Fable", "Fable 5.2 · For your toughest challenges" | | not known |
+
+  A model is therefore known when an alias resolves to it or its own row names its family beside its own version; "has a proper name" would have called every future Fable known. Anthropic may reword this text, so an answer counts only while two controls hold: an alias row of the same answer still names the model in its `resolvedModel`, and an invented model of the same family (`claude-fable-99-9`) still reads as not known. Otherwise the answer is null, never false. 2.1.141 sends no `resolvedModel`, so it always answers null; 2.1.332 sends it and reads `claude-opus-5-7` as not known. Searching the executable for the id was rejected: ids run together there without separators, and a wrapper script holds none.
+- **Asking costs a process, so it is rare and never in a request's way.** One question is one Claude Code process (0.2-0.9 s warm, 2.4 s at worst), run in the background, one at a time, outside the SDK slots, with an empty `CLAUDE_CONFIG_DIR`, a made-up key and an API address where nothing listens: it needs no login, no network and no inference, and the answer about a named model was the same for an API key and an OAuth token. Its environment is an allowlist, it is stopped after 90 s, and nothing goes on before the process has exited and its directory is removed. A model is asked about once per executable version: a yes stands, a no and a null are asked again when the version changes, which is noticed from the file (at start, on `GET`, and at most every ten minutes while such a model is in use). A question without an answer is repeated after 1, 4, 16... minutes, up to six hours apart, per model.
 - **CVP access is learned, never fetched.** Anthropic tells which models an
   account holds Cyber Verification Program access on only in claude.ai's
   model selector (`GET /api/organizations/{org}/model_selector/{surface}` and
@@ -798,6 +817,7 @@ When `MERIDIAN_API_KEY` is configured:
   same rotation reads as a new login found on disk. Rotations measured so
   far keep the deadline.
 - A refresh Claude Code performs itself is not a Meridian renewal, so it never sets `lastRefreshAt`. An SDK child or explicit `claude auth login` invocation can be identified at spawn; a successful exit or later credential read, hash change or mtime change does not prove that PID performed the write. Outside the guarded store, exact writer attribution requires OS-level write attribution or a receipt from the writer. Meridian does not infer it from timing.
+- A withheld model is refused by its name only. A bare alias (`opus`) that the operator pinned to it with `MERIDIAN_DEFAULT_*_MODEL` still runs on it, and so does a Fallback Model or advisor setting that names it.
 - Exhaustion and cooldown state is in memory; a restart forgets it.
 - A twin benched by a shared-quota refusal and then signed in to another
   account with `claude login` stays benched until that reset, exactly as the

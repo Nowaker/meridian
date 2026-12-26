@@ -309,6 +309,9 @@ src/
 │   ├── sseFailureSniff.ts     ← SSE framing/classification and bounded priority stream transport (leaf)
 │   ├── models.ts              ← Model mapping, Claude executable resolution
 │   ├── claudeModels.ts        ← What each Claude model can do, and the context window of a request (PURE)
+│   ├── unknownModels.ts       ← Models without an entry: when seen, whether Claude Code knows them, what a person decided
+│   ├── sdkModelKnowledge.ts   ← Asks the Claude Code executable about one model, in a process of its own
+│   ├── jsonStore.ts           ← One small JSON document in the config directory, replaced atomically
 │   ├── authStatusProcess.ts   ← Bounded auth/resolver children and explicit process/pipe joins
 │   ├── claudeAuthProbe.ts      ← Classifies completed Claude auth subprocess replies
 │   ├── claudeResolverOwnership.ts ← Independent leases for shared async resolver custody

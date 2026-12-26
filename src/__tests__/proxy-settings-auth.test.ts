@@ -164,6 +164,16 @@ describe("MERIDIAN_API_KEY — /settings/api/* (regression for #477)", () => {
     expect(res.status).toBe(401)
   })
 
+  it("rejects both unknown-models routes without auth", async () => {
+    const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
+    for (const request of [
+      new Request("http://localhost/settings/api/unknown-models"),
+      new Request("http://localhost/settings/api/unknown-models/claude-opus-9-9", {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ decision: "withhold" }),
+      }),
+    ]) expect((await app.fetch(request)).status).toBe(401)
+  })
+
   it("accepts GET /settings/api/features with a matching x-api-key", async () => {
     const { app } = createProxyServer({ port: 0, host: "127.0.0.1" })
     const res = await app.fetch(new Request("http://localhost/settings/api/features", {

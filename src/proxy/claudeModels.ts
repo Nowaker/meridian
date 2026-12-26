@@ -57,6 +57,8 @@ export const CLAUDE_MODELS = {
 
   "claude-haiku-5-5": { ...LONG, adaptiveOnly: true, refusedThinking: "disabled-or-omitted" },
   "claude-haiku-4-5": BASE,
+  "claude-3-5-haiku": BASE,
+  "claude-3-haiku": BASE,
 
   "claude-fable-5-2": { ...LONG, adaptiveOnly: true },
   "claude-fable-5-1": LONG,

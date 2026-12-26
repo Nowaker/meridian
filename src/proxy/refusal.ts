@@ -62,6 +62,8 @@ const KIND_OF = {
   prompt_too_long: "request",
   safeguard_refusal: "request",
   model_unavailable: "request",
+  /** A person withheld this model until Claude Code knows it (unknownModels.ts). */
+  model_withheld: "request",
   over_budget: "request",
   repeated_stall: "request",
   /** Claude Code ran a tool of its own before this turn failed; the same request would run it again. */

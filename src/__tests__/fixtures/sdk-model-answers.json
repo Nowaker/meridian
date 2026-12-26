@@ -1,0 +1,202 @@
+{
+  "recorded": "2026-12-26, Query.supportedModels() of @anthropic-ai/claude-agent-sdk 0.2.141 with options.model set to the key, asked by listSdkModels (src/proxy/sdkModelKnowledge.ts); other row fields left out",
+  "versions": {
+    "2.1.354": {
+      "claude-opus-5-7": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-opus-5-7", "resolvedModel": "claude-opus-5-7", "displayName": "claude-opus-5-7", "description": "Custom model"}
+      ],
+      "claude-opus-5-6": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"}
+      ],
+      "claude-opus-5-5": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "description": "Newer version available · select Opus for Opus 5.6"}
+      ],
+      "claude-opus-5": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-opus-5", "resolvedModel": "claude-opus-5", "displayName": "Opus 5", "description": "Newer version available · select Opus for Opus 5.6"}
+      ],
+      "claude-opus-4-8": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-opus-4-8", "resolvedModel": "claude-opus-4-8", "displayName": "Opus 4.8", "description": "Newer version available · select Opus for Opus 5.6"}
+      ],
+      "claude-opus-99-9": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-opus-99-9", "resolvedModel": "claude-opus-99-9", "displayName": "claude-opus-99-9", "description": "Custom model"}
+      ],
+      "claude-sonnet-5-9": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-sonnet-5-9", "resolvedModel": "claude-sonnet-5-9", "displayName": "claude-sonnet-5-9", "description": "Custom model"}
+      ],
+      "claude-sonnet-4-5": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-sonnet-4-5", "resolvedModel": "claude-sonnet-4-5", "displayName": "Sonnet 4.5", "description": "Newer version available · select Sonnet for Sonnet 5.6"}
+      ],
+      "claude-haiku-5-6": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-haiku-5-6", "resolvedModel": "claude-haiku-5-6", "displayName": "claude-haiku-5-6", "description": "Custom model"}
+      ],
+      "claude-haiku-5-5": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"}
+      ],
+      "claude-haiku-4-5": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-haiku-4-5", "resolvedModel": "claude-haiku-4-5", "displayName": "Haiku 4.5", "description": "Newer version available · select Haiku for Haiku 5.5"}
+      ],
+      "claude-fable-5-3": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "claude-fable-5-3", "resolvedModel": "claude-fable-5-3", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"}
+      ],
+      "claude-fable-6": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "claude-fable-6", "resolvedModel": "claude-fable-6", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"}
+      ],
+      "claude-fable-5-2": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "claude-fable-5-2", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"}
+      ],
+      "claude-fable-5-1": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "claude-fable-5-1", "resolvedModel": "claude-fable-5-1", "displayName": "Fable 5.1", "description": "Fable 5.1 · For your toughest challenges"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"}
+      ],
+      "claude-fable-5": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "claude-fable-5", "resolvedModel": "claude-fable-5", "displayName": "Fable 5", "description": "Fable 5 · For your toughest challenges"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"}
+      ],
+      "claude-fable-99-9": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "claude-fable-99-9", "resolvedModel": "claude-fable-99-9", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"}
+      ],
+      "claude-mythos-5-3": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-mythos-5-3", "resolvedModel": "claude-mythos-5-3", "displayName": "claude-mythos-5-3", "description": "Custom model"}
+      ],
+      "claude-mythos-5-2": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-mythos-5-2", "resolvedModel": "claude-mythos-5-2", "displayName": "Mythos 5.2", "description": "Custom model (claude-mythos-5-2)"}
+      ],
+      "claude-3-7-sonnet": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-3-7-sonnet", "resolvedModel": "claude-3-7-sonnet", "displayName": "Claude 3.7 Sonnet", "description": "Newer version available · select Sonnet for Sonnet 5.6"}
+      ],
+      "claude-novel-1": [
+        {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},
+        {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"},
+        {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok"},
+        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok"},
+        {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)"},
+        {"value": "claude-novel-1", "resolvedModel": "claude-novel-1", "displayName": "claude-novel-1", "description": "Custom model"}
+      ]
+    },
+    "2.1.141": {
+      "claude-opus-5-6": [
+        {"value": "default", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 4.7 (1M context)) · $5/$25 per Mtok"},
+        {"value": "sonnet", "displayName": "Sonnet", "description": "Sonnet 4.6 · Best for everyday tasks · $3/$15 per Mtok"},
+        {"value": "sonnet[1m]", "displayName": "Sonnet (1M context)", "description": "Sonnet 4.6 for long sessions · $3/$15 per Mtok"},
+        {"value": "haiku", "displayName": "Haiku", "description": "Haiku 4.5 · Fastest for quick answers · $1/$5 per Mtok"},
+        {"value": "claude-opus-5-6", "displayName": "claude-opus-5-6", "description": "Custom model"}
+      ],
+      "claude-opus-4-7": [
+        {"value": "default", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 4.7 (1M context)) · $5/$25 per Mtok"},
+        {"value": "sonnet", "displayName": "Sonnet", "description": "Sonnet 4.6 · Best for everyday tasks · $3/$15 per Mtok"},
+        {"value": "sonnet[1m]", "displayName": "Sonnet (1M context)", "description": "Sonnet 4.6 for long sessions · $3/$15 per Mtok"},
+        {"value": "haiku", "displayName": "Haiku", "description": "Haiku 4.5 · Fastest for quick answers · $1/$5 per Mtok"},
+        {"value": "claude-opus-4-7", "displayName": "Opus 4.7", "description": "claude-opus-4-7"}
+      ],
+      "claude-sonnet-4-6": [
+        {"value": "default", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 4.7 (1M context)) · $5/$25 per Mtok"},
+        {"value": "sonnet", "displayName": "Sonnet", "description": "Sonnet 4.6 · Best for everyday tasks · $3/$15 per Mtok"},
+        {"value": "sonnet[1m]", "displayName": "Sonnet (1M context)", "description": "Sonnet 4.6 for long sessions · $3/$15 per Mtok"},
+        {"value": "haiku", "displayName": "Haiku", "description": "Haiku 4.5 · Fastest for quick answers · $1/$5 per Mtok"},
+        {"value": "claude-sonnet-4-6", "displayName": "Sonnet 4.6", "description": "claude-sonnet-4-6"}
+      ],
+      "claude-opus-4-9": [
+        {"value": "default", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 4.7 (1M context)) · $5/$25 per Mtok"},
+        {"value": "sonnet", "displayName": "Sonnet", "description": "Sonnet 4.6 · Best for everyday tasks · $3/$15 per Mtok"},
+        {"value": "sonnet[1m]", "displayName": "Sonnet (1M context)", "description": "Sonnet 4.6 for long sessions · $3/$15 per Mtok"},
+        {"value": "haiku", "displayName": "Haiku", "description": "Haiku 4.5 · Fastest for quick answers · $1/$5 per Mtok"},
+        {"value": "claude-opus-4-9", "displayName": "claude-opus-4-9", "description": "Custom model"}
+      ]
+    }
+  }
+}

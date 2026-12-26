@@ -211,13 +211,15 @@ import { buildRuntime } from "./buildRuntime"
 import { checkPluginsNow, getLatestVersion, isUpdateCheckEnabled, startUpdateCheck, stopUpdateCheck } from "./updateCheck"
 import { getPluginUpdates, trackPlugins } from "./pluginUpdateCheck"
 import { createAuthStatusOwner } from "./authStatusOwnership"
-import { mapModelToClaudeModel, claudeModelFamily, type ClaudeModelFamily, resolveClaudeExecutableAsync, resolveSdkModelDefaults, servedClaudeModel, explicitModelPin, CANONICAL_SONNET_MODEL, isClosedControllerError, getClaudeAuthStatusAsync, recheckClaudeAuthStatus, getAuthCacheInfo, expireAuthStatusCache, invalidateClaudeAuthStatus, noteClaudeAuthRejected, getResolvedClaudeExecutableInfo, hasExtendedContext, stripExtendedContext, recordExtendedContextUnavailable, recordExtendedContextRateLimited, isExtendedContextKnownUnavailable, subscriptionIncludesExtendedContext } from "./models"
+import { mapModelToClaudeModel, claudeModelFamily, type ClaudeModelFamily, resolveClaudeExecutableAsync, readClaudeVersion, resolveSdkModelDefaults, servedClaudeModel, explicitModelPin, CANONICAL_SONNET_MODEL, isClosedControllerError, getClaudeAuthStatusAsync, recheckClaudeAuthStatus, getAuthCacheInfo, expireAuthStatusCache, invalidateClaudeAuthStatus, noteClaudeAuthRejected, getResolvedClaudeExecutableInfo, hasExtendedContext, stripExtendedContext, recordExtendedContextUnavailable, recordExtendedContextRateLimited, isExtendedContextKnownUnavailable, subscriptionIncludesExtendedContext } from "./models"
 import { livenessReport, readinessReport, renderProbe } from "./probes"
 import { UpstreamReachability, DEFAULT_OVERRIDE_TTL_MS, MAX_OVERRIDE_TTL_MS, answeredOverHttp, unreachableDetail, withReachability } from "./upstreamReachability"
 import { resolveReachabilityThresholds } from "./upstreamReachabilityConfig"
 import type { AnthropicSseEvent } from "./openai"
 import { translateOpenAiToAnthropic, translateAnthropicToOpenAi, buildModelList, createSseTranslator, translateAnthropicSseError } from "./openai"
 import { accountModelReadDue, accountModelsState, accountModelEffortValidUntil, clearAccountModels, fetchAccountModels, listedAccountModel, toAccountModelList, type AccountModel } from "./accountModels"
+import { createSdkModelKnowledge } from "./sdkModelKnowledge"
+import { createUnknownModels, MODEL_WITHHELD_CODE, modelDecisionBody, UNKNOWN_MODELS_CAPABILITY } from "./unknownModels"
 import { cvpAccessFor, cvpReadingBody, cvpAccessOn, lastClaudeAiReadingAt, cvpActive, cyberVerificationField, cyberVerificationOf, forgetCvpAccess, holdsCvpAccess, isCvpModelId, normalizeCvpModel, parseRoutingRequirements, recordCvpReading, routingRequireOf, recordCvpRefusal, ROUTING_REQUIRE_HEADER, setCvpOrganizationLookup, type CyberVerificationField } from "./cvpAccess"
 import { DEBUG_CAPTURE_HEADER, estimateMessagesTokens, parseDebugCapture, rewriteLocalRefusal, startClaudeCapture, type CaptureContext } from "./debugCapture"
 import { normalizeJcodeSessionId } from "./adapters/jcode"
@@ -1156,6 +1158,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     authOwner.run(() => getClaudeAuthStatusAsync(profileId, envOverrides))
   const finalConfig = resolveBackendConfig(config)
   const claudeProviderFacts = new ClaudeProviderFacts()
+  const unknownModels = createUnknownModels({ knowledge: createSdkModelKnowledge({
+    resolveExecutable: signal => executableProbeOwner.run(signal, resolveClaudeExecutableAsync),
+    readVersion: async (executable, signal) => {
+      const answer = await executableProbeOwner.run(signal, () => readClaudeVersion(executable))
+      return "version" in answer ? answer.version : null
+    },
+  }) })
+  // A new Claude Code may know what the last one did not.
+  unknownModels.ask()
   setCvpOrganizationLookup(() => Object.fromEntries(Object.entries(organizationNames()).map(([id, record]) => [id, record.organizationUuid ?? null])))
   const pendingSystemPromptResets = new PendingSystemPromptResets()
   const antigravity = finalConfig.backend === "combined" ? createAntigravityServer({ ...finalConfig, profiles: undefined, defaultProfile: undefined }) : undefined
@@ -2008,6 +2019,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     let innerType: string | undefined
     let innerMessage: string | undefined
     let recovery: RefusalRecovery | undefined
+    let withheld = false
     try {
       const parsed = JSON.parse(errBody) as { error?: { type?: string; code?: string; message?: string; reason?: unknown } }
       recovery = recoveryOf(parsed)
@@ -2016,10 +2028,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           internalRes.headers.get(LOANER_TIER_REFUSAL_HEADER) === "tier_empty"
         return loanerTierResponse(shape === "openai", confirmedEmpty ? "tier_empty" : undefined, recovery?.kind === "request" ? "invalid_request" : "loaner_tier")
       }
+      withheld = parsed?.error?.code === MODEL_WITHHELD_CODE
       innerType = parsed?.error?.type
       innerMessage = parsed?.error?.message
     } catch { /* not JSON — fall back to the raw text */ }
-    const payload = errorEnvelope(shape, { type: innerType ?? "upstream_error", message: innerMessage ?? errBody, recovery: recovery ?? unclassifiedRefusal(errBody) })
+    const payload = errorEnvelope(shape, { type: innerType ?? "upstream_error", message: innerMessage ?? errBody, ...(withheld ? { code: MODEL_WITHHELD_CODE } : {}), recovery: recovery ?? unclassifiedRefusal(errBody) })
     const headers: Record<string, string> = { "Content-Type": "application/json" }
     const drainingHeader = internalRes.headers.get("x-meridian-draining")
     if (drainingHeader) headers["x-meridian-draining"] = drainingHeader
@@ -2882,6 +2895,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (recordCvpRefusal(profileId, model, found.value)) {
       claudeLog("cvp.observed", { profile: profileId, model: normalizeCvpModel(model), access: cvpAccessOn(profileId, model)?.type ?? null })
     }
+  }
+
+  /**
+   * The model Anthropic names on an answer is one it serves; the model a
+   * request names may be a typo. A debug capture answers in its place.
+   */
+  function noteAnsweredModel(row: { readonly message?: unknown; readonly error?: unknown }, meta: RequestMeta): void {
+    const model = (row.message as { readonly model?: unknown } | undefined)?.model
+    if (typeof model === "string" && !row.error && !meta.debugCapture) unknownModels.notice([model])
   }
 
   /**
@@ -8488,6 +8510,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               }
               if (message.type === "assistant") {
                 noteCvpRefusal(profile.id, message, body.model)
+                noteAnsweredModel(message, requestMeta)
                 assistantRefusal = assistantRefusalOf(message)
                 noteCyberRefusal(requestMeta.cyberWatch, assistantRefusal)
                 if (!sawTurnBoundarySignal) releaseHeldDenies("assistant_message")
@@ -10189,6 +10212,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   if (message.type === "assistant") {
                     assistantRefusal = assistantRefusalOf(message)
                     noteCvpRefusal(profile.id, message, body.model)
+                    noteAnsweredModel(message, requestMeta)
                     noteCyberRefusal(requestMeta.cyberWatch, assistantRefusal)
                   }
                   if (message.type === "assistant" && !messageStartEmitted) {
@@ -12737,6 +12761,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         finishRequest()
         return trackedResponse(earlyRefusal)
       }
+      if (typeof body?.model === "string" && unknownModels.withheld(body.model)) {
+        finishRequest()
+        return trackedResponse(c.json(errorEnvelope("anthropic", {
+          type: "invalid_request_error",
+          code: MODEL_WITHHELD_CODE,
+          message: `Model ${body.model} is withheld: this Meridian's Claude Code does not know it yet, and a person decided not to use it until it does. Choose another model, or allow this one.`,
+          recovery: recoveryFor("model_withheld"),
+        }), 400))
+      }
 
       // Fingerprints are intentionally excluded here: they only hash the first
       // user message + cwd and cannot distinguish independent headerless chats.
@@ -13465,7 +13498,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const requirements = parseRoutingRequirements(c.req.header(ROUTING_REQUIRE_HEADER))
       const preservation = resolveCybersecPreservation(c.req.header(CYBERSEC_PRESERVATION_HEADER), cybersecPreservationDefault())
       const pinned = pin === undefined ? undefined : findProfileByIdOrAlias(getEffectiveProfiles(finalConfig.profiles), pin.trim())
-      if (!isExactClaudeWireModel(model) || !normalizeEffort(variant) || requirements.error !== null || preservation.error !== null ||
+      if (!isExactClaudeWireModel(model) || unknownModels.withheld(model) || !normalizeEffort(variant) || requirements.error !== null || preservation.error !== null ||
         (tier !== undefined && (pin !== undefined || requirements.cvp)) || (pin === undefined ? !unpinnedPool() : !pinned)) {
         return c.json(routeAvailability(query, [], now))
       }
@@ -13541,7 +13574,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const { account, store, evidenceKey } = catalogProbe
         returnModelRead = fetchAccountModels({ cacheKey: evidenceKey, force: true,
           auth: () => resolveDesignAuthHeaders({ designToken: null, profile: account, credentialStore: store }),
-        }).finally(() => { returnModelRead = undefined })
+        }).then(models => { unknownModels.notice((models ?? []).map(model => model.id)) }).finally(() => { returnModelRead = undefined })
       }
       return c.json(routeAvailability(query, eligible, checkedAt))
     }
@@ -13951,7 +13984,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -14477,6 +14510,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   app.get("/settings/api/transcripts", (c) => transcriptRetentionSettingsResponse(c.req.raw, plog))
   app.put("/settings/api/transcripts", (c) => transcriptRetentionSettingsResponse(c.req.raw, plog))
+
+  // Claude models Meridian has no entry for (unknownModels.ts), for a
+  // supervisor to put before a person.
+  app.get("/settings/api/unknown-models", async (c) => {
+    c.header("Cache-Control", "no-store")
+    return c.json(await unknownModels.list())
+  })
+  app.put("/settings/api/unknown-models/:id", async (c) => {
+    c.header("Cache-Control", "no-store")
+    const body = modelDecisionBody.safeParse(await c.req.json().catch(() => undefined))
+    if (!body.success) return c.json({ error: "decision must be \"use\" or \"withhold\"" }, 400)
+    const id = c.req.param("id")
+    const outcome = unknownModels.decide(id, body.data.decision)
+    if (outcome === "not_listed") return c.json({ error: `${id} is not on the list of unknown models` }, 404)
+    if (outcome === "known_to_sdk") return c.json({ error: `${id} cannot be withheld: Claude Code already knows it` }, 400)
+    if (outcome === "not_saved") return c.json({ error: "The decision could not be saved" }, 500)
+    plog(`[PROXY] Model ${outcome.id}: ${outcome.decision === "withhold" ? "withheld until Claude Code knows it" : "in use"}`)
+    return c.json(outcome)
+  })
 
   app.get("/settings/api/pricing", (c) => {
     const { BUILTIN_MODEL_PRICING } = require("../telemetry/pricing") as typeof import("../telemetry/pricing")
@@ -15829,6 +15881,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       ...accountModelsAuth(account),
       force: true,
     })
+    unknownModels.notice((models ?? []).map(model => model.id))
     const state = accountModelsState(account.id)
     return modelsPart({ count: models?.length ?? null, failure: state.failure, listedAt: state.listedAt }, Date.now())
   }
@@ -17508,7 +17561,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         cacheKey: account.id,
         ...accountModelsAuth(account),
       })
-      const data: AccountModel[] = accountModels ? toAccountModelList(accountModels, staticModels, { disable1mContext, now }) : staticModels
+      unknownModels.notice((accountModels ?? []).map(model => model.id))
+      const data: AccountModel[] = accountModels
+        ? toAccountModelList(accountModels, staticModels, { disable1mContext, now }).filter(model => !unknownModels.withheld(model.id))
+        : staticModels
       return { source: accountModels ? "account" : "static", data }
     }
     if (claudePin !== undefined) {
@@ -17556,7 +17612,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // A model the map holds that the account's list does not name (its
           // read failed, so the static list stood in) still gets an entry.
           ...cvpAccessFor(id)
-            .filter(entry => entry.type === "active" && !known.has(entry.model))
+            .filter(entry => entry.type === "active" && !known.has(entry.model) && !unknownModels.withheld(entry.model))
             .map(entry => ({ id: entry.model, object: "model" as const, created: now, owned_by: "anthropic", display_name: entry.name ?? entry.model })),
         ]
         for (const model of withCyberVerification(entries, id)) {
@@ -18089,7 +18145,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       beginDrain()
       backendClosePromise = (async () => {
         const results = await Promise.allSettled([
-          executableProbeOwner.close(), authOwner.close(), antigravity?.closeBackend?.(),
+          unknownModels.close(), executableProbeOwner.close(), authOwner.close(), antigravity?.closeBackend?.(),
           waitForShutdownIdle(() => getInFlightCount() > 0),
         ])
         // Failed child cleanup is not permission to release its native owner.
