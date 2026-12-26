@@ -96,6 +96,7 @@ describe("what a Claude authentication failure says", () => {
     expect(claudeAuthRefusalOf(new ClaudeSdkAuthenticationFailed(undefined, false))).toBe("login")
     expect(claudeAuthRefusalOf(new ClaudeSdkAuthenticationFailed("Not logged in · Please run /login", true))).toBe("login")
     expect(claudeAuthRefusalOf(new ClaudeSdkAuthenticationFailed(OTHER_REFUSALS[0], false))).toBe("access")
+    expect(claudeAuthRefusalOf(new ClaudeSdkAuthenticationFailed("authentication module not found", false))).toBeUndefined()
     expect(claudeAuthRefusalOf(new InjectedClaudeAccessRefused())).toBe("login")
     expect(claudeAuthRefusalOf(new InjectedClaudeAccessRefused(OTHER_REFUSALS[3]))).toBe("access")
     expect(claudeAuthRefusalOf(new ManagedClaudeSdkUnavailable("credential"))).toBeUndefined()

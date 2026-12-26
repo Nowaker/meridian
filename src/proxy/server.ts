@@ -4357,7 +4357,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       if (login === "access" && classified.reason === "unclassified") return recoveryFor("access_refused")
       return classified.reason === undefined || classified.reason === "unclassified"
-        ? unclassifiedRefusal(failure.message, requestMeta.requestId) : recoveryFor(classified.reason)
+        ? unclassifiedRefusal(error instanceof ClaudeSdkAuthenticationFailed && error.said ? error.said : failure.message, requestMeta.requestId)
+        : recoveryFor(classified.reason)
     }
     // Cyber retry routing, its pool hops included, is cvp work whatever the
     // request's own header says.

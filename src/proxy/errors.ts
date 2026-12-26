@@ -337,6 +337,11 @@ const CONTEXT_OVERFLOW_SIGNALS: readonly RegExp[] = OVERFLOW_PHRASES.map(
 export function classifyError(errMsg: string, model?: string): ClassifiedError {
   const lower = errMsg.toLowerCase()
 
+  // The two authentication branches and the stderr one below match loose words,
+  // which a missing file or a tool's output can contain as well. They choose the
+  // status and the advice, never that somebody has to sign in: only
+  // readClaudeAuthRefusal (claudeSdkOAuthRefusal.ts) says that.
+
   // Expired OAuth token (more specific than the generic auth check below)
   if (
     lower.includes("oauth token has expired")
@@ -347,7 +352,7 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
       status: 401,
       type: "authentication_error",
       message: "Claude OAuth token has expired and could not be refreshed automatically. Run 'claude login' in your terminal to re-authenticate.",
-      reason: "signed_out"
+      reason: "unclassified"
     }
   }
 
@@ -373,7 +378,7 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
       status: 401,
       type: "authentication_error",
       message: "Claude authentication expired or invalid. Run 'claude login' in your terminal to re-authenticate, then restart the proxy.",
-      reason: "access_refused"
+      reason: "unclassified"
     }
   }
 
@@ -512,7 +517,7 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
         status: 401,
         type: "authentication_error",
         message: "Claude authentication expired or invalid. Run 'claude login' in your terminal to re-authenticate, then restart the proxy.",
-        reason: "access_refused"
+        reason: "unclassified"
       }
     }
 

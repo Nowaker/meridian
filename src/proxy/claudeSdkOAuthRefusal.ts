@@ -81,7 +81,7 @@ export function claudeAuthRefusalOf(error: unknown): ClaudeAuthRefusal | undefin
   if (error instanceof ClaudeSdkOAuthRefusal) return "login"
   if (error instanceof ManagedClaudeSdkUnavailable) return error.loginDead ? "login" : undefined
   if (error instanceof ClaudeSdkAuthenticationFailed || error instanceof InjectedClaudeAccessRefused) {
-    return error.said ? readClaudeAuthRefusal(error.said) ?? "access" : "login"
+    return error.said ? readClaudeAuthRefusal(error.said) : "login"
   }
   return error instanceof Error ? readClaudeAuthRefusal(error.message) : undefined
 }

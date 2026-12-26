@@ -14,7 +14,7 @@ import { installMcpToolsMock } from "./mcpToolsMock"
 import { installSdkMock } from "./sdkMock"
 
 type Exposure = "text" | "client tool" | "own tool"
-interface Failure { readonly error: string; readonly after?: Exposure }
+interface Failure { readonly error: string; readonly after?: Exposure; readonly stderr?: string }
 
 const RESULT = "Claude Code returned an error result: "
 const LIMIT = `${RESULT}You've hit your session limit · resets 12:30am (America/Chicago)`
@@ -60,6 +60,7 @@ installSdkMock(() => ({
         if (failure.after === "client tool") void callTool()
         else await callTool()
       }
+      if (failure.stderr) params.options?.stderr?.(failure.stderr)
       throw new Error(failure.error)
     }
     if (nextAnswer === "tool") {
@@ -259,6 +260,20 @@ for (const stream of [false, true]) describe(`the other old groups (stream=${str
     const logged = diagnosticLog.getRecent({ limit: 20 }).map(entry => entry.message).filter(message => message.startsWith("unclassified refusal: "))
     expect(logged[0]).toContain("Something nobody has seen")
     for (const secret of ["abc123secret", "someone@example.test", "203.0.113.7"]) expect(logged[0]).not.toContain(secret)
+  })
+
+  it.each<[said: string, failure: Failure]>([
+    ["ENOENT credentials.json", { error: "ENOENT credentials.json" }],
+    ["authentication module not found", { error: `${RESULT}tool said: authentication module not found` }],
+    ["the user is not logged in to the wiki", { error: `${RESULT}tool said: the user is not logged in to the wiki` }],
+    ["oauth helper answered 401", { error: "Claude Code process exited with code 1", stderr: "oauth helper answered 401" }],
+  ])("asks nobody to sign in because a failure mentions it: %s", async (said, failure) => {
+    failures.work = failure
+    const { error } = await send({ stream, pin: "work" })
+    // The words still choose the type, as before; what ends it is not known.
+    expect(error).toMatchObject({ type: "authentication_error", recovery: recovery("retry", "unclassified") })
+    const logged = diagnosticLog.getRecent({ limit: 20 }).map(entry => entry.message).find(message => message.startsWith("unclassified refusal: "))
+    expect(logged).toContain(said)
   })
 })
 
