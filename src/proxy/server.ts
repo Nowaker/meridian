@@ -77,8 +77,6 @@ import {
   cacheKeepaliveAccountBlock,
   PROMPT_CACHE_TTL_MS,
   classifyCacheTier,
-  resolveCacheKeepaliveMode,
-  resolveCacheKeepaliveMaxBeats,
   resolveCacheKeepaliveMaxInFlight,
   type CacheTierUsage,
 } from "./cacheKeepalive"
@@ -89,6 +87,7 @@ import {
   currentCacheKeepaliveSessionId,
   type CacheKeepaliveRecipe,
 } from "./cacheKeepaliveRunner"
+import { cacheKeepaliveInForce, cacheKeepaliveSettingsResponse } from "./cacheKeepaliveSettings"
 import { AbortableSemaphore, getProcessSdkSemaphore, type SemaphoreLease } from "./concurrency"
 import { InflightRegistry, isLoopbackHost, isLoopbackPeer, onResponseDone, type InflightHandle } from "./inflight"
 import { plog, setProxyDiagnosticSink, setProxyLogSilent } from "./operationalLog"
@@ -2432,13 +2431,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // Prompt-cache keepalive (src/proxy/SPEC.md → Decisions). Off unless the
   // operator switches it on; beats run on the same gated SDK path as turns
   // and count as in-flight work for shutdown.
-  const cacheKeepaliveMode = () =>
-    resolveCacheKeepaliveMode(env("CACHE_KEEPALIVE"), () => getSetting("cacheKeepalive"))
+  const cacheKeepaliveMode = () => cacheKeepaliveInForce().mode
   const cacheKeepaliveEnabled = (): boolean => cacheKeepaliveMode() !== "off"
   const cacheKeepalive = new CacheKeepaliveScheduler<CacheKeepaliveRecipe>({
     enabled: cacheKeepaliveEnabled,
     autoBeats: () => cacheKeepaliveMode() === "auto",
-    maxBeats: resolveCacheKeepaliveMaxBeats(envIntValue("CACHE_KEEPALIVE_MAX_BEATS")),
+    maxBeats: () => cacheKeepaliveInForce().maxBeats,
     maxInFlight: resolveCacheKeepaliveMaxInFlight(envIntValue("CACHE_KEEPALIVE_MAX_IN_FLIGHT")),
     currentSessionId: currentCacheKeepaliveSessionId,
     beat: createCacheKeepaliveRunner({
@@ -15033,6 +15031,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       { status: 503, headers: { "Cache-Control": "no-store" } }))
   app.get("/settings/api/claude-executable", (c) => executableSettings(c.req.raw))
   app.put("/settings/api/claude-executable", (c) => executableSettings(c.req.raw))
+
+  app.get("/settings/api/cache-keepalive", (c) => cacheKeepaliveSettingsResponse(c.req.raw, plog))
+  app.put("/settings/api/cache-keepalive", (c) => cacheKeepaliveSettingsResponse(c.req.raw, plog))
 
   app.get("/settings/api/transcripts", (c) => transcriptRetentionSettingsResponse(c.req.raw, plog))
   app.put("/settings/api/transcripts", (c) => transcriptRetentionSettingsResponse(c.req.raw, plog))

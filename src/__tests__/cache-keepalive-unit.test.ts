@@ -210,7 +210,7 @@ describe("decideCacheKeepalive", () => {
 })
 
 describe("CacheKeepaliveScheduler", () => {
-  function harness(results: Array<CacheKeepaliveBeatOutcome | Error> = [], options: { maxInFlight?: number; maxBeats?: number; enabled?: () => boolean; autoBeats?: () => boolean } = {}) {
+  function harness(results: Array<CacheKeepaliveBeatOutcome | Error> = [], options: { maxInFlight?: number; maxBeats?: () => number; enabled?: () => boolean; autoBeats?: () => boolean } = {}) {
     let now = 0
     let current: string | undefined = "s1"
     const beats: Array<{ recipe: string; sessionId: string; signal: AbortSignal; at: number }> = []
@@ -471,7 +471,7 @@ describe("CacheKeepaliveScheduler", () => {
     })
 
     it("beats on request up to the per-period cap, each beat extending the cache", async () => {
-      const h = harness([], { autoBeats: () => false, maxBeats: 4 })
+      const h = harness([], { autoBeats: () => false, maxBeats: () => 4 })
       h.turn("codex:k", "r", 0, "1h")
       const outcomes: string[] = []
       for (let beat = 1; beat <= 5; beat++) {
@@ -488,7 +488,7 @@ describe("CacheKeepaliveScheduler", () => {
     })
 
     it("a real turn starts a new period of beats", async () => {
-      const h = harness([], { autoBeats: () => false, maxBeats: 1 })
+      const h = harness([], { autoBeats: () => false, maxBeats: () => 1 })
       h.turn("codex:k", "r", 0, "1h")
       h.at(50 * MIN)
       const first = h.scheduler.beatNow("codex:k")

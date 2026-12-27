@@ -270,6 +270,7 @@ src/
 │   ├── runtimeCancelWarning.ts ← Startup warning under Bun, whose HTTP server misses a client gone before the first byte (leaf)
 │   ├── sessionTree.ts         ← Live parent→child request registry; subtree cancellation (PURE bookkeeping)
 │   ├── cacheKeepalive.ts      ← Operator-enabled prompt-cache keepalive: eligibility, account exclusions, schedule (PURE)
+│   ├── cacheKeepaliveSettings.ts ← Who decides about keepalive, and GET/PUT /settings/api/cache-keepalive
 │   ├── cacheKeepaliveRunner.ts ← One read-only keepalive beat on the server's gated SDK path, never persisted
 │   ├── shutdown.ts            ← HTTP drain, retained cleanup deadlines and connection tracking
 │   ├── inflight.ts            ← Per-upstream in-flight request counts for GET /inflight (PURE bookkeeping)

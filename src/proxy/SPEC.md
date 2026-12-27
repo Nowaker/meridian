@@ -374,6 +374,11 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     beat is billed background traffic, so the operator decides; the
     contributor's `x-meridian-cache-keepalive` header was dropped rather than
     added to the public contract.
+  - *A supervisor's default is a field of its own* (`cacheKeepaliveSettings.ts`).
+    A program that runs many instances writes its default again and again.
+    Under one key it would either undo a person's choice or could not tell it
+    from its own. So a person's `cacheKeepalive` outranks
+    `cacheKeepaliveSupervisor`, and the route shows both.
   - *Eligibility from usage.* Only a real turn of a keyed passthrough session
     on a `claude-max` profile is tracked, and only while its latest turn wrote
     the one-hour tier (any five-minute write, no tier breakdown, or a failed

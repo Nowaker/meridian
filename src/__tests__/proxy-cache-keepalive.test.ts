@@ -324,6 +324,33 @@ describe("cache keepalive", () => {
     expect(beatCalls()).toHaveLength(3)
   })
 
+  it("follows the settings route on a running instance: on, off and the number of beats", async () => {
+    const proxy = createProxyServer({ port: 0, host: "127.0.0.1" })
+    const set = async (body: object) => {
+      const response = await proxy.app.fetch(new Request("http://localhost/settings/api/cache-keepalive", { method: "PUT", body: JSON.stringify(body) }))
+      expect(response.status).toBe(200)
+    }
+    try {
+      await set({ supervisor: { enabled: true, maxBeats: 1 } })
+      const start = Date.now()
+      await turn(proxy, { "x-opencode-session": "ses_route" })
+      await idleTicks(proxy, start + 55 * MIN, start + 59 * MIN, 2 * MIN)
+      expect(beatCalls()).toHaveLength(1)
+      await set({ supervisor: { enabled: true, maxBeats: 2 } })
+      await turn(proxy, { "x-opencode-session": "ses_route" }, SECOND)
+      const second = Date.now()
+      await idleTicks(proxy, second + 55 * MIN, second + 200 * MIN, 5 * MIN)
+      expect(beatCalls()).toHaveLength(3)
+      await set({ supervisor: { enabled: false, maxBeats: 2 } })
+      await turn(proxy, { "x-opencode-session": "ses_route_off" })
+      const third = Date.now()
+      await idleTicks(proxy, third + 55 * MIN, third + 59 * MIN, 2 * MIN)
+      expect(beatCalls()).toHaveLength(3)
+    } finally {
+      await set({ supervisor: null })
+    }
+  })
+
   it("never keeps a five-minute-tier session warm", async () => {
     process.env.MERIDIAN_CACHE_KEEPALIVE = "1"
     turnTier = "5m"
