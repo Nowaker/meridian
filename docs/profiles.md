@@ -382,6 +382,7 @@ With `routing = "active+priority"`, every session lives on one account and stays
 - Making a profile active offers new sessions to it first. It does not move running ones.
 - Forcing a profile moves every session that may use it.
 - Subagents get accounts of their own.
+- When an account's week is about to be lost (`useUpFirst` in `routingAccountLimits`) and too few new sessions come to use it up, busy sessions move there, one every three minutes at most, if they will use much more than loading their history there and back costs.
 - When no account has room, the one with the most left is used. Requests are never refused for this.
 - When a session's account has used up its five hours and they renew within ten minutes, the session waits for it instead of moving. Its client gets a `429` with `Retry-After` and asks again. Making another profile active, or forcing one, ends the wait: the session moves with its next request. `"renewalWaitMinutes"` in the settings file sets the longest wait, from 0 (never) to 20.
 - `GET /profiles/sessions` shows who lives where, what is left, what moves have cost in the last 24 hours, and how many hours of work the open accounts still hold (`outlook`). Add `?session=<id>` to ask only for that and for when one session's prompt cache expires.

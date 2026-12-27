@@ -5807,6 +5807,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 const settings = loadSettings()
                 const lead = requireCvp ? settings.cvpActiveProfile : loanerTier ? undefined : pickedProfileId(settings)
                 const forced = requireCvp ? null : loanerTier ? tierForcedProfileId(loanerTier) : forcedProfileId(settings)
+                const limits = !loanerTier && !requireCvp
+                const published = limits ? currentAccountLimits(settings.routingAccountLimits, Date.now()).limits : {}
                 const nextHome = (tried: ReadonlySet<string>): string | undefined => {
                   const open = order.filter(id => !tried.has(id) && !unavailable(id) && loanerAllowed(id))
                   const onPlan = open.filter(id => !extraUsage.lastResort.has(id))
@@ -5818,7 +5820,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     reserves: applyLocalReserves,
                     // They say when the general lists close an account; a loaner
                     // tier and cvp work answer to lists of their own.
-                    limits: !loanerTier && !requireCvp,
+                    limits,
+                    pull: tried.size === 0 && accounts.some(id => Object.hasOwn(published, id) && published[id]?.useUpFirst === true),
                   }, requestMeta.requestId)
                 }
                 const home = nextHome(new Set())
