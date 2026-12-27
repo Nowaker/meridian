@@ -5,6 +5,7 @@ import { profilePageHtml } from "../telemetry/profilePage"
 import { profileProvidersJs } from "../telemetry/profileProviders"
 import { profileLoginStatesJs } from "../telemetry/profileLoginStates"
 import { profileCardStatusJs } from "../telemetry/profileCardStatus"
+import { profileSessionsJs } from "../telemetry/profileSessions"
 
 function pageFunction(name: string): string {
   const definition = profilePageHtml.match(new RegExp(`(?:async )?function ${name}\\([^]*?^\\}`, "m"))?.[0]
@@ -115,13 +116,13 @@ function renderCards(profiles: Array<Record<string, unknown>>, quota: Array<Reco
   if (!isUnusable) throw new Error("Missing rendered page function isUnusable")
   const none = () => ""
   const markup = ["renderProfileEditButtons", "renderProfileConfirmation", "renderLoginRows", "render"].map(pageFunction)
-  runInNewContext([profileFactsJs, profileProvidersJs, profileLoginStatesJs, profileCardStatusJs, isUnusable, ...markup, "render(data, quota);"].join("\n"), {
+  runInNewContext([profileFactsJs, profileProvidersJs, profileLoginStatesJs, profileCardStatusJs, profileSessionsJs, isUnusable, ...markup, "render(data, quota);"].join("\n"), {
     data: { profiles }, quota: { profiles: quota },
     document: { getElementById: () => content },
     meridianReorder: { sortProfiles: (list: unknown[]) => list, focusAnchor: none, envPinned: () => true,
       noteHtml: none, handleHtml: none, restoreFocus: none },
     esc: (value: unknown) => String(value), attr: (value: unknown) => String(value), profileAnchorElementId: (id: string) => "profile-" + id,
-    renderSpentBadge: none, factRows: none, profileFacts: () => [],
+    renderSpentBadge: none, factRows: none, profileFacts: () => [], sessionsById: {}, runningSessionsStay: () => false,
     loginHrefFor: none, renderUsageSection: none, applyLoginHrefs: none, ensureLoginLinks: none,
     meridianPatch: { html: (target: { innerHTML: string }, markup: string) => { target.innerHTML = markup } },
     loginPanelOpen: () => false, lastProfilesRequestedAt: null, updatePollTimer: null,

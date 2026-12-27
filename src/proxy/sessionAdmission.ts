@@ -593,7 +593,7 @@ export class SessionAdmission {
     return { windows, free: Math.min(...windows.map(w => w.free)), proven: windows.every(w => w.proven) }
   }
 
-  private book(request: AdmissionRequest, known: Session | undefined, account: string, units: number | undefined, context: number, weight: number, ttl: number): void {
+  private book(request: Pick<AdmissionRequest, "key" | "now" | "size">, known: Session | undefined, account: string, units: number | undefined, context: number, weight: number, ttl: number): void {
     const { now } = request
     const session: Session = known ?? {
       home: account, context, size: request.size, model: undefined, modelWeight: weight, rate: undefined, firstAt: now, lastAt: now,
