@@ -1,6 +1,6 @@
 import Database from "libsql"
 import { statSync } from "node:fs"
-import type { RequestMetric, TelemetrySummary, ITelemetryStore, IDiagnosticLogStore, DiagnosticLog, TelemetryRetention, StageSpan } from "./types"
+import type { RequestMetric, TelemetrySummary, ITelemetryStore, IDiagnosticLogStore, DiagnosticLog, TelemetryRetention, StageSpan, UsageStep } from "./types"
 import { CACHE_KEEPALIVE_REQUEST_SOURCE, computeSummary } from "./percentiles"
 import { getPricingOverrides } from "./pricingStore"
 import { countInjectedClaudeRefusals, INJECTED_CLAUDE_REFUSAL_WINDOW_MS } from "./injectedClaudeRefusals"
@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS metrics (
   purpose              TEXT,
   stages               TEXT,
   upstream_ttft_ms     REAL,
-  client_address       TEXT
+  client_address       TEXT,
+  session_key          TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_ts    ON metrics(timestamp);
 CREATE INDEX IF NOT EXISTS idx_metrics_model ON metrics(model);
@@ -102,6 +103,7 @@ const METRICS_MIGRATIONS = [
   "ALTER TABLE metrics ADD COLUMN stages TEXT",
   "ALTER TABLE metrics ADD COLUMN upstream_ttft_ms REAL",
   "ALTER TABLE metrics ADD COLUMN client_address TEXT",
+  "ALTER TABLE metrics ADD COLUMN session_key TEXT",
 ]
 
 const LOGS_SCHEMA = `
@@ -182,7 +184,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         reasoning_output_tokens, fallback_from_model, routing_require,
         cybersec_preservation, cybersec_preservation_source, cyber_retry,
         client_name, client_version, client_installation, client_device, purpose,
-        stages, upstream_ttft_ms, client_address
+        stages, upstream_ttft_ms, client_address, session_key
       ) VALUES (
         @requestId, @timestamp, @adapter, @requestSource, @model, @requestModel, @resolvedModel, @mode,
         @isResume, @isPassthrough, @lineageType,
@@ -196,7 +198,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         @reasoningOutputTokens, @fallbackFromModel, @routingRequire,
         @cybersecPreservation, @cybersecPreservationSource, @cyberRetry,
         @clientName, @clientVersion, @clientInstallation, @clientDevice, @purpose,
-        @stages, @upstreamTtftMs, @clientAddress
+        @stages, @upstreamTtftMs, @clientAddress, @sessionKey
       )
     `)
 
@@ -267,6 +269,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
         stages: metric.stages && metric.stages.length > 0 ? JSON.stringify(metric.stages) : null,
         upstreamTtftMs: metric.upstreamTtftMs ?? null,
         clientAddress: metric.clientAddress ?? null,
+        sessionKey: metric.sessionKey ?? null,
       })
     } catch (err) {
       this.coverage.lastLossAt = Date.now()
@@ -349,6 +352,28 @@ class SqliteTelemetryStore implements ITelemetryStore {
       const rows = this.db.prepare(sql).all(params) as Record<string, unknown>[]
       return rows.map(rowToMetric)
     } catch {
+      return []
+    }
+  }
+
+  getUsageSteps(since: number): UsageStep[] {
+    const text = (value: unknown): string | undefined => typeof value === "string" ? value : undefined
+    try {
+      const rows = this.db.prepare(`
+        SELECT timestamp, adapter, profile_id, session_key, client_session_id, request_source, coalesce(request_model, model) AS model,
+          input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens
+        FROM metrics
+        WHERE timestamp >= ? AND error IS NULL AND profile_id IS NOT NULL AND input_tokens IS NOT NULL
+          AND (adapter IS NULL OR adapter != 'chatgpt')
+        ORDER BY timestamp, id`).all(since) as Record<string, unknown>[]
+      return rows.map(r => ({
+        timestamp: Number(r.timestamp), adapter: text(r.adapter), profileId: String(r.profile_id),
+        sessionKey: r.request_source === CACHE_KEEPALIVE_REQUEST_SOURCE ? "" : text(r.session_key), clientSessionId: text(r.client_session_id),
+        model: String(r.model), inputTokens: Number(r.input_tokens), outputTokens: Number(r.output_tokens ?? 0),
+        cacheReadInputTokens: Number(r.cache_read_input_tokens ?? 0), cacheCreationInputTokens: Number(r.cache_creation_input_tokens ?? 0),
+      }))
+    } catch (error) {
+      console.error("[telemetry] SQLite read of recent use failed; sessions are placed without it:", error)
       return []
     }
   }
@@ -542,6 +567,7 @@ function rowToMetric(r: Record<string, unknown>): RequestMetric {
     ...parseStages(r.stages),
     ...(typeof r.upstream_ttft_ms === "number" ? { upstreamTtftMs: r.upstream_ttft_ms } : {}),
     ...(typeof r.client_address === "string" ? { clientAddress: r.client_address } : {}),
+    ...(typeof r.session_key === "string" ? { sessionKey: r.session_key } : {}),
   }
 }
 

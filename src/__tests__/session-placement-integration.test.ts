@@ -1,0 +1,308 @@
+/** Every session has a home account under active+priority, through the whole server with a mocked SDK. */
+import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { installSdkMock } from "./sdkMock"
+import { installLoggerMock } from "./loggerMock"
+import { installMcpToolsMock } from "./mcpToolsMock"
+import { createPriorityAttestation } from "../../plugin/priority-attestation"
+import { assistantMessage, resolveMockSdkSessionId } from "./helpers"
+
+let served: string[] = []
+let failing = new Set<string>()
+let written = 50_000
+
+installSdkMock(() => ({
+  query: (params: any) => {
+    const account = String(params.options?.env?.CLAUDE_CONFIG_DIR ?? "default").replace(/^.*meridian-sp-/, "")
+    served.push(account)
+    const sessionId = resolveMockSdkSessionId(params.options, "test-session")
+    return (async function* () {
+      if (failing.has(account)) throw new Error("Claude Code returned an error result: You've hit your session limit · resets 12:30am (America/Chicago)")
+      const answer = assistantMessage([{ type: "text", text: `ok from ${account}` }]) as any
+      answer.message.usage = { input_tokens: 10, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: written }
+      yield { ...answer, session_id: sessionId }
+    })()
+  },
+  createSdkMcpServer: () => ({ type: "sdk", name: "test", instance: {} }),
+  tool: () => ({}),
+}), "session-placement-integration.test.ts")
+installLoggerMock(() => ({ claudeLog: () => {}, withClaudeLogContext: (_ctx: unknown, fn: () => unknown) => fn() }))
+installMcpToolsMock(() => ({ createOpencodeMcpServer: () => ({ type: "sdk", name: "opencode", instance: {} }) }))
+
+const { createProxyServer, clearSessionCache } = await import("../proxy/server")
+const { resetActiveProfile } = await import("../proxy/profiles")
+const { __setFetchOAuthUsageOverride } = await import("../proxy/oauthUsage")
+const { rateLimitStore } = await import("../proxy/rateLimitStore")
+const { saveSettings, getSetting } = await import("../settings")
+const { telemetryStore } = await import("../telemetry")
+
+const PROFILES = ["loaner", "own1", "own2", "own3"].map(id => ({ id, claudeConfigDir: `/tmp/meridian-sp-${id}` }))
+type App = { fetch: (r: Request) => Response | Promise<Response> }
+const start = (): App => createProxyServer({ port: 0, host: "127.0.0.1", profiles: PROFILES, defaultProfile: "own1" }).app
+
+/** Sends one turn and answers with the account that served it. */
+async function turn(app: App, session: string, options: { tokens?: number; agent?: string; path?: string; headers?: Record<string, string> } = {}): Promise<string> {
+  const res = await app.fetch(new Request(`http://localhost${options.path ?? ""}/v1/messages`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json", "x-opencode-session": session,
+      ...(options.agent ? { "x-opencode-agent-mode": "subagent", "x-opencode-agent-name": options.agent } : {}), ...options.headers,
+    },
+    body: JSON.stringify({ model: "claude-opus-5-6", max_tokens: 128, messages: [{ role: "user", content: `${session} ${"x".repeat((options.tokens ?? 50_000) * 3.5)}` }] }),
+  }))
+  const body = await res.json() as { content?: { text: string }[]; error?: { message: string } }
+  expect(body.error?.message).toBeUndefined()
+  return body.content![0]!.text.replace("ok from ", "")
+}
+const send = (app: App, method: string, path: string, body?: unknown) => app.fetch(new Request(`http://localhost${path}`, {
+  method, headers: { "Content-Type": "application/json", origin: "http://localhost", "sec-fetch-site": "same-origin" }, body: body === undefined ? undefined : JSON.stringify(body),
+}))
+async function put(app: App, body: unknown): Promise<void> {
+  const res = await send(app, "PUT", "/settings/api/routing", body)
+  expect({ status: res.status, body: await res.json() }).toEqual({ status: 200, body: { success: true } })
+}
+const routing = async (app: App) => await (await send(app, "GET", "/settings/api/routing")).json() as Record<string, any>
+const activate = async (app: App, profile: string, extra = {}) => expect((await send(app, "POST", "/profiles/active", { profile, ...extra })).status).toBe(200)
+function used(id: string, fiveHour: number): void {
+  const now = Date.now()
+  rateLimitStore.record(id, { status: "allowed", rateLimitType: "five_hour", utilization: fiveHour, resetsAt: Math.round(now / 1000) + 4 * 3600 }, now)
+  rateLimitStore.record(id, { status: "allowed", rateLimitType: "seven_day", utilization: 0.3, resetsAt: Math.round(now / 1000) + 80 * 3600 }, now)
+}
+
+const TURN_KEY = Buffer.alloc(32, 0x71)
+const signed = (session: string, message: string, issuedAt: number): Record<string, string> => ({
+  "x-opencode-agent-name": "build", "x-opencode-agent-mode": "primary",
+  "x-meridian-opencode-turn": createPriorityAttestation({ generation: "oc1", sessionId: session, agentId: "build", humanMessageId: message, issuedAt }, TURN_KEY)!,
+})
+
+const KEYS = ["MERIDIAN_OPENCODE_ATTESTATION_KEY", "MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_SESSION_PLACEMENT"] as const
+const savedEnv = Object.fromEntries(KEYS.map(key => [key, process.env[key]]))
+
+beforeEach(async () => {
+  served = []; failing = new Set(); written = 50_000
+  await clearSessionCache()
+  resetActiveProfile()
+  rateLimitStore.clear()
+  telemetryStore.clear()
+  __setFetchOAuthUsageOverride(async () => null)
+  for (const key of KEYS) delete process.env[key]
+  process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY = TURN_KEY.toString("base64url")
+  saveSettings({
+    routing: "active+priority", profileOrder: ["loaner", "own1", "own2", "own3"], activeProfile: undefined, activeProfilePicked: undefined, sessionPlacement: undefined,
+    routingAccountLimits: undefined, routingManagedExcludedProfiles: [], forcedActiveProfile: undefined, allowForcingForbiddenProfile: undefined,
+    routingManagedExclusionEvidence: undefined, usageReserves: {},
+  })
+  for (const { id } of PROFILES) used(id, 0)
+})
+afterEach(() => {
+  for (const key of KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key]
+    else process.env[key] = savedEnv[key]
+  }
+  __setFetchOAuthUsageOverride(null)
+  rateLimitStore.clear()
+  resetActiveProfile()
+})
+
+describe("a session's home", () => {
+  it("starts on the first account of the published order and stays when order and pointer change", async () => {
+    const app = start()
+    expect(await turn(app, "s")).toBe("loaner")
+    await put(app, { profileOrder: ["own2", "loaner", "own1", "own3"] })
+    await activate(app, "own3", { automatic: true })
+    expect(await turn(app, "s")).toBe("loaner")
+    expect(await turn(app, "new")).toBe("own2")
+  })
+
+  it("gives new sessions, and only them, to an account a person picked, until it refuses", async () => {
+    const app = start()
+    expect(await turn(app, "old")).toBe("loaner")
+    await activate(app, "own2")
+    expect(await turn(app, "old")).toBe("loaner")
+    expect(await turn(app, "new")).toBe("own2")
+    failing.add("own2")
+    expect(await turn(app, "new2")).toBe("loaner")
+    expect(getSetting("activeProfilePicked")).toBeUndefined()
+  })
+
+  it("moves with a refusal, once, and is not pulled back", async () => {
+    const app = start()
+    expect(await turn(app, "s")).toBe("loaner")
+    failing.add("loaner")
+    expect(await turn(app, "s")).toBe("own1")
+    failing.clear()
+    served = []
+    expect(await turn(app, "s")).toBe("own1")
+    expect(served).toEqual(["own1"])
+  })
+
+  it("survives a restart, though the order now starts elsewhere", async () => {
+    expect(await turn(start(), "s")).toBe("loaner")
+    saveSettings({ profileOrder: ["own3", "own2", "own1", "loaner"] })
+    const restarted = start()
+    expect(await turn(restarted, "s")).toBe("loaner")
+    expect(await turn(restarted, "new")).toBe("own3")
+  })
+
+  it("is left alone by a subagent, which gets its own", async () => {
+    const app = start()
+    expect(await turn(app, "s", { tokens: 200_000 })).toBe("loaner")
+    await put(app, { profileOrder: ["own1", "loaner", "own2", "own3"] })
+    expect(await turn(app, "s", { agent: "explore", tokens: 5_000 })).toBe("own1")
+    expect(await turn(app, "s", { tokens: 200_000 })).toBe("loaner")
+  })
+})
+
+describe("a stored route", () => {
+  it("still moves only with a signed human turn, and then by placement", async () => {
+    const app = start()
+    const now = Math.floor(Date.now() / 1000)
+    expect(await turn(app, "s", { headers: signed("s", "m1", now) })).toBe("loaner")
+    await put(app, { profileOrder: ["own2", "loaner", "own1", "own3"] })
+    expect(await turn(app, "s", { headers: signed("s", "m2", now + 1) })).toBe("loaner")
+    expect(await turn(app, "s")).toBe("loaner")
+
+    await put(app, { routingManagedExcludedProfiles: ["loaner"] })
+    served = []
+    const unsigned = await send(app, "POST", "/v1/messages", undefined)
+    expect(unsigned.status).toBe(400)
+    const res = await app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST", headers: { "Content-Type": "application/json", "x-opencode-session": "s" },
+      body: JSON.stringify({ model: "claude-opus-5-6", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+    }))
+    expect(res.status).toBe(503)
+    expect(((await res.json()) as any).error.recovery.reason).toBe("account_unavailable")
+    expect(served).toEqual([])
+    expect(await turn(app, "s", { headers: signed("s", "m3", now + 2) })).toBe("own2")
+    expect(await turn(app, "s")).toBe("own2")
+  })
+})
+
+describe("room", () => {
+  it("shares the sessions of a closing account out, though they all ask at once", async () => {
+    const app = start()
+    rateLimitStore.clear()
+    used("loaner", 0); used("own1", 0.75); used("own2", 0); used("own3", 0)
+    const sessions = Array.from({ length: 10 }, (_, i) => `s${i}`)
+    for (const s of sessions) expect(await turn(app, s)).toBe("loaner")
+    // The loaner's week has renewed: the supervisor closes it on its next reading.
+    await put(app, { routingManagedExcludedProfiles: ["loaner"], profileOrder: ["own1", "own2", "own3", "loaner"] })
+    const homes = await Promise.all(sessions.map(s => turn(app, s)))
+    const on = (id: string) => homes.filter(h => h === id).length
+    expect(on("loaner")).toBe(0)
+    expect(on("own1")).toBeGreaterThan(0)
+    expect(on("own1")).toBeLessThan(5)
+    expect(on("own2")).toBe(10 - on("own1"))
+    expect(await Promise.all(sessions.map(s => turn(app, s)))).toEqual(homes)
+  })
+
+  it("serves every request when no account has room", async () => {
+    const app = start()
+    used("loaner", 0.99); used("own1", 0.98); used("own2", 0.95); used("own3", 0.97)
+    expect(await turn(app, "s", { tokens: 500_000 })).toBe("own2")
+  })
+
+  it("keeps ordinary sessions, not those of a loaner tier, off an account about to close", async () => {
+    const app = start()
+    const now = Date.now()
+    await put(app, {
+      routingManagedExcludedProfiles: [],
+      routingLoanerTiers: { version: 1, pools: { anthropic: {
+        observedAt: now, validUntil: now + 60_000, profiles: PROFILES.map(p => p.id), prioritized: ["loaner", "own1"], unrestricted: ["loaner", "own1"],
+      } } },
+      routingAccountLimits: { version: 1, observedAt: now, limits: { loaner: { sevenDay: 0.3001, closesAt: now + 60_000 }, nobody: { sevenDay: 0.5 } } },
+    })
+    expect(await turn(app, "ordinary")).toBe("own1")
+    for (const tier of ["prioritized", "unrestricted"]) {
+      expect(await turn(app, tier, { path: "/loaner-tiers/v1", headers: { "x-meridian-loaner-tier": tier } })).toBe("loaner")
+    }
+  })
+})
+
+describe("a force", () => {
+  it("takes every session once the account may serve, and they stay after it", async () => {
+    const app = start()
+    expect(await turn(app, "s")).toBe("loaner")
+    await put(app, { allowForcingForbiddenProfile: true, routingManagedExcludedProfiles: ["own3"] })
+    await activate(app, "own3", { force: true })
+    expect(await turn(app, "s")).toBe("loaner")
+    await put(app, { routingManagedExcludedProfiles: [] })
+    expect(await turn(app, "s")).toBe("own3")
+    expect((await send(app, "POST", "/profiles/forced/release", {})).status).toBe(200)
+    expect(await turn(app, "s")).toBe("own3")
+  })
+})
+
+describe("the setting", () => {
+  it("is on by default and brings back the active pointer when off", async () => {
+    const app = start()
+    expect(await routing(app)).toMatchObject({ sessionPlacement: true, routingAccountLimits: null })
+    expect((await routing(app)).capabilities).toEqual(expect.arrayContaining(["session-placement-v1", "account-limits-v1"]))
+    expect(await turn(app, "s")).toBe("loaner")
+    await put(app, { sessionPlacement: false })
+    await activate(app, "own2")
+    expect(await turn(app, "s")).toBe("own2")
+    expect((await send(app, "PUT", "/settings/api/routing", { sessionPlacement: "yes" })).status).toBe(400)
+  })
+})
+
+describe("routingAccountLimits", () => {
+  it("is returned as written, replaced by an empty map and cleared by null", async () => {
+    const app = start()
+    const map = { version: 1, observedAt: Date.now() - 20 * 60_000, limits: { unknown: { sevenDay: 0.9, note: "kept" } } }
+    await put(app, { routingAccountLimits: map })
+    expect((await routing(app)).routingAccountLimits).toEqual(map)
+    const empty = { version: 1, observedAt: Date.now(), limits: {} }
+    await put(app, { routingAccountLimits: empty })
+    expect((await routing(app)).routingAccountLimits).toEqual(empty)
+    await put(app, { routingAccountLimits: null })
+    expect((await routing(app)).routingAccountLimits).toBeNull()
+  })
+
+  it("never blocks the write that carries it when it is broken, old or from the future", async () => {
+    const app = start()
+    const held = { version: 1, observedAt: Date.now() - 1_000, limits: { loaner: { sevenDay: 0.9 } } }
+    await put(app, { routingAccountLimits: held })
+    const bad = [
+      "text", { ...held, version: 2 }, { ...held, observedAt: held.observedAt - 1 }, { ...held, observedAt: Date.now() + 60_000 },
+      { ...held, observedAt: Date.now(), limits: { loaner: { sevenDay: 90 } } }, { ...held, observedAt: Date.now(), limits: { loaner: null } },
+    ]
+    for (const [i, routingAccountLimits] of bad.entries()) {
+      const closed = [i % 2 ? "loaner" : "own1"]
+      await put(app, { routingAccountLimits, routingManagedExcludedProfiles: closed })
+      expect(await routing(app)).toMatchObject({ routingAccountLimits: held, routingManagedExcludedProfiles: closed })
+    }
+  })
+
+  it("leaves tiers and exclusion evidence alone when it comes by itself", async () => {
+    const app = start()
+    const now = Date.now()
+    await put(app, {
+      routingManagedExcludedProfiles: ["loaner"], routingManagedExclusionEvidence: { version: 1, observedAt: now, reasons: { loaner: "spent" } },
+      routingLoanerTiers: { version: 1, pools: { anthropic: { observedAt: now, validUntil: now + 60_000, profiles: PROFILES.map(p => p.id), prioritized: ["own1"], unrestricted: ["own1"] } } },
+    })
+    const before = await routing(app)
+    await put(app, { routingAccountLimits: { version: 1, observedAt: now, limits: {} } })
+    expect((await routing(app)).routingLoanerTiers).toEqual(before.routingLoanerTiers)
+    expect(before.routingLoanerTiers.pools.anthropic).toBeDefined()
+    expect(getSetting("routingManagedExclusionEvidence")?.reasons).toEqual({ loaner: "spent" })
+  })
+})
+
+describe("what is visible", () => {
+  it("lists homes, room and rereads per account, and records the session key", async () => {
+    const app = start()
+    await turn(app, "s")
+    await turn(app, "s", { agent: "explore", tokens: 5_000 })
+    failing.add("loaner")
+    await turn(app, "s")
+    const view = await (await send(app, "GET", "/profiles/sessions")).json() as any
+    expect(view).toMatchObject({ version: 1, enabled: true, first: null, forced: null })
+    const account = (id: string) => view.accounts.find((a: any) => a.account === id)
+    expect(account("loaner").open).toBe(false)
+    expect(account("loaner").residents.map((r: any) => r.key)).toEqual(["opencode:s#explore"])
+    expect(account("own1").residents.map((r: any) => r.key)).toEqual(["opencode:s"])
+    expect(account("own1").last24h).toMatchObject({ movedUnits: 100_000, coldUnits: 0, changes: 1 })
+    expect(account("own1").windows.map((w: any) => w.window)).toEqual(["five_hour", "seven_day"])
+    expect(telemetryStore.getUsageSteps(0).map(step => step.sessionKey)).toEqual(["opencode:s", "opencode:s#explore", "opencode:s"])
+  })
+})

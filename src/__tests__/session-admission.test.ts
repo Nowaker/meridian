@@ -1,0 +1,318 @@
+/** The pure account choice behind active+priority: `proxy/sessionAdmission.ts`. */
+import { describe, expect, it } from "bun:test"
+import { describePlacement, identifyPlacement, modelWeightOf, SessionPlacement } from "../proxy/sessionPlacement"
+import type { UsageStep } from "../telemetry/types"
+import { expectedUse, requestSize, SessionAdmission, unitsOf, type AdmissionAccount, type AdmissionRequest } from "../proxy/sessionAdmission"
+
+const MIN = 60_000
+const HOUR = 60 * MIN
+const T0 = Date.UTC(2026, 11, 26, 12)
+const small = (id: string, extra: Partial<AdmissionAccount> = {}): AdmissionAccount => ({ id, planWeight: 6.25, ...extra })
+const large = (id: string, extra: Partial<AdmissionAccount> = {}): AdmissionAccount => ({ id, planWeight: 20, ...extra })
+
+function setup(accounts: readonly AdmissionAccount[]) {
+  const admission = new SessionAdmission()
+  const read = (id: string, at: number, five: number | null, week = 0.2) => {
+    if (five !== null) admission.observeReading({ account: id, window: "five_hour", utilization: five, resetsAt: T0 + 5 * HOUR, at })
+    admission.observeReading({ account: id, window: "seven_day", utilization: week, resetsAt: T0 + 100 * HOUR, at })
+  }
+  for (const a of accounts) read(a.id, T0, (a.planWeight ?? 0) > 6.25 ? null : 0)
+  const place = (key: string | null, tokens: number, now = T0, extra: Partial<AdmissionRequest> = {}) =>
+    admission.place({ key, now, size: tokens * 3.5, accounts, ...extra })!
+  /** An answer: everything but `grew` tokens read from cache, or all written after a move. */
+  const answer = (key: string | null, account: string, tokens: number, at: number, written = 2_000, extra = {}) =>
+    admission.observeStep({ key, account, at, size: tokens * 3.5, tokens: { input: 0, output: 500, cacheRead: tokens - written, cacheWrite: written }, ...extra })
+  return { admission, read, place, answer }
+}
+
+describe("a home", () => {
+  it("is the first account in the order with room, and stays when the order changes", () => {
+    const accounts = [small("a"), small("b")]
+    const { place, answer } = setup(accounts)
+    expect(place("s", 200_000)).toMatchObject({ account: "a", moment: "new", choice: "fits" })
+    answer("s", "a", 200_000, T0 + MIN, 200_000)
+    expect(place("s", 201_000, T0 + 2 * MIN, { accounts: [...accounts].reverse() })).toMatchObject({ account: "a", moment: "resident", choice: "home", moveCost: 0 })
+  })
+
+  it("is chosen anew right after a compaction and once the cache is cold, never in between", () => {
+    const { place, answer } = setup([small("a"), small("b")])
+    place("s", 600_000)
+    answer("s", "a", 600_000, T0, 600_000)
+    const reversed = { accounts: [small("b"), small("a")] }
+    expect(place("s", 610_000, T0 + 59 * MIN, reversed).account).toBe("a")
+    expect(place("s", 60_000, T0 + 59 * MIN, reversed)).toMatchObject({ account: "b", moment: "compacted" })
+
+    const other = setup([small("a"), small("b")])
+    other.place("s", 300_000)
+    other.answer("s", "a", 300_000, T0, 300_000)
+    expect(other.place("s", 300_000, T0 + 61 * MIN, reversed)).toMatchObject({ account: "b", moment: "cold" })
+  })
+
+  it("respects a five-minute cache", () => {
+    const { place, answer } = setup([small("a"), small("b")])
+    place("s", 300_000)
+    answer("s", "a", 300_000, T0, 300_000, { cacheTtlMs: 5 * MIN })
+    expect(place("s", 300_000, T0 + 6 * MIN).moment).toBe("cold")
+  })
+
+  it("survives missing and stale usage readings", () => {
+    const { place, answer } = setup([small("a"), small("b")])
+    place("s", 300_000)
+    for (let m = 0; m <= 180; m += 30) answer("s", "a", 300_000, T0 + m * MIN)
+    expect(place("s", 300_000, T0 + 190 * MIN)).toMatchObject({ account: "a", moment: "resident" })
+  })
+
+  it("survives a closure during which the session asked for nothing, while its cache is warm", () => {
+    const { place, answer } = setup([small("a"), small("b")])
+    place("s", 300_000)
+    answer("s", "a", 300_000, T0, 300_000)
+    place("other", 100_000, T0 + 2 * MIN, { accounts: [small("b")] })
+    expect(place("s", 300_000, T0 + 4 * MIN).account).toBe("a")
+  })
+
+  it("does not pull a session back once it has moved", () => {
+    const { place, answer } = setup([small("a"), small("b")])
+    place("s", 300_000)
+    answer("s", "a", 300_000, T0, 300_000)
+    expect(place("s", 300_000, T0 + MIN, { accounts: [small("b")] })).toMatchObject({ account: "b", from: "a", moment: "closed" })
+    answer("s", "b", 300_000, T0 + 2 * MIN, 300_000)
+    expect(place("s", 300_000, T0 + 3 * MIN).account).toBe("b")
+  })
+
+  it("is not undone by a late answer from the account the session left", () => {
+    const { admission, place, answer } = setup([small("a"), small("b")])
+    place("s", 300_000)
+    answer("s", "a", 300_000, T0, 300_000)
+    place("s", 300_000, T0 + MIN, { accounts: [small("b")] })
+    answer("s", "a", 300_000, T0 + 2 * MIN)
+    expect(admission.homeOf("s")).toBe("b")
+  })
+
+  it("is taken from the stored route when the ledger is empty", () => {
+    const { place } = setup([small("a"), small("b")])
+    expect(place("s", 500_000, T0, { knownHome: "b" })).toMatchObject({ account: "b", moment: "resident" })
+  })
+})
+
+describe("room", () => {
+  it("gives a small account a few big sessions and sends the rest on, though all arrive in one second", () => {
+    const accounts = [small("tiny"), large("big1"), large("big2")]
+    const { place } = setup(accounts)
+    const homes = Array.from({ length: 30 }, (_, i) => place(`s${i}`, 600_000, T0 + i * 10).account)
+    const onTiny = homes.filter(h => h === "tiny").length
+    expect(onTiny).toBeGreaterThan(1)
+    // 80M a window, about 5.3M for a new session of this size.
+    expect(onTiny).toBeLessThan(16)
+    expect(homes.slice(onTiny).includes("tiny")).toBe(false)
+    expect(homes.filter(h => h === "big1").length).toBeGreaterThan(0)
+  })
+
+  it("never commits more than a window holds while another account has room", () => {
+    const accounts = [small("a"), small("b"), large("c"), large("d")]
+    const { admission, place } = setup(accounts)
+    for (let i = 0; i < 25; i++) place(`s${i}`, 400_000, T0 + i)
+    for (const view of admission.view(accounts, T0 + 100)) {
+      for (const w of view.windows) expect(w.used + w.committed).toBeLessThanOrEqual(w.capacity)
+    }
+  })
+
+  it("places each resident of a closing account separately", () => {
+    const all = [small("closing"), small("b"), large("c"), large("d")]
+    const { admission, place, answer } = setup(all)
+    for (let i = 0; i < 24; i++) answer(`s${i}`, "closing", 500_000, T0 + i, 2_000)
+    const open = all.slice(1)
+    const homes = Array.from({ length: 24 }, (_, i) => place(`s${i}`, 500_000, T0 + MIN, { accounts: open }))
+    expect(homes.every(p => p.moment === "closed" && p.from === "closing")).toBe(true)
+    expect(new Set(homes.map(p => p.account)).size).toBeGreaterThan(1)
+    for (const view of admission.view(open, T0 + MIN)) {
+      for (const w of view.windows) expect(w.used + w.committed).toBeLessThanOrEqual(w.capacity)
+    }
+  })
+
+  it("moves the booking on when the chosen account refuses", () => {
+    const accounts = [small("a"), small("b")]
+    const { admission, place } = setup(accounts)
+    expect(place("s", 400_000).account).toBe("a")
+    expect(place("s", 400_000, T0, { accounts: accounts.slice(1) }).account).toBe("b")
+    const [a, b] = admission.view(accounts, T0)
+    expect(a!.residents).toHaveLength(0)
+    expect(b!.residents.map(r => r.key)).toEqual(["s"])
+  })
+
+  it("stops at the limit published for an account, and before it closes", () => {
+    const limited = setup([small("a", { limits: { seven_day: 0.21 } }), small("b")])
+    expect(limited.place("s", 600_000)).toMatchObject({ account: "b", passedOver: [{ account: "a", why: "no_room" }] })
+    const closing = setup([small("a", { closesAt: T0 + 5 * MIN }), small("b")])
+    expect(closing.place("s", 600_000)).toMatchObject({ account: "b", passedOver: [{ account: "a", why: "reload_too_large" }] })
+  })
+
+  it("counts use from elsewhere when a new reading shows it", () => {
+    const { read, place } = setup([small("a"), small("b")])
+    read("a", T0 + MIN, 0.95)
+    expect(place("s", 300_000, T0 + 2 * MIN).account).toBe("b")
+  })
+
+  it("does not project a jump between two close readings", () => {
+    const { read, place } = setup([small("a"), small("b")])
+    read("a", T0 + 1_000, 0.5)
+    expect(place("s", 300_000, T0 + 2_000).account).toBe("a")
+  })
+
+  it("prefers proven room to a stale reading, and takes the stale one when nothing else fits", () => {
+    const accounts = [small("stale"), small("fresh")]
+    const { read, place } = setup(accounts)
+    read("fresh", T0 + HOUR, 0.1)
+    expect(place("s1", 200_000, T0 + HOUR)).toMatchObject({ account: "fresh", passedOver: [{ account: "stale", why: "unproven" }] })
+    expect(place("s2", 200_000, T0 + HOUR, { accounts: [small("stale")] }).account).toBe("stale")
+  })
+
+  it("always names an account: the one with the most room when nothing fits", () => {
+    const { read, place } = setup([small("a"), small("b")])
+    read("a", T0 + MIN, 0.99)
+    read("b", T0 + MIN, 0.93)
+    expect(place("s", 900_000, T0 + 2 * MIN)).toMatchObject({ account: "b", choice: "most_room" })
+    expect(new SessionAdmission().place({ key: "s", now: T0, size: 1, accounts: [] })).toBeUndefined()
+  })
+})
+
+describe("who moves whom", () => {
+  it("a force takes every session, warm ones included", () => {
+    const { place, answer } = setup([small("a"), small("b")])
+    place("s", 300_000)
+    answer("s", "a", 300_000, T0, 300_000)
+    expect(place("s", 300_000, T0 + MIN, { forced: "b" })).toMatchObject({ account: "b", choice: "forced" })
+    expect(place("n", 300_000, T0 + MIN, { forced: "b" }).account).toBe("b")
+    expect(place("m", 300_000, T0 + MIN, { forced: "gone" }).choice).toBe("fits")
+  })
+
+  it("a subagent is placed for itself and leaves its parent where it is", () => {
+    const { admission, place, answer } = setup([small("a"), small("b")])
+    place("parent", 800_000)
+    answer("parent", "a", 800_000, T0, 800_000)
+    const child = place("parent#explore", 40_000, T0 + MIN, { accounts: [small("b"), small("a")], besideKey: "parent" })
+    expect(child).toMatchObject({ account: "b", moment: "new" })
+    answer("parent#explore", "b", 40_000, T0 + 2 * MIN, 40_000)
+    expect(admission.homeOf("parent")).toBe("a")
+  })
+
+  it("an agent that carries its parent's history starts beside it", () => {
+    const { place, answer } = setup([small("a"), small("b")])
+    place("parent", 800_000)
+    answer("parent", "a", 800_000, T0, 800_000)
+    expect(place("parent#compaction", 790_000, T0 + MIN, { accounts: [small("b"), small("a")], besideKey: "parent" })).toMatchObject({ account: "a", choice: "beside" })
+  })
+
+  it("a side call follows the conversation and never moves it", () => {
+    const { admission, place, answer } = setup([small("a"), small("b")])
+    place("s", 300_000)
+    answer("s", "a", 300_000, T0, 300_000)
+    expect(place("s", 2_000, T0 + MIN, { sideCall: true }).account).toBe("a")
+    expect(place("s", 2_000, T0 + MIN, { sideCall: true, accounts: [small("b")] }).account).toBe("b")
+    expect(admission.homeOf("s")).toBe("a")
+    expect(place("unknown", 2_000, T0 + MIN, { sideCall: true }).account).toBe("a")
+    expect(admission.homeOf("unknown")).toBeUndefined()
+  })
+
+  it("a small request on another model, or under a shared key, is no compaction", () => {
+    const { admission, place, answer } = setup([small("a"), small("b")])
+    const reversed = { accounts: [small("b"), small("a")] }
+    place("s", 300_000, T0, { model: "opus" })
+    answer("s", "a", 300_000, T0, 300_000, { model: "opus" })
+    expect(place("s", 5_000, T0 + MIN, { ...reversed, model: "haiku" }).account).toBe("a")
+    answer("s", "a", 5_000, T0 + MIN, 5_000, { model: "haiku" })
+    expect(place("s", 301_000, T0 + 2 * MIN, { ...reversed, model: "opus" })).toMatchObject({ account: "a", moment: "resident" })
+
+    place("fp:x", 300_000)
+    answer("fp:x", "a", 300_000, T0, 300_000, { sharedKey: true })
+    expect(place("fp:x", 5_000, T0 + MIN, { ...reversed, sharedKey: true }).account).toBe("a")
+    expect(admission.homeOf("fp:x")).toBe("a")
+  })
+})
+
+describe("the 24-hour account of rereads", () => {
+  it("keeps rereads caused by a move apart from those after a cold cache", () => {
+    const accounts = [small("a"), small("b")]
+    const { admission, answer } = setup(accounts)
+    answer("s", "a", 100_000, T0, 100_000)
+    answer("s", "b", 100_000, T0 + 10 * MIN, 100_000)
+    answer("s", "b", 100_000, T0 + 3 * HOUR, 100_000)
+    const [a, b] = admission.view(accounts, T0 + 3 * HOUR)
+    expect(a!.last24h).toMatchObject({ movedUnits: 0, coldUnits: 0, changes: 0 })
+    expect(b!.last24h).toMatchObject({ movedUnits: 200_000, coldUnits: 200_000, changes: 1 })
+    expect(admission.view(accounts, T0 + 30 * HOUR)[1]!.last24h.units).toBe(0)
+  })
+
+  it("does not call a compaction or new content a reread", () => {
+    const accounts = [small("a"), small("b")]
+    const { admission, answer } = setup(accounts)
+    answer("s", "a", 500_000, T0, 500_000)
+    answer("s", "a", 520_000, T0 + MIN, 20_000)
+    answer("s", "b", 60_000, T0 + 2 * MIN, 60_000)
+    expect(admission.view(accounts, T0 + 3 * MIN).map(v => v.last24h.movedUnits)).toEqual([0, 0])
+  })
+})
+
+describe("after a restart", () => {
+  const step = (minutes: number, profileId: string, tokens: number, extra: Partial<UsageStep> = {}): UsageStep => ({
+    timestamp: T0 + minutes * MIN, adapter: "opencode", profileId, sessionKey: "opencode:s", clientSessionId: "s", model: "claude-opus-5-6",
+    inputTokens: 0, outputTokens: 500, cacheReadInputTokens: tokens - 2_000, cacheCreationInputTokens: 2_000, ...extra,
+  })
+  const identity = (sessionId: string, tokens: number) => identifyPlacement({
+    adapter: "opencode", sessionId, rootId: sessionId, clientId: sessionId, fingerprintKey: null, sideCall: false, fiveMinuteCache: false,
+    body: { model: "claude-opus-5-6", messages: "x".repeat(tokens * 3.5) },
+  })
+  const open = { now: T0 + 20 * MIN, accounts: ["first", "b", "renamed"], reserves: true, limits: true }
+
+  it("sessions keep the homes telemetry shows, rows without a session key included", () => {
+    const placement = new SessionPlacement(() => ({ planWeight: 20, observations: [] }))
+    placement.restore([
+      step(0, "first", 300_000), step(5, "b", 301_000), step(6, "first", 9_000, { sessionKey: "" }),
+      step(7, "old-name", 200_000, { sessionKey: undefined, clientSessionId: "t" }),
+    ], id => id === "old-name" ? "renamed" : id)
+    expect(placement.place(identity("s", 302_000), open)).toMatchObject({ account: "b", moment: "resident" })
+    expect(placement.place(identity("t", 200_000), open)).toMatchObject({ account: "renamed", moment: "resident" })
+    expect(placement.place(identity("new", 50_000), open)).toMatchObject({ account: "first", moment: "new" })
+  })
+
+  it("a rename takes the residents along", () => {
+    const placement = new SessionPlacement(() => ({ planWeight: 20, observations: [] }))
+    placement.restore([step(0, "a", 300_000)])
+    placement.renameAccount("a", "b")
+    expect(placement.place(identity("s", 300_000), open)).toMatchObject({ account: "b", moment: "resident" })
+  })
+
+  it("says in words what it did", () => {
+    const placement = new SessionPlacement(id => ({ planWeight: 6.25, observations: [], limit: id === "first" ? { sevenDay: 0.1 } : undefined }))
+    const who = identity("s", 120_000)
+    expect(describePlacement(who, placement.place(who, open)!)).toMatch(/^opencode:s -> b: a new session, about 1\d\dk tokens to load; first in the order with room, .*Passed over: first \(no room\)/)
+    expect([modelWeightOf("claude-opus-5-6"), modelWeightOf("claude-fable-5-2"), modelWeightOf("claude-novel-1")]).toEqual([1, 2, 1])
+  })
+})
+
+describe("estimates", () => {
+  it("learns what a percent holds from its own traffic, within a factor of two", () => {
+    const accounts = [small("a")]
+    const { admission, read, place, answer } = setup(accounts)
+    place("s", 1_000)
+    const before = admission.unitsPerPoint("five_hour", 6.25)
+    for (let i = 1; i <= 4; i++) {
+      answer(null, "a", 3_000_000, T0 + i * 10 * MIN - MIN, 3_000_000)
+      read("a", T0 + i * 10 * MIN, i * 0.06)
+    }
+    expect(admission.unitsPerPoint("five_hour", 6.25)).toBeCloseTo(6_002_500 / 6, -3)
+    expect(before).toBe(800_000)
+  })
+
+  it("expects less of an idle session and more of one that has compacted often", () => {
+    const base = { rate: 2_000_000, ageMs: 10 * HOUR, idleMs: 0, compactions: 0 }
+    expect(expectedUse({ ...base, idleMs: 2 * HOUR }, HOUR)).toBeLessThan(expectedUse(base, HOUR) / 2)
+    expect(expectedUse({ ...base, compactions: 4 }, 5 * HOUR)).toBeGreaterThan(expectedUse(base, 5 * HOUR))
+    expect(expectedUse(base, 0)).toBe(0)
+  })
+
+  it("counts text and not media bytes or thinking", () => {
+    expect(requestSize({ messages: [{ role: "user", content: "abcd" }] })).toBe("role".length + "user".length + "content".length + 4)
+    expect(requestSize({ messages: [{ type: "image", source: { data: "x".repeat(1e6) } }, { type: "thinking", thinking: "x".repeat(1e6) }] })).toBe(5600)
+    expect(unitsOf({ input: 10, output: 10, cacheRead: 10, cacheWrite: 10 }, 2)).toBe(162)
+  })
+})

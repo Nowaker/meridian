@@ -42,8 +42,8 @@ The server and the default Claude request path:
 - `signInFence.ts` owns the process-local sign-in barrier independently of the generation hold. The worker acquires it before observing sign-in idleness so a new claim cannot slip between observation and restart. The aggregate contains no provider, flow or account identity; see the [operator protocol](../../docs/configuration.md#fencing-sign-ins-before-a-restart).
 - Leaf modules (`errors`, `retryAfter`, `toolChanges`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `models`, `tools`,
   `messages`, `profiles`, `profileCli`, `buildInfo`, `updateCheck`,
-  `pluginUpdateCheck`, `sseFailureSniff`, `refusal`) never import `server.ts`, `session/` or `adapter.ts`;
-  `buildInfo`, `retryAfter`, `toolChanges`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `refusal` are additionally pure.
+  `pluginUpdateCheck`, `sseFailureSniff`, `refusal`, `accountLimits`, `sessionAdmission`, `sessionPlacement`) never import `server.ts`, `session/` or `adapter.ts`;
+  `buildInfo`, `retryAfter`, `toolChanges`, `toolInputJson`, `toolResultLimits`, `compactionNote`, `refusal`, `accountLimits`, `sessionAdmission` are additionally pure.
 - `query.ts` builds SDK options **through the adapter interface**, never from
   tool constants directly.
 - Meridian attribution headers stay local, including on translated and tool-passthrough requests. Before SDK dispatch, `claudeEgress.ts` removes case-insensitive `x-meridian-*` entries from the effective subprocess `ANTHROPIC_CUSTOM_HEADERS` (one `name: value` per line), preserving unrelated configured headers and profile env.

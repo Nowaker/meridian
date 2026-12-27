@@ -285,6 +285,7 @@ import { canonicalRoutingExcludedProfileIds, evaluateRoutingProfileAccess, noEli
 import {
   describeUsageReserveHold,
   newestClaudeWindows,
+  usageReserveStates,
   parseUsageReserves,
   readUsageReserves,
   USAGE_RESERVE_READING_MAX_AGE_MS,
@@ -296,6 +297,9 @@ import {
   type UsageReserveState,
 } from "./usageReserve"
 import { activateProfile } from "./profileActivation"
+import { ACCOUNT_LIMITS_CAPABILITY, acceptAccountLimits, currentAccountLimits } from "./accountLimits"
+import { describePlacement, identifyPlacement, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type AccountFacts, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
+import { SPEND_HISTORY_MS, type AdmissionWindow } from "./sessionAdmission"
 import { organizationNames, organizationNeedsRefresh, organizationRecordCurrent, organizationLookupEnabled, refreshOrganizationNameSoon, refreshOrganizationNow, type OrganizationRecord } from "./organizationName"
 import { findDuplicateProfiles, type IdentifiedProfile } from "./duplicateProfiles"
 import { ProfileFactsRefresh } from "./profileFactsRefresh"
@@ -540,6 +544,9 @@ function recordRequestMetric(metric: RequestMetric): void {
   telemetryStore.record({ ...metric, ...stageTelemetry(currentStageClock()) })
 }
 
+/** Reads each instance's session homes back from telemetry; run by the owned server only, like the transcript sweep. */
+const placementRestores = new WeakMap<ProxyServer, () => void>()
+
 const STAGE_TIMED_ROUTES = [
   "/v1/messages", "/messages", "/v1/responses", "/v1/chat/completions", "/v1/images/generations", "/v1/images/edits",
 ] as const
@@ -587,6 +594,8 @@ interface RequestMeta {
   admissionAdapter?: ReturnType<typeof detectAdapter>
   /** Permanently retain the session lease when mandatory durable cleanup fails. */
   retainSessionTurnFence?: () => void
+  /** Who the request belongs to for account placement; absent while placement is off. */
+  placement?: PlacementIdentity
   /** This request's `GET /inflight` entry; shared by every failover attempt. */
   inflight?: InflightHandle
   /**
@@ -1085,7 +1094,8 @@ type PriorityDispatchOptions = {
   readonly context: Context
   readonly body: any
   readonly requestMeta: RequestMeta
-  readonly candidateIds: readonly string[]
+  /** The account to try next, given those this request has tried or need not try; undefined when none is left. */
+  readonly nextCandidate: (tried: ReadonlySet<string>) => string | undefined
   readonly loanerAllows?: (id: string) => boolean
   readonly sessionKey: string | null
   readonly wantsStream: boolean
@@ -1754,13 +1764,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const applyActiveProfile = (
     profileId: string | undefined,
     attribution: { readonly source: string; readonly userAgent?: string | null; readonly origin?: string | null },
-  ): void => activateProfile(profileId, attribution, {
-    getActiveProfileId,
-    setActiveProfile,
-    clearActiveProfile,
-    logEvent: claudeLog,
-    logLine: plog,
-  })
+  ): void => {
+    // Nobody picked the account the pointer lands on here.
+    if (getSetting("activeProfilePicked") !== undefined) setSetting("activeProfilePicked", undefined)
+    activateProfile(profileId, attribution, {
+      getActiveProfileId,
+      setActiveProfile,
+      clearActiveProfile,
+      logEvent: claudeLog,
+      logLine: plog,
+    })
+  }
 
   // An exclusion can be written while the excluded account is the active one —
   // by the settings UI, by a supervisor, or by a rename that moved an alias
@@ -2640,6 +2654,83 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const priorityExhaustion = new ProfileExhaustion()
   const PRIORITY_ASSIGNMENTS_MAX = 5000
   const priorityAssignments = new AssignmentStore(PRIORITY_ASSIGNMENTS_MAX)
+  // Under active+priority every session has a home account of its own
+  // (sessionPlacement.ts); the ledger is per instance and rebuilt from
+  // telemetry when the owned server starts.
+  const sessionPlacement = new SessionPlacement(accountFacts)
+  const placementSetting = (): boolean => env("SESSION_PLACEMENT") !== undefined ? envBool("SESSION_PLACEMENT") : getSetting("sessionPlacement") !== false
+  /** An instance that follows another one's active profile goes where that one goes. */
+  const placementOn = (): boolean => getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing")) === ACTIVE_PRIORITY
+    && placementSetting() && !followStatus(getEffectiveProfiles(finalConfig.profiles).map(p => p.id))
+  /** The account offered to sessions first: the one a person made active, or the active one where no order is set. */
+  const pickedProfileId = (): string | undefined => {
+    const active = getActiveProfileId()
+    if (priorityProfileOrderSetting() === undefined) return active ?? finalConfig.defaultProfile
+    return active !== undefined && getSetting("activeProfilePicked") === active ? active : undefined
+  }
+  const PLAN_WEIGHTS_MAX_AGE_MS = 10 * 60_000
+  let planWeights = new Map<string, number>()
+  let planWeightsAt = Number.NEGATIVE_INFINITY
+  /** Plan sizes, read in the background; an unread one counts as unknown until then. */
+  function planWeightOf(profileId: string): number | null {
+    if (Date.now() - planWeightsAt > PLAN_WEIGHTS_MAX_AGE_MS) {
+      planWeightsAt = Date.now()
+      void readPlanWeights().then(read => { planWeights = read }, error => {
+        claudeLog("placement.plans_unread", { error: error instanceof Error ? error.message : String(error) })
+      })
+    }
+    return planWeights.get(profileId) ?? null
+  }
+  async function readPlanWeights(): Promise<Map<string, number>> {
+    const saved = new Map(cachedProfileCatalog().claude.map(entry => [entry.id, entry]))
+    const weights = await Promise.all(getEffectiveProfiles(finalConfig.profiles).map(async profile => {
+      const store = credentialStoreForProfile(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, profile.id))
+      const plan: StoredPlanFields = store ? await getStoredPlanFields(store).catch(() => ({})) : {}
+      const subscriptionType = peekClaudeAuthStatus(profile.id)?.subscriptionType || plan.subscriptionType
+      const shared = saved.get(profile.id)
+      const weight = planAllowance({ ...plan, subscriptionType }).weight ?? planAllowance({
+        subscriptionType: shared?.subscriptionType, rateLimitTier: shared?.rateLimitTier,
+        seatTier: shared?.planLabel?.startsWith("Team") ? shared.planLabel : undefined,
+      }).weight
+      return [profile.id, weight] as const
+    }))
+    return new Map(weights.flatMap(([id, weight]) => weight === null ? [] : [[id, weight] as const]))
+  }
+  /** Already-observed facts only: never fetches usage. */
+  function accountFacts(profileId: string, scope: { readonly reserves: boolean; readonly limits: boolean }): AccountFacts {
+    const now = Date.now()
+    const snapshots = [peekOAuthUsage(profileId), peekOAuthUsage(pushedAccountKey(profileId))].filter(snapshot => snapshot !== undefined)
+    const events = rateLimitStore.getAll(profileId)
+    const observations: WindowObservation[] = [
+      ...snapshots.flatMap(snapshot => snapshot.windows.map(w => ({ type: w.type, utilization: w.utilization, resetsAt: w.resetsAt, at: snapshot.fetchedAt }))),
+      ...events.map(e => ({ type: e.rateLimitType, utilization: e.utilization, resetsAt: e.resetsAt, at: e.observedAt })),
+    ]
+    const reserves: Partial<Record<AdmissionWindow, number>> = {}
+    if (scope.reserves) {
+      const own = usageReserves()[profileId]
+      if (own) for (const state of usageReserveStates(newestClaudeWindows(snapshots[0], events), own, now)) reserves[state.window] = state.allowancePct / 100
+      const weekly = parseWeeklyReserves(process.env.MERIDIAN_WEEKLY_RESERVE, getSetting("weeklyReserve")).reserves.get(profileId)
+      if (weekly !== undefined) reserves.seven_day = Math.min(reserves.seven_day ?? 1, 1 - weekly / 100)
+    }
+    const limits = scope.limits ? currentAccountLimits(getSetting("routingAccountLimits"), now) : {}
+    return {
+      planWeight: planWeightOf(profileId), observations, reserves,
+      limit: Object.hasOwn(limits, profileId) ? limits[profileId] : undefined,
+    }
+  }
+  /** Places the session and logs it, except while it simply stays at home. */
+  function placeSession(identity: PlacementIdentity, options: Omit<Parameters<SessionPlacement["place"]>[1], "now">, requestId: string): string | undefined {
+    const placement = sessionPlacement.place(identity, { ...options, now: Date.now() })
+    if (!placement) return undefined
+    if (placement.choice !== "home" || placement.moment !== "resident") {
+      const { account, from, moment, choice, context, room, passedOver } = placement
+      claudeLog("placement.session", { sessionKey: identity.key, account, from, moment, choice, context, room, passedOver })
+      const line = describePlacement(identity, placement)
+      plog(`[PROXY] ${requestId} PLACEMENT ${line}`)
+      diagnosticLog.log({ level: "info", category: "routing", message: `placement: ${line}`, requestId })
+    }
+    return placement.account
+  }
   // The per-window reset cap lives in routing.ts (cooldownCapMs): a single
   // constant here is what let a 6-hour bound flatten a weekly reset (#790).
   const PRIORITY_DEFAULT_COOLDOWN_MS = 10 * 60_000
@@ -3251,6 +3342,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       refinePriorityCooldown(candidate, twins, { bucket, family: modelFamily })
       return until
     }
+    if (getSetting("activeProfilePicked") === candidate) {
+      setSetting("activeProfilePicked", undefined)
+      claudeLog("placement.pick_ended", { profile: candidate, reason })
+    }
     const until = quotaRefusal
       ? priorityCooldownUntil(candidate, now)
       : now + PRIORITY_DEFAULT_COOLDOWN_MS
@@ -3289,6 +3384,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     settleAttempt: (disposition: "release" | "block") => Promise<boolean>,
     start: {
       attempt: number
+      candidate: string
+      tried: Set<string>
       inner: Response
       exposure: PriorityAttemptExposure
       lastError: unknown
@@ -3326,10 +3423,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         let lastInner: Response | null = null
         try {
           let { lastError, previous, previousReason, earliestPoolReset, quotaRefused } = start
-          for (let attempt = start.attempt; attempt < options.candidateIds.length; attempt++) {
-            const candidate = options.candidateIds[attempt]!
+          const next = () => nextUntried(options, start.tried, start.sharedQuota)
+          for (let attempt = start.attempt, candidate: string | undefined = start.candidate; candidate !== undefined; attempt++, candidate = isCancelled() ? undefined : next()) {
             const handed = attempt === start.attempt
-            if (!handed && (start.sharedQuota.has(candidate) || options.loanerAllows?.(candidate) === false)) continue
             // The handed attempt is always relayed: its reader owns the cancel.
             if (!handed && isCancelled()) break
             activeExposure = handed ? start.exposure : { committed: false }
@@ -4091,6 +4187,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }), 503, TRANSIENT_RETRY_AFTER_HEADERS)
   }
 
+  /** Takes the request's next account; accounts one of its refusals already spoke for, or its loaner tier shuts out, are passed over. */
+  function nextUntried(options: PriorityDispatchOptions, tried: Set<string>, sharedQuota: ReadonlySet<string>): string | undefined {
+    for (const twin of sharedQuota) tried.add(twin)
+    for (;;) {
+      const candidate = options.nextCandidate(tried)
+      if (candidate === undefined) return undefined
+      tried.add(candidate)
+      if (options.loanerAllows?.(candidate) !== false) return candidate
+    }
+  }
+
   async function dispatchPriority(options: PriorityDispatchOptions): Promise<Response> {
     let attemptOwnerToken: string | undefined
     if (options.durableRoute && options.publicationTurn) {
@@ -4149,8 +4256,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // another name, so asking it again only repeats the answer.
     const sharedQuota = new Set<string>()
     const oauthRefusals = new Map<string, NoRoutableProfile>()
-    for (const [attempt, candidate] of options.candidateIds.entries()) {
-      if (sharedQuota.has(candidate) || options.loanerAllows?.(candidate) === false) continue
+    const tried = new Set<string>()
+    for (let attempt = 0, candidate = nextUntried(options, tried, sharedQuota); candidate !== undefined; attempt++, candidate = nextUntried(options, tried, sharedQuota)) {
       const { inner, exposure } = await runPriorityAttempt(options, attempt, candidate, attemptOwnerToken)
       const requestSignal = options.requestAbortLink?.controller.signal ?? options.context.req.raw.signal
       if (exposure.loanerRefused) {
@@ -4166,7 +4273,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // tried inside the stream.
       if (options.wantsStream && isEventStream(inner)) {
         return streamPriorityDispatch(options, attemptOwnerToken, settleAttempt, {
-          attempt, inner, exposure, lastError, previous, previousReason, earliestPoolReset, quotaRefused, sharedQuota, oauthRefusals,
+          attempt, candidate, tried, inner, exposure, lastError, previous, previousReason, earliestPoolReset, quotaRefused, sharedQuota, oauthRefusals,
         })
       }
       const sniffed = await sniffAccountFailure(inner, exposure)
@@ -4394,7 +4501,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const routingRequire = options.cyberRoute || cyberRole === "retry" || cyberRole === "affinity"
       ? ["cvp"]
       : routingRequireOf(c.req.header(ROUTING_REQUIRE_HEADER))
-    const requestTags = {
+    const requestTags: Pick<RequestMetric, "cybersecPreservation" | "cybersecPreservationSource" | "cyberRetry" | "sessionKey"> = {
       ...cybersecPreservationTelemetry(c.req.raw.headers),
       ...(cyberRole === "retry" || cyberRole === "affinity" ? { cyberRetry: cyberRole } : {}),
     }
@@ -4837,6 +4944,28 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // SDK message UUID is recorded: after the messages the conversation
         // keeps. A trailing turn sent for this request only is gone by then.
         const replyPosition = lineageMessages.length
+        const agentKey = adapter.getSessionId(c, body)
+        if (!requestMeta.placement && placementOn()) {
+          requestMeta.placement = identifyPlacement({
+            adapter: adapter.name,
+            sessionId: agentKey,
+            rootId: rootSessionIdOf(adapter, c, body),
+            clientId: adapter.getClientSessionId?.(c, body),
+            fingerprintKey: agentKey ? null : getPriorityAssignmentKey(undefined, lineageMessages,
+              adapter.extractClientWorkingDirectory?.(body) ?? adapter.extractWorkingDirectory(body)),
+            sideCall: requestMeta.auxiliaryRequest === true,
+            fiveMinuteCache: cacheTtl.env !== undefined,
+            body,
+          })
+        }
+        const placement = requestMeta.placement
+        // A cyber retry runs beside the conversation, which keeps its own account.
+        const besideConversation = options.cyberRoute !== undefined || cyberRole === "retry" || cyberRole === "affinity" || placement?.sideCall === true
+        if (placement) requestTags.sessionKey = besideConversation ? "" : placement.key ?? ""
+        const noteServed = (profileId: string, usage: ServedUsage | undefined): void => {
+          noteClaudeServed(profileId, requestMeta.requestId, attributedRoutingMode)
+          if (placement && usage) sessionPlacement.served(placement, profileId, usage, Date.now(), besideConversation)
+        }
 
         // Native Anthropic server tools (web_search_*, web_fetch_*) can't run
         // through the Max/SDK path — fail fast with an actionable message
@@ -5161,8 +5290,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // account (AgentIdentity.getRootSessionId).
             const adapterSessionId = adapter.getSessionId(c, body)
             const rootSessionId = rootSessionIdOf(adapter, c, body)
+            // With placement on, a subagent lives on an account of its own, so
+            // nothing it does may stand for the conversation it belongs to.
+            const placed = placement !== undefined && routingMode === ACTIVE_PRIORITY && !cyberRoute
             const sessionKey = getPriorityAssignmentKey(
-              rootSessionId,
+              placed ? adapterSessionId : rootSessionId,
               lineageMessages,
               assignmentCwd,
             )
@@ -5249,7 +5381,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   if (!assignment) {
                     const lastUsed = new Map<string, number>()
                     for (const id of configuredOrder) {
-                      for (const sessionId of new Set([rootSessionId ?? adapterSessionId, adapterSessionId])) {
+                      for (const sessionId of new Set([placed ? adapterSessionId : rootSessionId ?? adapterSessionId, adapterSessionId])) {
                         const mapped = lookupSharedSessionResult(mappingKeyOn(id, sessionId))
                         if (mapped.status === "error") return durableStateUnavailable(c, "session", "meridian_busy")
                         if (mapped.status === "found") {
@@ -5347,6 +5479,51 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               if (extraUsage.refused && retainOnlyProfile === undefined) {
                 return refuseUnsent({ lead: "every profile's plan usage is spent and Extra Usage is off for this instance", reason: "extra_usage_off" })
               }
+              const dispatch = (nextCandidate: PriorityDispatchOptions["nextCandidate"]) => dispatchPriority({
+                context: c,
+                body,
+                requestMeta,
+                nextCandidate,
+                loanerAllows: loanerTier ? loanerAllowed : undefined,
+                sessionKey,
+                wantsStream: body.stream === true,
+                currentProfileId: assignedProfile,
+                turnWatchdogSignal: options.turnWatchdogSignal,
+                requestAbortLink: options.requestAbortLink,
+                publicationTurn,
+                claimTurn: trustedTurn,
+                durableRoute,
+                routing: routingMode,
+                modelFamily,
+                unroutableProfiles: describeUnroutable,
+                retainOnly: retainOnlyProfile !== undefined,
+                publishAssignment: cyberRoute === undefined,
+              })
+              // Every session has a home account (profiles-routing spec). The
+              // rules above decide which accounts may serve; placement only
+              // picks among them, again after each refusal. With none open it
+              // says nothing and the last resort below applies.
+              if (placed && placement && retainOnlyProfile === undefined) {
+                const cvpPointer = getSetting("cvpActiveProfile")
+                const lead = requireCvp ? cvpPointer : loanerTier ? undefined : pickedProfileId()
+                const forced = requireCvp ? null : loanerTier ? tierForcedProfileId(loanerTier) : forcedProfileId()
+                const nextHome = (tried: ReadonlySet<string>): string | undefined => {
+                  const open = order.filter(id => !tried.has(id) && !unavailable(id) && loanerAllowed(id))
+                  const onPlan = open.filter(id => !extraUsage.lastResort.has(id))
+                  const accounts = onPlan.length > 0 ? onPlan : open
+                  return placeSession(placement, {
+                    accounts: lead !== undefined && accounts.includes(lead) ? [lead, ...accounts.filter(id => id !== lead)] : accounts,
+                    forced: forced ?? undefined,
+                    knownHome: assignedProfile,
+                    reserves: applyLocalReserves,
+                    // They say when the general lists close an account; a loaner
+                    // tier and cvp work answer to lists of their own.
+                    limits: !loanerTier && !requireCvp,
+                  }, requestMeta.requestId)
+                }
+                const home = nextHome(new Set())
+                if (home !== undefined) return dispatch(tried => tried.size === 0 ? home : nextHome(tried))
+              }
               let candidates: string[]
               if (routingMode === ACTIVE_PRIORITY) {
                 // cvp work is led by the cvp pointer, never the general one, and
@@ -5406,26 +5583,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 claudeLog("routing.usage_reserve", { held: candidates.filter(id => !serving.includes(id)) })
               }
               candidates = loanerOrder && retainOnlyProfile === undefined ? loanerOrder.filter(id => serving.includes(id)) : serving
-              return dispatchPriority({
-                context: c,
-                body,
-                requestMeta,
-                candidateIds: candidates,
-                loanerAllows: loanerTier ? loanerAllowed : undefined,
-                sessionKey,
-                wantsStream: body.stream === true,
-                currentProfileId: assignedProfile,
-                turnWatchdogSignal: options.turnWatchdogSignal,
-                requestAbortLink: options.requestAbortLink,
-                publicationTurn,
-                claimTurn: trustedTurn,
-                durableRoute,
-                routing: routingMode,
-                modelFamily,
-                unroutableProfiles: describeUnroutable,
-                retainOnly: retainOnlyProfile !== undefined,
-                publishAssignment: cyberRoute === undefined,
-              })
+              return dispatch(tried => candidates.find(id => !tried.has(id)))
             }
           }
         }
@@ -9025,7 +9183,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             isResume,
             passthrough
           )
-          if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+          if (!warmProfileId && !requestMeta.debugCapture) noteServed(profile.id, lastUsage)
           recordRequestMetric({
             ...attribution,
             requestId: requestMeta.requestId,
@@ -11466,7 +11624,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   isResume,
                   passthrough
                 )
-                if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+                if (!warmProfileId && !requestMeta.debugCapture) noteServed(profile.id, lastUsage)
                 recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
@@ -12027,7 +12185,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 if (lastUsage) logUsage(requestMeta.requestId, lastUsage)
                 const recoverTotalMs = Date.now() - requestStartAt
                 const recoverQueueWaitMs = totalQueueWaitMs(requestMeta)
-                if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+                if (!warmProfileId && !requestMeta.debugCapture) noteServed(profile.id, lastUsage)
                 recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
@@ -12183,7 +12341,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 if (lastUsage) logUsage(requestMeta.requestId, lastUsage)
                 const cappedTotalMs = Date.now() - requestStartAt
                 const cappedQueueWaitMs = totalQueueWaitMs(requestMeta)
-                if (!warmProfileId && !requestMeta.debugCapture) noteClaudeServed(profile.id, requestMeta.requestId, attributedRoutingMode)
+                if (!warmProfileId && !requestMeta.debugCapture) noteServed(profile.id, lastUsage)
                 recordRequestMetric({
                   ...attribution,
                   requestId: requestMeta.requestId,
@@ -13966,6 +14124,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       forcedActiveProfile: liveForced(),
       forcedActiveChatGptProfile: liveForcedSeat(),
       usageReserves: usageReserves(),
+      sessionPlacement: placementSetting(),
+      routingAccountLimits: getSetting("routingAccountLimits") ?? null,
       // The cybersec switcher's half: what it saved, what `x-meridian-require:
       // cvp` work walks, and who holds access on each model in that order.
       cvpProfileOrder: parseRoutingExcludedProfiles(getSetting("cvpProfileOrder")),
@@ -13984,7 +14144,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -13993,6 +14153,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       envOverride: {
         routing: Boolean(process.env.MERIDIAN_ROUTING),
         profileOrder: Boolean(process.env.MERIDIAN_PROFILE_ORDER),
+        sessionPlacement: env("SESSION_PLACEMENT") !== undefined,
       },
       // The variable behind each override, for the page to name beside the
       // value it produced (`routing`, `profileOrder` above are that value).
@@ -14019,6 +14180,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       cvpActiveProfile?: unknown
       cvpManagedExcludedProfiles?: unknown
       cybersecPreservationDefault?: unknown
+      sessionPlacement?: unknown
+      routingAccountLimits?: unknown
     }
     try { body = await c.req.json() } catch { return c.json({ error: "Invalid JSON" }, 400) }
     if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "Expected a routing settings object" }, 400)
@@ -14108,6 +14271,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return c.json({ error: "cvpManagedExcludedProfiles must be an array of profile ids" }, 400)
       }
       updates.cvpManagedExcludedProfiles = parseRoutingExcludedProfiles(body.cvpManagedExcludedProfiles)
+    }
+    if (body.sessionPlacement !== undefined) {
+      if (body.sessionPlacement !== null && typeof body.sessionPlacement !== "boolean") {
+        return c.json({ error: "sessionPlacement must be a boolean or null" }, 400)
+      }
+      updates.sessionPlacement = body.sessionPlacement ?? undefined
+    }
+    // Advisory, so a map that cannot be used is left out and the rest of the
+    // write, which may close an account, goes ahead.
+    if (body.routingAccountLimits !== undefined) {
+      const accepted = body.routingAccountLimits === null ? { map: undefined }
+        : acceptAccountLimits(body.routingAccountLimits, getSetting("routingAccountLimits"), Date.now())
+      if ("ignored" in accepted) {
+        claudeLog("routing.account_limits_ignored", { reason: accepted.ignored })
+        diagnosticLog.log({ level: "warn", category: "routing", message: `routingAccountLimits ignored: ${accepted.ignored}` })
+      } else updates.routingAccountLimits = accepted.map
     }
     // `null` clears it, which reads as on.
     if (body.cybersecPreservationDefault !== undefined) {
@@ -15455,6 +15634,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   })
 
   /**
+   * Which session lives on which account, what each account has left for them,
+   * and what rereading history cost in the last 24 hours, `movedUnits` for
+   * rereads a change of account caused. Units are uncached Opus input tokens.
+   */
+  app.get("/profiles/sessions", (c) => {
+    c.header("Cache-Control", "no-store")
+    const now = Date.now()
+    const ids = getEffectiveProfiles(finalConfig.profiles).map(p => p.id)
+    const closed = new Set(routingUnavailableProfileIdsFor(getEffectiveProfiles(finalConfig.profiles)))
+    const accounts = placementOn() ? sessionPlacement.view(resolvePriorityOrder(ids, priorityProfileOrderSetting()).order, now) : []
+    return c.json({
+      version: 1, enabled: placementOn(), asOf: now, first: pickedProfileId() ?? null, forced: forcedProfileId(),
+      accountLimitsObservedAt: getSetting("routingAccountLimits")?.observedAt ?? null,
+      accounts: accounts.map(account => ({ ...account, open: !closed.has(account.account) && !priorityExhaustion.isExhausted(account.account) })),
+    })
+  })
+
+  /**
    * Refusal and failover events for a polling supervisor.
    *
    * `since` is the `nextSince` from the previous poll (omit or 0 to start
@@ -15638,7 +15835,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         refusal: activationRefusal("following", typeof requested === "string" ? requested : "", { detail: error }),
       }, 409)
     }
-    let body: { readonly profile?: string; readonly force?: unknown; readonly releaseForce?: unknown; readonly releaseForceFor?: unknown }
+    let body: { readonly profile?: string; readonly automatic?: unknown; readonly force?: unknown; readonly releaseForce?: unknown; readonly releaseForceFor?: unknown }
     try {
       body = await c.req.json<typeof body>()
     } catch {
@@ -15728,6 +15925,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const previousProfile = getActiveProfileId() ?? null
     setActiveProfile(requested)
+    // A person's pick is offered new sessions first; a supervisor's says `automatic: true`.
+    setSetting("activeProfilePicked", body.automatic === true ? undefined : requested)
     // The force follows the pointer: set for a forced switch, kept while the
     // forced profile is activated again, ended by a switch away from it.
     const releasedForce = forced?.profile === requested ? null : forced
@@ -16372,6 +16571,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       })
     }
     profileFactsRefresh.forget(result.from)
+    sessionPlacement.renameAccount(result.from, result.to)
     claudeLog("profile.renamed", {
       from: result.from,
       to: result.to,
@@ -18192,6 +18392,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     } } : {}),
   }
   idleTranscriptSweeps.set(proxyServer, transcriptSweep)
+  placementRestores.set(proxyServer, () => {
+    if (!placementOn()) return
+    const steps = telemetryStore.getUsageSteps(Date.now() - SPEND_HISTORY_MS)
+    const profiles = getEffectiveProfiles(finalConfig.profiles)
+    sessionPlacement.restore(steps, id => findProfileByIdOrAlias(profiles, id)?.id ?? id)
+    planWeightOf("")
+    plog(`[PROXY] PLACEMENT homes read back from ${steps.length} answered requests`)
+  })
   return proxyServer
 }
 
@@ -18327,6 +18535,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     chatGpt,
   } = proxy
   const transcriptSweep = idleTranscriptSweeps.get(proxy)
+  placementRestores.get(proxy)?.()
 
   // Only the owned HTTP-server lifecycle starts a periodic sweep. Embedders
   // using createProxyServer().app still sweep opportunistically after managed

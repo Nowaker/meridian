@@ -23,6 +23,7 @@ import type { UsageReserveMap } from "./proxy/usageReserve"
 import type { ClaudeExecutableMode } from "./proxy/claudeExecutablePreference"
 import type { PageLayout } from "./telemetry/pageLayout"
 import type { ForcedProfile } from "./proxy/forcedProfile"
+import type { AccountLimitsMap } from "./proxy/accountLimits"
 
 /**
  * Resolve the settings file path.
@@ -105,6 +106,18 @@ export interface MeridianSettings {
    * `PUT /settings/api/routing`; re-read per request.
    */
   usageReserves?: UsageReserveMap
+  /**
+   * `active+priority`: whether each session keeps a home account of its own
+   * (proxy/sessionPlacement.ts). Unset is on. MERIDIAN_SESSION_PLACEMENT wins.
+   */
+  sessionPlacement?: boolean
+  /** The supervisor's last accepted `routingAccountLimits`, as written (proxy/accountLimits.ts). */
+  routingAccountLimits?: AccountLimitsMap
+  /**
+   * The Claude profile a person made active: it is offered new sessions first
+   * until it closes or the pointer moves. Unset when something else moved it.
+   */
+  activeProfilePicked?: string
   /** Pool routing: when an account on Extra Usage may take work (`reserve`
    *  default). MERIDIAN_CLAUDE_EXTRA_USAGE env var takes precedence. */
   claudeExtraUsage?: ClaudeExtraUsagePolicy

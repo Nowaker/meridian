@@ -5,7 +5,7 @@
  * No disk I/O in the hot path. Data resets on proxy restart.
  */
 
-import type { RequestMetric, TelemetrySummary, ITelemetryStore, TelemetryRetention } from "./types"
+import type { RequestMetric, TelemetrySummary, ITelemetryStore, TelemetryRetention, UsageStep } from "./types"
 import { computeSummary, isCacheKeepaliveMetric } from "./percentiles"
 import { getPricingOverrides } from "./pricingStore"
 import { getSetting } from "../settings"
@@ -96,6 +96,15 @@ export class MemoryTelemetryStore implements ITelemetryStore {
     }
 
     return results
+  }
+
+  getUsageSteps(since: number): UsageStep[] {
+    return this.getRecent({ limit: this.capacity, since }).reverse().flatMap((m): UsageStep[] =>
+      m.error !== null || m.adapter === "chatgpt" || m.profileId === undefined || m.inputTokens === undefined ? [] : [{
+        timestamp: m.timestamp, adapter: m.adapter, profileId: m.profileId, sessionKey: isCacheKeepaliveMetric(m) ? "" : m.sessionKey,
+        clientSessionId: m.clientSessionId, model: m.requestModel ?? m.model, inputTokens: m.inputTokens, outputTokens: m.outputTokens ?? 0,
+        cacheReadInputTokens: m.cacheReadInputTokens ?? 0, cacheCreationInputTokens: m.cacheCreationInputTokens ?? 0,
+      }])
   }
 
   /** Find the most recent successful metric for a given SDK session ID.

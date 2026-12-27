@@ -375,6 +375,18 @@ MERIDIAN_ROUTING=sticky meridian     # or set "routing": "sticky" in ~/.config/m
 
 Request logs show the assignment (`profile=work(sticky)`), and `GET /profiles/list` reports the current `routing` mode.
 
+### A home account per session
+
+With `routing = "active+priority"`, every session lives on one account and stays there while that account can serve it, because changing account means writing the whole conversation into a new prompt cache. A session gets an account when it starts, right after it was compacted, when its cache has expired, or when its account closes: the first one in `profileOrder` with room for what the session is expected to use. Several accounts work side by side, and a small one takes only as many sessions as fit.
+
+- Making a profile active offers new sessions to it first. It does not move running ones.
+- Forcing a profile moves every session that may use it.
+- Subagents get accounts of their own.
+- When no account has room, the one with the most left is used. Requests are never refused for this.
+- `GET /profiles/sessions` shows who lives where, what is left, and what moves have cost in the last 24 hours.
+
+`"sessionPlacement": false` in the settings file, or `MERIDIAN_SESSION_PLACEMENT=0`, brings back the old behaviour, where every conversation follows the active profile.
+
 ### Priority failover routing
 
 **Opt-in.** With multiple profiles, `routing = "priority"` drains an ordered account pool: unpinned requests prefer the highest-priority account, and when it can no longer serve (a spent quota window, or a subscription the account can't bill), the request **fails over automatically** to the next account in the order — usually before the client sees any error:

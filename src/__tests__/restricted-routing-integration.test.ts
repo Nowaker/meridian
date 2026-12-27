@@ -176,11 +176,13 @@ async function setActive(target: TestApp, profile: string) {
 
 const RESTRICTED = { "x-meridian-require": "restricted" }
 
+let conversations = 0
+/** One turn of a conversation of its own: a running one stays on its account under active+priority. */
 function message(target: TestApp, headers: Record<string, string> = {}, model = "claude-sonnet-5-5") {
   return target("http://localhost/v1/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
-    body: JSON.stringify({ model, max_tokens: 64, messages: [{ role: "user", content: "say ok" }] }),
+    body: JSON.stringify({ model, max_tokens: 64, messages: [{ role: "user", content: `say ok ${++conversations}` }] }),
   })
 }
 

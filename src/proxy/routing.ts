@@ -230,8 +230,9 @@ export function lastMappedProfile(
 }
 
 /**
- * Candidate order for `active+priority`: the active profile first, then the
- * priority order behind it as fallbacks.
+ * Candidate order for `active+priority` while session placement is off
+ * (sessionPlacement.ts): the active profile first, then the priority order
+ * behind it as fallbacks.
  *
  * The active profile OUTRANKS an existing session assignment, which is the one
  * place this mode deliberately disagrees with `priority`. In `priority` the

@@ -10,7 +10,7 @@
  * resume delta drops assistant turns on the assumption that the session wrote
  * them itself.
  */
-import { describe, it, expect, beforeEach, afterEach } from "bun:test"
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from "bun:test"
 import { mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -60,6 +60,7 @@ installMcpToolsMock(() => ({
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const { resetActiveProfile } = await import("../proxy/profiles")
+const { setSetting } = await import("../settings")
 const { __setFetchOAuthUsageOverride, resetOAuthUsageCache } = await import("../proxy/oauthUsage")
 const { rateLimitStore } = await import("../proxy/rateLimitStore")
 const { evictSharedSession } = await import("../proxy/sessionStore")
@@ -86,7 +87,19 @@ async function turn(app: TestApp, session: string | null, messages: Message[]) {
   expect(res.status).toBe(200)
 }
 
-async function setActive(app: TestApp, profile: string) {
+/** How the conversation is made to change account: by the active profile, or, placed per session, by closing the other account. */
+let placement = false
+
+async function moveTo(app: TestApp, profile: string) {
+  if (placement) {
+    const res = await app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ routingManagedExcludedProfiles: ["work", "backup"].filter(id => id !== profile) }),
+    }))
+    expect(res.status).toBe(200)
+    return
+  }
   const res = await app.fetch(new Request("http://localhost/profiles/active", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -97,12 +110,12 @@ async function setActive(app: TestApp, profile: string) {
 
 /** The same conversation: a turn on `work`, two on `backup`, then back to `work`. */
 async function awayAndBack(app: TestApp, session: string | null): Promise<{ moved: SeenQuery; stayed: SeenQuery; back: SeenQuery }> {
-  await setActive(app, "work")
+  await moveTo(app, "work")
   const history: Message[] = [{ role: "user", content: "FIRST-QUESTION" }]
   await turn(app, session, history)
   expect(seen.at(-1)?.dir).toContain("work")
 
-  await setActive(app, "backup")
+  await moveTo(app, "backup")
   history.push({ role: "assistant", content: "WORK-ANSWER-1" }, { role: "user", content: "SECOND-QUESTION" })
   await turn(app, session, history)
   const moved = seen.at(-1)!
@@ -113,7 +126,7 @@ async function awayAndBack(app: TestApp, session: string | null): Promise<{ move
   expect(stayed.dir).toContain("backup")
 
   // Back. The session `work` holds ends at the first answer.
-  await setActive(app, "work")
+  await moveTo(app, "work")
   history.push({ role: "assistant", content: "BACKUP-ANSWER-3" }, { role: "user", content: "FOURTH-QUESTION" })
   await turn(app, session, history)
   const back = seen.at(-1)!
@@ -132,7 +145,8 @@ beforeEach(async () => {
   resetActiveProfile()
   rateLimitStore.clear()
   __setFetchOAuthUsageOverride(async () => null)
-  for (const key of ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER"]) savedEnv[key] = process.env[key]
+  for (const key of ["MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_SESSION_PLACEMENT"]) savedEnv[key] = process.env[key]
+  process.env.MERIDIAN_SESSION_PLACEMENT = placement ? "1" : "0"
   process.env.MERIDIAN_ROUTING = "active+priority"
   process.env.MERIDIAN_PROFILE_ORDER = "work,backup"
 })
@@ -143,6 +157,7 @@ afterEach(() => {
     else process.env[key] = value
   }
   __setFetchOAuthUsageOverride(null)
+  setSetting("routingManagedExcludedProfiles", [])
   rateLimitStore.clear()
   resetActiveProfile()
   rmSync(root, { recursive: true, force: true })
@@ -153,7 +168,9 @@ function createApp(): TestApp {
   return createProxyServer({ port: 0, host: "127.0.0.1", profiles, defaultProfile: "work" }).app
 }
 
-describe("a conversation that moves to another account and comes back", () => {
+describe.each([["with the active profile", false], ["when its account closes", true]] as const)("a conversation that moves %s to another account and comes back", (_how, placed) => {
+  beforeAll(() => { placement = placed })
+
   it("is not resumed from the session it left there without the turns it took elsewhere", async () => {
     // No transcript to carry: the history is replayed, all of it.
     const { stayed, back } = await awayAndBack(createApp(), "rt-replay")
@@ -174,16 +191,16 @@ describe("a conversation that moves to another account and comes back", () => {
     // `work` never answered, so they are not its own (hasForeignSteps) and the
     // history replays instead of reaching it as a delta of the user's side.
     const app = createApp()
-    await setActive(app, "work")
+    await moveTo(app, "work")
     const history: Message[] = [{ role: "user", content: "FIRST-QUESTION" }]
     await turn(app, "rt-control", history)
-    await setActive(app, "backup")
+    await moveTo(app, "backup")
     history.push({ role: "assistant", content: "WORK-ANSWER-1" }, { role: "user", content: "SECOND-QUESTION" })
     await turn(app, "rt-control", history)
     history.push({ role: "assistant", content: "BACKUP-ANSWER-2" }, { role: "user", content: "THIRD-QUESTION" })
     await turn(app, "rt-control", history)
     expect(await evictSharedSession("backup:rt-control")).toBe(true)
-    await setActive(app, "work")
+    await moveTo(app, "work")
     history.push({ role: "assistant", content: "BACKUP-ANSWER-3" }, { role: "user", content: "FOURTH-QUESTION" })
     await turn(app, "rt-control", history)
     const back = seen.at(-1)!
@@ -205,10 +222,10 @@ describe("a conversation that moves to another account and comes back", () => {
 
   it("resumes its own session when the user rewinds, after a move and back, to a point it holds", async () => {
     const app = createApp()
-    await setActive(app, "work")
+    await moveTo(app, "work")
     await turn(app, "rt-rewind", [{ role: "user", content: "FIRST-QUESTION" }])
     const workSession = seen.at(-1)!.target
-    await setActive(app, "backup")
+    await moveTo(app, "backup")
     await turn(app, "rt-rewind", [
       { role: "user", content: "FIRST-QUESTION" }, { role: "assistant", content: "WORK-ANSWER-1" },
       { role: "user", content: "SECOND-QUESTION" },
@@ -221,7 +238,7 @@ describe("a conversation that moves to another account and comes back", () => {
     // Back on `work`, the user edits the second question. What is left of
     // the history before it was all written on `work`, and `backup`'s
     // copy, gone further, holds no more of it.
-    await setActive(app, "work")
+    await moveTo(app, "work")
     await turn(app, "rt-rewind", [
       { role: "user", content: "FIRST-QUESTION" }, { role: "assistant", content: "WORK-ANSWER-1" },
       { role: "user", content: "SECOND-QUESTION-EDITED" },

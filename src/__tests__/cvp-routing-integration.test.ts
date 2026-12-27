@@ -142,11 +142,13 @@ async function setActive(target: TestApp, profile: string) {
   expect(response.status).toBe(200)
 }
 
+let conversations = 0
+/** One turn of a conversation of its own: a running one stays on its account under active+priority. */
 async function message(target: TestApp, headers: Record<string, string> = {}, model = "claude-opus-5-5", stream = false) {
   return target.fetch(new Request("http://localhost/v1/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
-    body: JSON.stringify({ model, max_tokens: 64, stream, messages: [{ role: "user", content: "triage this sample" }] }),
+    body: JSON.stringify({ model, max_tokens: 64, stream, messages: [{ role: "user", content: `triage this sample ${++conversations}` }] }),
   }))
 }
 

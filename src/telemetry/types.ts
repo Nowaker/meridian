@@ -190,6 +190,12 @@ export interface RequestMetric extends RequestAttribution {
   sdkSessionId?: string
   readonly clientSessionId?: string
 
+  /** The conversation this Claude request belongs to for account placement
+   *  (proxy/sessionPlacement.ts): adapter and session key, subagents apart.
+   *  Empty for work that is no conversation's own turn, such as a side call.
+   *  Absent on ChatGPT rows, failed ones and rows from before it was recorded. */
+  sessionKey?: string
+
   /** HTTP status code returned to the client */
   status: number
 
@@ -465,6 +471,21 @@ export interface TelemetryRetention {
   oldestTimestamp: number | null
 }
 
+/** What one answered Claude request used, for rebuilding session placement after a restart. */
+export interface UsageStep {
+  readonly timestamp: number
+  readonly adapter: string | undefined
+  readonly profileId: string
+  readonly sessionKey: string | undefined
+  readonly clientSessionId: string | undefined
+  /** The model the client asked for, else the one recorded. */
+  readonly model: string
+  readonly inputTokens: number
+  readonly outputTokens: number
+  readonly cacheReadInputTokens: number
+  readonly cacheCreationInputTokens: number
+}
+
 /** Storage backend for request metrics. */
 export interface ITelemetryStore {
   /** Record a completed request metric. */
@@ -483,6 +504,8 @@ export interface ITelemetryStore {
     until?: number
     model?: string
   }): RequestMetric[]
+  /** Answered Claude requests at or after `since`, oldest first. */
+  getUsageSteps(since: number): UsageStep[]
   /** Find the latest successful metric for a given SDK session. */
   getLastForSession(sdkSessionId: string): RequestMetric | undefined
   /** Compute aggregate statistics over a time window. */

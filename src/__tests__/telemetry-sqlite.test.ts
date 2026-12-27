@@ -49,6 +49,22 @@ describe("SqliteTelemetryStore", () => {
     rmSync(tmpDir, { recursive: true, force: true })
   })
 
+  it("gives the answered Claude requests of a period back, oldest first, with their session key", () => {
+    const tokens = { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3, cacheCreationInputTokens: 4 }
+    const at = Date.now()
+    store.record(makeMetric({ timestamp: at - 9, profileId: "a", ...tokens }))
+    store.record(makeMetric({ timestamp: at - 1, profileId: "b", adapter: "opencode", sessionKey: "opencode:s#explore", clientSessionId: "s", requestModel: "claude-opus-5-6", ...tokens }))
+    store.record(makeMetric({ timestamp: at - 2, profileId: "a", clientSessionId: "s", ...tokens }))
+    store.record(makeMetric({ timestamp: at - 2, profileId: "a", error: "rate_limit_error", ...tokens }))
+    store.record(makeMetric({ timestamp: at - 2, profileId: "gpt", adapter: "chatgpt", ...tokens }))
+    store.record(makeMetric({ timestamp: at, profileId: "a", requestSource: "cache-keepalive", sessionKey: "opencode:s", ...tokens }))
+    expect(store.getUsageSteps(at - 5)).toEqual([
+      { timestamp: at - 2, adapter: undefined, profileId: "a", sessionKey: undefined, clientSessionId: "s", model: "sonnet", ...tokens },
+      { timestamp: at - 1, adapter: "opencode", profileId: "b", sessionKey: "opencode:s#explore", clientSessionId: "s", model: "claude-opus-5-6", ...tokens },
+      { timestamp: at, adapter: undefined, profileId: "a", sessionKey: "", clientSessionId: undefined, model: "sonnet", ...tokens },
+    ])
+  })
+
   it("records and retrieves metrics (newest first)", () => {
     store.record(makeMetric({ requestId: "r1", timestamp: 1000 }))
     store.record(makeMetric({ requestId: "r2", timestamp: 2000 }))

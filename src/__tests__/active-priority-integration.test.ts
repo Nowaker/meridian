@@ -142,6 +142,7 @@ beforeEach(async () => {
   __setFetchOAuthUsageOverride(async () => null)
   savedEnv.MERIDIAN_ROUTING = process.env.MERIDIAN_ROUTING
   savedEnv.MERIDIAN_PROFILE_ORDER = process.env.MERIDIAN_PROFILE_ORDER
+  savedEnv.MERIDIAN_SESSION_PLACEMENT = process.env.MERIDIAN_SESSION_PLACEMENT
   process.env.MERIDIAN_ROUTING = "active+priority"
   process.env.MERIDIAN_PROFILE_ORDER = "work,personal,spare"
 })
@@ -223,10 +224,9 @@ describe("active+priority routing", () => {
     expect(capturedEnvs[0]).toContain("ap-spare")
   })
 
-  it("moves a conversation already under way when the active profile is switched", async () => {
-    // The capability that distinguishes this mode from `priority`, where an
-    // existing assignment outranks the pool head and switching would leave
-    // running conversations where they were.
+  it("moves a conversation already under way when the active profile is switched and session placement is off", async () => {
+    // With placement on (the default) it stays; see session-placement-integration.test.ts.
+    process.env.MERIDIAN_SESSION_PLACEMENT = "0"
     const app = createTestApp()
     await setActive(app, "work")
     expect((await post(app, { "x-opencode-session": "s1" })).status).toBe(200)
