@@ -22,6 +22,8 @@ export type RecoveryKind = "retry" | "wait" | "person" | "request"
 const KIND_OF = {
   /** The account that failed is out for a while; the next request goes to another one. */
   account_ruled_out: "retry",
+  /** The session's account renews within minutes; moving would load its whole history elsewhere (renewalWait.ts). */
+  renewal_near: "retry",
   upstream_error: "retry",
   upstream_timeout: "retry",
   /** Meridian's own load: bookkeeping full, a lock busy, a credential store not readable right now. */

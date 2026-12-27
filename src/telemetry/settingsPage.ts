@@ -875,6 +875,21 @@ async function loadRouting() {
       cfg.sessionPlacement && cfg.routing !== 'active+priority' ? 'Not in use: the routing mode is ' + telemetryEsc(cfg.routing) + '.' : '',
     ],
   }) + '</div>';
+  var waitChoices = [0, 5, 10, 15, 20];
+  if (waitChoices.indexOf(cfg.renewalWaitMinutes) < 0) waitChoices = waitChoices.concat(cfg.renewalWaitMinutes).sort(function (a, b) { return a - b; });
+  h += '<div style="margin-top:14px">' + settingRowHtml({
+    label: 'Longest wait for a renewal',
+    forId: 'routing-renewal-wait',
+    controlHtml: '<select id="routing-renewal-wait" class="feature-select"' + (cfg.envOverride && cfg.envOverride.renewalWaitMinutes ? ' disabled' : '') + '>'
+      + waitChoices.map(function (m) { return '<option value="' + m + '"' + (cfg.renewalWaitMinutes === m ? ' selected' : '') + '>' + (m === 0 ? 'never wait' : m + ' minutes') + '</option>'; }).join('')
+      + '</select>',
+    desc: 'When a session\u2019s account has used up its five hours and they renew within this time, the session waits for it instead of loading its whole history on another account. 10 minutes by default.',
+    statusHtml: [
+      nowLine(cfg.renewalWaitMinutes === 0 ? 'never waits' : cfg.renewalWaitMinutes + ' minutes'),
+      cfg.envOverride && cfg.envOverride.renewalWaitMinutes ? 'Set by <code>MERIDIAN_RENEWAL_WAIT_MINUTES</code>.' : '',
+      cfg.renewalWaitMinutes > 0 && !(cfg.sessionPlacement && cfg.routing === 'active+priority') ? 'Not in use: sessions have no account of their own.' : '',
+    ],
+  }) + '</div>';
   el.innerHTML = h;
   // The refusal dialog on Home and Profiles links here; the row exists only once loaded.
   if (location.hash === '#routing-force' && !routingForceShown) {
@@ -890,6 +905,18 @@ async function loadRouting() {
       else showSaved();
     } catch {
       meridianDialog.fail('Could not save the forcing setting', null, 'Could not reach Meridian.');
+    }
+    await loadRouting();
+  });
+  document.getElementById('routing-renewal-wait').addEventListener('change', async (e) => {
+    const select = e.target;
+    select.disabled = true;
+    try {
+      const res = await fetch('/settings/api/routing', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ renewalWaitMinutes: Number(select.value) }) });
+      if (!res.ok) meridianDialog.fail('Could not save the longest wait', await res.json().catch(() => null), 'Meridian refused the change (HTTP ' + res.status + ').');
+      else showSaved();
+    } catch {
+      meridianDialog.fail('Could not save the longest wait', null, 'Could not reach Meridian.');
     }
     await loadRouting();
   });

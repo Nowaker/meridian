@@ -301,6 +301,7 @@ import {
 import { activateProfile } from "./profileActivation"
 import { ACCOUNT_LIMITS_CAPABILITY, acceptAccountLimits, currentAccountLimits } from "./accountLimits"
 import { LOANER_EXCEPTIONS_CAPABILITY, LoanerExceptionStore, type LoanerException } from "./loanerExceptions"
+import { parseRenewalWaitMinutes, RENEWAL_WAIT_CAPABILITY, RENEWAL_WAIT_DEFAULT_MINUTES, RENEWAL_WAIT_MAX_MINUTES, RenewalWaits, type ClosedHome } from "./renewalWait"
 import { describePlacement, identifyPlacement, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
 import { SPEND_HISTORY_MS, type AdmissionWindow } from "./sessionAdmission"
 import { organizationNames, organizationNeedsRefresh, organizationRecordCurrent, organizationLookupEnabled, refreshOrganizationNameSoon, refreshOrganizationNow, type OrganizationRecord } from "./organizationName"
@@ -1102,6 +1103,8 @@ type PriorityDispatchOptions = {
   /** The account to try next, given those this request has tried or need not try; undefined when none is left. */
   readonly nextCandidate: (tried: ReadonlySet<string>) => string | undefined
   readonly loanerAllows?: (id: string) => boolean
+  /** Asked after an account refused: the session may stay for its own account's renewal instead of going on. */
+  readonly waitForRenewal?: () => RefusalError | undefined
   readonly sessionKey: string | null
   readonly wantsStream: boolean
   readonly currentProfileId: string | undefined
@@ -1756,9 +1759,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     readonly cvp: boolean
     readonly loanerTier: LoanerTier | undefined
     readonly preserveHolders: boolean
+    /** An account this session waited for that has just renewed: the supervisor's list still says it is spent. */
+    readonly renewed?: string
   }
-  const managedExclusionsFor = (kind: WorkKind): string[] => kind.cvp ? cvpManagedExcludedProfileIds()
-    : kind.loanerTier ? claudeLoanerManagedExclusions(kind.loanerTier) : managedExclusionsForWork(kind.preserveHolders)
+  const managedExclusionsFor = (kind: WorkKind): string[] => {
+    const managed = kind.cvp ? cvpManagedExcludedProfileIds()
+      : kind.loanerTier ? claudeLoanerManagedExclusions(kind.loanerTier) : managedExclusionsForWork(kind.preserveHolders)
+    const { renewed } = kind
+    return renewed === undefined || !excludedAsSpent(renewed) ? managed
+      : canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed).filter(id => id !== renewed)
+  }
+  /** The supervisor gives no reason but a spent window, or none, for keeping the account out. */
+  const excludedAsSpent = (id: string): boolean => (managedExclusionEvidence?.reasons.get(id) ?? "spent") === "spent"
   /** Which accounts the lists leave to such work now. */
   const accessFor = (kind: WorkKind) => evaluateRoutingProfileAccess({
     profiles: kind.profiles,
@@ -2730,6 +2742,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // (sessionPlacement.ts); the ledger is per instance and rebuilt from
   // telemetry when the owned server starts.
   const sessionPlacement = new SessionPlacement(readAccountFacts)
+  const renewalWaits = new RenewalWaits()
+  const renewalWaitMinutes = (settings = loadSettings()): number =>
+    parseRenewalWaitMinutes(envIntValue("RENEWAL_WAIT_MINUTES")) ?? parseRenewalWaitMinutes(settings.renewalWaitMinutes) ?? RENEWAL_WAIT_DEFAULT_MINUTES
   const placementSetting = (settings = loadSettings()): boolean => env("SESSION_PLACEMENT") !== undefined ? envBool("SESSION_PLACEMENT") : settings.sessionPlacement !== false
   /** An instance that follows another one's active profile goes where that one goes. */
   const placementOn = (settings = loadSettings()): boolean => getRoutingMode(process.env.MERIDIAN_ROUTING ?? settings.routing) === ACTIVE_PRIORITY
@@ -2800,6 +2815,71 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       },
     }
   }
+  /** Whether an account's used-up five hours are all that closes it, by what has been observed. */
+  function closedHome(profileId: string, modelFamily: ClaudeModelFamily, now: number): ClosedHome {
+    const settings = loadSettings()
+    const own = peekOAuthUsage(profileId)
+    const pushed = peekOAuthUsage(pushedAccountKey(profileId))
+    const windows = newestClaudeWindows(pushed && (!own || pushed.fetchedAt > own.fetchedAt) ? pushed : own, rateLimitStore.getAll(profileId))
+    const week = windows.find(w => w.type === "seven_day")
+    const five = windows.find(w => w.type === "five_hour")
+    const reserve = readUsageReserves(settings.usageReserves)[profileId]
+    const held = reserve ? usageReserveStates(windows, reserve, now).filter(state => state.held) : []
+    const named = spentProfiles.get(profileId)?.diagnosis
+    const renewsAt = [
+      named?.reported && named.bucket === "five_hour" ? named.resetsAt : null,
+      five && (five.utilization ?? 0) >= 1 ? five.resetsAt : null,
+      held.find(state => state.window === "five_hour")?.opensAt,
+    ].find((at): at is number => typeof at === "number" && at > now) ?? null
+    const limits = currentAccountLimits(settings.routingAccountLimits, now).limits
+    const limit = Object.hasOwn(limits, profileId) ? limits[profileId] : undefined
+    const outlasts = (until: number): boolean => renewsAt !== null && until > renewsAt + 60_000
+    return {
+      renewsAt,
+      closedBeyond: typeof week?.utilization !== "number" || week.utilization >= Math.min(1, limit?.sevenDay ?? 1)
+        || held.some(state => state.window === "seven_day") || currentWeeklyReserveHolds([profileId]).has(profileId)
+        || priorityExhaustion.snapshot().some(mark => mark.id === profileId && outlasts(mark.until))
+        || priorityExhaustion.modelSnapshot().some(mark => mark.id === profileId && mark.modelFamily === modelFamily && outlasts(mark.until))
+        // A published limit names a loaner, which is left alone at the start of its five hours unless its week is about to be lost.
+        || (limit !== undefined && (limit.useUpFirst !== true || !outlasts(limit.closesAt ?? Number.POSITIVE_INFINITY)))
+        || canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), [...userRoutingExcludedProfileIds(), ...routingHeldProfileIds()]).includes(profileId)
+        || !excludedAsSpent(profileId),
+    }
+  }
+
+  /** The refusal that keeps a session waiting for its account, or undefined when it is to be placed as usual. */
+  function renewalRefusal(identity: PlacementIdentity, isOpen: (id: string) => boolean, modelFamily: ClaudeModelFamily, requestId: string): RefusalError | undefined {
+    const longest = renewalWaitMinutes()
+    const home = longest > 0 ? sessionPlacement.restingPlace(identity) : undefined
+    if (!home || identity.key === null || isOpen(home.account)) return undefined
+    const now = Date.now()
+    const wait = renewalWaits.decide(identity.key, home, closedHome(home.account, modelFamily, now), longest, now)
+    if (!wait) return undefined
+    const { account, renewsAt, retryAt, started } = wait
+    if (started) {
+      const line = `${identity.key} waits for ${account}, whose five hours renew at ${new Date(renewsAt).toISOString()}: moving would load about ${Math.round(home.contextTokens / 1000)}k tokens again`
+      claudeLog("placement.waits", { sessionKey: identity.key, account, renewsAt, contextTokens: home.contextTokens })
+      plog(`[PROXY] ${requestId} PLACEMENT ${line}`)
+      diagnosticLog.log({ level: "info", category: "routing", message: `placement: ${line}`, requestId })
+    }
+    const seconds = Math.ceil((retryAt - now) / 1000)
+    const minutes = Math.max(1, Math.round((renewsAt - now) / 60_000))
+    return {
+      type: "rate_limit_error",
+      // OpenCode's status line shows the beginning; the rest opens on a click.
+      message: `Waiting for ${account} to renew in ${minutes === 1 ? "a minute" : `${minutes} minutes`}, so that this session's history need not be loaded again on another account. It goes on by itself then. `
+        + `To move it now, make another account active or force one on Meridian's Profiles page, stop this turn and send again. Try again in ${seconds} seconds ${decidedByNote(decidedBy())}`,
+      decided_by: decidedBy(), request_id: requestId, ...retryAfterBodyFields(seconds), recovery: recoveryFor("renewal_near", retryAt),
+    }
+  }
+
+  function renewalWaitResponse(refusal: RefusalError): Response {
+    return new Response(JSON.stringify(errorEnvelope("anthropic", refusal)), {
+      status: 429,
+      headers: { "content-type": "application/json", ...retryAfterHeaders(typeof refusal.retry_after === "number" ? refusal.retry_after : null) },
+    })
+  }
+
   /** Places the session and logs it, except while it simply stays at home. */
   function placeSession(identity: PlacementIdentity, options: Omit<Parameters<SessionPlacement["place"]>[1], "now">, requestId: string): string | undefined {
     const placement = sessionPlacement.place(identity, { ...options, now: Date.now() })
@@ -3561,6 +3641,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // Suppressible and unexposed: try the next candidate, without
               // the previous attempt's reader as the cancel target.
               sink.registerCancel(() => {})
+              const waiting = options.waitForRenewal?.()
+              if (waiting) {
+                await enqueue(await settle("release") ? encoder.encode(errorFrame(waiting)) : unavailableFrame())
+                return
+              }
               continue
             }
             if (isCancelled()) break
@@ -4447,6 +4532,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (!(await settleAttempt("block"))) return unavailableAttemptResponse()
         return sniffed.response
       }
+      const waiting = options.waitForRenewal?.()
+      if (waiting) return await settleAttempt("release") ? renewalWaitResponse(waiting) : unavailableAttemptResponse()
     }
     const shouldPark = quotaRefused || (!options.retainOnly && oauthRefusals.size > 0)
     const refusal = !options.loanerAllows && previous && shouldPark
@@ -5088,7 +5175,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (placement) requestTags.sessionKey = besideConversation ? "" : placement.key ?? ""
         const noteServed = (profileId: string, usage: ServedUsage | undefined): void => {
           noteClaudeServed(profileId, requestMeta.requestId, attributedRoutingMode)
-          if (placement && usage) sessionPlacement.served(placement, profileId, usage, Date.now(), besideConversation)
+          if (placement && usage) {
+            sessionPlacement.served(placement, profileId, usage, Date.now(), besideConversation)
+            if (!besideConversation) renewalWaits.served(placement.key)
+          }
         }
 
         // Native Anthropic server tools (web_search_*, web_fetch_*) can't run
@@ -5156,6 +5246,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: preservation.error, recovery: recoveryFor("invalid_request") }), 400)
         }
         const cvpModel = typeof body.model === "string" ? body.model : ""
+        const renewed = renewalWaits.renewed(placement?.key ?? null, Date.now())
         // Cyber retry routing, its pool hops included, is plain cvp work: the
         // request's loaner tier names ordinary accounts, which the retry is
         // never for, and the instance's own reserves apply.
@@ -5258,7 +5349,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const workKind: WorkKind = {
           profiles: routingPool, warm: warmProfileId !== undefined, requested: requestedProfileId, cvp: requireCvp, loanerTier, preserveHolders,
         }
-        const routingAccess = accessFor(workKind)
+        const routingAccess = accessFor({ ...workKind, renewed })
         // A hop asks by its candidate's name; the lists the request itself met decide.
         if (!options.forcedProfileId) requestMeta.mayUseAccount = mayUseAccountFor(workKind)
         switch (routingAccess.access.kind) {
@@ -5600,12 +5691,27 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               if (extraUsage.refused && retainOnlyProfile === undefined) {
                 return refuseUnsent({ lead: "every profile's plan usage is spent and Extra Usage is off for this instance", reason: "extra_usage_off" })
               }
+              // A session whose account renews within minutes stays for it
+              // (renewalWait.ts). A loaner tier has its own rules, and a force
+              // takes everything it may.
+              const stays = placed && placement && retainOnlyProfile === undefined && !loanerTier ? placement : undefined
+              const forcedOpen = (): boolean => {
+                const forced = requireCvp ? null : forcedProfileId()
+                return forced !== null && order.includes(forced) && !unavailable(forced)
+              }
+              const waitForRenewal = (): RefusalError | undefined => {
+                if (!stays || forcedOpen()) return undefined
+                const home = sessionPlacement.restingPlace(stays)?.account
+                if (home === undefined || !effectivePool.some(p => p.id === home) || lacksCvp?.(home)) return undefined
+                return renewalRefusal(stays, id => order.includes(id) && !passedOver(id), modelFamily, requestMeta.requestId)
+              }
               const dispatch = (nextCandidate: PriorityDispatchOptions["nextCandidate"]) => dispatchPriority({
                 context: c,
                 body,
                 requestMeta,
                 nextCandidate,
                 loanerAllows: loanerTier ? loanerAllowed : undefined,
+                waitForRenewal,
                 sessionKey,
                 wantsStream: body.stream === true,
                 currentProfileId: assignedProfile,
@@ -5625,6 +5731,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // picks among them, again after each refusal. With none open it
               // says nothing and the last resort below applies.
               if (placed && placement && retainOnlyProfile === undefined) {
+                const waiting = waitForRenewal()
+                if (waiting) return renewalWaitResponse(waiting)
                 const settings = loadSettings()
                 const lead = requireCvp ? settings.cvpActiveProfile : loanerTier ? undefined : pickedProfileId(settings)
                 const forced = requireCvp ? null : loanerTier ? tierForcedProfileId(loanerTier) : forcedProfileId(settings)
@@ -14267,6 +14375,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       forcedActiveChatGptProfile: liveForcedSeat(),
       usageReserves: usageReserves(),
       sessionPlacement: placementSetting(),
+      renewalWaitMinutes: renewalWaitMinutes(),
       routingAccountLimits: getSetting("routingAccountLimits") ?? null,
       routingLoanerExceptions: loanerExceptions.current(Date.now()) ?? null,
       // The cybersec switcher's half: what it saved, what `x-meridian-require:
@@ -14287,7 +14396,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, RENEWAL_WAIT_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -14297,6 +14406,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         routing: Boolean(process.env.MERIDIAN_ROUTING),
         profileOrder: Boolean(process.env.MERIDIAN_PROFILE_ORDER),
         sessionPlacement: env("SESSION_PLACEMENT") !== undefined,
+        renewalWaitMinutes: parseRenewalWaitMinutes(envIntValue("RENEWAL_WAIT_MINUTES")) !== undefined,
       },
       // The variable behind each override, for the page to name beside the
       // value it produced (`routing`, `profileOrder` above are that value).
@@ -14324,6 +14434,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       cvpManagedExcludedProfiles?: unknown
       cybersecPreservationDefault?: unknown
       sessionPlacement?: unknown
+      renewalWaitMinutes?: unknown
       routingAccountLimits?: unknown
       routingLoanerExceptions?: unknown
     }
@@ -14421,6 +14532,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return c.json({ error: "sessionPlacement must be a boolean or null" }, 400)
       }
       updates.sessionPlacement = body.sessionPlacement ?? undefined
+    }
+    if (body.renewalWaitMinutes !== undefined) {
+      const minutes = body.renewalWaitMinutes === null ? undefined : parseRenewalWaitMinutes(body.renewalWaitMinutes)
+      if (minutes === undefined && body.renewalWaitMinutes !== null) {
+        return c.json({ error: `renewalWaitMinutes must be a whole number from 0 to ${RENEWAL_WAIT_MAX_MINUTES}, or null` }, 400)
+      }
+      updates.renewalWaitMinutes = minutes
     }
     // Advisory, so a map that cannot be used is left out and the rest of the
     // write, which may close an account, goes ahead.
@@ -15803,6 +15921,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return c.json({
       version: 1, enabled: placementOn(), asOf: now, first: pickedProfileId() ?? null, forced: forcedProfileId(),
       accountLimitsObservedAt: getSetting("routingAccountLimits")?.observedAt ?? null,
+      waiting: renewalWaits.view(now),
       accounts: accounts.map(account => ({ ...account, open: !closed.has(account.account) && !priorityExhaustion.isExhausted(account.account) })),
     })
   })
@@ -16083,6 +16202,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     setActiveProfile(requested)
     // A person's pick is offered new sessions first; a supervisor's says `automatic: true`.
     setSetting("activeProfilePicked", body.automatic === true ? undefined : requested)
+    if (body.automatic !== true) renewalWaits.release()
     // The force follows the pointer: set for a forced switch, kept while the
     // forced profile is activated again, ended by a switch away from it.
     const releasedForce = forced?.profile === requested ? null : forced

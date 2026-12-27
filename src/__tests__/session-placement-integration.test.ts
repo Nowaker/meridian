@@ -1,5 +1,5 @@
 /** Every session has a home account under active+priority, through the whole server with a mocked SDK. */
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
@@ -9,6 +9,8 @@ import { assistantMessage, resolveMockSdkSessionId } from "./helpers"
 let served: string[] = []
 let failing = new Set<string>()
 let written = 50_000
+const SESSION_LIMIT = "You've hit your session limit · resets 12:30am (America/Chicago)"
+let limit = SESSION_LIMIT
 
 installSdkMock(() => ({
   query: (params: any) => {
@@ -16,7 +18,7 @@ installSdkMock(() => ({
     served.push(account)
     const sessionId = resolveMockSdkSessionId(params.options, "test-session")
     return (async function* () {
-      if (failing.has(account)) throw new Error("Claude Code returned an error result: You've hit your session limit · resets 12:30am (America/Chicago)")
+      if (failing.has(account)) throw new Error(`Claude Code returned an error result: ${limit}`)
       const answer = assistantMessage([{ type: "text", text: `ok from ${account}` }]) as any
       answer.message.usage = { input_tokens: 10, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: written }
       yield { ...answer, session_id: sessionId }
@@ -83,7 +85,7 @@ const KEYS = ["MERIDIAN_OPENCODE_ATTESTATION_KEY", "MERIDIAN_ROUTING", "MERIDIAN
 const savedEnv = Object.fromEntries(KEYS.map(key => [key, process.env[key]]))
 
 beforeEach(async () => {
-  served = []; failing = new Set(); written = 50_000
+  served = []; failing = new Set(); written = 50_000; limit = SESSION_LIMIT
   await clearSessionCache()
   resetActiveProfile()
   rateLimitStore.clear()
@@ -95,6 +97,8 @@ beforeEach(async () => {
     routing: "active+priority", profileOrder: ["loaner", "own1", "own2", "own3"], activeProfile: undefined, activeProfilePicked: undefined, sessionPlacement: undefined,
     routingAccountLimits: undefined, routingManagedExcludedProfiles: [], forcedActiveProfile: undefined, allowForcingForbiddenProfile: undefined,
     routingManagedExclusionEvidence: undefined, usageReserves: {}, cybersecPreservationDefault: undefined,
+    // The refusals here name 12:30am, which is near once a day.
+    renewalWaitMinutes: 0, routingHeldProfiles: undefined,
   })
   for (const { id } of PROFILES) used(id, 0)
 })
@@ -106,6 +110,7 @@ afterEach(() => {
   __setFetchOAuthUsageOverride(null)
   rateLimitStore.clear()
   resetActiveProfile()
+  setSystemTime()
 })
 
 describe("a session's home", () => {
@@ -377,6 +382,124 @@ describe("routingLoanerExceptions", () => {
     }))
     expect([200, 403]).toContain(res.status)
     expect(await routing(app)).toMatchObject({ routingLoanerExceptions: null, routingManagedExcludedProfiles: ["loaner"] })
+  })
+})
+
+describe("an account that renews within minutes", () => {
+  const MIN = 60_000
+  /** A time as the CLI words it: whole minutes, Chicago. */
+  const clock = (at: number) => new Intl.DateTimeFormat("en-US", { timeZone: "America/Chicago", hour: "numeric", minute: "2-digit", hour12: true }).format(at).replace(/\s/g, "").toLowerCase()
+  /** The next request there is refused: the five hours are used up and renew in `minutes`, less the seconds the wording drops. */
+  const spent = (id: string, minutes: number) => {
+    failing.add(id)
+    limit = `You've hit your session limit · resets ${clock(Date.now() + minutes * MIN)} (America/Chicago)`
+  }
+  const ask = (app: App, session: string, options: { stream?: boolean; headers?: Record<string, string> } = {}) => app.fetch(new Request("http://localhost/v1/messages", {
+    method: "POST", headers: { "Content-Type": "application/json", "x-opencode-session": session, ...options.headers },
+    body: JSON.stringify({ model: "claude-opus-5-6", max_tokens: 128, stream: options.stream === true, messages: [{ role: "user", content: `${session} ${"x".repeat(175_000)}` }] }),
+  }))
+  beforeEach(() => { saveSettings({ renewalWaitMinutes: undefined }) })
+
+  it("keeps its running sessions waiting, says until when, and serves them after it", async () => {
+    const app = start()
+    expect(await turn(app, "s")).toBe("loaner")
+    spent("loaner", 8)
+    expect((await ask(app, "s")).status).toBe(429)
+    served = []
+    const res = await ask(app, "s")
+    const { error } = await res.json() as { error: Record<string, any> }
+    expect({ status: res.status, type: error.type, code: error.code, recovery: error.recovery }).toMatchObject({ status: 429, type: "rate_limit_error", code: undefined, recovery: { kind: "retry", reason: "renewal_near" } })
+    expect(error.message).toMatch(/^Waiting for loaner to renew in [78] minutes, .*Try again in \d+ seconds/)
+    const seconds = Number(res.headers.get("retry-after"))
+    expect(seconds).toBeGreaterThanOrEqual(7 * 60)
+    expect(seconds).toBeLessThanOrEqual(8 * 60 + 31)
+    expect(error.retry_after).toBe(seconds)
+    expect(served).toEqual([])
+    const view = await (await send(app, "GET", "/profiles/sessions")).json() as any
+    expect(view.waiting).toMatchObject([{ key: "opencode:s", account: "loaner" }])
+    // Others are placed as usual: a new session and an agent have nothing to keep there.
+    expect(await turn(app, "new")).toBe("own1")
+    expect(await turn(app, "s", { agent: "explore", tokens: 5_000 })).toBe("own1")
+
+    setSystemTime(new Date(Date.now() + 9 * MIN))
+    failing.clear()
+    // The supervisor hasn't seen the renewal yet.
+    await put(app, { routingManagedExcludedProfiles: ["loaner"], routingManagedExclusionEvidence: { version: 1, observedAt: Date.now() - 2 * MIN, reasons: { loaner: "spent" } } })
+    expect(await turn(app, "s")).toBe("loaner")
+    expect(await turn(app, "newer")).toBe("own1")
+    expect(((await (await send(app, "GET", "/profiles/sessions")).json()) as any).waiting).toEqual([])
+  })
+
+  it("holds a session back when the refusal itself says so, streaming or not", async () => {
+    for (const stream of [false, true]) {
+      setSystemTime()
+      const app = start()
+      expect(await turn(app, `r${stream}`)).toBe("loaner")
+      spent("loaner", 8)
+      served = []
+      const res = await ask(app, `r${stream}`, { stream })
+      const text = await res.text()
+      expect(text).toContain('"reason":"renewal_near"')
+      expect(text).not.toContain("ok from")
+      expect({ stream, status: res.status, served }).toEqual({ stream, status: stream ? 200 : 429, served: ["loaner"] })
+      failing.clear()
+      rateLimitStore.clear()
+      for (const { id } of PROFILES) used(id, 0)
+    }
+  })
+
+  it("moves them where waiting is off, too long, or would not open the account", async () => {
+    const cases: [string, number, Record<string, unknown>][] = [
+      ["off", 8, { renewalWaitMinutes: 0 }],
+      ["too long", 15, {}],
+      ["excluded for more", 8, { routingManagedExcludedProfiles: ["loaner"], routingManagedExclusionEvidence: { version: 1, observedAt: Date.now(), reasons: { loaner: "loaner-gate" } } }],
+      ["held", 8, { routingHeldProfiles: ["loaner"] }],
+      ["excluded by the user", 8, { routingExcludedProfiles: ["loaner"] }],
+      ["a loaner's own limit", 8, { routingAccountLimits: { version: 1, observedAt: Date.now(), limits: { loaner: { sevenDay: 0.9 } } } }],
+    ]
+    for (const [name, minutes, settings] of cases) {
+      saveSettings({ renewalWaitMinutes: undefined, routingManagedExcludedProfiles: [], routingManagedExclusionEvidence: undefined, routingHeldProfiles: undefined, routingExcludedProfiles: undefined, routingAccountLimits: undefined })
+      rateLimitStore.clear()
+      failing.clear()
+      for (const { id } of PROFILES) used(id, 0)
+      const app = start()
+      expect(await turn(app, name)).toBe("loaner")
+      spent("loaner", minutes)
+      if (minutes < 10) expect({ name, status: (await ask(app, name)).status }).toEqual({ name, status: 429 })
+      await put(app, settings)
+      expect({ name, account: await turn(app, name) }).toEqual({ name, account: "own1" })
+    }
+    saveSettings({ routingExcludedProfiles: undefined })
+  })
+
+  it("lets a session go that waits when a person makes another account active", async () => {
+    const app = start()
+    expect(await turn(app, "s")).toBe("loaner")
+    expect(await turn(app, "later")).toBe("loaner")
+    spent("loaner", 8)
+    expect((await ask(app, "s")).status).toBe(429)
+    await activate(app, "own2", { automatic: true })
+    expect((await ask(app, "s")).status).toBe(429)
+    await activate(app, "own3")
+    expect(await turn(app, "s")).toBe("own3")
+    expect((await ask(app, "later")).status).toBe(429)
+  })
+
+  it("lets a force through, and takes the setting from 0 to 20", async () => {
+    const app = start()
+    expect(await turn(app, "s")).toBe("loaner")
+    spent("loaner", 8)
+    expect((await ask(app, "s")).status).toBe(429)
+    expect((await routing(app)).renewalWaitMinutes).toBe(10)
+    expect((await routing(app)).capabilities).toContain("renewal-wait-v1")
+    expect((await send(app, "PUT", "/settings/api/routing", { renewalWaitMinutes: 21 })).status).toBe(400)
+    await put(app, { renewalWaitMinutes: 20 })
+    expect((await routing(app)).renewalWaitMinutes).toBe(20)
+    await put(app, { renewalWaitMinutes: null, allowForcingForbiddenProfile: true, routingManagedExcludedProfiles: ["own3"] })
+    expect((await routing(app)).renewalWaitMinutes).toBe(10)
+    await activate(app, "own3", { force: true })
+    await put(app, { routingManagedExcludedProfiles: [] })
+    expect(await turn(app, "s")).toBe("own3")
   })
 })
 

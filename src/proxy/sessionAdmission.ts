@@ -446,6 +446,15 @@ export class SessionAdmission {
       ? result(beside.home, "beside", undefined) : undefined
   }
 
+  /** Where a running conversation lives with a cache worth keeping: not for a side call, a shared key, a move under way or a history just compacted. */
+  restingPlace(request: Pick<AdmissionRequest, "key" | "size" | "model" | "sideCall" | "sharedKey">): { account: string; contextTokens: number; warmUntil: number } | undefined {
+    const session = request.key === null || request.sideCall || request.sharedKey ? undefined : this.sessions.get(request.key)
+    if (!session?.served || session.served.account !== session.home) return undefined
+    const context = estimateContext(session, request.size)
+    if (sameModel(session.model, request.model) && hasCompacted(session, context)) return undefined
+    return { account: session.home, contextTokens: context, warmUntil: session.served.warmUntil }
+  }
+
   private look(request: AdmissionRequest<{ readonly id: string }>) {
     const { now, accounts } = request
     const open = new Set(accounts.map(account => account.id))
