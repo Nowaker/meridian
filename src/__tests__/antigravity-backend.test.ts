@@ -8,6 +8,7 @@ import { agStreamHoldMs, createAntigravityServer } from "../proxy/backends/antig
 import { AntigravityRuntime } from "../proxy/backends/antigravityRuntime"
 import { DEFAULT_PROXY_CONFIG } from "../proxy/types"
 import { parseAgRequest, renderAgPrompt, historyKey, contractKey } from "../proxy/backends/antigravityProtocol"
+import { gatherToolCalls, nextCall } from "./antigravityWaits"
 
 interface TestReply {
   id: string
@@ -16,6 +17,7 @@ interface TestReply {
   stop_sequence?: string
   content: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>
   usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
+  error?: unknown
 }
 async function decode(response: Response): Promise<TestReply> { return await response.json() as TestReply }
 
@@ -52,6 +54,14 @@ async function mcpLog(runtime: AntigravityRuntime) {
       throw error
     }
   }
+}
+/** The fixture CLI's LATE_FROM calls wait at this gate; returns the step that opens it. */
+function lateGate(runtime: AntigravityRuntime): () => void {
+  const opened = Promise.withResolvers<void>()
+  const gate = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 60, fetch: async () => { await opened.promise; return new Response("open") } })
+  closing.push(async () => { opened.resolve(); await gate.stop(true) })
+  runtime.childEnv.AGY_FIXTURE_LATE_GATE = gate.url.href
+  return opened.resolve
 }
 // About 21 KB per result: ten of them exceed agy's 190,000-byte input step.
 const largeResult = (id: string) => `HEAD_${id}\n` + "result line\n".repeat(1750) + `TAIL_${id}`
@@ -381,7 +391,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const { send } = fixture({ plugins: [plugin] })
     const latest = { input_tokens: 120, output_tokens: 10, cache_read_input_tokens: 20, cache_creation_input_tokens: 0 }
     const answer = await decode(await send({ ...initial(prompt), tools: [] }))
-    expect(answer.usage).toEqual(latest)
+    expect({ error: answer.error, usage: answer.usage }).toEqual({ error: undefined, usage: latest })
     expect(observed).toEqual([latest])
     expect(metrics).toHaveLength(1)
     expect(metrics[0]).toMatchObject({ inputTokens: 175, outputTokens: 20, cacheReadTokens: 42 })
@@ -426,10 +436,72 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const answer = await decode(await send({ ...request, messages }))
     expect(answer.content[0]!.text).toBe("value0|value1")
   })
+  for (const arrival of ["before the client answers", "while the next response waits"] as const) it(`hands over calls that arrive after the batch exactly once (${arrival})`, async () => {
+    const { metrics, plugin } = usageObserver()
+    const { send, runtime } = fixture({ plugins: [plugin] })
+    const steps = await stepLog(runtime), mcp = await mcpLog(runtime)
+    const openGate = lateGate(runtime)
+    const request = initial("PARALLEL10 LATE_FROM4")
+    let messages: unknown[] = request.messages
+    let response = await decode(await send(request))
+    const delivered: Array<{ response: number; id: string; key: unknown }> = []
+    let responses = 0
+    // How many responses the calls take depends on the machine; what each call gets does not.
+    while (response.stop_reason === "tool_use") {
+      const calls = response.content.filter(block => block.type === "tool_use")
+      delivered.push(...calls.map(call => ({ response: responses, id: call.id!, key: call.input?.key })))
+      messages = [...messages, { role: "assistant", content: response.content }, { role: "user", content: calls.map(call => ({ type: "tool_result", tool_use_id: call.id, content: `value-${call.input?.key}` })) }]
+      if (responses++ > 0) response = await decode(await send({ ...request, messages }))
+      else if (arrival === "before the client answers") {
+        const queued = nextCall(runtime.toolOwners, "set")
+        openGate()
+        await queued
+        response = await decode(await send({ ...request, messages }))
+      } else {
+        const waiting = nextCall([...runtime.runs.values()][0]!.queue, "next")
+        const next = send({ ...request, messages })
+        await waiting
+        openGate()
+        response = await decode(await next)
+      }
+    }
+    expect({ stop: response.stop_reason, error: response.error }).toEqual({ stop: "end_turn", error: undefined })
+    const keys = Array.from({ length: 10 }, (_, n) => `probe${n}`)
+    expect(delivered.map(call => call.key).sort()).toEqual(keys)
+    expect(new Set(delivered.map(call => call.id)).size).toBe(10)
+    expect(delivered.filter(call => keys.indexOf(String(call.key)) >= 4 && call.response === 0)).toEqual([])
+    // agy joins the results in the order of its calls, so each one reached the call it belongs to.
+    expect(response.content[0]!.text).toBe(keys.map(key => `value-${key}`).join("|"))
+    expect(await mcp()).toEqual(keys.map(() => ({ result: true })))
+    // One input and two model calls in all: the one that asked for the tools (100) and the final one (120).
+    // A usage report and a tool call reach the runtime on separate channels, so only the sum is certain.
+    expect(await steps()).toHaveLength(1)
+    expect(metrics).toHaveLength(responses + 1)
+    expect(metrics.reduce((sum, metric) => sum + metric.inputTokens, 0)).toBe(220)
+    expect(runtime.toolOwners.size).toBe(0)
+    expect(runtime.completed).toBe(1)
+  })
+  it("refuses a tool_choice that excludes a call which arrived after the batch", async () => {
+    const { send, runtime } = fixture()
+    const openGate = lateGate(runtime)
+    const request = initial("PARALLEL2 LATE_FROM1")
+    const first = await decode(await send(request))
+    expect(first.content.map(block => block.input?.key)).toEqual(["probe0"])
+    const queued = nextCall(runtime.toolOwners, "set")
+    openGate()
+    await queued
+    const refused = await send({ ...request, tool_choice: { type: "none" }, messages: [...request.messages,
+      { role: "assistant", content: first.content },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: first.content[0]!.id, content: "ok" }] },
+    ] })
+    expect(refused.status).toBe(502)
+    expect(await refused.text()).toContain("excluded by tool_choice")
+  })
   it("delivers parallel calls together and accepts reverse-order results atomically", async () => {
     const { send, runtime } = fixture()
     runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
     const steps = await stepLog(runtime)
+    closing.push(gatherToolCalls(10))
     const request = initial("PARALLEL10 FOLLOWUP_FILE")
     const first = await decode(await send(request))
     const calls = first.content.filter(block => block.type === "tool_use")
@@ -452,6 +524,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
   })
   for (const mode of ['MCP_BATCH', 'MCP_SESSIONS']) it(`${mode}: atomically validates and independently correlates two actions`, async () => {
     const { send } = fixture()
+    if (mode === 'MCP_SESSIONS') closing.push(gatherToolCalls(2))
     const request = initial(mode)
     const first = await decode(await send(request))
     const calls = first.content.filter(block => block.type === 'tool_use')
@@ -486,6 +559,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     runtime.maxAttachmentBytes = 120_000
     runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
     const mcp = await mcpLog(runtime)
+    if (mode.startsWith("PARALLEL10")) closing.push(gatherToolCalls(10))
     const request = initial(mode)
     const first = await decode(await send(request))
     const calls = first.content.filter(block => block.type === "tool_use")
@@ -505,6 +579,7 @@ describe.skipIf(process.platform === "win32")("Antigravity HTTP/CLI integration"
     const warm = fixture({ reuseConversations: true })
     warm.runtime.childEnv.AGY_FIXTURE_MCP_INLINE_LIMIT = "8000"
     const warmSteps = await stepLog(warm.runtime)
+    closing.push(gatherToolCalls(10))
     const request = initial("PARALLEL10")
     const first = await decode(await warm.send(request))
     const calls = first.content.filter(block => block.type === "tool_use")
@@ -1109,6 +1184,7 @@ describe("Antigravity interrupted tool-result continuations", () => {
 describe.skipIf(process.platform === "win32")("Antigravity identified tool delivery", () => {
   it("replays the same tool batch without generation, then rejects replay after its results arrive", async () => {
     const { send, runtime } = fixture()
+    closing.push(gatherToolCalls(2))
     const request = { ...initial("PARALLEL2"), meridian_request_id: "tool-delivery" }
     const first = await decode(await send(request))
     const metrics = runtime.requests.length
@@ -1273,10 +1349,10 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
     expect(structuredStop.status).toBe(422)
     expect(structuredStop.headers.get("content-type")).toContain("application/json")
 
+    // Both concurrent MCP calls are queued before tool_choice narrows on continuation.
+    closing.push(gatherToolCalls(2))
     const req1 = { ...initial("PARALLEL2"), tool_choice: { type: "auto", disable_parallel_tool_use: true } }
     const first = await decode(await send(req1))
-    // Let the second concurrent MCP call enqueue before narrowing tool_choice on continuation.
-    await new Promise(resolve => setTimeout(resolve, 100))
     const excludedTool = await send({
       ...req1,
       tool_choice: { type: "none" },
@@ -1293,7 +1369,6 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
 
     const req2 = { ...initial("PARALLEL2"), tools: [tool, { ...tool, name: "other" }], tool_choice: { type: "auto", disable_parallel_tool_use: true } }
     const firstNamed = await decode(await send(req2))
-    await new Promise(resolve => setTimeout(resolve, 100))
     const mismatchedTool = await send({
       ...req2,
       tool_choice: { type: "tool", name: "other" },
@@ -1309,7 +1384,8 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
     expect(await mismatchedTool.text()).toContain("excluded by tool_choice")
   })
   it("commits valid empty streaming completions and enforces hold-timeout and abort lifecycles", async () => {
-    const { send, runtime } = fixture()
+    const { send, runtime, server } = fixture()
+    const runsSettled = () => Promise.all([...runtime.runs.values()].map(run => run.settled))
     const empty = await send({ ...initial("EMPTY_SUCCESS"), tools: [], stream: true })
     expect(empty.status).toBe(200)
     expect(empty.headers.get("content-type")).toContain("text/event-stream")
@@ -1331,17 +1407,17 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
       expect(slowSse).toContain('"retry_after":45')
       expect(slowSse).not.toContain("event: message_stop")
 
-      const recordedBefore = runtime.requests.length
-      const timedOut = await send({ ...initial("HANG"), tools: [], stream: true, meridian_request_id: "hold-timeout-cancel" })
+      const hanging = { ...initial("HANG"), tools: [], stream: true, meridian_request_id: "hold-timeout-cancel" }
+      const timedOut = await send(hanging)
       expect(timedOut.status).toBe(200)
-      const timedOutRun = [...runtime.runs.values()][0]!
       const reader = timedOut.body!.getReader()
       const firstChunk = new TextDecoder().decode((await reader.read()).value)
       expect(firstChunk).toContain("event: message_start")
       await reader.cancel()
-      await timedOutRun.settled
-      for (let i = 0; i < 40 && runtime.requests.length === recordedBefore; i++) await new Promise(resolve => setTimeout(resolve, 10))
-      await new Promise(resolve => setTimeout(resolve, 15))
+      // A cache-only request under the same ID waits until the cancelled one has released it.
+      const joined = await server.app.fetch(new Request("http://local/v1/messages", { method: "POST", headers: { "x-meridian-replay-only": "true" }, body: JSON.stringify(hanging) }))
+      expect(joined.status).toBe(404)
+      await runsSettled()
       expect(runtime.runs.size).toBe(0)
       const retry = await send({ ...initial(), tools: [], meridian_request_id: "hold-timeout-cancel" })
       expect(retry.status).toBe(200)
@@ -1350,17 +1426,15 @@ describe.skipIf(process.platform === "win32")("Antigravity identified tool deliv
       else process.env.MERIDIAN_AGY_STREAM_HOLD_MS = previous
     }
 
-    const abortRecordedBefore = runtime.requests.length
+    const starting = nextCall(runtime.runs, "set")
     const controller = new AbortController()
     const abortedPromise = send({ ...initial("HANG"), tools: [], stream: true, meridian_request_id: "abort-during-hold" }, controller.signal)
-    for (let i = 0; i < 40 && runtime.runs.size === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
-    const abortRun = [...runtime.runs.values()][0]!
+    const [, abortRun] = await starting
+    await nextCall(abortRun.queue, "next") // The response is held for agy's first output.
     controller.abort()
-    const aborted = await abortedPromise
-    expect(aborted.status).toBe(499)
-    await abortRun.settled
-    for (let i = 0; i < 40 && runtime.requests.length === abortRecordedBefore; i++) await new Promise(resolve => setTimeout(resolve, 10))
-    await new Promise(resolve => setTimeout(resolve, 15))
+    // The refusal is sent only after the run has settled and released its request ID.
+    expect((await abortedPromise).status).toBe(499)
+    await runsSettled()
     expect(runtime.runs.size).toBe(0)
     const afterAbort = await send({ ...initial(), tools: [], meridian_request_id: "abort-during-hold" })
     expect(afterAbort.status).toBe(200)
