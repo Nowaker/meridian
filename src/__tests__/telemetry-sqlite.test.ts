@@ -59,9 +59,9 @@ describe("SqliteTelemetryStore", () => {
     store.record(makeMetric({ timestamp: at - 2, profileId: "gpt", adapter: "chatgpt", ...tokens }))
     store.record(makeMetric({ timestamp: at, profileId: "a", requestSource: "cache-keepalive", sessionKey: "opencode:s", ...tokens }))
     expect(store.getUsageSteps(at - 5)).toEqual([
-      { timestamp: at - 2, adapter: undefined, profileId: "a", sessionKey: undefined, clientSessionId: "s", model: "sonnet", ...tokens },
-      { timestamp: at - 1, adapter: "opencode", profileId: "b", sessionKey: "opencode:s#explore", clientSessionId: "s", model: "claude-opus-5-6", ...tokens },
-      { timestamp: at, adapter: undefined, profileId: "a", sessionKey: "", clientSessionId: undefined, model: "sonnet", ...tokens },
+      { timestamp: at - 2, adapter: undefined, profileId: "a", sessionKey: undefined, clientSessionId: "s", keepalive: false, model: "sonnet", ...tokens },
+      { timestamp: at - 1, adapter: "opencode", profileId: "b", sessionKey: "opencode:s#explore", clientSessionId: "s", keepalive: false, model: "claude-opus-5-6", ...tokens },
+      { timestamp: at, adapter: undefined, profileId: "a", sessionKey: "opencode:s", clientSessionId: undefined, keepalive: true, model: "sonnet", ...tokens },
     ])
   })
 

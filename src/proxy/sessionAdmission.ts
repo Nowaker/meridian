@@ -80,6 +80,8 @@ export interface AdmissionStep {
   readonly cacheTtlMs?: number
   /** A side call or a one-off elsewhere: it spends, and says nothing about the conversation. */
   readonly spendOnly?: boolean
+  /** A keepalive beat: the conversation's cache lives on, and nothing else about it changes. */
+  readonly keepalive?: boolean
   readonly sharedKey?: boolean
 }
 
@@ -319,7 +321,7 @@ export class SessionAdmission {
     const weight = step.modelWeight ?? 1
     const units = unitsOf(step.tokens, weight)
     const context = step.tokens.input + step.tokens.cacheRead + step.tokens.cacheWrite
-    let known = step.key === null || step.spendOnly || context === 0 ? undefined : this.sessions.get(step.key)
+    let known = step.key === null || step.spendOnly || step.keepalive || context === 0 ? undefined : this.sessions.get(step.key)
     const shrunk = known?.served !== undefined && known.served.context > COMPACTION_MIN_TOKENS
       && context < known.served.context * COMPACTED_SHARE
     // A small request on another model, or under a key several conversations
@@ -345,6 +347,13 @@ export class SessionAdmission {
     if (step.key === null || step.spendOnly || context === 0 || besides) return
 
     const ttl = step.cacheTtlMs ?? HOUR
+    if (step.keepalive) {
+      const kept = this.sessions.get(step.key)
+      if (!kept?.served || kept.served.account !== step.account) return
+      kept.served = { ...kept.served, warmUntil: Math.max(kept.served.warmUntil, step.at + ttl) }
+      if (kept.home === step.account) kept.warmUntil = Math.max(kept.warmUntil, step.at + ttl)
+      return
+    }
     const session: Session = known ?? {
       home: step.account, context, size: undefined, model: undefined, modelWeight: weight, rate: undefined,
       firstAt: step.at, lastAt: step.at, warmUntil: 0, served: undefined, compactions: 0, compactsAt: 0, compactsTo: 0, booking: undefined,

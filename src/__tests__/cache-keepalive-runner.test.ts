@@ -34,6 +34,7 @@ const recipe: CacheKeepaliveRecipe = {
   adapterName: "opencode",
   profileId: "default",
   profileType: "claude-max",
+  mayUse: () => true,
   extendedContext: false,
   model: "sonnet",
 }
@@ -48,6 +49,7 @@ function deps(overrides: { pin?: () => () => void; permit?: () => SemaphoreLease
       pinTranscript: overrides.pin ?? (() => () => { calls.released++ }),
       isDraining: () => false,
       accountBlock: () => undefined,
+      keptWarm: () => {},
     }),
   }
 }

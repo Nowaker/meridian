@@ -48,6 +48,10 @@ export interface CacheKeepaliveRecipe {
   /** The account the mapping was published under. Beats never fail over. */
   profileId: string
   profileType: string
+  /** The session's key in account placement; absent while placement is off. */
+  sessionKey?: string
+  /** Whether work like the session's may use an account now. */
+  mayUse: (profileId: string) => boolean
   implicitDefaultProfile?: boolean
   /** Session key the [1m] bench is scoped to, when the client has one. */
   benchSessionKey?: string
@@ -98,6 +102,8 @@ export interface CacheKeepaliveRunnerDeps {
   isDraining: () => boolean
   /** Why the account may not be used for a beat now, if it may not. */
   accountBlock: (recipe: CacheKeepaliveRecipe) => string | undefined
+  /** A beat reached upstream, so the session's cache lives on from `at`. */
+  keptWarm: (recipe: CacheKeepaliveRecipe, usage: BeatUsage, at: number) => void
 }
 
 type BeatUsage = TokenUsage & CacheTierUsage
@@ -193,6 +199,7 @@ export function createCacheKeepaliveRunner(deps: CacheKeepaliveRunnerDeps) {
 
     const finishedAt = Date.now()
     const reached = usage !== undefined
+    if (usage) deps.keptWarm(recipe, usage, startedAt)
     // A beat that found the cache gone rewrote the prefix; a five-minute
     // write means the session is not on the one-hour tier after all.
     const tier = classifyCacheTier(usage)
@@ -219,6 +226,7 @@ export function createCacheKeepaliveRunner(deps: CacheKeepaliveRunnerDeps) {
       isResume: true,
       isPassthrough: true,
       sdkSessionId: sessionId,
+      sessionKey: recipe.sessionKey,
       // No client is answered. A beat that did not reach upstream is a
       // skipped refresh, not a failed request, so it carries no error status.
       status: reached ? 200 : 0,

@@ -597,6 +597,8 @@ interface RequestMeta {
   retainSessionTurnFence?: () => void
   /** Who the request belongs to for account placement; absent while placement is off. */
   placement?: PlacementIdentity
+  /** Whether work like this request's may use an account at the time of asking. */
+  mayUseAccount?: (profileId: string) => boolean
   /** This request's `GET /inflight` entry; shared by every failover attempt. */
   inflight?: InflightHandle
   /**
@@ -1744,6 +1746,31 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return opened.size === 0 ? managed
       : canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed).filter(id => !opened.has(id))
   }
+  /** A request as the exclusion lists see it. Small on purpose: a kept-warm session holds on to it for hours. */
+  interface WorkKind {
+    readonly profiles: readonly ProfileConfig[]
+    readonly warm: boolean
+    readonly requested: string | undefined
+    readonly cvp: boolean
+    readonly loanerTier: LoanerTier | undefined
+    readonly preserveHolders: boolean
+  }
+  const managedExclusionsFor = (kind: WorkKind): string[] => kind.cvp ? cvpManagedExcludedProfileIds()
+    : kind.loanerTier ? claudeLoanerManagedExclusions(kind.loanerTier) : managedExclusionsForWork(kind.preserveHolders)
+  /** Which accounts the lists leave to such work now. */
+  const accessFor = (kind: WorkKind) => evaluateRoutingProfileAccess({
+    profiles: kind.profiles,
+    defaultProfile: finalConfig.defaultProfile,
+    purpose: kind.warm ? "warm" : "work",
+    explicitProfileId: kind.requested,
+    excludedProfileIds: userRoutingExcludedProfileIds(),
+    managedExcludedProfileIds: managedExclusionsFor(kind),
+    heldProfileIds: kind.loanerTier ? claudeLoanerHeld(kind.loanerTier) : routingHeldProfileIds(),
+  })
+  const mayUseAccountFor = (kind: WorkKind) => (profileId: string): boolean => {
+    const { access } = accessFor(kind)
+    return access.kind === "allowed" && access.eligibleProfileIds.includes(profileId)
+  }
   /** What the active pointer must not rest on: preserved profiles only while the machine default keeps work off them, and never a forced one. */
   const pointerUnavailableProfileIdsFor = (profiles: readonly ProfileConfig[]): string[] => {
     return [...new Set([
@@ -2414,8 +2441,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         benched: recipe.extendedContext && isExtendedContextKnownUnavailable(recipe.profileId, recipe.benchSessionKey),
         reserveHeld: currentWeeklyReserveHolds([recipe.profileId]).has(recipe.profileId),
         drawsExtraUsage: profileDrawsExtraUsage(recipe.profileId),
+        closed: !recipe.mayUse(recipe.profileId),
         now: Date.now(),
       }),
+      keptWarm: (recipe, usage, at) => {
+        if (recipe.sessionKey) sessionPlacement.keptWarm(recipe.sessionKey, recipe.profileId, recipe.requestModel ?? recipe.model, usage, at)
+      },
     }),
   })
 
@@ -5168,15 +5199,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           return refuseNoRestricted(null, "every profile holds CVP access, which restricted work never reaches",
             poolIds.map(id => ({ id, reason: "no_restricted", resetsAt: null })))
         }
-        const routingAccess = evaluateRoutingProfileAccess({
-          profiles: routingPool,
-          defaultProfile: finalConfig.defaultProfile,
-          purpose: warmProfileId ? "warm" : "work",
-          explicitProfileId: requestedProfileId,
-          excludedProfileIds: userRoutingExcludedProfileIds(),
-          managedExcludedProfileIds: requireCvp ? cvpManagedExcludedProfileIds() : generalManaged,
-          heldProfileIds: loanerTier ? claudeLoanerHeld(loanerTier) : routingHeldProfileIds(),
-        })
+        const workKind: WorkKind = {
+          profiles: routingPool, warm: warmProfileId !== undefined, requested: requestedProfileId, cvp: requireCvp, loanerTier, preserveHolders,
+        }
+        const routingAccess = accessFor(workKind)
+        // A hop asks by its candidate's name; the lists the request itself met decide.
+        if (!options.forcedProfileId) requestMeta.mayUseAccount = mayUseAccountFor(workKind)
         switch (routingAccess.access.kind) {
           case "explicit_excluded":
             return profileExcludedResponse(routingAccess.access.profileId, decidedBy())
@@ -5184,7 +5212,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             return profileHeldResponse(routingAccess.access.profileId, decidedBy())
           case "no_eligible_profiles": {
             if (loanerTier) return refuseLoanerTier()
-            if (!someOutOnlyByManagedExclusion(requireCvp ? cvpManagedExcludedProfileIds() : generalManaged, routingPool)) return noEligibleProfilesResponse(decidedBy())
+            if (!someOutOnlyByManagedExclusion(managedExclusionsFor(workKind), routingPool)) return noEligibleProfilesResponse(decidedBy())
             claudeLog("routing.managed_exclusion_refused", { routing: routingMode })
             const reserves = usageReserves()
             const refusal = noRoutableAccount({
@@ -7800,6 +7828,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               adapterName: adapter.name,
               profileId: profile.id,
               profileType: profile.type,
+              sessionKey: requestTags.sessionKey || undefined,
+              mayUse: requestMeta.mayUseAccount ?? (() => true),
               implicitDefaultProfile: !hasProfiles(finalConfig.profiles),
               benchSessionKey,
               model,

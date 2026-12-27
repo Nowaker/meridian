@@ -403,7 +403,8 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   - *Never on someone's money or an exhausted window.* No beat on API-key or
     token profiles, while any live window reports `isUsingOverage`, a
     rejected or fully used window, priority cooldown, a spent refusal, or a
-    `[1m]` bench for the session's model. A beat always uses the profile the
+    `[1m]` bench for the session's model, nor while the account is closed to the
+    session's own work (profiles-routing spec). A beat always uses the profile the
     mapping was published under (the mapping key is profile-scoped) and never
     routes or fails over; a blocked beat retries 30 s later.
   - *Same lifecycle as a turn.* Beats run through `runGatedSdkQuery`, the

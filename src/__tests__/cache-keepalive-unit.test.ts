@@ -151,6 +151,10 @@ describe("cacheKeepaliveAccountBlock", () => {
     expect(cacheKeepaliveAccountBlock({ ...healthy, reserveHeld: false })).toBeUndefined()
   })
 
+  it("never beats an account the session's own work may not use", () => {
+    expect(cacheKeepaliveAccountBlock({ ...healthy, closed: true })).toBe("closed")
+  })
+
   it("ignores windows that have already reset", () => {
     expect(cacheKeepaliveAccountBlock({
       ...healthy,

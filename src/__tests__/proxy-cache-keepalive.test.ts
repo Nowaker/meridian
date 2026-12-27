@@ -20,6 +20,7 @@ import { installMcpToolsMock } from "./mcpToolsMock"
 import { makeRequest, resolveMockSdkSessionId, streamEvent } from "./helpers"
 import { setSessionStoreDir, lookupSharedSession } from "../proxy/sessionStore"
 import { rateLimitStore } from "../proxy/rateLimitStore"
+import { saveSettings } from "../settings"
 import { telemetryStore } from "../telemetry"
 
 const MIN = 60_000
@@ -457,5 +458,76 @@ describe("cache keepalive", () => {
     expect(summary.cacheKeepalive.beats).toBe(1)
     expect(summary.cacheKeepalive.reached).toBe(1)
     expect(summary.cacheKeepalive.cacheReadTokens).toBe(20_000)
+  })
+})
+
+describe("cache keepalive with several accounts under active+priority", () => {
+  const CLOSED: Record<string, Parameters<typeof saveSettings>[0]> = {
+    managed: { routingManagedExcludedProfiles: ["a"] }, held: { routingHeldProfiles: ["a"] }, excluded: { routingExcludedProfiles: ["a"] },
+  }
+  const open = { routingManagedExcludedProfiles: [], routingHeldProfiles: [], routingExcludedProfiles: [] }
+  const start = () => createProxyServer({
+    port: 0, host: "127.0.0.1", defaultProfile: "a",
+    profiles: ["a", "b"].map(id => ({ id, type: "claude-max" as const, claudeConfigDir: join(isolatedSessionDir, `claude-${id}`) })),
+  })
+  const accountOf = (call: { options: Record<string, any> } | undefined) => String(call?.options.env.CLAUDE_CONFIG_DIR).slice(-1)
+
+  beforeEach(async () => {
+    await clearSessionCache()
+    queryCalls = []
+    turnTier = "1h"
+    telemetryStore.clear()
+    saveSettings({ routing: "active+priority", profileOrder: ["a", "b"], ...open })
+  })
+  afterEach(() => {
+    saveSettings({ routing: undefined, profileOrder: undefined, routingManagedExcludedProfiles: undefined, routingHeldProfiles: undefined, routingExcludedProfiles: undefined })
+  })
+
+  it("a session kept warm stays on its account past the hour; without beats it is placed anew", async () => {
+    for (const [mode, expected] of [["1", "a"], ["0", "b"]] as const) {
+      process.env.MERIDIAN_CACHE_KEEPALIVE = mode
+      setSystemTime()
+      saveSettings({ profileOrder: ["a", "b"] })
+      const proxy = start()
+      const began = Date.now()
+      const session = { "x-opencode-session": `ses_home_${mode}` }
+      await turn(proxy, session)
+      expect(accountOf(queryCalls.at(-1))).toBe("a")
+      saveSettings({ profileOrder: ["b", "a"] })
+      await tickAt(proxy, began + INTERVAL + 1_000)
+      setSystemTime(new Date(began + 80 * MIN))
+      await turn(proxy, session, SECOND)
+      expect(accountOf(queryCalls.at(-1))).toBe(expected)
+    }
+    expect(beatCalls().map(accountOf)).toEqual(["a"])
+    expect(telemetryStore.getUsageSteps(0).filter(step => step.keepalive).map(step => step.sessionKey)).toEqual(["opencode:ses_home_1"])
+  })
+
+  it("no beat runs on an account closed to the session's work, and one does once it opens again", async () => {
+    process.env.MERIDIAN_CACHE_KEEPALIVE = "1"
+    for (const [list, closed] of Object.entries(CLOSED)) {
+      setSystemTime()
+      queryCalls = []
+      saveSettings(open)
+      const proxy = start()
+      const began = Date.now()
+      await turn(proxy, { "x-opencode-session": `ses_closed_${list}` })
+      saveSettings(closed)
+      await tickAt(proxy, began + INTERVAL + 1_000)
+      expect({ list, beats: beatCalls().length }).toEqual({ list, beats: 0 })
+      saveSettings(open)
+      await tickAt(proxy, began + INTERVAL + MIN)
+      expect({ list, beats: beatCalls().map(accountOf) }).toEqual({ list, beats: ["a"] })
+    }
+  })
+
+  it("a session pinned to an account the supervisor closed is still kept warm there", async () => {
+    process.env.MERIDIAN_CACHE_KEEPALIVE = "1"
+    saveSettings({ routingManagedExcludedProfiles: ["a"] })
+    const proxy = start()
+    const began = Date.now()
+    await turn(proxy, { "x-opencode-session": "ses_pinned", "x-meridian-profile": "a" })
+    await tickAt(proxy, began + INTERVAL + 1_000)
+    expect(beatCalls().map(accountOf)).toEqual(["a"])
   })
 })

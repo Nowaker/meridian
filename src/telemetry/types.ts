@@ -478,6 +478,8 @@ export interface UsageStep {
   readonly profileId: string
   readonly sessionKey: string | undefined
   readonly clientSessionId: string | undefined
+  /** A keepalive beat, which is no turn of the session. */
+  readonly keepalive: boolean
   /** The model the client asked for, else the one recorded. */
   readonly model: string
   readonly inputTokens: number

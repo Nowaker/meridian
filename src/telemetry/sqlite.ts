@@ -368,7 +368,8 @@ class SqliteTelemetryStore implements ITelemetryStore {
         ORDER BY timestamp, id`).all(since) as Record<string, unknown>[]
       return rows.map(r => ({
         timestamp: Number(r.timestamp), adapter: text(r.adapter), profileId: String(r.profile_id),
-        sessionKey: r.request_source === CACHE_KEEPALIVE_REQUEST_SOURCE ? "" : text(r.session_key), clientSessionId: text(r.client_session_id),
+        sessionKey: text(r.session_key), clientSessionId: text(r.client_session_id),
+        keepalive: r.request_source === CACHE_KEEPALIVE_REQUEST_SOURCE,
         model: String(r.model), inputTokens: Number(r.input_tokens), outputTokens: Number(r.output_tokens ?? 0),
         cacheReadInputTokens: Number(r.cache_read_input_tokens ?? 0), cacheCreationInputTokens: Number(r.cache_creation_input_tokens ?? 0),
       }))

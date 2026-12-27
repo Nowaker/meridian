@@ -13,7 +13,7 @@ import type { UsageStep } from "../telemetry/types"
 import type { AccountLimit } from "./accountLimits"
 import {
   requestSize, SessionAdmission,
-  type AccountView, type AdmissionAccount, type AdmissionWindow, type Placement,
+  type AccountView, type AdmissionAccount, type AdmissionWindow, type Placement, type TokenCounts,
 } from "./sessionAdmission"
 
 export const SESSION_PLACEMENT_CAPABILITY = "session-placement-v1"
@@ -132,10 +132,16 @@ export class SessionPlacement {
     this.admission.observeStep({
       key: identity.key, sharedKey: identity.sharedKey, account, at, size: identity.size, model: identity.model, modelWeight: identity.modelWeight,
       cacheTtlMs: wroteFiveMinuteCache(usage) ? FIVE_MINUTES : identity.cacheTtlMs, spendOnly: spendOnly || identity.sideCall,
-      tokens: {
-        input: usage.input_tokens ?? 0, output: usage.output_tokens ?? 0,
-        cacheRead: usage.cache_read_input_tokens ?? 0, cacheWrite: usage.cache_creation_input_tokens ?? 0,
-      },
+      tokens: tokensOf(usage),
+    })
+  }
+
+  /** A keepalive beat read the session's cache on `account`: it lives on from `at`. */
+  keptWarm(key: string, account: string, model: string, usage: ServedUsage, at: number): void {
+    const known = normalizeClaudeModelId(model)
+    this.admission.observeStep({
+      key, account, at, model: known, modelWeight: modelWeightOf(known), keepalive: true,
+      cacheTtlMs: wroteFiveMinuteCache(usage) ? FIVE_MINUTES : HOUR, tokens: tokensOf(usage),
     })
   }
 
@@ -150,7 +156,7 @@ export class SessionPlacement {
       const key = step.sessionKey ?? (step.clientSessionId === undefined ? "" : `${step.adapter ?? "opencode"}:${step.clientSessionId}`)
       const model = normalizeClaudeModelId(step.model)
       this.admission.observeStep({
-        key: key || null, sharedKey: key.startsWith("fp:"), account: accountOf(step.profileId), at: step.timestamp, model, modelWeight: modelWeightOf(model), spendOnly: key === "",
+        key: key || null, sharedKey: key.startsWith("fp:"), account: accountOf(step.profileId), at: step.timestamp, model, modelWeight: modelWeightOf(model), spendOnly: key === "", keepalive: step.keepalive,
         tokens: { input: step.inputTokens, output: step.outputTokens, cacheRead: step.cacheReadInputTokens, cacheWrite: step.cacheCreationInputTokens },
       })
     }
@@ -174,6 +180,13 @@ export class SessionPlacement {
         seven_day: lowest(facts.reserves?.seven_day, facts.limit?.sevenDay),
       },
     }
+  }
+}
+
+function tokensOf(usage: ServedUsage): TokenCounts {
+  return {
+    input: usage.input_tokens ?? 0, output: usage.output_tokens ?? 0,
+    cacheRead: usage.cache_read_input_tokens ?? 0, cacheWrite: usage.cache_creation_input_tokens ?? 0,
   }
 }
 

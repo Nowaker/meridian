@@ -262,7 +262,7 @@ describe("the 24-hour account of rereads", () => {
 
 describe("after a restart", () => {
   const step = (minutes: number, profileId: string, tokens: number, extra: Partial<UsageStep> = {}): UsageStep => ({
-    timestamp: T0 + minutes * MIN, adapter: "opencode", profileId, sessionKey: "opencode:s", clientSessionId: "s", model: "claude-opus-5-6",
+    timestamp: T0 + minutes * MIN, adapter: "opencode", profileId, sessionKey: "opencode:s", clientSessionId: "s", keepalive: false, model: "claude-opus-5-6",
     inputTokens: 0, outputTokens: 500, cacheReadInputTokens: tokens - 2_000, cacheCreationInputTokens: 2_000, ...extra,
   })
   const identity = (sessionId: string, tokens: number) => identifyPlacement({
@@ -293,6 +293,28 @@ describe("after a restart", () => {
     for (let i = 1; i <= 5; i++) placement.place(identity("s", 200_000 + i), { ...open, now: open.now + i * MIN })
     placement.place(identity("t", 200_000), { ...open, forced: "b" })
     expect(reads).toBe(1)
+  })
+
+  it("a keepalive beat keeps a session's cache warm and changes nothing else, read back or as it happens", () => {
+    const beat = { sessionKey: "opencode:s", clientSessionId: undefined, keepalive: true, cacheReadInputTokens: 300_000, cacheCreationInputTokens: 0, outputTokens: 0 }
+    const later = { ...open, now: T0 + 100 * MIN }
+    const make = (...steps: UsageStep[]) => {
+      const placement = new SessionPlacement(() => ({ factsOf: () => ({ planWeight: 20, observations: [] }) }))
+      placement.restore(steps)
+      return placement
+    }
+    const turn = step(0, "b", 300_000)
+    expect(make(turn).place(identity("s", 301_000), later)).toMatchObject({ account: "first", moment: "cold" })
+    expect(make(turn, step(55, "b", 0, beat)).place(identity("s", 301_000), later)).toMatchObject({ account: "b", moment: "resident" })
+    // One on an account the session has left says nothing about its home.
+    expect(make(turn, step(55, "first", 0, beat)).place(identity("s", 301_000), later)).toMatchObject({ moment: "cold" })
+
+    const live = make(turn)
+    live.keptWarm("opencode:s", "b", "claude-opus-5-6", { input_tokens: 3, cache_read_input_tokens: 300_000 }, T0 + 55 * MIN)
+    const account = live.view(["b"], T0 + 56 * MIN)[0]!
+    expect(account.residents).toMatchObject([{ lastAt: T0, warmUntil: T0 + 115 * MIN, context: 300_000 }])
+    expect(account.last24h).toMatchObject({ units: 298_000 * 0.1 + 2_000 * 2 + 500 * 5 + 3 + 30_000, movedUnits: 0, coldUnits: 0, changes: 0 })
+    expect(live.place(identity("s", 301_000), later)).toMatchObject({ account: "b", moment: "resident" })
   })
 
   it("a rename takes the residents along", () => {

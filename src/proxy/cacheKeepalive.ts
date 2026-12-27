@@ -143,6 +143,8 @@ export interface CacheKeepaliveAccountFacts {
   reserveHeld?: boolean
   /** By what Meridian has observed, its next turn would be paid with Extra Usage. */
   drawsExtraUsage?: boolean
+  /** Exclusions, holds or a supervisor keep the session's own work off the account, so its next turn goes elsewhere. */
+  closed?: boolean
   /** The session's [1m] model is benched, so the next turn uses another model. */
   benched: boolean
   now: number
@@ -164,6 +166,7 @@ export function cacheKeepaliveAccountBlock(facts: CacheKeepaliveAccountFacts): s
   if (facts.spent) return "spent"
   if (facts.benched) return "benched"
   if (facts.reserveHeld) return "reserve"
+  if (facts.closed) return "closed"
   return undefined
 }
 
