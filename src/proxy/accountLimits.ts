@@ -18,6 +18,8 @@ export interface AccountLimit {
   readonly fiveHour?: number
   /** When it closes whatever is used, epoch ms. */
   readonly closesAt?: number
+  /** What is left of its week would be lost, so it is to be used up before others. */
+  readonly useUpFirst?: boolean
 }
 
 export interface AccountLimitsMap {
@@ -42,7 +44,7 @@ function isTime(value: unknown): value is number {
 function isAccountLimitsMap(value: unknown): value is AccountLimitsMap {
   return isObject(value) && value.version === 1 && isTime(value.observedAt) && isObject(value.limits)
     && Object.values(value.limits).every(limit => isObject(limit) && isShare(limit.sevenDay) && isShare(limit.fiveHour)
-      && (limit.closesAt === undefined || isTime(limit.closesAt)))
+      && (limit.closesAt === undefined || isTime(limit.closesAt)) && (limit.useUpFirst === undefined || typeof limit.useUpFirst === "boolean"))
 }
 
 /** The map to keep, as it was written, or why it is ignored. It never fails the write that carries it. */
@@ -53,7 +55,8 @@ export function acceptAccountLimits(raw: unknown, held: unknown, now: number): {
   return { map: raw }
 }
 
-/** The limits that count now; empty when the map is missing, broken or too old. */
-export function currentAccountLimits(held: unknown, now: number): Readonly<Record<string, AccountLimit>> {
-  return isAccountLimitsMap(held) && now - held.observedAt <= ACCOUNT_LIMITS_MAX_AGE_MS ? held.limits : {}
+/** The limits that count now, or why none do. */
+export function currentAccountLimits(held: unknown, now: number): { readonly limits: Readonly<Record<string, AccountLimit>>; readonly gap?: "missing" | "old" } {
+  if (!isAccountLimitsMap(held)) return { limits: {}, gap: "missing" }
+  return now - held.observedAt <= ACCOUNT_LIMITS_MAX_AGE_MS ? { limits: held.limits } : { limits: {}, gap: "old" }
 }

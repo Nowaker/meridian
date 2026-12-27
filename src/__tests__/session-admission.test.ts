@@ -146,6 +146,14 @@ describe("room", () => {
     expect(closing.place("s", 600_000)).toMatchObject({ account: "b", passedOver: [{ account: "a", why: "reload_too_large" }] })
   })
 
+  it("spends the end of a week that would be lost, though it closes soon and to the last percent", () => {
+    const soon = { closesAt: T0 + 5 * MIN, limits: { seven_day: 0.9 } }
+    const { read, place } = setup([small("lost", { ...soon, useUpFirst: true }), small("b")])
+    read("lost", T0 + 1, 0.5, 0.88)
+    expect(place("s", 600_000, T0 + 2)).toMatchObject({ account: "lost", choice: "fits" })
+    expect(place("t", 600_000, T0 + 2, { accounts: [small("lost", soon), small("b")] })).toMatchObject({ account: "b" })
+  })
+
   it("counts use from elsewhere when a new reading shows it", () => {
     const { read, place } = setup([small("a"), small("b")])
     read("a", T0 + MIN, 0.95)
@@ -264,7 +272,7 @@ describe("after a restart", () => {
   const open = { now: T0 + 20 * MIN, accounts: ["first", "b", "renamed"], reserves: true, limits: true }
 
   it("sessions keep the homes telemetry shows, rows without a session key included", () => {
-    const placement = new SessionPlacement(() => ({ planWeight: 20, observations: [] }))
+    const placement = new SessionPlacement(() => ({ factsOf: () => ({ planWeight: 20, observations: [] }) }))
     placement.restore([
       step(0, "first", 300_000), step(5, "b", 301_000), step(6, "first", 9_000, { sessionKey: "" }),
       step(7, "old-name", 200_000, { sessionKey: undefined, clientSessionId: "t" }),
@@ -274,17 +282,30 @@ describe("after a restart", () => {
     expect(placement.place(identity("new", 50_000), open)).toMatchObject({ account: "first", moment: "new" })
   })
 
+  it("facts are read once for a decision and not at all for a session that stays", () => {
+    let reads = 0
+    const asked: string[] = []
+    const placement = new SessionPlacement(() => { reads++; return { factsOf: id => { asked.push(id); return { planWeight: 20, observations: [] } } } })
+    const who = identity("s", 200_000)
+    const home = placement.place(who, open)!.account
+    placement.served(who, home, { input_tokens: 0, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 200_000 }, open.now, false)
+    expect({ reads, asked }).toEqual({ reads: 1, asked: [...open.accounts] })
+    for (let i = 1; i <= 5; i++) placement.place(identity("s", 200_000 + i), { ...open, now: open.now + i * MIN })
+    placement.place(identity("t", 200_000), { ...open, forced: "b" })
+    expect(reads).toBe(1)
+  })
+
   it("a rename takes the residents along", () => {
-    const placement = new SessionPlacement(() => ({ planWeight: 20, observations: [] }))
+    const placement = new SessionPlacement(() => ({ factsOf: () => ({ planWeight: 20, observations: [] }) }))
     placement.restore([step(0, "a", 300_000)])
     placement.renameAccount("a", "b")
     expect(placement.place(identity("s", 300_000), open)).toMatchObject({ account: "b", moment: "resident" })
   })
 
   it("says in words what it did", () => {
-    const placement = new SessionPlacement(id => ({ planWeight: 6.25, observations: [], limit: id === "first" ? { sevenDay: 0.1 } : undefined }))
+    const placement = new SessionPlacement(() => ({ limitsGap: "old", factsOf: id => ({ planWeight: 6.25, observations: [], limit: id === "first" ? { sevenDay: 0.1 } : undefined }) }))
     const who = identity("s", 120_000)
-    expect(describePlacement(who, placement.place(who, open)!)).toMatch(/^opencode:s -> b: a new session, about 1\d\dk tokens to load; first in the order with room, .*Passed over: first \(no room\)/)
+    expect(describePlacement(who, placement.place(who, open)!)).toMatch(/^opencode:s -> b: a new session, about 1\d\dk tokens to load; first in the order with room, .*Passed over: first \(no room\), .*\. Counted without the supervisor's account limits \(older than 15 minutes\)/)
     expect([modelWeightOf("claude-opus-5-6"), modelWeightOf("claude-fable-5-2"), modelWeightOf("claude-novel-1")]).toEqual([1, 2, 1])
   })
 })

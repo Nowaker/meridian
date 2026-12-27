@@ -1,5 +1,5 @@
 /** Every session has a home account under active+priority, through the whole server with a mocked SDK. */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
@@ -61,7 +61,11 @@ async function put(app: App, body: unknown): Promise<void> {
   expect({ status: res.status, body: await res.json() }).toEqual({ status: 200, body: { success: true } })
 }
 const routing = async (app: App) => await (await send(app, "GET", "/settings/api/routing")).json() as Record<string, any>
-const activate = async (app: App, profile: string, extra = {}) => expect((await send(app, "POST", "/profiles/active", { profile, ...extra })).status).toBe(200)
+const activate = async (app: App, profile: string, extra = {}) => {
+  const res = await send(app, "POST", "/profiles/active", { profile, ...extra })
+  expect(res.status).toBe(200)
+  return await res.json() as Record<string, unknown>
+}
 function used(id: string, fiveHour: number): void {
   const now = Date.now()
   rateLimitStore.record(id, { status: "allowed", rateLimitType: "five_hour", utilization: fiveHour, resetsAt: Math.round(now / 1000) + 4 * 3600 }, now)
@@ -116,7 +120,7 @@ describe("a session's home", () => {
   it("gives new sessions, and only them, to an account a person picked, until it refuses", async () => {
     const app = start()
     expect(await turn(app, "old")).toBe("loaner")
-    await activate(app, "own2")
+    expect((await activate(app, "own2")).runningSessionsStay).toBe(true)
     expect(await turn(app, "old")).toBe("loaner")
     expect(await turn(app, "new")).toBe("own2")
     failing.add("own2")
@@ -239,9 +243,34 @@ describe("the setting", () => {
     expect((await routing(app)).capabilities).toEqual(expect.arrayContaining(["session-placement-v1", "account-limits-v1"]))
     expect(await turn(app, "s")).toBe("loaner")
     await put(app, { sessionPlacement: false })
-    await activate(app, "own2")
+    expect((await activate(app, "own2")).runningSessionsStay).toBeUndefined()
     expect(await turn(app, "s")).toBe("own2")
     expect((await send(app, "PUT", "/settings/api/routing", { sessionPlacement: "yes" })).status).toBe(400)
+  })
+})
+
+describe("reading the settings", () => {
+  /** Settings reads of one turn: every read parses the file, which alone holds this order. */
+  async function readsOf(action: () => Promise<unknown>): Promise<number> {
+    const parse = spyOn(JSON, "parse")
+    try {
+      await action()
+      return parse.mock.calls.filter(([text]) => typeof text === "string" && text.includes('"profileOrder"')).length
+    } finally {
+      parse.mockRestore()
+    }
+  }
+
+  it("adds at most two reads to a turn that stays and three to one that is placed, with four accounts", async () => {
+    const app = start()
+    await turn(app, "s")
+    const resident = await readsOf(() => turn(app, "s"))
+    const placed = await readsOf(() => turn(app, "new"))
+    process.env.MERIDIAN_SESSION_PLACEMENT = "0"
+    const off = await readsOf(() => turn(app, "s"))
+    expect(off).toBeGreaterThan(0)
+    expect(resident - off).toBeLessThanOrEqual(2)
+    expect(placed - off).toBeLessThanOrEqual(3)
   })
 })
 
@@ -264,7 +293,7 @@ describe("routingAccountLimits", () => {
     await put(app, { routingAccountLimits: held })
     const bad = [
       "text", { ...held, version: 2 }, { ...held, observedAt: held.observedAt - 1 }, { ...held, observedAt: Date.now() + 60_000 },
-      { ...held, observedAt: Date.now(), limits: { loaner: { sevenDay: 90 } } }, { ...held, observedAt: Date.now(), limits: { loaner: null } },
+      { ...held, observedAt: Date.now(), limits: { loaner: { sevenDay: 90 } } }, { ...held, observedAt: Date.now(), limits: { loaner: null } }, { ...held, observedAt: Date.now(), limits: { loaner: { useUpFirst: 1 } } },
     ]
     for (const [i, routingAccountLimits] of bad.entries()) {
       const closed = [i % 2 ? "loaner" : "own1"]

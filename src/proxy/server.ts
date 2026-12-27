@@ -298,7 +298,7 @@ import {
 } from "./usageReserve"
 import { activateProfile } from "./profileActivation"
 import { ACCOUNT_LIMITS_CAPABILITY, acceptAccountLimits, currentAccountLimits } from "./accountLimits"
-import { describePlacement, identifyPlacement, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type AccountFacts, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
+import { describePlacement, identifyPlacement, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
 import { SPEND_HISTORY_MS, type AdmissionWindow } from "./sessionAdmission"
 import { organizationNames, organizationNeedsRefresh, organizationRecordCurrent, organizationLookupEnabled, refreshOrganizationNameSoon, refreshOrganizationNow, type OrganizationRecord } from "./organizationName"
 import { findDuplicateProfiles, type IdentifiedProfile } from "./duplicateProfiles"
@@ -1639,11 +1639,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // pointer and leads the unrestricted tier while the force holds. Ordinary
   // work meets the supervisor's lists as written: a force is no way past them.
   // A force holds only while its profile is the active pointer.
-  const liveForced = (): ForcedProfile | null => {
-    const forced = liveForcedProfile(getSetting("forcedActiveProfile"), Date.now())
+  const liveForced = (settings = loadSettings()): ForcedProfile | null => {
+    const forced = liveForcedProfile(settings.forcedActiveProfile, Date.now())
     return forced && getActiveProfileId() === forced.profile ? forced : null
   }
-  const forcedProfileId = (): string | null => liveForced()?.profile ?? null
+  const forcedProfileId = (settings = loadSettings()): string | null => liveForced(settings)?.profile ?? null
   // A ChatGPT seat is forced the same way and holds only while the ChatGPT
   // pointer names its seat. Its record carries the seat id, so this needs no
   // seat lookup, which would run before the ChatGPT surface exists.
@@ -2657,16 +2657,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // Under active+priority every session has a home account of its own
   // (sessionPlacement.ts); the ledger is per instance and rebuilt from
   // telemetry when the owned server starts.
-  const sessionPlacement = new SessionPlacement(accountFacts)
-  const placementSetting = (): boolean => env("SESSION_PLACEMENT") !== undefined ? envBool("SESSION_PLACEMENT") : getSetting("sessionPlacement") !== false
+  const sessionPlacement = new SessionPlacement(readAccountFacts)
+  const placementSetting = (settings = loadSettings()): boolean => env("SESSION_PLACEMENT") !== undefined ? envBool("SESSION_PLACEMENT") : settings.sessionPlacement !== false
   /** An instance that follows another one's active profile goes where that one goes. */
-  const placementOn = (): boolean => getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing")) === ACTIVE_PRIORITY
-    && placementSetting() && !followStatus(getEffectiveProfiles(finalConfig.profiles).map(p => p.id))
+  const placementOn = (settings = loadSettings()): boolean => getRoutingMode(process.env.MERIDIAN_ROUTING ?? settings.routing) === ACTIVE_PRIORITY
+    && placementSetting(settings) && !followStatus(getEffectiveProfiles(finalConfig.profiles).map(p => p.id))
   /** The account offered to sessions first: the one a person made active, or the active one where no order is set. */
-  const pickedProfileId = (): string | undefined => {
+  const pickedProfileId = (settings = loadSettings()): string | undefined => {
     const active = getActiveProfileId()
-    if (priorityProfileOrderSetting() === undefined) return active ?? finalConfig.defaultProfile
-    return active !== undefined && getSetting("activeProfilePicked") === active ? active : undefined
+    if (!process.env.MERIDIAN_PROFILE_ORDER?.trim() && !(Array.isArray(settings.profileOrder) && settings.profileOrder.length > 0)) return active ?? finalConfig.defaultProfile
+    return active !== undefined && settings.activeProfilePicked === active ? active : undefined
   }
   const PLAN_WEIGHTS_MAX_AGE_MS = 10 * 60_000
   let planWeights = new Map<string, number>()
@@ -2696,26 +2696,33 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }))
     return new Map(weights.flatMap(([id, weight]) => weight === null ? [] : [[id, weight] as const]))
   }
-  /** Already-observed facts only: never fetches usage. */
-  function accountFacts(profileId: string, scope: { readonly reserves: boolean; readonly limits: boolean }): AccountFacts {
+  /** Already-observed facts only: never fetches usage. The settings are read once for all accounts. */
+  function readAccountFacts(scope: FactsScope): FactsReader {
     const now = Date.now()
-    const snapshots = [peekOAuthUsage(profileId), peekOAuthUsage(pushedAccountKey(profileId))].filter(snapshot => snapshot !== undefined)
-    const events = rateLimitStore.getAll(profileId)
-    const observations: WindowObservation[] = [
-      ...snapshots.flatMap(snapshot => snapshot.windows.map(w => ({ type: w.type, utilization: w.utilization, resetsAt: w.resetsAt, at: snapshot.fetchedAt }))),
-      ...events.map(e => ({ type: e.rateLimitType, utilization: e.utilization, resetsAt: e.resetsAt, at: e.observedAt })),
-    ]
-    const reserves: Partial<Record<AdmissionWindow, number>> = {}
-    if (scope.reserves) {
-      const own = usageReserves()[profileId]
-      if (own) for (const state of usageReserveStates(newestClaudeWindows(snapshots[0], events), own, now)) reserves[state.window] = state.allowancePct / 100
-      const weekly = parseWeeklyReserves(process.env.MERIDIAN_WEEKLY_RESERVE, getSetting("weeklyReserve")).reserves.get(profileId)
-      if (weekly !== undefined) reserves.seven_day = Math.min(reserves.seven_day ?? 1, 1 - weekly / 100)
-    }
-    const limits = scope.limits ? currentAccountLimits(getSetting("routingAccountLimits"), now) : {}
+    const settings = loadSettings()
+    const usage = scope.reserves ? readUsageReserves(settings.usageReserves) : {}
+    const weekly = scope.reserves ? parseWeeklyReserves(process.env.MERIDIAN_WEEKLY_RESERVE, settings.weeklyReserve).reserves : new Map<string, number>()
+    const published = scope.limits ? currentAccountLimits(settings.routingAccountLimits, now) : { limits: {} }
     return {
-      planWeight: planWeightOf(profileId), observations, reserves,
-      limit: Object.hasOwn(limits, profileId) ? limits[profileId] : undefined,
+      limitsGap: published.gap,
+      factsOf: profileId => {
+        const own = peekOAuthUsage(profileId)
+        const events = rateLimitStore.getAll(profileId)
+        const observations: WindowObservation[] = [
+          ...[own, peekOAuthUsage(pushedAccountKey(profileId))].flatMap(snapshot => snapshot === undefined ? []
+            : snapshot.windows.map(w => ({ type: w.type, utilization: w.utilization, resetsAt: w.resetsAt, at: snapshot.fetchedAt }))),
+          ...events.map(e => ({ type: e.rateLimitType, utilization: e.utilization, resetsAt: e.resetsAt, at: e.observedAt })),
+        ]
+        const reserves: Partial<Record<AdmissionWindow, number>> = {}
+        const reserve = usage[profileId]
+        if (reserve) for (const state of usageReserveStates(newestClaudeWindows(own, events), reserve, now)) reserves[state.window] = state.allowancePct / 100
+        const kept = weekly.get(profileId)
+        if (kept !== undefined) reserves.seven_day = Math.min(reserves.seven_day ?? 1, 1 - kept / 100)
+        return {
+          planWeight: planWeightOf(profileId), observations, reserves,
+          limit: Object.hasOwn(published.limits, profileId) ? published.limits[profileId] : undefined,
+        }
+      },
     }
   }
   /** Places the session and logs it, except while it simply stays at home. */
@@ -2723,8 +2730,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const placement = sessionPlacement.place(identity, { ...options, now: Date.now() })
     if (!placement) return undefined
     if (placement.choice !== "home" || placement.moment !== "resident") {
-      const { account, from, moment, choice, context, room, passedOver } = placement
-      claudeLog("placement.session", { sessionKey: identity.key, account, from, moment, choice, context, room, passedOver })
+      const { account, from, moment, choice, context, room, passedOver, limitsGap } = placement
+      claudeLog("placement.session", { sessionKey: identity.key, account, from, moment, choice, context, room, passedOver, limitsGap })
       const line = describePlacement(identity, placement)
       plog(`[PROXY] ${requestId} PLACEMENT ${line}`)
       diagnosticLog.log({ level: "info", category: "routing", message: `placement: ${line}`, requestId })
@@ -5504,9 +5511,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // picks among them, again after each refusal. With none open it
               // says nothing and the last resort below applies.
               if (placed && placement && retainOnlyProfile === undefined) {
-                const cvpPointer = getSetting("cvpActiveProfile")
-                const lead = requireCvp ? cvpPointer : loanerTier ? undefined : pickedProfileId()
-                const forced = requireCvp ? null : loanerTier ? tierForcedProfileId(loanerTier) : forcedProfileId()
+                const settings = loadSettings()
+                const lead = requireCvp ? settings.cvpActiveProfile : loanerTier ? undefined : pickedProfileId(settings)
+                const forced = requireCvp ? null : loanerTier ? tierForcedProfileId(loanerTier) : forcedProfileId(settings)
                 const nextHome = (tried: ReadonlySet<string>): string | undefined => {
                   const open = order.filter(id => !tried.has(id) && !unavailable(id) && loanerAllowed(id))
                   const onPlan = open.filter(id => !extraUsage.lastResort.has(id))
@@ -15962,7 +15969,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       origin: c.req.header("origin") ?? c.req.header("referer")?.slice(0, 120) ?? null,
     })
     plog(`[PROXY] Active profile switched to: ${body.profile} (from ${previousProfile ?? "unset"}, ua: ${(c.req.header("user-agent") || "unknown").slice(0, 60)})`)
-    return c.json({ success: true, activeProfile: body.profile, ...(forcedNow ? { forced: forcedNow } : {}) })
+    return c.json({
+      success: true, activeProfile: body.profile, ...(forcedNow ? { forced: forcedNow } : {}),
+      // Every session keeps its account: the page says so where it was clicked.
+      ...(!forcedNow && placementOn() ? { runningSessionsStay: true } : {}),
+    })
   })
 
   // Ends a forced profile; the ordinary rules apply again at once, so the

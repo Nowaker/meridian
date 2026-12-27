@@ -92,10 +92,23 @@ export interface AccountFacts {
   readonly limit?: AccountLimit
 }
 
+export interface FactsScope {
+  readonly reserves: boolean
+  readonly limits: boolean
+}
+
+/** What is known about the accounts at one moment. */
+export interface FactsReader {
+  readonly factsOf: (id: string) => AccountFacts
+  /** Why published account limits did not count, when they were wanted. */
+  readonly limitsGap?: "missing" | "old"
+}
+
 export class SessionPlacement {
   private readonly admission = new SessionAdmission()
 
-  constructor(private readonly factsOf: (id: string, scope: { readonly reserves: boolean; readonly limits: boolean }) => AccountFacts) {}
+  /** `read` is called once for a decision that compares accounts, and not at all for a session that stays. */
+  constructor(private readonly read: (scope: FactsScope) => FactsReader) {}
 
   /** The account for this request, booked before it returns. Undefined without accounts. */
   place(identity: PlacementIdentity, options: {
@@ -103,11 +116,15 @@ export class SessionPlacement {
     readonly accounts: readonly string[]
     readonly forced?: string
     readonly knownHome?: string
-    readonly reserves: boolean
-    readonly limits: boolean
-  }): Placement | undefined {
-    const { now, forced, knownHome } = options
-    return this.admission.place({ ...identity, now, forced, knownHome, accounts: options.accounts.map(id => this.account(id, options)) })
+  } & FactsScope): (Placement & Pick<FactsReader, "limitsGap">) | undefined {
+    const { now, forced, knownHome, accounts } = options
+    if (accounts.length === 0) return undefined
+    const request = { ...identity, now, forced, knownHome }
+    const settled = this.admission.settled({ ...request, accounts: accounts.map(id => ({ id })) })
+    if (settled) return settled
+    const reader = this.read(options)
+    const placement = this.admission.place({ ...request, accounts: accounts.map(id => this.account(id, reader.factsOf(id))) })
+    return placement && { ...placement, limitsGap: reader.limitsGap }
   }
 
   /** An answered request. `spendOnly` for work that is not the conversation's own turn. */
@@ -140,18 +157,18 @@ export class SessionPlacement {
   }
 
   view(accounts: readonly string[], now: number): AccountView[] {
-    return this.admission.view(accounts.map(id => this.account(id, { reserves: true, limits: true })), now)
+    const { factsOf } = this.read({ reserves: true, limits: true })
+    return this.admission.view(accounts.map(id => this.account(id, factsOf(id))), now)
   }
 
-  private account(id: string, scope: { readonly reserves: boolean; readonly limits: boolean }): AdmissionAccount {
-    const facts = this.factsOf(id, scope)
+  private account(id: string, facts: AccountFacts): AdmissionAccount {
     for (const { type, utilization, resetsAt, at } of [...facts.observations].sort((a, b) => a.at - b.at)) {
       if ((type !== "five_hour" && type !== "seven_day") || typeof utilization !== "number") continue
       this.admission.observeReading({ account: id, window: type, utilization, resetsAt: resetsAt ?? null, at })
     }
     const lowest = (...shares: (number | undefined)[]) => Math.min(1, ...shares.filter(share => share !== undefined))
     return {
-      id, planWeight: facts.planWeight, closesAt: facts.limit?.closesAt,
+      id, planWeight: facts.planWeight, closesAt: facts.limit?.closesAt, useUpFirst: facts.limit?.useUpFirst,
       limits: {
         five_hour: lowest(facts.reserves?.five_hour, facts.limit?.fiveHour),
         seven_day: lowest(facts.reserves?.seven_day, facts.limit?.sevenDay),
@@ -180,11 +197,12 @@ const PASSED = { no_room: "no room", reload_too_large: "closes too soon to be wo
 const count = (tokens: number): string => tokens >= 1_000_000 ? `${(tokens / 1_000_000).toFixed(1)}M` : `${Math.round(tokens / 1000)}k`
 
 /** A placement in plain words, for the log. */
-export function describePlacement(identity: PlacementIdentity, placement: Placement): string {
+export function describePlacement(identity: PlacementIdentity, placement: Placement & Pick<FactsReader, "limitsGap">): string {
   const passed = placement.passedOver.map(p => `${p.account} (${PASSED[p.why]})`).join(", ")
   return `${identity.key ?? "a request without a session"} -> ${placement.account}`
     + `${placement.from !== undefined && placement.from !== placement.account ? `, from ${placement.from}` : ""}`
     + `: ${MOMENT[placement.moment]}, about ${count(placement.context)} tokens to load; ${CHOICE[placement.choice]}`
     + `${placement.room === null ? "" : `, ${count(Math.max(0, placement.room))} units free before it`}`
     + `${passed ? `. Passed over: ${passed}` : ""}`
+    + `${placement.limitsGap ? `. Counted without the supervisor's account limits (${placement.limitsGap === "old" ? "older than 15 minutes" : "none published"})` : ""}`
 }

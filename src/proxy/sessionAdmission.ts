@@ -100,13 +100,15 @@ export interface AdmissionAccount {
   readonly limits?: Readonly<Partial<Record<AdmissionWindow, number>>>
   /** When it stops taking work whatever is used. */
   readonly closesAt?: number
+  /** What is left of its week will be lost: a reload due anyway is best paid from it, and no margin is kept. */
+  readonly useUpFirst?: boolean
 }
 
-export interface AdmissionRequest {
+export interface AdmissionRequest<Account extends { readonly id: string } = AdmissionAccount> {
   readonly key: string | null
   readonly now: number
   /** The accounts that may serve this request, best first. */
-  readonly accounts: readonly AdmissionAccount[]
+  readonly accounts: readonly Account[]
   /** Size of the request in characters (`requestSize`). */
   readonly size: number
   readonly model?: string
@@ -422,15 +424,22 @@ export class SessionAdmission {
   }
 
   /**
-   * The account for this request, booked before it returns. Undefined only
-   * without accounts. After a refusal the caller asks again without the
-   * account that refused, and the booking moves on with it.
+   * The placement of a request whose account is settled without looking at
+   * room: a session that stays, a force, an agent beside its parent. Undefined
+   * means `place` has to compare accounts. Booked like `place`.
    */
-  place(request: AdmissionRequest): Placement | undefined {
+  settled(request: AdmissionRequest<{ readonly id: string }>): Placement | undefined {
+    const { session, moment, context, open, result } = this.look(request)
+    if (request.forced !== undefined && open.has(request.forced)) return result(request.forced, "forced", undefined)
+    if (session && moment === "resident") return result(session.home, "home", undefined)
+    const beside = !session && request.besideKey !== undefined ? this.sessions.get(request.besideKey) : undefined
+    return beside && open.has(beside.home) && request.now <= beside.warmUntil && context >= beside.context / 2
+      ? result(beside.home, "beside", undefined) : undefined
+  }
+
+  private look(request: AdmissionRequest<{ readonly id: string }>) {
     const { now, accounts } = request
-    if (accounts.length === 0) return undefined
-    for (const { id, planWeight } of accounts) this.plans.set(id, planWeight)
-    const open = new Map(accounts.map(account => [account.id, account]))
+    const open = new Set(accounts.map(account => account.id))
     const weight = request.modelWeight ?? 1
     const ttl = request.cacheTtlMs ?? HOUR
     let session = request.key === null ? undefined : this.sessions.get(request.key)
@@ -463,13 +472,21 @@ export class SessionAdmission {
         expectedUse: use(now + this.tuning.horizonMs), room: room && Number.isFinite(room.free) ? room.free : null, passedOver,
       }
     }
-    if (request.forced !== undefined && open.has(request.forced)) return result(request.forced, "forced", undefined)
-    if (session && moment === "resident") return result(session.home, "home", undefined)
-    const beside = !session && request.besideKey !== undefined ? this.sessions.get(request.besideKey) : undefined
-    if (beside && open.has(beside.home) && now <= beside.warmUntil && context >= beside.context / 2) {
-      return result(beside.home, "beside", undefined)
-    }
+    return { session, moment, context, moveCost, open, use, result }
+  }
 
+  /**
+   * The account for this request, booked before it returns. Undefined only
+   * without accounts. After a refusal the caller asks again without the
+   * account that refused, and the booking moves on with it.
+   */
+  place(request: AdmissionRequest): Placement | undefined {
+    const { now, accounts } = request
+    if (accounts.length === 0) return undefined
+    for (const { id, planWeight } of accounts) this.plans.set(id, planWeight)
+    const settled = this.settled(request)
+    if (settled) return settled
+    const { session, moment, moveCost, use, result } = this.look(request)
     const residents = this.residentsByAccount()
     const rooms = accounts.map(account => ({ account, room: this.room(account, now, residents.get(account.id) ?? [], request.key) }))
     const passedOver: { account: string; why: "no_room" | "reload_too_large" | "unproven" }[] = []
@@ -478,7 +495,7 @@ export class SessionAdmission {
       const { account, room } = candidate
       const closesAt = account.closesAt ?? Number.POSITIVE_INFINITY
       const fits = room.windows.every(w => w.free >= moveCost + use(Math.min(now + this.tuning.horizonMs, w.endsAt, closesAt)))
-      const worth = moveCost <= this.tuning.payoff * (moveCost + use(Math.min(now + this.tuning.horizonMs, closesAt)))
+      const worth = account.useUpFirst || moveCost <= this.tuning.payoff * (moveCost + use(Math.min(now + this.tuning.horizonMs, closesAt)))
       if (!fits || !worth) {
         passedOver.push({ account: account.id, why: fits ? "reload_too_large" : "no_room" })
       } else if (room.proven) {
@@ -571,7 +588,7 @@ export class SessionAdmission {
       // The owner and other machines go on as well, less surely the further ahead.
       let committed = (state.foreign[window] ?? 0) * 2 * (1 - Math.exp(-Math.max(0, until - now) / (2 * HOUR)))
       for (const [key, session] of residents) if (key !== except) committed += claim(session, now, until)
-      windows.push({ window, capacity, used, committed, proven, endsAt, unitsPerPoint, free: capacity - full * this.tuning.margin - used - committed })
+      windows.push({ window, capacity, used, committed, proven, endsAt, unitsPerPoint, free: capacity - (account.useUpFirst ? 0 : full * this.tuning.margin) - used - committed })
     }
     return { windows, free: Math.min(...windows.map(w => w.free)), proven: windows.every(w => w.proven) }
   }
