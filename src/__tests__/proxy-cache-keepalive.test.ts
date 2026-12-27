@@ -152,10 +152,23 @@ async function turn(
   await response.json()
 }
 
+/** Waits for what the server itself counts, not for a time: a busy machine takes longer. */
+async function until(what: string, done: () => boolean): Promise<void> {
+  const deadline = performance.now() + 10_000
+  while (!done()) {
+    if (performance.now() > deadline) throw new Error(`Timed out waiting until ${what}`)
+    await Bun.sleep(1)
+  }
+}
+
+/** One scheduler tick at `at`, once the turns before it have settled and until the beats it starts have, or are held. */
 async function tickAt(proxy: ReturnType<typeof createProxyServer>, at: number): Promise<void> {
+  const quiet = () => proxy.getInFlightCount!() === 0
+  await until("the turn has settled", quiet)
   setSystemTime(new Date(at))
-  proxy.tickCacheKeepalive?.()
-  await Bun.sleep(25)
+  const before = beatCalls().length
+  proxy.tickCacheKeepalive!()
+  await until("the beat has settled", () => quiet() || (holdBeatsAfterAbortMs !== undefined && beatCalls().length > before))
 }
 
 async function idleTicks(proxy: ReturnType<typeof createProxyServer>, from: number, until: number, step = MIN) {
