@@ -48,7 +48,7 @@ export interface CacheKeepaliveRecipe {
   /** The account the mapping was published under. Beats never fail over. */
   profileId: string
   profileType: string
-  /** The session's key in account placement; absent while placement is off. */
+  /** The session's key in account placement; absent for work beside a conversation. */
   sessionKey?: string
   /** Whether work like the session's may use an account now. */
   mayUse: (profileId: string) => boolean

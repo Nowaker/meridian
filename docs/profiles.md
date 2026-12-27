@@ -383,7 +383,7 @@ With `routing = "active+priority"`, every session lives on one account and stays
 - Forcing a profile moves every session that may use it.
 - Subagents get accounts of their own.
 - When no account has room, the one with the most left is used. Requests are never refused for this.
-- `GET /profiles/sessions` shows who lives where, what is left, and what moves have cost in the last 24 hours.
+- `GET /profiles/sessions` shows who lives where, what is left, what moves have cost in the last 24 hours, and how many hours of work the open accounts still hold (`outlook`). Add `?session=<id>` to ask only for that and for when one session's prompt cache expires.
 
 `"sessionPlacement": false` in the settings file, or `MERIDIAN_SESSION_PLACEMENT=0`, brings back the old behaviour, where every conversation follows the active profile.
 

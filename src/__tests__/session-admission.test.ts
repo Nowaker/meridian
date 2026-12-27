@@ -359,3 +359,60 @@ describe("estimates", () => {
     expect(unitsOf({ input: 10, output: 10, cacheRead: 10, cacheWrite: 10 }, 2)).toBe(162)
   })
 })
+
+describe("the outlook", () => {
+  /** An account with `five` and `week` used, read at T0. */
+  const pool = (accounts: readonly AdmissionAccount[], five: number, week: number) => {
+    const admission = new SessionAdmission()
+    for (const { id } of accounts) {
+      admission.observeReading({ account: id, window: "five_hour", utilization: five, resetsAt: T0 + 3 * HOUR, at: T0 })
+      admission.observeReading({ account: id, window: "seven_day", utilization: week, resetsAt: T0 + 100 * HOUR, at: T0 })
+    }
+    return admission
+  }
+  const spend = (admission: SessionAdmission, units: number, at: number) =>
+    admission.observeStep({ key: null, account: "elsewhere", at, tokens: { input: units, output: 0, cacheRead: 0, cacheWrite: 0 } })
+
+  it("counts the hours at the rate of the last two hours, and windows that renew meanwhile", () => {
+    // A five-hour window holds 80M here, a week 740M. 40M an hour.
+    const half = pool([small("a")], 0.5, 0.2)
+    spend(half, 80_000_000, T0 - MIN)
+    expect(half.outlook([small("a")], T0)).toEqual({ hoursLeft: 1, atLeast: false, unmeasured: [] })
+    // 10M an hour: 40M last past the renewal in three hours, then 80M every five.
+    const slow = pool([small("a")], 0.5, 0.2)
+    spend(slow, 20_000_000, T0 - MIN)
+    expect(slow.outlook([small("a")], T0)).toEqual({ hoursLeft: 24, atLeast: true, unmeasured: [] })
+    // The week's limit ends it although the five hours renew: 74M left of it.
+    expect(slow.outlook([small("a", { limits: { seven_day: 0.3 } })], T0)).toEqual({ hoursLeft: 7.4, atLeast: false, unmeasured: [] })
+    expect(slow.outlook([small("a", { closesAt: T0 + 2 * HOUR })], T0).hoursLeft).toBe(2)
+  })
+
+  it("says 24 hours where nothing is used, 0 without room, and nothing without a reading", () => {
+    const quiet = pool([small("a")], 0.5, 0.2)
+    expect(quiet.outlook([small("a")], T0)).toEqual({ hoursLeft: 24, atLeast: true, unmeasured: [] })
+    expect(quiet.outlook([small("a", { limits: { seven_day: 0.2 } })], T0)).toEqual({ hoursLeft: 0, atLeast: false, unmeasured: [] })
+    expect(quiet.outlook([], T0)).toEqual({ hoursLeft: 0, atLeast: false, unmeasured: [] })
+    expect(quiet.outlook([small("new")], T0)).toEqual({ hoursLeft: null, atLeast: false, unknownBecause: "no_reading", unmeasured: ["new"] })
+    expect(quiet.outlook([small("a"), small("new")], T0)).toEqual({ hoursLeft: 24, atLeast: true, unmeasured: ["new"] })
+    expect(quiet.outlook([small("a")], T0 + 20 * MIN).hoursLeft).toBeNull()
+  })
+
+  it("remembers the work that has just moved away", () => {
+    const left = pool([small("a")], 0.5, 0.2)
+    for (let hour = 3; hour <= 22; hour++) spend(left, 40_000_000, T0 - hour * HOUR)
+    // Nothing for three hours: 800M over 22 hours, 36M an hour, against 40M left.
+    expect(left.outlook([small("a")], T0).hoursLeft).toBeCloseTo(1.1, 5)
+  })
+
+  it("knows when a session's cache expires, an agent's under the same id only when there is no other", () => {
+    const { admission, answer } = setup([small("a")])
+    answer("opencode:s#explore", "a", 9_000, T0)
+    expect(admission.sessionOutlook("s")).toEqual({ account: "a", warmUntil: T0 + HOUR, contextTokens: 9_000 })
+    answer("opencode:s", "a", 200_000, T0 + MIN)
+    answer("opencode:s#explore", "a", 9_500, T0 + 2 * MIN)
+    expect(admission.sessionOutlook("s")).toEqual({ account: "a", warmUntil: T0 + 61 * MIN, contextTokens: 200_000 })
+    admission.observeStep({ key: "opencode:s", account: "a", at: T0 + 56 * MIN, keepalive: true, tokens: { input: 3, output: 0, cacheRead: 200_000, cacheWrite: 0 } })
+    expect(admission.sessionOutlook("s")!.warmUntil).toBe(T0 + 116 * MIN)
+    expect(admission.sessionOutlook("other")).toBeUndefined()
+  })
+})

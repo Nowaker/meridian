@@ -299,6 +299,28 @@ export interface AccountView {
   readonly last24h: AccountSpend
 }
 
+/** How long the accounts can carry on, for a client that may send work elsewhere. */
+export interface Outlook {
+  /** Null when unknown; 0 when no account has room. */
+  readonly hoursLeft: number | null
+  /** The count stopped at `OUTLOOK_MAX_HOURS`. */
+  readonly atLeast: boolean
+  readonly unknownBecause?: "no_reading" | "not_measured_yet"
+  /** Accounts without a recent reading, counted as empty. */
+  readonly unmeasured: readonly string[]
+}
+
+export interface SessionOutlook {
+  readonly account: string
+  readonly warmUntil: number
+  readonly contextTokens: number
+}
+
+export const OUTLOOK_MAX_HOURS = 24
+const OUTLOOK_STEP_MS = 10 * MINUTE
+/** The present rate is an average over this long, so a burst is no pace. */
+const OUTLOOK_RATE_MS = 2 * HOUR
+
 export class SessionAdmission {
   /** Least recently used first. */
   private readonly sessions = new Map<string, Session>()
@@ -557,6 +579,76 @@ export class SessionAdmission {
         last24h: this.spendOf(account.id, now),
       }
     })
+  }
+
+  /**
+   * How long `accounts` can carry the work at its present rate, windows that
+   * renew meanwhile included. The rate is the higher of the last two hours and
+   * the last day: where work has just moved away, the quiet hours after it say
+   * nothing about what would come back.
+   */
+  outlook(accounts: readonly AdmissionAccount[], now: number): Outlook {
+    const rooms = accounts.map(account => ({ account, room: this.room(account, now, [], null) }))
+    const unmeasured = rooms.filter(({ room }) => !room.proven).map(({ account }) => account.id)
+    if (accounts.length > 0 && unmeasured.length === accounts.length) return { hoursLeft: null, atLeast: false, unknownBecause: "no_reading", unmeasured }
+    const open = rooms.filter(({ room }) => room.proven).map(({ account, room }) => ({
+      closesAt: account.closesAt ?? Number.POSITIVE_INFINITY,
+      windows: room.windows.map(({ window, capacity, used, endsAt }) => ({ capacity, left: capacity - used, endsAt, span: WINDOW_MS[window] })),
+    }))
+    const need = this.unitsPerHour(now) * OUTLOOK_STEP_MS / HOUR
+    for (let at = now; at < now + OUTLOOK_MAX_HOURS * HOUR; at += OUTLOOK_STEP_MS) {
+      let missing = need
+      let room = 0
+      for (const { windows } of open) {
+        for (const window of windows) {
+          if (at < window.endsAt) continue
+          window.left = window.capacity
+          window.endsAt += window.span
+        }
+      }
+      // What renews first is used first.
+      const usable = open.filter(({ closesAt }) => at < closesAt)
+        .sort((a, b) => Math.min(...a.windows.map(w => w.endsAt)) - Math.min(...b.windows.map(w => w.endsAt)))
+      for (const { windows } of usable) {
+        const free = Math.max(0, Math.min(...windows.map(w => w.left)))
+        const taken = Math.min(missing, free)
+        for (const window of windows) window.left -= taken
+        missing -= taken
+        room += free
+      }
+      if (missing > 0 || room === 0) {
+        const hours = (at - now + (need > 0 ? 1 - missing / need : 0) * OUTLOOK_STEP_MS) / HOUR
+        return { hoursLeft: Math.round(hours * 10) / 10, atLeast: false, unmeasured }
+      }
+    }
+    return { hoursLeft: OUTLOOK_MAX_HOURS, atLeast: true, unmeasured }
+  }
+
+  /** All work now: what came through here, and what recent readings show from elsewhere. */
+  private unitsPerHour(now: number): number {
+    let recent = 0
+    let day = 0
+    let since = now
+    let foreign = 0
+    for (const { spends, readings, foreign: others } of this.accounts.values()) {
+      recent += spentSince(spends, now - OUTLOOK_RATE_MS, now)
+      day += spentSince(spends, now - SPEND_HISTORY_MS, now)
+      since = Math.min(since, spends.find(spend => spend.at > now - SPEND_HISTORY_MS)?.at ?? now)
+      if (WINDOWS.some(window => now - (readings[window]?.at ?? 0) <= READING_PROVES_ROOM_MS)) foreign += others.five_hour ?? others.seven_day ?? 0
+    }
+    return Math.max(recent / OUTLOOK_RATE_MS, day / Math.max(OUTLOOK_RATE_MS, now - since)) * HOUR + foreign
+  }
+
+  /** A client session's own conversation, else the latest one an agent runs under its id. */
+  sessionOutlook(sessionId: string): SessionOutlook | undefined {
+    let found: Session | undefined
+    for (const [key, session] of this.sessions) {
+      const id = key.slice(key.indexOf(":") + 1)
+      if (id !== sessionId && !id.startsWith(`${sessionId}#`)) continue
+      if (id === sessionId) { found = session; break }
+      found = session
+    }
+    return found?.served && { account: found.home, warmUntil: found.served.warmUntil, contextTokens: found.served.context }
   }
 
   private spendOf(account: string, now: number): AccountSpend {

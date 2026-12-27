@@ -301,7 +301,7 @@ import {
 import { activateProfile } from "./profileActivation"
 import { ACCOUNT_LIMITS_CAPABILITY, acceptAccountLimits, currentAccountLimits } from "./accountLimits"
 import { LOANER_EXCEPTIONS_CAPABILITY, LoanerExceptionStore, type LoanerException } from "./loanerExceptions"
-import { describePlacement, identifyPlacement, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
+import { describePlacement, identifyPlacement, OUTLOOK_VALID_MS, SESSION_OUTLOOK_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
 import { SPEND_HISTORY_MS, type AdmissionWindow } from "./sessionAdmission"
 import { organizationNames, organizationNeedsRefresh, organizationRecordCurrent, organizationLookupEnabled, refreshOrganizationNameSoon, refreshOrganizationNow, type OrganizationRecord } from "./organizationName"
 import { findDuplicateProfiles, type IdentifiedProfile } from "./duplicateProfiles"
@@ -597,7 +597,7 @@ interface RequestMeta {
   admissionAdapter?: ReturnType<typeof detectAdapter>
   /** Permanently retain the session lease when mandatory durable cleanup fails. */
   retainSessionTurnFence?: () => void
-  /** Who the request belongs to for account placement; absent while placement is off. */
+  /** Who the request belongs to for account placement, which keeps count while it is off as well. */
   placement?: PlacementIdentity
   /** Whether work like this request's may use an account at the time of asking. */
   mayUseAccount?: (profileId: string) => boolean
@@ -5069,7 +5069,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // keeps. A trailing turn sent for this request only is gone by then.
         const replyPosition = lineageMessages.length
         const agentKey = adapter.getSessionId(c, body)
-        if (!requestMeta.placement && placementOn()) {
+        if (!requestMeta.placement) {
           requestMeta.placement = identifyPlacement({
             adapter: adapter.name,
             sessionId: agentKey,
@@ -5413,7 +5413,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             const rootSessionId = rootSessionIdOf(adapter, c, body)
             // With placement on, a subagent lives on an account of its own, so
             // nothing it does may stand for the conversation it belongs to.
-            const placed = placement !== undefined && routingMode === ACTIVE_PRIORITY && !cyberRoute
+            const placed = placement !== undefined && placementOn() && !cyberRoute
             const sessionKey = getPriorityAssignmentKey(
               placed ? adapterSessionId : rootSessionId,
               lineageMessages,
@@ -14287,7 +14287,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -15791,19 +15791,33 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
    * Which session lives on which account, what each account has left for them,
    * and what rereading history cost in the last 24 hours, `movedUnits` for
    * rereads a change of account caused. Units are uncached Opus input tokens.
+   * `outlook` says how long the open accounts can go on; `?session=<id>` asks
+   * for that and one session only.
    */
   app.get("/profiles/sessions", (c) => {
     c.header("Cache-Control", "no-store")
     const now = Date.now()
-    const ids = getEffectiveProfiles(finalConfig.profiles).map(p => p.id)
-    const opened = openedLoaners(cybersecPreservationDefault())
-    const closed = new Set(routingUnavailableProfileIdsFor(getEffectiveProfiles(finalConfig.profiles)).filter(id => !opened.has(id) ||
-      canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), [...userRoutingExcludedProfileIds(), ...routingHeldProfileIds()]).includes(id)))
-    const accounts = placementOn() ? sessionPlacement.view(resolvePriorityOrder(ids, priorityProfileOrderSetting()).order, now) : []
+    const profiles = getEffectiveProfiles(finalConfig.profiles)
+    const mayUse = mayUseAccountFor({ profiles, warm: false, requested: undefined, cvp: false, loanerTier: undefined, preserveHolders: cybersecPreservationDefault() })
+    const isOpen = (id: string): boolean => mayUse(id) && !priorityExhaustion.isExhausted(id)
+    const claude = sessionPlacement.outlook(profiles.filter(p => (p.type ?? "claude-max") === "claude-max" && isOpen(p.id)).map(p => p.id), now)
+    const times = { asOf: now, validUntil: now + OUTLOOK_VALID_MS }
+    const outlook = {
+      version: 1, claude: { ...claude, ...times },
+      // Nobody has measured yet how much work a percent of a seat's window holds.
+      chatgpt: { hoursLeft: null, atLeast: false, unknownBecause: "not_measured_yet", unmeasured: [], ...times },
+    }
+    const sessionId = c.req.query("session")
+    if (sessionId) {
+      const { account = null, warmUntil = null, contextTokens = null } = sessionPlacement.sessionOutlook(sessionId) ?? {}
+      return c.json({ version: 1, outlook, session: { id: sessionId, account, warmUntil, contextTokens } })
+    }
+    const accounts = placementOn() ? sessionPlacement.view(resolvePriorityOrder(profiles.map(p => p.id), priorityProfileOrderSetting()).order, now) : []
     return c.json({
+      outlook,
       version: 1, enabled: placementOn(), asOf: now, first: pickedProfileId() ?? null, forced: forcedProfileId(),
       accountLimitsObservedAt: getSetting("routingAccountLimits")?.observedAt ?? null,
-      accounts: accounts.map(account => ({ ...account, open: !closed.has(account.account) && !priorityExhaustion.isExhausted(account.account) })),
+      accounts: accounts.map(account => ({ ...account, open: isOpen(account.account) })),
     })
   })
 
@@ -18557,7 +18571,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
   idleTranscriptSweeps.set(proxyServer, transcriptSweep)
   placementRestores.set(proxyServer, () => {
-    if (!placementOn()) return
     const steps = telemetryStore.getUsageSteps(Date.now() - SPEND_HISTORY_MS)
     const profiles = getEffectiveProfiles(finalConfig.profiles)
     sessionPlacement.restore(steps, id => findProfileByIdOrAlias(profiles, id)?.id ?? id)
