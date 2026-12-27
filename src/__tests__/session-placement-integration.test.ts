@@ -319,7 +319,8 @@ describe("automatic, where only large accounts are open", () => {
     week()
     const app: App = createProxyServer({ port: 0, host: "127.0.0.1", profiles, defaultProfile: "big1" }).app
     const claude = async () => ((await (await send(app, "GET", "/profiles/sessions")).json()) as any).strategies.claude
-    await claude()
+    // Before plan sizes are read every account would look small.
+    expect(await claude()).toMatchObject({ inUse: "balanced", why: "unknown", figures: null })
     written = 600_000
     const sessions = Array.from({ length: 30 }, (_, i) => `s${i}`)
     const homes = new Map<string, string>()
@@ -361,6 +362,8 @@ describe("reading the settings", () => {
   }
 
   it("adds at most two reads to a turn that stays and three to one that is placed, with four accounts", async () => {
+    // Automatic looks at the accounts once a minute besides.
+    saveSettings({ routingStrategy: { claude: "balanced" } })
     const app = start()
     await turn(app, "s")
     const resident = await readsOf(() => turn(app, "s"))
