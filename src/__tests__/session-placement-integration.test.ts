@@ -381,6 +381,29 @@ describe("routingLoanerExceptions", () => {
 })
 
 describe("what is visible", () => {
+  it("says how long the accounts can go on and when a session's cache expires, with placement off as well", async () => {
+    for (const sessionPlacement of [true, false]) {
+      telemetryStore.clear()
+      saveSettings({ sessionPlacement })
+      const app = start()
+      expect((await routing(app)).capabilities).toContain("session-outlook-v1")
+      const before = Date.now()
+      const account = await turn(app, "s")
+      const view = await (await send(app, "GET", "/profiles/sessions?session=s")).json() as any
+      expect(Object.keys(view).sort()).toEqual(["outlook", "session", "version"])
+      expect(view.outlook.claude).toMatchObject({ hoursLeft: 24, atLeast: true, unmeasured: [] })
+      expect(view.outlook.claude.validUntil - view.outlook.claude.asOf).toBe(300_000)
+      expect(view.outlook.chatgpt).toMatchObject({ hoursLeft: null, unknownBecause: "not_measured_yet" })
+      expect(view.session).toMatchObject({ id: "s", account, contextTokens: 50_010 })
+      expect(view.session.warmUntil).toBeGreaterThanOrEqual(before + 3_600_000)
+      const unknown = await (await send(app, "GET", "/profiles/sessions?session=never-seen")).json() as any
+      expect(unknown.session).toEqual({ id: "never-seen", account: null, warmUntil: null, contextTokens: null })
+      await put(app, { routingManagedExcludedProfiles: PROFILES.map(p => p.id) })
+      expect(((await (await send(app, "GET", "/profiles/sessions")).json()) as any).outlook.claude.hoursLeft).toBe(0)
+      await put(app, { routingManagedExcludedProfiles: [] })
+    }
+  })
+
   it("lists homes, room and rereads per account, and records the session key", async () => {
     const app = start()
     await turn(app, "s")
