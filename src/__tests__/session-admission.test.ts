@@ -397,6 +397,15 @@ describe("the outlook", () => {
     expect(quiet.outlook([small("a")], T0 + 20 * MIN).hoursLeft).toBeNull()
   })
 
+  it("counts what others use at its full pace from the first hour on", () => {
+    const shared = pool([small("a")], 0.1, 0.1)
+    // Ten more points of the five hours in one hour, none of it from here: 8M an hour, and 8M are left below the limit.
+    const at = T0 + HOUR
+    shared.observeReading({ account: "a", window: "five_hour", utilization: 0.2, resetsAt: T0 + 3 * HOUR, at, planWeight: small("a").planWeight })
+    shared.observeReading({ account: "a", window: "seven_day", utilization: 0.11, resetsAt: T0 + 100 * HOUR, at })
+    expect(shared.outlook([small("a", { limits: { five_hour: 0.3 } })], at).hoursLeft).toBeCloseTo(1, 1)
+  })
+
   it("remembers the work that has just moved away", () => {
     const left = pool([small("a")], 0.5, 0.2)
     for (let hour = 3; hour <= 22; hour++) spend(left, 40_000_000, T0 - hour * HOUR)
@@ -407,10 +416,10 @@ describe("the outlook", () => {
   it("knows when a session's cache expires, an agent's under the same id only when there is no other", () => {
     const { admission, answer } = setup([small("a")])
     answer("opencode:s#explore", "a", 9_000, T0)
-    expect(admission.sessionOutlook("s")).toEqual({ account: "a", warmUntil: T0 + HOUR, contextTokens: 9_000 })
+    expect(admission.sessionOutlook("s")).toEqual({ account: "a", at: T0, warmUntil: T0 + HOUR, contextTokens: 9_000 })
     answer("opencode:s", "a", 200_000, T0 + MIN)
     answer("opencode:s#explore", "a", 9_500, T0 + 2 * MIN)
-    expect(admission.sessionOutlook("s")).toEqual({ account: "a", warmUntil: T0 + 61 * MIN, contextTokens: 200_000 })
+    expect(admission.sessionOutlook("s")).toEqual({ account: "a", at: T0 + MIN, warmUntil: T0 + 61 * MIN, contextTokens: 200_000 })
     admission.observeStep({ key: "opencode:s", account: "a", at: T0 + 56 * MIN, keepalive: true, tokens: { input: 3, output: 0, cacheRead: 200_000, cacheWrite: 0 } })
     expect(admission.sessionOutlook("s")!.warmUntil).toBe(T0 + 116 * MIN)
     expect(admission.sessionOutlook("other")).toBeUndefined()

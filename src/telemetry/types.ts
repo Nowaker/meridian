@@ -516,8 +516,8 @@ export interface ITelemetryStore {
     until?: number
     model?: string
   }): RequestMetric[]
-  /** Answered Claude requests at or after `since`, oldest first. */
-  getUsageSteps(since: number): UsageStep[]
+  /** Answered requests of one provider at or after `since`, oldest first. */
+  getUsageSteps(since: number, provider?: "claude" | "chatgpt"): UsageStep[]
   /** Find the latest successful metric for a given SDK session. */
   getLastForSession(sdkSessionId: string): RequestMetric | undefined
   /** Compute aggregate statistics over a time window. */

@@ -196,7 +196,7 @@ export class SessionPlacement {
   private account(id: string, facts: AccountFacts): AdmissionAccount {
     for (const { type, utilization, resetsAt, at } of [...facts.observations].sort((a, b) => a.at - b.at)) {
       if ((type !== "five_hour" && type !== "seven_day") || typeof utilization !== "number") continue
-      this.admission.observeReading({ account: id, window: type, utilization, resetsAt: resetsAt ?? null, at })
+      this.admission.observeReading({ account: id, window: type, utilization, resetsAt: resetsAt ?? null, at, planWeight: facts.planWeight })
     }
     const lowest = (...shares: (number | undefined)[]) => Math.min(1, ...shares.filter(share => share !== undefined))
     return {

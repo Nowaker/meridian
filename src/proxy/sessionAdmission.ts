@@ -73,6 +73,8 @@ export interface AdmissionStep {
   readonly account: string
   readonly at: number
   readonly tokens: TokenCounts
+  /** What it cost, where another price table than Claude's applies. */
+  readonly units?: number
   readonly modelWeight?: number
   readonly model?: string
   /** Characters of the request (`requestSize`), when known. */
@@ -92,6 +94,8 @@ export interface AdmissionReading {
   readonly utilization: number
   readonly resetsAt: number | null
   readonly at: number
+  /** The account's plan size, which says what the points are worth. */
+  readonly planWeight?: number | null
 }
 
 export interface AdmissionAccount {
@@ -187,6 +191,8 @@ interface AccountState {
   readonly anchors: Partial<Record<AdmissionWindow, Reading>>
   /** Units an hour that did not come through here: the owner, other machines. */
   readonly foreign: Partial<Record<AdmissionWindow, number>>
+  /** Hours `foreign` has been averaged over; it starts from nothing and is too low until then. */
+  readonly watched: Partial<Record<AdmissionWindow, number>>
 }
 
 /** Units in one percent of a window by plan, measured on 2026-12-26 for 6.25x and 20x. */
@@ -195,6 +201,9 @@ export function defaultUnitsPerPoint(window: AdmissionWindow, planWeight: number
   if (window === "five_hour") return 0.8 * M * weight / 6.25
   return weight <= 6.25 ? 7.4 * M * weight / 6.25 : 7.4 * M + (weight - 6.25) * 9.6 * M / 13.75
 }
+
+/** How much of a steady pace an average over about five hours shows after `hours`. */
+const seenShare = (hours: number): number => 1 - Math.exp(-hours / 5)
 
 /** Rise of a window, in points, worth learning from: readings are whole percents. */
 const LEARN_POINTS: Readonly<Record<AdmissionWindow, number>> = { five_hour: 5, seven_day: 2 }
@@ -312,6 +321,8 @@ export interface Outlook {
 
 export interface SessionOutlook {
   readonly account: string
+  /** Its last turn. */
+  readonly at: number
   readonly warmUntil: number
   readonly contextTokens: number
 }
@@ -330,7 +341,7 @@ export class SessionAdmission {
   private readonly plans = new Map<string, number | null>()
   private readonly tuning: AdmissionTuning
 
-  constructor(tuning: Partial<AdmissionTuning> = {}) {
+  constructor(tuning: Partial<AdmissionTuning> = {}, private readonly measuredUnitsPerPoint = defaultUnitsPerPoint) {
     this.tuning = { ...ADMISSION_TUNING, ...tuning }
   }
 
@@ -341,7 +352,7 @@ export class SessionAdmission {
   /** An answered request, live or read back from telemetry after a restart. */
   observeStep(step: AdmissionStep): void {
     const weight = step.modelWeight ?? 1
-    const units = unitsOf(step.tokens, weight)
+    const units = step.units ?? unitsOf(step.tokens, weight)
     const context = step.tokens.input + step.tokens.cacheRead + step.tokens.cacheWrite
     let known = step.key === null || step.spendOnly || step.keepalive || context === 0 ? undefined : this.sessions.get(step.key)
     const shrunk = known?.served !== undefined && known.served.context > COMPACTION_MIN_TOKENS
@@ -412,6 +423,7 @@ export class SessionAdmission {
   observeReading(reading: AdmissionReading): void {
     if (!Number.isFinite(reading.utilization)) return
     const { window } = reading
+    if (reading.planWeight !== undefined) this.plans.set(reading.account, reading.planWeight)
     const account = this.account(reading.account)
     const current = account.readings[window]
     if (current && reading.at <= current.at) return
@@ -436,7 +448,8 @@ export class SessionAdmission {
     // An average over about five hours: a jump between two readings close
     // together is no pace to go on with.
     const foreign = Math.max(0, points * this.unitsPerPoint(window, plan) - own) / hours
-    const weight = 1 - Math.exp(-hours / 5)
+    const weight = seenShare(hours)
+    account.watched[window] = (account.watched[window] ?? 0) + hours
     account.foreign[window] = (account.foreign[window] ?? 0) * (1 - weight) + foreign * weight
     account.anchors[window] = next
   }
@@ -447,7 +460,7 @@ export class SessionAdmission {
    * within a factor of two of the measured default.
    */
   unitsPerPoint(window: AdmissionWindow, planWeight: number | null): number {
-    const base = defaultUnitsPerPoint(window, planWeight)
+    const base = this.measuredUnitsPerPoint(window, planWeight)
     const samples = this.learned.get(`${window}|${planWeight}`)
     if (!samples || samples.length < LEARN_MIN_SAMPLES) return base
     const sorted = [...samples].sort((a, b) => a - b)
@@ -639,11 +652,13 @@ export class SessionAdmission {
     let day = 0
     let since = now
     let foreign = 0
-    for (const { spends, readings, foreign: others } of this.accounts.values()) {
+    for (const { spends, readings, foreign: others, watched } of this.accounts.values()) {
       recent += spentSince(spends, now - OUTLOOK_RATE_MS, now)
       day += spentSince(spends, now - SPEND_HISTORY_MS, now)
       since = Math.min(since, spends.find(spend => spend.at > now - SPEND_HISTORY_MS)?.at ?? now)
-      if (WINDOWS.some(window => now - (readings[window]?.at ?? 0) <= READING_PROVES_ROOM_MS)) foreign += others.five_hour ?? others.seven_day ?? 0
+      if (!WINDOWS.some(window => now - (readings[window]?.at ?? 0) <= READING_PROVES_ROOM_MS)) continue
+      const window = WINDOWS.find(window => others[window] !== undefined)
+      if (window) foreign += others[window]! / seenShare(Math.max(1, watched[window]!))
     }
     return Math.max(recent / OUTLOOK_RATE_MS, day / Math.max(OUTLOOK_RATE_MS, now - since)) * HOUR + foreign
   }
@@ -678,7 +693,7 @@ export class SessionAdmission {
       if (id === sessionId) { found = session; break }
       found = session
     }
-    return found?.served && { account: found.home, warmUntil: found.served.warmUntil, contextTokens: found.served.context }
+    return found?.served && { account: found.home, at: found.served.at, warmUntil: found.served.warmUntil, contextTokens: found.served.context }
   }
 
   private spendOf(account: string, now: number): AccountSpend {
@@ -754,7 +769,7 @@ export class SessionAdmission {
   private account(id: string): AccountState {
     let state = this.accounts.get(id)
     if (!state) {
-      state = { spends: [], readings: {}, anchors: {}, foreign: {} }
+      state = { spends: [], readings: {}, anchors: {}, foreign: {}, watched: {} }
       this.accounts.set(id, state)
     }
     return state

@@ -6,7 +6,7 @@
  * below crosses dispatch, the parity wrapper, the pass-through backend and
  * the stream tap exactly as a live one would.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, setSystemTime, spyOn } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -203,6 +203,38 @@ describe("no Claude feature and no request plugin touches a ChatGPT request", ()
       expect(sdkQueries).toBe(0)
     } finally {
       resetAdapterFeatures("opencode")
+    }
+  })
+})
+
+describe("hours left", () => {
+  it("comes from the windows its answers state, once they have been watched for an hour", async () => {
+    const { app } = makeServer()
+    const start = Date.now()
+    const answer = (used: number) => new Response(completedStream("gpt-6.2-sol"), { headers: {
+      "content-type": "text/event-stream", "x-codex-primary-used-percent": String(used), "x-codex-primary-window-minutes": "10080",
+      "x-codex-primary-reset-at": String(Math.round(start / 1000) + 3 * 86_400),
+    } })
+    const ask = async () => (await (await app.fetch(new Request("http://localhost/profiles/sessions?session=sess-parity"))).json()) as any
+    try {
+      upstream = () => answer(90)
+      await (await post(app, codexBody("gpt-6.2-sol"))).text()
+      const first = await ask()
+      expect(first.outlook.chatgpt).toMatchObject({ hoursLeft: null, unknownBecause: "not_measured_yet" })
+      expect(first.session.contextTokens).toBe(1_000)
+      expect(first.session.warmUntil - start).toBeGreaterThanOrEqual(30 * 60_000)
+      expect(first.session.warmUntil - start).toBeLessThan(31 * 60_000)
+
+      setSystemTime(new Date(start + 61 * 60_000))
+      upstream = () => answer(92)
+      await (await post(app, codexBody("gpt-6.2-sol"))).text()
+      const { chatgpt } = (await ask()).outlook
+      // Two points an hour, eight left; the other seat has no reading.
+      expect(chatgpt.hoursLeft).toBeCloseTo(4, 0)
+      expect(chatgpt).toMatchObject({ atLeast: false })
+      expect(chatgpt.unmeasured).toHaveLength(1)
+    } finally {
+      setSystemTime()
     }
   })
 })
