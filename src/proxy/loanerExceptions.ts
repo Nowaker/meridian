@@ -5,7 +5,7 @@
  * account, so it fails closed: a map lasts `LOANER_EXCEPTION_MAX_MS` at most
  * and has to be repeated, lives in memory only, and needs usage readings of our
  * own that show room. See profiles-routing.spec.md, "A loaner may be opened for
- * two minutes at a time".
+ * four minutes at a time".
  *
  * Pure leaf module: no I/O, the caller passes the clock.
  */
@@ -15,7 +15,7 @@ import type { WeeklyUsageReading } from "./routing"
 
 export const LOANER_EXCEPTIONS_CAPABILITY = "loaner-exceptions-v1"
 /** How long one map may hold after it was decided. */
-export const LOANER_EXCEPTION_MAX_MS = 120_000
+export const LOANER_EXCEPTION_MAX_MS = 240_000
 /** No exception reaches further into a loaner's windows than this. */
 export const LOANER_EXCEPTION_MAX_SHARE = 0.9
 /** An older reading proves no room. */

@@ -1,10 +1,10 @@
-/** A loaner opened two minutes at a time: `proxy/loanerExceptions.ts`. */
+/** A loaner opened four minutes at a time: `proxy/loanerExceptions.ts`. */
 import { describe, expect, it } from "bun:test"
-import { LoanerExceptionStore } from "../proxy/loanerExceptions"
+import { LOANER_EXCEPTION_MAX_MS, LoanerExceptionStore } from "../proxy/loanerExceptions"
 
 const T0 = Date.UTC(2026, 11, 27, 12)
 const S = 1000
-const map = (extra: object = {}) => ({ version: 1, observedAt: T0, validUntil: T0 + 120 * S, profiles: { loaner: { sevenDay: 0.9 } }, ...extra })
+const map = (extra: object = {}) => ({ version: 1, observedAt: T0, validUntil: T0 + LOANER_EXCEPTION_MAX_MS, profiles: { loaner: { sevenDay: 0.9 } }, ...extra })
 const reading = (utilization: number | null, extra: object = {}) => ({ utilization, resetsAt: T0 + 3_600 * S, observedAt: T0, ...extra })
 
 function opened(raw: unknown, options: { at?: number; reason?: string | undefined; readings?: object[]; five?: object[]; managed?: string[] } = {}): string[] {
@@ -19,8 +19,8 @@ function opened(raw: unknown, options: { at?: number; reason?: string | undefine
 describe("a loaner exception", () => {
   it("opens the named, excluded loaner until validUntil and not a moment longer", () => {
     expect(opened(map())).toEqual(["loaner"])
-    expect(opened(map(), { at: T0 + 120 * S - 1 })).toEqual(["loaner"])
-    expect(opened(map(), { at: T0 + 120 * S })).toEqual([])
+    expect(opened(map(), { at: T0 + LOANER_EXCEPTION_MAX_MS - 1 })).toEqual(["loaner"])
+    expect(opened(map(), { at: T0 + LOANER_EXCEPTION_MAX_MS })).toEqual([])
     expect(opened(map(), { managed: ["other"] })).toEqual([])
   })
 
@@ -59,7 +59,7 @@ describe("a loaner exception", () => {
     const bad: [unknown, string][] = [
       ["text", "invalid"], [map({ version: 2 }), "invalid"], [map({ profiles: { loaner: { sevenDay: 0.91 } } }), "invalid"], [map({ profiles: { loaner: {} } }), "invalid"], [map({ profiles: { loaner: { sevenDay: 0.9, fiveHour: 1 } } }), "invalid"],
       [map({ observedAt: T0 + 60 * S }), "dated in the future"], [map({ observedAt: T0 - 60 * S, validUntil: T0 }), "already over"],
-      [map({ validUntil: T0 + 121 * S }), "valid for too long"], [map({ observedAt: T0 - S, validUntil: T0 + S }), "older than one already seen"],
+      [map({ validUntil: T0 + LOANER_EXCEPTION_MAX_MS + 1 }), "valid for too long"], [map({ observedAt: T0 - S, validUntil: T0 + S }), "older than one already seen"],
     ]
     for (const [raw, why] of bad) {
       expect(store.refuse(raw, T0)).toBe(why)

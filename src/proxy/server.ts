@@ -1723,7 +1723,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const preserved = cybersecPreservedProfileIds()
     return canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed).filter(id => !preserved.has(id))
   }
-  // Loaners the supervisor opens, two minutes at a time (loanerExceptions.ts).
+  // Loaners the supervisor opens, four minutes at a time (loanerExceptions.ts).
   const loanerExceptions = new LoanerExceptionStore()
   const openedLoaners = (managed: readonly string[] = managedRoutingExcludedProfileIds()): ReadonlyMap<string, LoanerException> => {
     const now = Date.now()
