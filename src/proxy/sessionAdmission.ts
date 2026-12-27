@@ -35,9 +35,15 @@ export interface AdmissionTuning {
   readonly horizonMs: number
   /** Share of a window kept free, for estimates that are off. */
   readonly margin: number
+  /** A running session is pulled onto allowance about to be lost if it is expected to use this many times what loading its history there and back costs. */
+  readonly pullPayoff: number
+  /** One pull at a time: the next one waits this long. */
+  readonly pullEveryMs: number
+  /** How much of the work that has lately come by itself is expected to go on coming. */
+  readonly pullArrivals: number
 }
 
-export const ADMISSION_TUNING: AdmissionTuning = { payoff: 0.3, horizonMs: 5 * HOUR, margin: 0.03 }
+export const ADMISSION_TUNING: AdmissionTuning = { payoff: 0.3, horizonMs: 5 * HOUR, margin: 0.03, pullPayoff: 2, pullEveryMs: 3 * MINUTE, pullArrivals: 0.5 }
 
 /** How old a usage reading may be and still prove room. */
 export const READING_PROVES_ROOM_MS = 15 * MINUTE
@@ -133,7 +139,7 @@ export interface AdmissionRequest<Account extends { readonly id: string } = Admi
 }
 
 export type PlacementMoment = "resident" | "new" | "compacted" | "cold" | "closed"
-export type PlacementChoice = "home" | "fits" | "most_room" | "forced" | "beside"
+export type PlacementChoice = "home" | "fits" | "most_room" | "forced" | "beside" | "pulled"
 
 export interface Placement {
   readonly account: string
@@ -170,6 +176,8 @@ interface Session {
   compactsAt: number
   compactsTo: number
   booking: { readonly units: number; readonly at: number } | undefined
+  /** It was pulled onto an account and is not pulled again before that account's window ends. */
+  pulledUntil?: number
 }
 
 interface Spend {
@@ -340,6 +348,10 @@ export class SessionAdmission {
   private readonly learned = new Map<string, number[]>()
   private readonly plans = new Map<string, number | null>()
   private readonly tuning: AdmissionTuning
+  private pulledAt = Number.NEGATIVE_INFINITY
+  /** What new, compacted and cold sessions brought to their accounts lately, and since when that is counted. */
+  private readonly arrivals: { readonly at: number; readonly units: number }[] = []
+  private arrivalsSince: number | undefined
 
   constructor(tuning: Partial<AdmissionTuning> = {}, private readonly measuredUnitsPerPoint = defaultUnitsPerPoint) {
     this.tuning = { ...ADMISSION_TUNING, ...tuning }
@@ -468,6 +480,49 @@ export class SessionAdmission {
   }
 
   /**
+   * Moves a busy conversation with a warm cache onto an account whose week is
+   * about to be lost. Placement alone fills such an account with new,
+   * compacted and cold sessions, and a quiet hour has hardly any. Loading the
+   * history is paid there and the way back at home, so only a conversation
+   * that will use a multiple of both goes, one at a time, and only into
+   * proven room that nothing else is going to fill. Undefined when it stays;
+   * `accountsOf` is asked only when it might go.
+   */
+  pull(request: AdmissionRequest<{ readonly id: string }>, accountsOf: () => readonly AdmissionAccount[]): Placement | undefined {
+    const { now } = request
+    this.arrivalsSince ??= now
+    if (request.forced !== undefined || request.sharedKey || request.sideCall || now - this.pulledAt < this.tuning.pullEveryMs) return undefined
+    const { session, moment, moveCost, use, result } = this.look(request)
+    if (moment !== "resident" || !session?.served || session.served.account !== session.home || session.rate === undefined || now < (session.pulledUntil ?? 0)) return undefined
+    const arriving = this.arrivingPerHour(now)
+    if (arriving === undefined) return undefined
+    const accounts = accountsOf()
+    if (accounts.find(account => account.id === session.home)?.useUpFirst) return undefined
+    const residents = this.residentsByAccount()
+    for (const account of accounts) {
+      if (!account.useUpFirst) continue
+      const room = this.room(account, now, residents.get(account.id) ?? [], request.key)
+      const until = Math.min(now + this.tuning.horizonMs, account.closesAt ?? Number.POSITIVE_INFINITY)
+      const expected = use(until)
+      if (!room.proven || expected < this.tuning.pullPayoff * 2 * moveCost || room.windows.some(w => {
+        const end = Math.min(until, w.endsAt)
+        return w.free - this.tuning.pullArrivals * arriving * (end - now) / HOUR < moveCost + use(end)
+      })) continue
+      this.pulledAt = now
+      session.pulledUntil = room.windows[0]!.endsAt
+      return result(account.id, "pulled", room)
+    }
+    return undefined
+  }
+
+  /** Units an hour that sessions bring which have to be placed anyway; undefined until an hour has been counted. */
+  private arrivingPerHour(now: number): number | undefined {
+    if (this.arrivalsSince === undefined || now - this.arrivalsSince < HOUR) return undefined
+    while (this.arrivals.length > 0 && this.arrivals[0]!.at < now - HOUR) this.arrivals.shift()
+    return this.arrivals.reduce((sum, { units }) => sum + units, 0)
+  }
+
+  /**
    * The placement of a request whose account is settled without looking at
    * room: a session that stays, a force, an agent beside its parent. Undefined
    * means `place` has to compare accounts. Booked like `place`.
@@ -540,7 +595,12 @@ export class SessionAdmission {
     const settled = this.settled(request)
     if (settled) return settled
     const { session, moment, moveCost, use, result } = this.look(request)
+    this.arrivalsSince ??= now
+    if (moment !== "closed") this.arrivals.push({ at: now, units: moveCost + use(now + this.tuning.horizonMs / 2) })
     const residents = this.residentsByAccount()
+    // The account it was moved to refused its first turn: its cache is still where it was.
+    if (moment === "closed" && session?.served && session.served.account !== session.home && now <= session.served.warmUntil
+      && accounts.some(account => account.id === session.served!.account)) return result(session.served.account, "home", undefined)
     const rooms = accounts.map(account => ({ account, room: this.room(account, now, residents.get(account.id) ?? [], request.key) }))
     const passedOver: { account: string; why: "no_room" | "reload_too_large" | "unproven" }[] = []
     let unproven: typeof rooms[number] | undefined

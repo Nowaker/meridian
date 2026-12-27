@@ -25,6 +25,8 @@ export const OUTLOOK_VALID_MS = 5 * 60_000
 
 const FIVE_MINUTES = 5 * 60_000
 const HOUR = 60 * 60_000
+/** A look compares accounts, which a turn that stays otherwise never does. */
+const PULL_LOOK_EVERY_MS = 30_000
 
 /** Who a request belongs to, as far as its account is concerned. */
 export interface PlacementIdentity {
@@ -111,6 +113,7 @@ export interface FactsReader {
 
 export class SessionPlacement {
   private readonly admission = new SessionAdmission()
+  private pullLookedAt = Number.NEGATIVE_INFINITY
 
   /** `read` is called once for a decision that compares accounts, and not at all for a session that stays. */
   constructor(private readonly read: (scope: FactsScope) => FactsReader) {}
@@ -121,14 +124,25 @@ export class SessionPlacement {
     readonly accounts: readonly string[]
     readonly forced?: string
     readonly knownHome?: string
+    /** One of the accounts holds allowance about to be lost: a running session may be pulled onto it. */
+    readonly pull?: boolean
   } & FactsScope): (Placement & Pick<FactsReader, "limitsGap">) | undefined {
     const { now, forced, knownHome, accounts } = options
     if (accounts.length === 0) return undefined
     const request = { ...identity, now, forced, knownHome }
-    const settled = this.admission.settled({ ...request, accounts: accounts.map(id => ({ id })) })
+    const named = { ...request, accounts: accounts.map(id => ({ id })) }
+    const known = (reader: FactsReader) => accounts.map(id => this.account(id, reader.factsOf(id)))
+    if (options.pull && now - this.pullLookedAt >= PULL_LOOK_EVERY_MS) {
+      const pulled = this.admission.pull(named, () => {
+        this.pullLookedAt = now
+        return known(this.read(options))
+      })
+      if (pulled) return pulled
+    }
+    const settled = this.admission.settled(named)
     if (settled) return settled
     const reader = this.read(options)
-    const placement = this.admission.place({ ...request, accounts: accounts.map(id => this.account(id, reader.factsOf(id))) })
+    const placement = this.admission.place({ ...request, accounts: known(reader) })
     return placement && { ...placement, limitsGap: reader.limitsGap }
   }
 
@@ -230,6 +244,7 @@ const MOMENT = {
 const CHOICE = {
   home: "it stays", fits: "first in the order with room", most_room: "no account has room for it, this one has the most left",
   forced: "the account is forced", beside: "it carries most of its parent's history, which is cached there",
+  pulled: "a busy session, because what is left of this account's week would be lost",
 } as const
 const PASSED = { no_room: "no room", reload_too_large: "closes too soon to be worth loading its history", unproven: "no recent usage reading" } as const
 
@@ -240,7 +255,7 @@ export function describePlacement(identity: PlacementIdentity, placement: Placem
   const passed = placement.passedOver.map(p => `${p.account} (${PASSED[p.why]})`).join(", ")
   return `${identity.key ?? "a request without a session"} -> ${placement.account}`
     + `${placement.from !== undefined && placement.from !== placement.account ? `, from ${placement.from}` : ""}`
-    + `: ${MOMENT[placement.moment]}, about ${count(placement.context)} tokens to load; ${CHOICE[placement.choice]}`
+    + `: ${placement.choice === "pulled" ? "moved with a warm cache" : MOMENT[placement.moment]}, about ${count(placement.context)} tokens to load; ${CHOICE[placement.choice]}`
     + `${placement.room === null ? "" : `, ${count(Math.max(0, placement.room))} units free before it`}`
     + `${passed ? `. Passed over: ${passed}` : ""}`
     + `${placement.limitsGap ? `. Counted without the supervisor's account limits (${placement.limitsGap === "old" ? "older than 15 minutes" : "none published"})` : ""}`

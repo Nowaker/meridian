@@ -363,6 +363,8 @@ describe("reading the settings", () => {
   }
 
   it("adds at most two reads to a turn that stays and three to one that is placed, with four accounts", async () => {
+    // Automatic looks at the accounts once a minute besides.
+    saveSettings({ routingStrategy: { claude: "balanced" } })
     const app = start()
     await turn(app, "s")
     const resident = await readsOf(() => turn(app, "s"))
@@ -372,6 +374,48 @@ describe("reading the settings", () => {
     expect(off).toBeGreaterThan(0)
     expect(resident - off).toBeLessThanOrEqual(2)
     expect(placed - off).toBeLessThanOrEqual(3)
+  })
+})
+
+describe("a loaner whose week is about to be lost", () => {
+  it("takes a busy session in a quiet hour, and gives it back to its cache when it refuses", async () => {
+    const began = Date.now()
+    const at = (minutes: number) => {
+      setSystemTime(new Date(began + minutes * 60_000))
+      for (const { id } of PROFILES) used(id, 0.1)
+    }
+    const app = start()
+    // One session alone would share an account after an hour.
+    await put(app, { routingStrategy: { claude: "balanced" }, routingManagedExcludedProfiles: ["loaner"] })
+    written = 600_000
+    for (let minutes = 0; minutes <= 90; minutes += 10) {
+      at(minutes)
+      expect(await turn(app, "s")).toBe("own1")
+    }
+    const open = () => put(app, {
+      routingManagedExcludedProfiles: [],
+      routingAccountLimits: { version: 1, observedAt: Date.now(), limits: { loaner: { sevenDay: 0.9, useUpFirst: true, closesAt: Date.now() + 6 * 3_600_000 } } },
+    })
+    at(91)
+    await open()
+    failing.add("loaner")
+    served = []
+    expect(await turn(app, "s")).toBe("own1")
+    expect(served).toEqual(["loaner", "own1"])
+    failing.clear()
+    rateLimitStore.clear()
+    // A new window: it may be tried again.
+    at(91 + 8 * 60)
+    for (let minutes = 0; minutes <= 70; minutes += 10) {
+      at(571 + minutes)
+      await put(app, { routingManagedExcludedProfiles: ["loaner"] })
+      expect(await turn(app, "s")).toBe("own1")
+    }
+    at(642)
+    await open()
+    expect(await turn(app, "s")).toBe("loaner")
+    at(643)
+    expect(await turn(app, "s")).toBe("loaner")
   })
 })
 

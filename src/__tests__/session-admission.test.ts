@@ -425,3 +425,70 @@ describe("the outlook", () => {
     expect(admission.sessionOutlook("other")).toBeUndefined()
   })
 })
+
+describe("a week about to be lost in a quiet hour", () => {
+  const expiring = (over: Partial<AdmissionAccount> = {}) => small("loaner", { useUpFirst: true, closesAt: T0 + 7 * HOUR, ...over })
+  /** A session with 4M units an hour and 600k tokens at home on `own`, both accounts read, watched for two hours. */
+  const busy = (loanerUsed = 0.1) => {
+    const admission = new SessionAdmission()
+    const step = (key: string, at: number, account = "own") => admission.observeStep({
+      key, account, at, size: 2_100_000, tokens: { input: 0, output: 20_000, cacheRead: 598_000, cacheWrite: 2_000 },
+    })
+    const ask = (key: string, now: number) => ({ key, now, size: 2_100_000, accounts: [{ id: "loaner" }, { id: "own" }] })
+    const read = (now: number) => {
+      for (const [id, used] of [["loaner", loanerUsed], ["own", 0.2]] as const) for (const window of ["five_hour", "seven_day"] as const) {
+        admission.observeReading({ account: id, window, utilization: used, resetsAt: now + (window === "five_hour" ? 4 : 8) * HOUR, at: now })
+      }
+    }
+    admission.pull(ask("s", T0 - 2 * HOUR), () => [])
+    for (const key of ["s", "s2"]) for (let m = 120; m >= 0; m -= 2) step(key, T0 - m * MIN)
+    read(T0)
+    return { admission, step, ask, read, accounts: (over?: Partial<AdmissionAccount>) => () => [expiring(over), small("own")] }
+  }
+
+  it("moves one busy session, and the next one after three minutes", () => {
+    const { admission, ask, accounts, step, read } = busy()
+    expect(admission.pull(ask("s", T0), accounts())).toMatchObject({ account: "loaner", from: "own", moment: "resident", choice: "pulled" })
+    expect(admission.homeOf("s")).toBe("loaner")
+    expect(admission.pull(ask("s2", T0 + MIN), accounts())).toBeUndefined()
+    step("s", T0 + MIN, "loaner")
+    read(T0 + 3 * MIN)
+    expect(admission.pull(ask("s2", T0 + 3 * MIN), accounts())?.account).toBe("loaner")
+    // It lives there now, and once is enough for one window.
+    expect(admission.pull(ask("s", T0 + 10 * MIN), accounts())).toBeUndefined()
+  })
+
+  it("leaves it where it is when it would not pay, not fit, or not be needed", () => {
+    const stays = (setup: ReturnType<typeof busy>, over?: Partial<AdmissionAccount>, request: object = {}) =>
+      expect(setup.admission.pull({ ...setup.ask("s", T0), ...request }, setup.accounts(over))).toBeUndefined()
+    stays(busy(), { useUpFirst: false })
+    stays(busy(), { closesAt: T0 + 30 * MIN })
+    stays(busy(0.95))
+    stays(busy(), {}, { forced: "own" })
+    stays(busy(), {}, { sideCall: true })
+    stays(busy(), {}, { sharedKey: true })
+    // Idle until its cache expired: it is placed the ordinary way.
+    const idle = busy()
+    idle.read(T0 + 2 * HOUR)
+    expect(idle.admission.pull(idle.ask("s", T0 + 2 * HOUR), idle.accounts())).toBeUndefined()
+    // Enough new sessions come by themselves.
+    const crowd = busy()
+    for (let i = 0; i < 20; i++) crowd.admission.place({ key: `new${i}`, now: T0 - 30 * MIN + i, size: 2_100_000, accounts: [small("own")] })
+    stays(crowd)
+  })
+
+  it("does nothing in the first hour, when it is not known what comes by itself", () => {
+    const fresh = new SessionAdmission()
+    const { ask, accounts } = busy()
+    fresh.observeStep({ key: "s", account: "own", at: T0 - 2 * MIN, tokens: { input: 0, output: 20_000, cacheRead: 598_000, cacheWrite: 2_000 } })
+    fresh.observeStep({ key: "s", account: "own", at: T0 - MIN, tokens: { input: 0, output: 20_000, cacheRead: 598_000, cacheWrite: 2_000 } })
+    expect(fresh.pull(ask("s", T0), accounts())).toBeUndefined()
+  })
+
+  it("goes back to its cache when the account refuses the first turn", () => {
+    const { admission, ask, accounts } = busy()
+    admission.pull(ask("s", T0), accounts())
+    expect(admission.place({ ...ask("s", T0 + 1000), accounts: [small("other"), small("own")] })).toMatchObject({ account: "own", choice: "home" })
+    expect(admission.homeOf("s")).toBe("own")
+  })
+})
