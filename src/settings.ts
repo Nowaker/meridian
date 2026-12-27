@@ -111,6 +111,12 @@ export interface MeridianSettings {
    * (proxy/sessionPlacement.ts). Unset is on. MERIDIAN_SESSION_PLACEMENT wins.
    */
   sessionPlacement?: boolean
+  /**
+   * The longest a session may wait for its account's five hours to renew, in
+   * minutes, 0 to 20 (proxy/renewalWait.ts). Unset is 10, 0 never waits.
+   * MERIDIAN_RENEWAL_WAIT_MINUTES wins.
+   */
+  renewalWaitMinutes?: number
   /** The supervisor's last accepted `routingAccountLimits`, as written (proxy/accountLimits.ts). */
   routingAccountLimits?: AccountLimitsMap
   /**

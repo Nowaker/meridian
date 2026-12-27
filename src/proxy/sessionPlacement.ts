@@ -11,6 +11,7 @@ import { normalizeClaudeModelId } from "../claudeModelId"
 import { resolveModelPricing } from "../telemetry/pricing"
 import type { UsageStep } from "../telemetry/types"
 import type { AccountLimit } from "./accountLimits"
+import type { RestingPlace } from "./renewalWait"
 import {
   requestSize, SessionAdmission,
   type AccountView, type AdmissionAccount, type AdmissionWindow, type Placement, type TokenCounts,
@@ -125,6 +126,10 @@ export class SessionPlacement {
     const reader = this.read(options)
     const placement = this.admission.place({ ...request, accounts: accounts.map(id => this.account(id, reader.factsOf(id))) })
     return placement && { ...placement, limitsGap: reader.limitsGap }
+  }
+
+  restingPlace(identity: PlacementIdentity): RestingPlace | undefined {
+    return this.admission.restingPlace(identity)
   }
 
   /** An answered request. `spendOnly` for work that is not the conversation's own turn. */
