@@ -123,7 +123,9 @@ and matching reported refusal state. Uncleared weekly/model limits and independe
 overage metadata survive. Unknown, non-quota and unrelated routing exclusions
 remain conservative; an uncertain outcome never erases known refusal state.
 
-Missing upstream OAuth credentials return HTTP 503 with `code: "no_token"`.
+Missing upstream OAuth credentials return HTTP 503 with `code: "no_token"`. An
+account served on access that another Meridian pushes returns `access_expired`
+once that has run out. Nothing has been sent in either case.
 HTTP 401 remains the Meridian API-key authentication failure.
 
 Meridian sends one redemption POST and does not retry it automatically.

@@ -608,7 +608,7 @@ const quotaResetOutcome = z.object({
   cooldown_until: z.unknown().optional(),
 })
 
-export type OAuthResetFailureCode = "no_token" | "no_organization"
+export type OAuthResetFailureCode = "no_token" | "access_expired" | "no_organization"
   | "upstream_auth" | "rate_limited" | "upstream_error" | "invalid_response" | "reset_indeterminate"
 
 type OAuthResetFailure = {
@@ -716,8 +716,12 @@ function httpFailure(status: number): OAuthResetFailure {
 /** One explicit mutation; request IDs are caller-owned, not a promise of provider deduplication. */
 export async function redeemOAuthQuotaReset(
   input: OAuthQuotaResetRequest,
-  opts?: Pick<FetchOAuthUsageOpts, "store" | "profileId" | "claudeConfigDir" | "fetchImpl" | "refreshImpl">,
+  opts?: Pick<FetchOAuthUsageOpts, "store" | "profileId" | "claudeConfigDir" | "fetchImpl" | "refreshImpl"> & {
+    /** The account is served on access another Meridian pushes, and that has run out: nothing may be sent. */
+    readonly accessExpired?: boolean
+  },
 ): Promise<OAuthResetResult> {
+  if (opts?.accessExpired) return fail(503, "access_expired", "The access pushed for this account has run out or was refused, so nothing was sent")
   const fetchImpl = opts?.fetchImpl ?? globalThis.fetch
   const store = opts?.store ?? createPlatformCredentialStore({ claudeConfigDir: opts?.claudeConfigDir })
   let token: string | null
@@ -1084,6 +1088,12 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
  */
 export function peekOAuthUsage(profileId?: string | null): OAuthUsageSnapshot | undefined {
   return cacheByProfile.get(profileId ?? DEFAULT_KEY)
+}
+
+/** What the last reads of a profile left, in the shape a read answers with. Never fetches. */
+export function storedOAuthUsageResult(profileId: string): OAuthUsageResult {
+  const snapshot = cacheByProfile.get(profileId) ?? null
+  return withProvenance(profileId, { snapshot, error: snapshot ? null : failureByProfile.get(profileId)?.reason ?? "no_token" })
 }
 
 const usageTokenDigests = new WeakMap<OAuthUsageSnapshot, string>()

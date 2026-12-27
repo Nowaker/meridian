@@ -101,7 +101,7 @@ import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { describeClaudeRenewalNotice, heldClaudeRenewal, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekLastGoodOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce } from "./oauthUsage"
+import { fetchOAuthUsage, fetchOAuthUsageResult, storedOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekLastGoodOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, type OAuthUsageResult } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { buildProfileCatalog, cachedProfileCatalog, displayClaudeFacts, listChatGptPlaceholders, profileCatalogSchema, type ChatGptCatalogEntry } from "./profileCatalog"
 import { importProfileCatalog } from "./profileCatalogImport"
@@ -14460,7 +14460,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ROUTING_STRATEGY_CAPABILITY, RENEWAL_WAIT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ROUTING_STRATEGY_CAPABILITY, RENEWAL_WAIT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, "pushed-access-resets-v1", ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -16376,12 +16376,30 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return Response.json({ code: "profile_not_found", error: `Profile "${requested}" does not exist on this Meridian` }, { status: 404 })
   }
 
+  /**
+   * How to ask Anthropic about an account's allowance: with its own login, or
+   * with the access another Meridian pushes where that serves it. Pushed
+   * access is never renewed here, and its readings are kept apart.
+   */
+  async function claudeAllowanceAccess(account: ResolvedProfile) {
+    const { known, injection } = await claudeInjection(account)
+    if (!known) return undefined
+    return {
+      profileId: pushedAccountKey(account.id),
+      store: injection ? pushedClaudeStore(injection) : undefined,
+      refreshImpl: async () => false,
+    }
+  }
+
   async function readClaudeUsageNow(target: ClaudeRefreshTarget) {
-    const result = await fetchOAuthUsageResult({
-      profileId: target.singleAccount ? undefined : target.id,
-      claudeConfigDir: target.account.env.CLAUDE_CONFIG_DIR,
-      force: true,
-    })
+    const pushed = target.singleAccount ? undefined : await claudeAllowanceAccess(target.account)
+    const result = pushed
+      ? pushed.store ? await fetchOAuthUsageResult({ ...pushed, force: true }) : { ...storedOAuthUsageResult(pushed.profileId), snapshot: null, error: "no_token" as const }
+      : await fetchOAuthUsageResult({
+          profileId: target.singleAccount ? undefined : target.id,
+          claudeConfigDir: target.account.env.CLAUDE_CONFIG_DIR,
+          force: true,
+        })
     const fresh = result.snapshot !== null && result.snapshot.stale !== true
     if (fresh) clearResetProfileHealth(target.id, openedWindowTypes(result.snapshot!.windows))
     claudeLog("usage.refresh_requested", { profile: target.id, refreshed: fresh, error: result.error })
@@ -16389,7 +16407,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return {
       refreshed: fresh,
       state: usageReadState(read) as RefreshPartState,
-      note: claudeRefreshNote(read),
+      note: pushed && !pushed.store ? "The access pushed for this account has run out, so its usage could not be read." : claudeRefreshNote(read),
       usage: { ...toUsageEntry(result), spent: spentProfiles.get(target.id) ?? null },
     }
   }
@@ -18226,7 +18244,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (resolved && resolved.type !== "claude-max") {
       return c.json({ code: "not_oauth", error: "Profile does not use Claude OAuth" }, 400)
     }
-    const attempt = await redeemOAuthQuotaResetOnce(body, {
+    const pushed = resolved ? await claudeAllowanceAccess(resolved) : undefined
+    const attempt = await redeemOAuthQuotaResetOnce(body, pushed ? { ...pushed, accessExpired: pushed.store === undefined } : {
       profileId: singleAccount ? undefined : body.profile,
       claudeConfigDir: resolved?.env.CLAUDE_CONFIG_DIR,
       store: resolved ? credentialStoreForProfile(resolved) : undefined,
@@ -18398,6 +18417,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // check didn't land and how many have failed in a row. `error` keeps its old
   // meaning exactly — set when there was nothing fresh AND no recent-enough
   // reading to stand in — so a consumer ignoring the new fields is unaffected.
+  /** The reading taken with pushed access where it is the newer one, or the only one. Read only when somebody asked for it. */
+  function newerUsage(own: OAuthUsageResult, profileId: string): OAuthUsageResult {
+    const pushed = storedOAuthUsageResult(pushedAccountKey(profileId))
+    const at = (own.snapshot ?? own.lastGood)?.fetchedAt ?? Number.NEGATIVE_INFINITY
+    return pushed.snapshot && pushed.snapshot.fetchedAt > at && injectedTokens.claude(profileId).state !== "missing" ? pushed : own
+  }
+
   app.get("/v1/usage/quota/all", async (c) => {
     const profilesList = getEffectiveProfiles(finalConfig.profiles)
     const activeId = resolveActiveProfileId(profilesList.map(p => p.id)) || finalConfig.defaultProfile || profilesList[0]?.id || null
@@ -18473,10 +18499,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         id: p.id,
         isActive: p.id === activeId,
         type,
-        ...toUsageEntry(await fetchOAuthUsageResult({
+        ...toUsageEntry(newerUsage(await fetchOAuthUsageResult({
           profileId: p.id,
           claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR,
-        })),
+        }), resolved.id)),
         // Separate from `windows` on purpose: those are what we last READ, this
         // is what the API is doing right now. An account can be refusing while
         // its last read still says 67%, so one must never overwrite the other.

@@ -661,6 +661,7 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   `requestId` redeems one. Meridian never redeems automatically (not on a
   refusal, failover, cooldown or poll) and never retries the mutation: a reset
   spends a scarce grant, and Anthropic does not promise to deduplicate it.
+- **Resets and usage with pushed access** (capability `pushed-access-resets-v1`, owner-requested 2026-12-27). Banked resets run out at one moment, and the machine holding the logins may be down then. An account served on access another Meridian pushes, with no usable login of its own, has its usage refreshed (`POST /profiles/:id/usage/refresh`) and its reset redeemed (`POST /v1/usage/quota/reset`) with that access. No login is renewed for it, and nothing polls: the reading stands in `GET /v1/usage/quota/all` as of its `fetchedAt` until the next refresh. When the access has run out or was refused, a redemption answers 503 `access_expired` (`no_token` where this machine cannot tell whether it holds a login) with `indeterminate: false` before anything is sent, though a remembered outcome is still replayed, and a refresh answers `refreshed: false` with a note. A login of the account's own goes first.
 - **One redemption per profile, remembered per request ID.** While a
   redemption is in flight for a profile, any other for that profile gets 409
   `reset_in_progress` with no upstream call. Once the mutation POST has been
