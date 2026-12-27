@@ -648,6 +648,27 @@ export class SessionAdmission {
     return Math.max(recent / OUTLOOK_RATE_MS, day / Math.max(OUTLOOK_RATE_MS, now - since)) * HOUR + foreign
   }
 
+  /** What moving every conversation with a warm cache to another account once would cost. */
+  movingAll(now: number): { sessions: number; units: number } {
+    let sessions = 0
+    let units = 0
+    for (const { served, modelWeight } of this.sessions.values()) {
+      if (!served || now > served.warmUntil) continue
+      sessions++
+      units += modelWeight * served.context * (UNIT_WEIGHTS.cacheWrite - UNIT_WEIGHTS.cacheRead)
+    }
+    return { sessions, units }
+  }
+
+  /** The account whose first window to run out holds least: its five hours, or its week where it has none. */
+  smallest(accounts: readonly AdmissionAccount[], now: number): { account: string; window: AdmissionWindow; windowUnits: number } | undefined {
+    const sizes = accounts.flatMap(account => {
+      const first = this.room(account, now, [], null).windows[0]
+      return first ? [{ account: account.id, window: first.window, windowUnits: first.capacity }] : []
+    })
+    return sizes.length === 0 ? undefined : sizes.reduce((a, b) => b.windowUnits < a.windowUnits ? b : a)
+  }
+
   /** A client session's own conversation, else the latest one an agent runs under its id. */
   sessionOutlook(sessionId: string): SessionOutlook | undefined {
     let found: Session | undefined

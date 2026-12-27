@@ -477,10 +477,11 @@ describe("cache keepalive with several accounts under active+priority", () => {
     queryCalls = []
     turnTier = "1h"
     telemetryStore.clear()
-    saveSettings({ routing: "active+priority", profileOrder: ["a", "b"], ...open })
+    // One small session for over an hour is no reason to spread out; this is about sessions that have accounts of their own.
+    saveSettings({ routing: "active+priority", routingStrategy: { claude: "balanced" }, profileOrder: ["a", "b"], ...open })
   })
   afterEach(() => {
-    saveSettings({ routing: undefined, profileOrder: undefined, routingManagedExcludedProfiles: undefined, routingHeldProfiles: undefined, routingExcludedProfiles: undefined })
+    saveSettings({ routing: undefined, routingStrategy: undefined, profileOrder: undefined, routingManagedExcludedProfiles: undefined, routingHeldProfiles: undefined, routingExcludedProfiles: undefined })
   })
 
   it("a session kept warm stays on its account past the hour; without beats it is placed anew", async () => {

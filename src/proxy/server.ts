@@ -301,6 +301,7 @@ import {
 import { activateProfile } from "./profileActivation"
 import { ACCOUNT_LIMITS_CAPABILITY, acceptAccountLimits, currentAccountLimits } from "./accountLimits"
 import { LOANER_EXCEPTIONS_CAPABILITY, LoanerExceptionStore, type LoanerException } from "./loanerExceptions"
+import { AutomaticStrategy, chosenStrategy, describeStrategy, parseRoutingStrategies, ROUTING_STRATEGIES, ROUTING_STRATEGY_CAPABILITY, STRATEGY_PROVIDERS, type RoutingStrategy, type StrategyStatus } from "./routingStrategy"
 import { parseRenewalWaitMinutes, RENEWAL_WAIT_CAPABILITY, RENEWAL_WAIT_DEFAULT_MINUTES, RENEWAL_WAIT_MAX_MINUTES, RenewalWaits, type ClosedHome } from "./renewalWait"
 import { describePlacement, identifyPlacement, OUTLOOK_VALID_MS, SESSION_OUTLOOK_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
 import { SPEND_HISTORY_MS, type AdmissionWindow } from "./sessionAdmission"
@@ -2745,7 +2746,62 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const renewalWaits = new RenewalWaits()
   const renewalWaitMinutes = (settings = loadSettings()): number =>
     parseRenewalWaitMinutes(envIntValue("RENEWAL_WAIT_MINUTES")) ?? parseRenewalWaitMinutes(settings.renewalWaitMinutes) ?? RENEWAL_WAIT_DEFAULT_MINUTES
-  const placementSetting = (settings = loadSettings()): boolean => env("SESSION_PLACEMENT") !== undefined ? envBool("SESSION_PLACEMENT") : settings.sessionPlacement !== false
+  /** The strategy somebody chose for Claude, `sessionPlacement` and its variable read as the choice they were. */
+  const claudeStrategySetting = (settings = loadSettings()): RoutingStrategy => {
+    const switched = env("SESSION_PLACEMENT") !== undefined ? envBool("SESSION_PLACEMENT") : undefined
+    if (switched === undefined && settings.routingStrategy?.claude) return settings.routingStrategy.claude
+    const on = switched ?? settings.sessionPlacement
+    return on === undefined ? "automatic" : on ? "balanced" : "round-robin"
+  }
+  const automaticClaude = new AutomaticStrategy("balanced")
+  let automaticStatus: StrategyStatus | undefined
+  let automaticAt = Number.NEGATIVE_INFINITY
+  const AUTOMATIC_EVERY_MS = 60_000
+  /** The accounts open to ordinary work now, `subscriptions` only or all. */
+  function openAccounts(subscriptions = true): string[] {
+    const profiles = getEffectiveProfiles(finalConfig.profiles)
+    const mayUse = mayUseAccountFor({ profiles, warm: false, requested: undefined, cvp: false, loanerTier: undefined, preserveHolders: cybersecPreservationDefault() })
+    return profiles.filter(p => (!subscriptions || (p.type ?? "claude-max") === "claude-max") && mayUse(p.id) && !priorityExhaustion.isExhausted(p.id)).map(p => p.id)
+  }
+  /**
+   * The subscriptions ordinary work uses at some time, closed ones included: a
+   * small account that is spent now comes back, and leads the order then.
+   * Only what a person or a policy keeps out for good is left aside.
+   */
+  function poolAccounts(): string[] {
+    const profiles = getEffectiveProfiles(finalConfig.profiles)
+    const out = new Set(canonicalRoutingExcludedProfileIds(profiles, [
+      ...userRoutingExcludedProfileIds(), ...routingHeldProfileIds(), ...(cybersecPreservationDefault() ? cybersecPreservedProfileIds() : []),
+    ]))
+    return profiles.filter(p => (p.type ?? "claude-max") === "claude-max" && !out.has(p.id)).map(p => p.id)
+  }
+  function automaticStrategy(now = Date.now()): StrategyStatus {
+    if (automaticStatus && now - automaticAt < AUTOMATIC_EVERY_MS && now >= automaticAt) return automaticStatus
+    const before = automaticStatus?.inUse
+    automaticAt = now
+    automaticStatus = automaticClaude.decide(sessionPlacement.moveFigures(poolAccounts(), now), now)
+    if (before !== undefined && before !== automaticStatus.inUse) {
+      const line = `Claude accounts: ${describeStrategy(automaticStatus)}`
+      claudeLog("routing.strategy_changed", { provider: "claude", inUse: automaticStatus.inUse, share: automaticStatus.share })
+      plog(`[PROXY] STRATEGY ${line}`)
+      diagnosticLog.log({ level: "info", category: "routing", message: `strategy: ${line}` })
+    }
+    return automaticStatus
+  }
+  const placementSetting = (settings = loadSettings()): boolean => {
+    const setting = claudeStrategySetting(settings)
+    return (setting === "automatic" ? automaticStrategy().inUse : setting) === "balanced"
+  }
+  /** What each provider does and why, for the settings route and the pages. */
+  function strategyStatuses(settings = loadSettings()): Record<"claude" | "chatgpt", StrategyStatus & { readonly text: string }> {
+    const setting = claudeStrategySetting(settings)
+    const claude = setting === "automatic" ? automaticStrategy() : chosenStrategy(setting, sessionPlacement.moveFigures(poolAccounts(), Date.now()))
+    // A ChatGPT pool moves together, as it always has: what a percent of a seat's window holds is not measured yet.
+    const wanted = settings.routingStrategy?.chatgpt ?? "automatic"
+    const chatgpt: StrategyStatus = wanted === "round-robin" ? chosenStrategy(wanted, null)
+      : { ...chosenStrategy("round-robin", null), setting: wanted, why: wanted === "balanced" ? "not_available" : "unknown" }
+    return { claude: { ...claude, text: describeStrategy(claude) }, chatgpt: { ...chatgpt, text: describeStrategy(chatgpt) } }
+  }
   /** An instance that follows another one's active profile goes where that one goes. */
   const placementOn = (settings = loadSettings()): boolean => getRoutingMode(process.env.MERIDIAN_ROUTING ?? settings.routing) === ACTIVE_PRIORITY
     && placementSetting(settings) && !followStatus(getEffectiveProfiles(finalConfig.profiles).map(p => p.id))
@@ -14375,6 +14431,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       forcedActiveChatGptProfile: liveForcedSeat(),
       usageReserves: usageReserves(),
       sessionPlacement: placementSetting(),
+      routingStrategy: strategyStatuses(),
       renewalWaitMinutes: renewalWaitMinutes(),
       routingAccountLimits: getSetting("routingAccountLimits") ?? null,
       routingLoanerExceptions: loanerExceptions.current(Date.now()) ?? null,
@@ -14396,7 +14453,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, RENEWAL_WAIT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ROUTING_STRATEGY_CAPABILITY, RENEWAL_WAIT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -14435,6 +14492,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       cybersecPreservationDefault?: unknown
       sessionPlacement?: unknown
       renewalWaitMinutes?: unknown
+      routingStrategy?: unknown
       routingAccountLimits?: unknown
       routingLoanerExceptions?: unknown
     }
@@ -14532,6 +14590,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return c.json({ error: "sessionPlacement must be a boolean or null" }, 400)
       }
       updates.sessionPlacement = body.sessionPlacement ?? undefined
+      const { claude: _replaced, ...others } = getSetting("routingStrategy") ?? {}
+      updates.routingStrategy = others
+    }
+    if (body.routingStrategy !== undefined) {
+      const strategies = body.routingStrategy === null ? {} : parseRoutingStrategies(body.routingStrategy)
+      if (!strategies) {
+        return c.json({ error: `routingStrategy must name ${STRATEGY_PROVIDERS.join(" or ")} with one of ${ROUTING_STRATEGIES.join(", ")}, or be null` }, 400)
+      }
+      updates.routingStrategy = body.routingStrategy === null ? undefined : { ...(updates.routingStrategy ?? getSetting("routingStrategy")), ...strategies }
+      if (body.routingStrategy === null || strategies.claude) updates.sessionPlacement = undefined
     }
     if (body.renewalWaitMinutes !== undefined) {
       const minutes = body.renewalWaitMinutes === null ? undefined : parseRenewalWaitMinutes(body.renewalWaitMinutes)
@@ -15916,9 +15984,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     c.header("Cache-Control", "no-store")
     const now = Date.now()
     const profiles = getEffectiveProfiles(finalConfig.profiles)
-    const mayUse = mayUseAccountFor({ profiles, warm: false, requested: undefined, cvp: false, loanerTier: undefined, preserveHolders: cybersecPreservationDefault() })
-    const isOpen = (id: string): boolean => mayUse(id) && !priorityExhaustion.isExhausted(id)
-    const claude = sessionPlacement.outlook(profiles.filter(p => (p.type ?? "claude-max") === "claude-max" && isOpen(p.id)).map(p => p.id), now)
+    const open = openAccounts(false)
+    const claude = sessionPlacement.outlook(openAccounts(), now)
     const times = { asOf: now, validUntil: now + OUTLOOK_VALID_MS }
     const outlook = {
       version: 1, claude: { ...claude, ...times },
@@ -15936,7 +16003,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       version: 1, enabled: placementOn(), asOf: now, first: pickedProfileId() ?? null, forced: forcedProfileId(),
       accountLimitsObservedAt: getSetting("routingAccountLimits")?.observedAt ?? null,
       waiting: renewalWaits.view(now),
-      accounts: accounts.map(account => ({ ...account, open: isOpen(account.account) })),
+      strategies: strategyStatuses(),
+      accounts: accounts.map(account => ({ ...account, open: open.includes(account.account) })),
     })
   })
 

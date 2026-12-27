@@ -1,5 +1,8 @@
 /** Every session has a home account under active+priority, through the whole server with a mocked SDK. */
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
@@ -36,6 +39,7 @@ const { __setFetchOAuthUsageOverride } = await import("../proxy/oauthUsage")
 const { rateLimitStore } = await import("../proxy/rateLimitStore")
 const { saveSettings, getSetting } = await import("../settings")
 const { telemetryStore } = await import("../telemetry")
+const { setCredentialStorePlatformForTests } = await import("../proxy/tokenRefresh")
 const { forgetCvpAccess, recordCvpRefusal } = await import("../proxy/cvpAccess")
 
 const PROFILES = ["loaner", "own1", "own2", "own3"].map(id => ({ id, claudeConfigDir: `/tmp/meridian-sp-${id}` }))
@@ -98,7 +102,7 @@ beforeEach(async () => {
     routingAccountLimits: undefined, routingManagedExcludedProfiles: [], forcedActiveProfile: undefined, allowForcingForbiddenProfile: undefined,
     routingManagedExclusionEvidence: undefined, usageReserves: {}, cybersecPreservationDefault: undefined,
     // The refusals here name 12:30am, which is near once a day.
-    renewalWaitMinutes: 0, routingHeldProfiles: undefined,
+    renewalWaitMinutes: 0, routingHeldProfiles: undefined, routingStrategy: undefined,
   })
   for (const { id } of PROFILES) used(id, 0)
 })
@@ -253,6 +257,95 @@ describe("the setting", () => {
     expect(await turn(app, "s")).toBe("own2")
     expect((await send(app, "PUT", "/settings/api/routing", { sessionPlacement: "yes" })).status).toBe(400)
   })
+
+  it("names a strategy per provider; the older switch reads and writes the same choice", async () => {
+    const app = start()
+    const strategies = async () => {
+      const { routingStrategy, sessionPlacement } = await routing(app)
+      return [routingStrategy.claude.setting, routingStrategy.claude.inUse, sessionPlacement, routingStrategy.chatgpt.setting, routingStrategy.chatgpt.inUse]
+    }
+    expect((await routing(app)).capabilities).toContain("routing-strategy-v1")
+    expect(await strategies()).toEqual(["automatic", "balanced", true, "automatic", "round-robin"])
+    expect(await turn(app, "s")).toBe("loaner")
+    await activate(app, "own2")
+    await put(app, { routingStrategy: { claude: "round-robin" } })
+    expect(await strategies()).toEqual(["round-robin", "round-robin", false, "automatic", "round-robin"])
+    expect(await turn(app, "s")).toBe("own2")
+    expect(await turn(app, "new")).toBe("own2")
+    // What was counted meanwhile is where they stay.
+    await put(app, { routingStrategy: { claude: "balanced", chatgpt: "balanced" } })
+    await activate(app, "own3", { automatic: true })
+    expect(await turn(app, "s")).toBe("own2")
+    expect(await strategies()).toEqual(["balanced", "balanced", true, "balanced", "round-robin"])
+    await put(app, { sessionPlacement: false })
+    expect(await strategies()).toEqual(["round-robin", "round-robin", false, "balanced", "round-robin"])
+    await put(app, { routingStrategy: null })
+    expect(await strategies()).toEqual(["automatic", "balanced", true, "automatic", "round-robin"])
+    expect((await send(app, "PUT", "/settings/api/routing", { routingStrategy: { claude: "sticky" } })).status).toBe(400)
+    const view = await (await send(app, "GET", "/profiles/sessions")).json() as any
+    expect(view.strategies.claude).toMatchObject({ setting: "automatic", inUse: "balanced", figures: { window: "five_hour" }, balanceAbove: 0.05, roundRobinBelow: 0.025 })
+    expect(view.strategies.claude.text).toStartWith("Balanced, chosen automatically: moving the")
+  })
+})
+
+describe("automatic, where only large accounts are open", () => {
+  const MIN = 60_000
+  let root = ""
+  beforeEach(() => {
+    setCredentialStorePlatformForTests("linux")
+    root = mkdtempSync(join(tmpdir(), "meridian-strategy-"))
+  })
+  afterEach(() => {
+    setCredentialStorePlatformForTests(null)
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it("stays balanced for the small one that is spent, so nobody follows it when it renews", async () => {
+    const tiers = { small: "default_claude_max_5x", big1: "default_claude_max_20x", big2: "default_claude_max_20x", big3: "default_claude_max_20x" }
+    const profiles = Object.entries(tiers).map(([id, rateLimitTier]) => {
+      const claudeConfigDir = join(root, `meridian-sp-${id}`)
+      mkdirSync(claudeConfigDir)
+      writeFileSync(join(claudeConfigDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "fixture", refreshToken: "fixture", expiresAt: Date.now() + 30 * 86_400_000, subscriptionType: "max", rateLimitTier } }))
+      return { id, claudeConfigDir }
+    })
+    const week = () => {
+      for (const id of ["big1", "big2", "big3"]) rateLimitStore.record(id, { status: "allowed", rateLimitType: "seven_day", utilization: 0.1, resetsAt: Math.round(Date.now() / 1000) + 80 * 3600 }, Date.now())
+    }
+    saveSettings({
+      profileOrder: ["small", "big1", "big2", "big3"], routingManagedExcludedProfiles: ["small"],
+      routingManagedExclusionEvidence: { version: 1, observedAt: Date.now(), reasons: { small: "spent" } },
+    })
+    used("small", 1)
+    week()
+    const app: App = createProxyServer({ port: 0, host: "127.0.0.1", profiles, defaultProfile: "big1" }).app
+    const claude = async () => ((await (await send(app, "GET", "/profiles/sessions")).json()) as any).strategies.claude
+    await claude()
+    written = 600_000
+    const sessions = Array.from({ length: 30 }, (_, i) => `s${i}`)
+    const homes = new Map<string, string>()
+    const began = Date.now()
+    for (const minutes of [0, 40, 80]) {
+      setSystemTime(new Date(began + minutes * MIN))
+      week()
+      for (const s of sessions) homes.set(s, await turn(app, s, { tokens: 1_000 }))
+      setSystemTime(new Date(began + (minutes + 2) * MIN))
+      // Against the large accounts alone the move would look cheap: 34M of 1,700M.
+      expect(await claude()).toMatchObject({ setting: "automatic", inUse: "balanced", figures: { sessions: 30, account: "small", window: "five_hour" } })
+    }
+    expect([...homes.values()]).not.toContain("small")
+
+    used("small", 0)
+    await put(app, { routingManagedExcludedProfiles: [] })
+    await activate(app, "small", { automatic: true })
+    for (const s of sessions) expect(await turn(app, s, { tokens: 1_000 })).toBe(homes.get(s)!)
+    expect(await turn(app, "new", { tokens: 1_000 })).toBe("small")
+
+    // A small account that a person keeps out is no part of the pool.
+    await put(app, { routingExcludedProfiles: ["small"] })
+    setSystemTime(new Date(Date.now() + 2 * MIN))
+    expect((await claude()).figures).toMatchObject({ window: "seven_day" })
+    await put(app, { routingExcludedProfiles: [] })
+  }, 60_000)
 })
 
 describe("reading the settings", () => {

@@ -386,7 +386,13 @@ With `routing = "active+priority"`, every session lives on one account and stays
 - When a session's account has used up its five hours and they renew within ten minutes, the session waits for it instead of moving. Its client gets a `429` with `Retry-After` and asks again. Making another profile active, or forcing one, ends the wait: the session moves with its next request. `"renewalWaitMinutes"` in the settings file sets the longest wait, from 0 (never) to 20.
 - `GET /profiles/sessions` shows who lives where, what is left, what moves have cost in the last 24 hours, and how many hours of work the open accounts still hold (`outlook`). Add `?session=<id>` to ask only for that and for when one session's prompt cache expires.
 
-`"sessionPlacement": false` in the settings file, or `MERIDIAN_SESSION_PLACEMENT=0`, brings back the old behaviour, where every conversation follows the active profile.
+`"routingStrategy": {"claude": ...}` in the settings file, or Routing on the settings page, says how the accounts share the work:
+
+- `balanced`: every session has an account of its own, as above.
+- `round-robin`: all work is on one account until it closes or you activate another; then every conversation moves and loads its history again.
+- `automatic` (default): balanced while moving all running sessions once would cost more than 5% of the five hours of your smallest account, spent or not, round-robin once it has been under 2.5% for an hour.
+
+`MERIDIAN_SESSION_PLACEMENT=0` forces round-robin, `1` balanced. ChatGPT seats are always round-robin for now.
 
 ### Priority failover routing
 

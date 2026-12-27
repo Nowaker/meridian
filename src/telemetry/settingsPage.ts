@@ -177,9 +177,9 @@ ${profileBarHtml}
     return to the preferred account after its window resets.
     <strong style="color:var(--text)">Active+priority</strong> gives every session an account of its own: the first
     in the pool order below with room for it, a profile you made active before the others. A running session stays
-    there until the account closes; making another profile active does not move it. With &ldquo;Keep each session on
-    its own account&rdquo; off, every request goes to the active profile instead, running conversations included, and
-    the pool order only fills in when that account is refused.
+    there until the account closes; making another profile active does not move it. That is &ldquo;balanced&rdquo;.
+    With &ldquo;round-robin&rdquo; every request goes to the active profile instead, running conversations included,
+    and the pool order only fills in when that account is refused.
     An explicit <code>x-meridian-profile</code> header
     always overrides. Changes apply to the next request — no restart needed.
   </p>
@@ -863,18 +863,29 @@ async function loadRouting() {
         : '',
     ],
   }) + '</div>';
-  h += '<div style="margin-top:14px">' + settingRowHtml({
-    label: 'Keep each session on its own account',
-    forId: 'routing-session-placement',
-    controlHtml: '<input type="checkbox" id="routing-session-placement"' + (cfg.sessionPlacement ? ' checked' : '') + (cfg.envOverride && cfg.envOverride.sessionPlacement ? ' disabled' : '') + '>',
-    desc: 'For active+priority routing. A session stays on one account while that account can serve it, and gets a new one only when its history has to be loaded again anyway or its account closes: '
-      + 'the first in the pool order with room for it. Off, every running session follows the active profile and loads its history again at each change. On by default.',
-    statusHtml: [
-      nowLine(cfg.sessionPlacement ? 'on' : 'off'),
-      cfg.envOverride && cfg.envOverride.sessionPlacement ? 'Set by <code>MERIDIAN_SESSION_PLACEMENT</code>.' : '',
-      cfg.sessionPlacement && cfg.routing !== 'active+priority' ? 'Not in use: the routing mode is ' + telemetryEsc(cfg.routing) + '.' : '',
-    ],
-  }) + '</div>';
+  var strategyNames = { automatic: 'automatic', balanced: 'balanced', 'round-robin': 'round-robin' };
+  [['claude', 'Claude'], ['chatgpt', 'ChatGPT']].forEach(function (pair) {
+    var status = (cfg.routingStrategy || {})[pair[0]];
+    if (!status) return;
+    var fixed = pair[0] === 'claude' && cfg.envOverride && cfg.envOverride.sessionPlacement;
+    h += '<div style="margin-top:14px">' + settingRowHtml({
+      label: 'How ' + pair[1] + ' accounts share the work',
+      forId: 'routing-strategy-' + pair[0],
+      controlHtml: '<select id="routing-strategy-' + pair[0] + '" data-strategy="' + pair[0] + '" class="feature-select"' + (fixed ? ' disabled' : '') + '>'
+        + Object.keys(strategyNames).map(function (id) { return '<option value="' + id + '"' + (status.setting === id ? ' selected' : '') + '>' + strategyNames[id] + '</option>'; }).join('')
+        + '</select>',
+      desc: pair[0] === 'claude'
+        ? 'For active+priority routing. Balanced: every session gets an account of its own, the first in the pool order with room for it, and stays there. '
+          + 'Round-robin: all work is on one account until it closes or another becomes active, then every session moves and loads its history again. Automatic balances where that move would cost too much of an account.'
+        : 'Round-robin: all work is on the active seat until it closes, then it moves to the next. Balancing ChatGPT seats is not available yet.',
+      statusHtml: [
+        nowLine(telemetryEsc(status.inUse)),
+        telemetryEsc(status.text),
+        fixed ? 'Set by <code>MERIDIAN_SESSION_PLACEMENT</code>.' : '',
+        pair[0] === 'claude' && status.inUse === 'balanced' && cfg.routing !== 'active+priority' ? 'Not in use: the routing mode is ' + telemetryEsc(cfg.routing) + '.' : '',
+      ],
+    }) + '</div>';
+  });
   var waitChoices = [0, 5, 10, 15, 20];
   if (waitChoices.indexOf(cfg.renewalWaitMinutes) < 0) waitChoices = waitChoices.concat(cfg.renewalWaitMinutes).sort(function (a, b) { return a - b; });
   h += '<div style="margin-top:14px">' + settingRowHtml({
@@ -920,17 +931,18 @@ async function loadRouting() {
     }
     await loadRouting();
   });
-  document.getElementById('routing-session-placement').addEventListener('change', async (e) => {
-    const box = e.target;
-    box.disabled = true;
-    try {
-      const res = await fetch('/settings/api/routing', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionPlacement: box.checked }) });
-      if (!res.ok) meridianDialog.fail('Could not save session placement', await res.json().catch(() => null), 'Meridian refused the change (HTTP ' + res.status + ').');
-      else showSaved();
-    } catch {
-      meridianDialog.fail('Could not save session placement', null, 'Could not reach Meridian.');
-    }
-    await loadRouting();
+  el.querySelectorAll('[data-strategy]').forEach(function (select) {
+    select.addEventListener('change', async () => {
+      select.disabled = true;
+      try {
+        const res = await fetch('/settings/api/routing', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ routingStrategy: { [select.dataset.strategy]: select.value } }) });
+        if (!res.ok) meridianDialog.fail('Could not save the strategy', await res.json().catch(() => null), 'Meridian refused the change (HTTP ' + res.status + ').');
+        else showSaved();
+      } catch {
+        meridianDialog.fail('Could not save the strategy', null, 'Could not reach Meridian.');
+      }
+      await loadRouting();
+    });
   });
   const releaseButton = document.getElementById('routing-release-force');
   if (releaseButton) releaseButton.addEventListener('click', async () => {

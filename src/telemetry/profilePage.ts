@@ -762,6 +762,16 @@ var refreshDrawn = 0;
 var lastRouting = null;
 // Sessions per account (GET /profiles/sessions), by profile id; empty while session placement is off.
 var sessionsById = Object.create(null);
+// How each provider's accounts share the work, in a sentence (proxy/routingStrategy.ts).
+var strategies = {};
+function usesPool() { return !!lastRouting && lastRouting.routing === 'active+priority'; }
+// One line per provider with several accounts.
+function strategyNotesHtml(counts) {
+  return [['claude', 'Claude'], ['chatgpt', 'ChatGPT']].map(function (pair) {
+    var strategy = strategies[pair[0]];
+    return strategy && counts.get(pair[0]) > 1 ? '<div class="order-note">' + pair[1] + ' accounts: ' + esc(strategy.text) + '</div>' : '';
+  }).join('');
+}
 function runningSessionsStay() { return !!lastRouting && lastRouting.sessionPlacement === true && lastRouting.routing === 'active+priority'; }
 
 async function refresh() {
@@ -798,6 +808,7 @@ async function refresh() {
     if (sessions && Array.isArray(sessions.accounts)) {
       sessionsById = Object.create(null);
       sessions.accounts.forEach(function (account) { sessionsById[account.account] = account; });
+      strategies = sessions.strategies || {};
     }
     if (quota) lastQuota = quota;
     adoptFreeResetDisplay(display);
@@ -1451,6 +1462,7 @@ function render(data, quotaData, viewOnly) {
   let html = '';
   let anyUpdating = false;
   const selectionLabels = { priority: 'selected', sticky: 'default', 'active+priority': 'preferred' };
+  if (usesPool()) html += strategyNotesHtml(groupCounts);
   if (!tableMode && orderableSlots.length > 1) html += meridianReorder.noteHtml(reorderable, groupCounts.has('chatgpt'), groupCounts.size > 1);
 
   for (let idx = 0; idx < slots.length; idx++) {

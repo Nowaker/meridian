@@ -261,7 +261,7 @@ window.meridianReorder = (function () {
     return reorderable
       ? '<div class="order-note">Drag a card by its handle to reorder, or focus a handle and press \\u2191 / \\u2193. '
         + (grouped ? 'Each provider keeps its own order, so a card moves only among its provider\\u2019s cards. ' : '')
-        + 'The order is saved, and drives <a href="/settings" style="color:var(--accent)">Priority routing</a> \\u2014 the pool drains from the top.' + seats + '</div>'
+        + 'The order is saved, and <a href="/settings" style="color:var(--accent)">routing</a> goes through it from the top.' + seats + '</div>'
       : '<div class="order-note locked">Order is pinned by the <code>MERIDIAN_PROFILE_ORDER</code> environment variable. Unset it to reorder from here.' + seats + '</div>';
   }
 

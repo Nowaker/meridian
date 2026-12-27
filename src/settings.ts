@@ -24,6 +24,7 @@ import type { ClaudeExecutableMode } from "./proxy/claudeExecutablePreference"
 import type { PageLayout } from "./telemetry/pageLayout"
 import type { ForcedProfile } from "./proxy/forcedProfile"
 import type { AccountLimitsMap } from "./proxy/accountLimits"
+import type { RoutingStrategies } from "./proxy/routingStrategy"
 
 /**
  * Resolve the settings file path.
@@ -108,9 +109,13 @@ export interface MeridianSettings {
   usageReserves?: UsageReserveMap
   /**
    * `active+priority`: whether each session keeps a home account of its own
-   * (proxy/sessionPlacement.ts). Unset is on. MERIDIAN_SESSION_PLACEMENT wins.
+   * (proxy/sessionPlacement.ts). `routingStrategy.claude` says the same with a
+   * third choice and wins; false here reads as `round-robin`, true as
+   * `balanced`. MERIDIAN_SESSION_PLACEMENT wins over both.
    */
   sessionPlacement?: boolean
+  /** How each provider's accounts share the work (proxy/routingStrategy.ts). Unset is `automatic`. */
+  routingStrategy?: RoutingStrategies
   /**
    * The longest a session may wait for its account's five hours to renew, in
    * minutes, 0 to 20 (proxy/renewalWait.ts). Unset is 10, 0 never waits.

@@ -12,6 +12,7 @@ import { resolveModelPricing } from "../telemetry/pricing"
 import type { UsageStep } from "../telemetry/types"
 import type { AccountLimit } from "./accountLimits"
 import type { RestingPlace } from "./renewalWait"
+import type { MoveFigures } from "./routingStrategy"
 import {
   requestSize, SessionAdmission,
   type AccountView, type AdmissionAccount, type AdmissionWindow, type Outlook, type Placement, type SessionOutlook, type TokenCounts,
@@ -179,6 +180,13 @@ export class SessionPlacement {
   outlook(accounts: readonly string[], now: number): Outlook {
     const { factsOf } = this.read({ reserves: true, limits: true })
     return this.admission.outlook(accounts.map(id => this.account(id, factsOf(id))), now)
+  }
+
+  /** Moving everything once, against the smallest of the named accounts; null without one. */
+  moveFigures(accounts: readonly string[], now: number): MoveFigures | null {
+    const { factsOf } = this.read({ reserves: true, limits: true })
+    const smallest = this.admission.smallest(accounts.map(id => this.account(id, factsOf(id))), now)
+    return smallest ? { ...this.admission.movingAll(now), ...smallest } : null
   }
 
   sessionOutlook(sessionId: string): SessionOutlook | undefined {
