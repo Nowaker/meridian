@@ -7,6 +7,7 @@
  * response stand in. Neither path refreshes a token. No credential field of a
  * seat reaches this module's output.
  */
+import { isCacheKeepaliveMetric } from "../../telemetry/percentiles"
 import type { ProviderUsage } from '../../telemetry/providerView'
 import type { RequestMetric } from '../../telemetry/types'
 import type { CodexUsageResponse } from '../codex/types'
@@ -55,7 +56,7 @@ export function chatGptProvider(input: {
   models: ChatGptModelCatalogView
 }): ProviderUsage {
   const { source, observed, usage, recent } = input
-  const turns = recent.filter(metric => metric.adapter === CHATGPT_ADAPTER)
+  const turns = recent.filter(metric => metric.adapter === CHATGPT_ADAPTER && !isCacheKeepaliveMetric(metric))
   const usageById = new Map((usage?.entries ?? []).map(entry => [entry.id, entry]))
   return {
     id: 'chatgpt',

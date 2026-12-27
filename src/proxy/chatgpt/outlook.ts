@@ -57,15 +57,17 @@ export interface ChatGptTurn {
   readonly model: string
   readonly tokens: TokenCounts
   readonly at: number
+  /** A keepalive beat: it spends, and the session's cache lives on. */
+  readonly keepalive?: boolean
 }
 
 export class ChatGptOutlook {
   private readonly ledger = new SessionAdmission({}, seatUnitsPerPoint)
   private watchedSince: number | undefined
 
-  served({ account, sessionId, model, tokens, at }: ChatGptTurn): void {
+  served({ account, sessionId, model, tokens, at, keepalive }: ChatGptTurn): void {
     this.ledger.observeStep({
-      key: sessionId === undefined ? null : `chatgpt:${sessionId}`, account, at, model, tokens,
+      key: sessionId === undefined ? null : `chatgpt:${sessionId}`, account, at, model, tokens, keepalive,
       units: chatGptUnits(model, tokens, at), cacheTtlMs: CHATGPT_CACHE_MS,
     })
   }
@@ -74,7 +76,7 @@ export class ChatGptOutlook {
   restore(steps: readonly UsageStep[], accountOf: (profileId: string) => string): void {
     for (const step of steps) {
       this.served({
-        account: accountOf(step.profileId), sessionId: step.clientSessionId, model: step.model, at: step.timestamp,
+        account: accountOf(step.profileId), sessionId: step.clientSessionId, model: step.model, at: step.timestamp, keepalive: step.keepalive,
         tokens: { input: step.inputTokens, output: step.outputTokens, cacheRead: step.cacheReadInputTokens, cacheWrite: step.cacheCreationInputTokens },
       })
     }

@@ -1439,6 +1439,26 @@ When it is on:
 - Shutdown and drain stop new keepalives, abort a running one and wait for its
   Claude Code process to exit, like any other request.
 
+#### ChatGPT conversations
+
+The same switch keeps ChatGPT conversations warm. OpenAI drops an idle
+conversation's cache after about 30 minutes, so Meridian sends its last request
+again after 25 minutes and once more after another 25, with one short line
+added. After that the cache is allowed to expire: `maxBeats` counts up to two
+here.
+
+- Only a main OpenCode conversation with more than ten answered requests and
+  at least 50,000 tokens is kept warm, never a subagent's.
+- It always uses the seat that answered last and the same service tier. It is
+  skipped while that seat takes no work, is at its usage reserve or has spent
+  its plan, and it never spends credits.
+- The last request of each such conversation stays in memory, 200 MB together
+  at most. Nothing is written to disk.
+
+`GET /settings/api/cache-keepalive` shows under `chatgpt` how many
+conversations are kept, their size, and how many keepalives found the cache,
+missed it or failed since the start.
+
 #### Client-requested beats
 
 With `MERIDIAN_CACHE_KEEPALIVE=client` (or `"cacheKeepalive": "client"`),

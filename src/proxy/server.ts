@@ -24,11 +24,12 @@ import { startRenewalSchedule } from './chatgpt/owned'
 import { startResetSchedule } from './chatgpt/resetScheduler'
 import { ChatGptTurnLedger, chatGptTokenFields, createChatGptAdmission, createChatGptParityBackend, createUnpricedModelWarning, decorateChatGptTurn, type ChatGptTurnNotes } from './chatgpt/parity'
 import { BURN_SPARSE_WINDOW_MS, creditBurn } from './chatgpt/creditRates'
+import { ChatGptKeepalive, keepableConversation, type KeepableTurn, type PingReport } from './chatgpt/keepalive'
 import { ChatGptOutlook, type SeatReading } from './chatgpt/outlook'
 import { chatGptFeatureCapabilities, effectiveCreditsPolicy, forcedReasoningSummary, getChatGptFeatures, resetAutoRedeemSettings, resetChatGptFeatures, updateChatGptFeatures, validateChatGptFeatureUpdate } from './chatgpt/features'
 import { resolveModelPricing } from '../telemetry/pricing'
 import { getPricingOverrides } from '../telemetry/pricingStore'
-import { computeSummary } from '../telemetry/percentiles'
+import { computeSummary, isCacheKeepaliveMetric } from '../telemetry/percentiles'
 import { CATALOG_CLIENT_VERSION, chatGptModelList, createChatGptModelCatalog, type CatalogModel } from './chatgpt/catalog'
 import { createHash } from 'node:crypto'
 import { claudeReturnEvidence, isExactClaudeWireModel, routeAvailability } from './routeAvailability'
@@ -74,6 +75,7 @@ import { StageClock, acceptRequestId, currentStageClock, formatFirstTokenTiming,
 import { describeLoadWindow, processLoad } from "./processLoad"
 import { stageWaitMs, upstreamStartMs, upstreamTtftMs } from "../telemetry/stages"
 import {
+  CACHE_KEEPALIVE_SOURCE,
   CacheKeepaliveScheduler,
   cacheKeepaliveAccountBlock,
   PROMPT_CACHE_TTL_MS,
@@ -14359,7 +14361,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     creditsPolicy: (seat) => effectiveCreditsPolicy(getChatGptFeatures(), seat),
     creditState: (seat) => chatGptCreditState(seat),
     creditBurn: () => creditBurn(
-      telemetryStore.getRecent({ limit: 100_000, since: Date.now() - BURN_SPARSE_WINDOW_MS }).filter(metric => metric.adapter === CHATGPT_ADAPTER),
+      telemetryStore.getRecent({ limit: 100_000, since: Date.now() - BURN_SPARSE_WINDOW_MS }).filter(metric => metric.adapter === CHATGPT_ADAPTER && !isCacheKeepaliveMetric(metric)),
       Date.now(),
       (model, reason) => {
         if (unpricedCreditModels.has(model)) return
@@ -14569,14 +14571,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const chatGptOutlook = new ChatGptOutlook()
   let chatGptWatchedAt = 0
   /** The seats ordinary work may use now. */
-  const openChatGptSeats = (seats: ReadonlyMap<string, SeatReading>): SeatReading[] => {
+  const openChatGptProfiles = (): ChatGptProfile[] => {
     const route = chatGptProfiles?.route(undefined, "work")
     if (route?.kind !== "pool" || !chatGptProfiles || !chatGptBackend) return []
     const benched = new Set(chatGptExhaustion.snapshot().map(mark => mark.id))
     // Most Codex models refuse a free seat.
     return chatGptProfiles.profiles().filter(({ seat, eligible, planTier }) => eligible && planTier !== "free" && !benched.has(seat) && !route.excluded.has(seat)
       && chatGptProfiles.loginState(seat) !== "needs_login" && !chatGptBackend.seatCreditState(seat).planSpent && chatGptBackend.reserveHold(seat) === null)
-      .flatMap(({ seat }) => seats.get(seat) ?? [])
   }
   /** Every seat's newest known windows, noted for the outlook. Never fetches. */
   const watchChatGptSeats = (now: number): ReadonlyMap<string, SeatReading> => {
@@ -14597,10 +14598,51 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** How long the seats can go on. Asking also has their usage read again where that is due, for the next answer. */
   const chatGptHoursLeft = (now: number): Outlook => {
     if (!chatGptProfiles || !chatGptEnabled()) return { hoursLeft: null, atLeast: false, unknownBecause: "not_measured_yet", unmeasured: [] }
-    const open = openChatGptSeats(watchChatGptSeats(now))
+    const seats = watchChatGptSeats(now)
+    const open = openChatGptProfiles().flatMap(({ seat }) => seats.get(seat) ?? [])
     void refreshChatGptUsage()
     if (open.some(({ reading }) => now - (reading.fetchedAt ?? 0) > PUSHED_OUTLOOK_READ_MS)) refreshPushedChatGptUsage(now)
     return chatGptOutlook.outlook(open, now)
+  }
+
+  /** Prompt-cache keepalive of ChatGPT conversations (chatgpt/SPEC.md), on the one switch there is. */
+  const chatGptKeepalive = chatGptSource ? new ChatGptKeepalive({
+    enabled: cacheKeepaliveEnabled,
+    autoBeats: () => cacheKeepaliveMode() === "auto",
+    maxBeats: () => cacheKeepaliveInForce().maxBeats,
+    ping: async (kept, signal) => draining || !chatGptBackend || !openChatGptProfiles().some(({ seat }) => seat === kept.seat)
+      ? { sent: false, reason: "seat_closed" } : chatGptBackend.keepWarm(kept, signal),
+    sent: report => recordChatGptBeat(report),
+  }) : undefined
+  /** The turn a request of a conversation that may be kept warm belongs to. */
+  const keepableTurns = new WeakMap<Context, KeepableTurn>()
+  /** A beat costs what it costs and is no turn: a telemetry row of its own kind, as Claude's. */
+  const recordChatGptBeat = ({ kept, result, found, startedAt }: PingReport): void => {
+    const at = Date.now()
+    const profileId = chatGptProfiles?.profileIdFor(kept.seat) ?? kept.seat
+    const { usage, error } = result
+    const tokens = usage ? chatGptTokenFields(usage) : undefined
+    if (tokens) {
+      chatGptOutlook.served({
+        account: profileId, sessionId: kept.sessionId, model: kept.model, at: startedAt, keepalive: true,
+        tokens: { input: tokens.inputTokens, output: tokens.outputTokens, cacheRead: tokens.cacheReadInputTokens, cacheWrite: tokens.cacheCreationInputTokens },
+      })
+    }
+    telemetryStore.record({
+      requestId: randomUUID(), clientSessionId: kept.sessionId, timestamp: at, adapter: CHATGPT_ADAPTER,
+      requestSource: CACHE_KEEPALIVE_SOURCE, client: { name: "meridian" }, purpose: "keepalive",
+      model: result.model ?? kept.model, requestModel: kept.model, profileId,
+      mode: "stream", isResume: false, isPassthrough: true,
+      // As with Claude's: 200 when usage came back, and no error status for a client nobody answered.
+      status: usage ? 200 : 0, error,
+      queueWaitMs: 0, proxyOverheadMs: 0, ttfbMs: null, upstreamDurationMs: at - startedAt, totalDurationMs: at - startedAt,
+      contentBlocks: 0, textEvents: 0,
+      ...tokens,
+      cacheHitRate: usage && usage.inputTokens > 0 ? usage.cachedInputTokens / usage.inputTokens : undefined,
+    })
+    const outcome = found ? "found" : usage ? "missed" : `failed (${error ?? "no usage"}, ${result.status})`
+    claudeLog("cache_keepalive.sent", { provider: "chatgpt", sessionId: kept.sessionId, profile: profileId, outcome, cachedInputTokens: usage?.cachedInputTokens, inputTokens: usage?.inputTokens })
+    plog(`[PROXY] KEEPALIVE chatgpt:${kept.sessionId} seat=${profileId} model=${kept.model} cache ${outcome}${usage ? ` in=${usage.inputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens}` : ""}`)
   }
 
   const recordChatGptTurn = (event: ChatGptTurnEvent, notes: ChatGptTurnNotes | undefined): void => {
@@ -14736,6 +14778,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       })
     },
     reasoningSummary: () => forcedReasoningSummary(getChatGptFeatures()),
+    // A Fallback Model answered with another model, whose cache the next turn does not read.
+    served: (request, context) => { if (!chatGptBodyOverrides.has(context)) keepableTurns.get(context)?.served(request) },
     planWindows: (seat) => {
       const entry = chatGptUsage?.entries.find(candidate => candidate.id === seat)
       return entry && entry.fetchedAt !== null ? { windows: entry.windows, at: entry.fetchedAt } : null
@@ -15086,7 +15130,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const clientSessionId = adapter.getClientSessionId?.(c, body) ?? adapterKey
       ?? resolveCodexThreadIdentity(body ?? {}, c.req.header("x-codex-turn-metadata")).threadId
       ?? readClientSessionId(c.req.raw.headers)
-    return { key, parent: key ? adapter.getParentSessionId?.(c, body) : undefined, clientSessionId }
+    return { key, parent: key ? adapter.getParentSessionId?.(c, body) : undefined, clientSessionId, body }
   }
 
   const dispatchUpstream = async (c: Context, endpoint: UpstreamEndpoint, route: string) => {
@@ -15150,6 +15194,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       let treeEntry: SessionTreeRegistration | undefined
       const complete = () => {
         c.req.raw.signal.removeEventListener("abort", abort)
+        keepableTurns.get(c)?.ended()
         upstreamSignals.delete(c)
         activeRequestAborts.delete(controller)
         treeEntry?.release()
@@ -15168,6 +15213,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           parentKey: session.parent,
           abort: (reason) => controller.abort(reason),
         }) : undefined
+        // Work pinned to a seat, a warm and a loaner tier go their own ways.
+        const conversation = endpoint === "responses" && !tier && !isMeridianWarm(c.req.raw.headers) && c.req.header("x-meridian-profile") === undefined
+          ? keepableConversation(c.req.raw.headers, session.body) : undefined
+        if (conversation?.turn && chatGptKeepalive) keepableTurns.set(c, chatGptKeepalive.turnStarted(conversation.sessionId))
+        else if (conversation) chatGptKeepalive?.forget(conversation.sessionId)
         const response = await backend.handle({
           context: c, endpoint, route, clientSessionId: session.clientSessionId,
           meridianWarm: isMeridianWarm(c.req.raw.headers),
@@ -15254,9 +15304,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: "Session key is required", recovery: recoveryFor("invalid_request") }), 400)
     }
     if (cacheKeepaliveMode() !== "client") return c.json({ session: key, outcome: "disabled" })
-    const trackedKeys = cacheKeepalive.keysForSession(key)
-    if (trackedKeys.length === 0) return c.json({ session: key, outcome: "untracked" })
-    const outcomes = await Promise.all(trackedKeys.map((trackedKey) => cacheKeepalive.beatNow(trackedKey)))
+    const outcomes = await Promise.all([cacheKeepalive, chatGptKeepalive].flatMap(keepalive =>
+      keepalive?.keysForSession(key).map(trackedKey => keepalive.beatNow(trackedKey)) ?? []))
+    if (outcomes.length === 0) return c.json({ session: key, outcome: "untracked" })
     const outcome = outcomes.find((value) => value === "reached") ?? outcomes[0]
     return c.json({ session: key, outcome })
   })
@@ -15918,8 +15968,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   app.get("/settings/api/claude-executable", (c) => executableSettings(c.req.raw))
   app.put("/settings/api/claude-executable", (c) => executableSettings(c.req.raw))
 
-  app.get("/settings/api/cache-keepalive", (c) => cacheKeepaliveSettingsResponse(c.req.raw, plog))
-  app.put("/settings/api/cache-keepalive", (c) => cacheKeepaliveSettingsResponse(c.req.raw, plog))
+  const chatGptKeepaliveStatus = chatGptKeepalive && (() => chatGptKeepalive.status())
+  app.get("/settings/api/cache-keepalive", (c) => cacheKeepaliveSettingsResponse(c.req.raw, plog, chatGptKeepaliveStatus))
+  app.put("/settings/api/cache-keepalive", (c) => cacheKeepaliveSettingsResponse(c.req.raw, plog, chatGptKeepaliveStatus))
 
   app.get("/settings/api/transcripts", (c) => transcriptRetentionSettingsResponse(c.req.raw, plog))
   app.put("/settings/api/transcripts", (c) => transcriptRetentionSettingsResponse(c.req.raw, plog))
@@ -19651,7 +19702,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
 
   const bookkeepingHandle = retainProxyBookkeeping()
-  const getInFlightCount = () => inFlightRequests + cacheKeepalive.inFlight + pendingControlOperations + pendingProviderRequests + (antigravity?.getInFlightCount?.() ?? 0)
+  const getInFlightCount = () => inFlightRequests + cacheKeepalive.inFlight + (chatGptKeepalive?.inFlight ?? 0) + pendingControlOperations + pendingProviderRequests + (antigravity?.getInFlightCount?.() ?? 0)
   const beginDrain = () => {
     if (draining) return
     draining = true
@@ -19660,6 +19711,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     admissionHold.end("shutdown")
     cacheKeepalive.stop()
     void turnFenceRecovery.close()
+    chatGptKeepalive?.stop()
     antigravity?.beginDrain?.()
     // Closes the sign-in listener and tells relays to stop forwarding to it.
     chatGptLoginClosed = chatGptLogin?.close()
@@ -19709,7 +19761,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     },
     getInFlightCount,
     sweepSessionGc,
-    tickCacheKeepalive: () => cacheKeepalive.tick(),
+    tickCacheKeepalive: () => {
+      cacheKeepalive.tick()
+      chatGptKeepalive?.tick()
+    },
     ...(chatGptSource && ownChatGptSource ? { chatGpt: {
       mode: chatGptSource.mode,
       accounts: () => chatGptSource.seats().length,
@@ -19788,7 +19843,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // Reading plan sizes opens every login, which an instance without placement does not do at its start.
     if (placementOn()) refreshPlanWeights()
     const seats = chatGptProfiles?.profiles() ?? []
-    chatGptOutlook.restore(telemetryStore.getUsageSteps(Date.now() - SPEND_HISTORY_MS, "chatgpt"), id => findChatGptProfile(seats, id)?.id ?? id)
+    const chatGptSteps = telemetryStore.getUsageSteps(Date.now() - SPEND_HISTORY_MS, "chatgpt")
+    chatGptKeepalive?.restore(chatGptSteps)
+    chatGptOutlook.restore(chatGptSteps, id => findChatGptProfile(seats, id)?.id ?? id)
     plog(`[PROXY] PLACEMENT homes read back from ${steps.length} answered requests`)
   })
   benchedQuotaRefreshers.set(proxyServer, benchedQuotaRefresh)
