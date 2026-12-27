@@ -282,7 +282,52 @@ export interface ModelExhaustionEntry extends ExhaustionEntry {
   modelFamily: ClaudeModelFamily
 }
 
-type Mark = { until: number; reason: string }
+export interface ExhaustionMarkOptions {
+  /** When the refusal/exhaustion behind this mark was observed (epoch ms). Defaults to tracker clock. */
+  markedAt?: number
+  /** Known offending usage bucket(s) (e.g. ["seven_day"], ["five_hour"], ["seven_day_fable"]). Empty means unknown. */
+  buckets?: readonly string[]
+  /** When each offending bucket was to renew, where the refusal or a reading said so (epoch ms). */
+  bucketResets?: Readonly<Record<string, number>>
+  /** True only when the mark comes from a quota refusal eligible for usage-based recovery. */
+  quota?: boolean
+  /** No usage reading may end this mark, because one just did and the account was refused again. */
+  final?: boolean
+}
+
+export interface ExhaustionMarkIdentity {
+  readonly token: number
+  readonly markedAt: number
+}
+
+export interface ExhaustionMarkDetail extends ExhaustionEntry {
+  markedAt: number
+  buckets: readonly string[]
+  bucketResets: Readonly<Record<string, number>>
+  quota: boolean
+  final: boolean
+  /** Latest expiry of any overlapping non-quota refusal recorded while this mark was live. */
+  nonQuotaUntil: number | null
+  /** Latest expiry of any overlapping unidentified quota refusal (empty buckets) recorded while this mark was live. */
+  unidentifiedQuotaUntil: number | null
+}
+
+export interface ModelExhaustionMarkDetail extends ExhaustionMarkDetail {
+  modelFamily: ClaudeModelFamily
+}
+
+type Mark = {
+  token: number
+  until: number
+  reason: string
+  markedAt: number
+  buckets: string[]
+  bucketResets: Readonly<Record<string, number>>
+  quota: boolean
+  final: boolean
+  nonQuotaUntil: number | null
+  unidentifiedQuotaUntil: number | null
+}
 
 /**
  * In-memory per-profile exhaustion marks with expiry. Deliberately not
@@ -298,23 +343,70 @@ type Mark = { until: number; reason: string }
 export class ProfileExhaustion {
   private readonly marks = new Map<string, Mark>()
   private readonly modelMarks = new Map<string, Map<ClaudeModelFamily, Mark>>()
+  /** When a usage reading last ended a mark of the profile ahead of its time. */
+  private readonly endedEarlyAt = new Map<string, number>()
+  private nextToken = 0
   constructor(private readonly now: () => number = Date.now) {}
 
-  mark(id: string, until: number, reason: string): void {
-    const existing = this.marks.get(id)
-    if (existing && existing.until >= until) return
-    this.marks.set(id, { until, reason })
+  mark(id: string, until: number, reason: string, opts?: ExhaustionMarkOptions): void {
+    this.marks.set(id, this.mergeMark(id, this.marks.get(id), until, reason, opts))
   }
 
-  markModel(id: string, family: ClaudeModelFamily, until: number, reason: string): void {
+  markModel(id: string, family: ClaudeModelFamily, until: number, reason: string, opts?: ExhaustionMarkOptions): void {
     let families = this.modelMarks.get(id)
     if (!families) {
       families = new Map()
       this.modelMarks.set(id, families)
     }
-    const existing = families.get(family)
-    if (existing && existing.until >= until) return
-    families.set(family, { until, reason })
+    families.set(family, this.mergeMark(id, families.get(family), until, reason, opts))
+  }
+
+  /** Identity of the live profile-wide mark, if any. Never exposed on HTTP routes. */
+  markIdentity(id: string): ExhaustionMarkIdentity | undefined {
+    if (!this.live(this.marks, id)) return undefined
+    const entry = this.marks.get(id)!
+    return { token: entry.token, markedAt: entry.markedAt }
+  }
+
+  /** Identity of the live model-scoped mark, if any. Never exposed on HTTP routes. */
+  modelMarkIdentity(id: string, family: ClaudeModelFamily): ExhaustionMarkIdentity | undefined {
+    const families = this.modelMarks.get(id)
+    if (!families || !this.live(families, family)) return undefined
+    const entry = families.get(family)!
+    return { token: entry.token, markedAt: entry.markedAt }
+  }
+
+  /** Refine a profile-wide mark only if the exact captured mark is still live, or absent when `expected` is `null`. */
+  markIfMatching(
+    id: string,
+    expected: ExhaustionMarkIdentity | null,
+    until: number,
+    reason: string,
+    opts?: ExhaustionMarkOptions,
+  ): boolean {
+    const current = this.markIdentity(id)
+    if (expected === null) {
+      if (current) return false
+    } else if (!current || current.token !== expected.token || current.markedAt !== expected.markedAt) {
+      return false
+    }
+    this.mark(id, until, reason, opts)
+    return true
+  }
+
+  /** Refine a model-scoped mark only if the exact captured mark is still live. */
+  markModelIfMatching(
+    id: string,
+    family: ClaudeModelFamily,
+    expected: ExhaustionMarkIdentity,
+    until: number,
+    reason: string,
+    opts?: ExhaustionMarkOptions,
+  ): boolean {
+    const current = this.modelMarkIdentity(id, family)
+    if (!current || current.token !== expected.token || current.markedAt !== expected.markedAt) return false
+    this.markModel(id, family, until, reason, opts)
+    return true
   }
 
   /** Whether a request for `family` must skip this profile. Without a family only profile-wide marks count. */
@@ -331,6 +423,33 @@ export class ProfileExhaustion {
   forget(id: string): void {
     this.marks.delete(id)
     this.modelMarks.delete(id)
+    this.endedEarlyAt.delete(id)
+  }
+
+  /** Whether any mark, for all models or for one family, is live. */
+  isBenched(id: string): boolean {
+    return this.snapshot().some(mark => mark.id === id) || this.modelSnapshot().some(mark => mark.id === id)
+  }
+
+  /** End one mark on the word of a usage reading. A refusal soon after makes the next mark final. */
+  endEarly(id: string, family?: ClaudeModelFamily): void {
+    if (family === undefined) this.forgetProfileWide(id)
+    else this.forgetModel(id, family)
+    this.endedEarlyAt.set(id, this.now())
+  }
+
+  /** Whether a usage reading ended a mark of this profile within the last ten minutes. */
+  endedEarly(id: string): boolean {
+    const at = this.endedEarlyAt.get(id)
+    if (at === undefined) return false
+    if (this.now() - at < EARLY_END_PROBATION_MS) return true
+    this.endedEarlyAt.delete(id)
+    return false
+  }
+
+  /** Clear only the profile-wide mark, preserving independent per-model marks. */
+  forgetProfileWide(id: string): void {
+    this.marks.delete(id)
   }
 
   forgetModel(id: string, family: ClaudeModelFamily): void {
@@ -362,6 +481,113 @@ export class ProfileExhaustion {
     return out
   }
 
+  /** Live profile-wide marks with internal recovery metadata. Never exposed on HTTP routes. */
+  detailSnapshot(): ExhaustionMarkDetail[] {
+    const out: ExhaustionMarkDetail[] = []
+    for (const [id, entry] of this.marks) {
+      if (entry.until <= this.now()) { this.marks.delete(id); continue }
+      out.push({
+        id,
+        until: entry.until,
+        reason: entry.reason,
+        markedAt: entry.markedAt,
+        buckets: [...entry.buckets],
+        bucketResets: entry.bucketResets,
+        quota: entry.quota,
+        final: entry.final,
+        nonQuotaUntil: entry.nonQuotaUntil,
+        unidentifiedQuotaUntil: entry.unidentifiedQuotaUntil,
+      })
+    }
+    return out
+  }
+
+  /** Live model-scoped marks with internal recovery metadata. Never exposed on HTTP routes. */
+  modelDetailSnapshot(): ModelExhaustionMarkDetail[] {
+    const out: ModelExhaustionMarkDetail[] = []
+    for (const [id, families] of this.modelMarks) {
+      for (const [modelFamily, entry] of families) {
+        if (entry.until <= this.now()) { families.delete(modelFamily); continue }
+        out.push({
+          id,
+          modelFamily,
+          until: entry.until,
+          reason: entry.reason,
+          markedAt: entry.markedAt,
+          buckets: [...entry.buckets],
+          bucketResets: entry.bucketResets,
+          quota: entry.quota,
+          final: entry.final,
+          nonQuotaUntil: entry.nonQuotaUntil,
+          unidentifiedQuotaUntil: entry.unidentifiedQuotaUntil,
+        })
+      }
+      if (families.size === 0) this.modelMarks.delete(id)
+    }
+    return out
+  }
+
+  private mergeMark(id: string, existing: Mark | undefined, until: number, reason: string, opts?: ExhaustionMarkOptions): Mark {
+    const now = this.now()
+    const live = existing && existing.until > now ? existing : undefined
+    const markedAt = opts?.markedAt ?? now
+    const quota = opts?.quota ?? false
+    const buckets = opts?.buckets ? [...new Set(opts.buckets.filter(Boolean))] : []
+    const bucketResets = quota ? { ...live?.bucketResets, ...opts?.bucketResets } : live?.bucketResets ?? {}
+    const final = (live?.final ?? false) || (quota && ((opts?.final ?? false) || this.endedEarly(id)))
+    const isUnidentifiedQuota = quota && buckets.length === 0
+    const liveNonQuotaUntil = live?.nonQuotaUntil !== null && live?.nonQuotaUntil !== undefined && live.nonQuotaUntil > now
+      ? live.nonQuotaUntil
+      : null
+    const nonQuotaUntil = quota
+      ? liveNonQuotaUntil
+      : Math.max(liveNonQuotaUntil ?? 0, until)
+    const liveUnidentifiedQuotaUntil = live?.unidentifiedQuotaUntil !== null
+      && live?.unidentifiedQuotaUntil !== undefined
+      && live.unidentifiedQuotaUntil > now
+      ? live.unidentifiedQuotaUntil
+      : null
+    const unidentifiedQuotaUntil = isUnidentifiedQuota
+      ? Math.max(liveUnidentifiedQuotaUntil ?? 0, until)
+      : liveUnidentifiedQuotaUntil
+    if (live && live.until >= until) {
+      const mergedBuckets = live.quota && quota && buckets.length > 0
+        ? [...new Set([...live.buckets, ...buckets])]
+        : live.buckets
+      const nextMarkedAt = live.quota && quota && opts?.markedAt !== undefined
+        ? Math.max(live.markedAt, markedAt)
+        : live.markedAt
+      return {
+        ...live,
+        token: ++this.nextToken,
+        markedAt: nextMarkedAt,
+        buckets: mergedBuckets,
+        bucketResets,
+        final,
+        nonQuotaUntil,
+        unidentifiedQuotaUntil,
+      }
+    }
+    const mergedBuckets = live?.quota && quota && live.buckets.length > 0
+      ? [...new Set([...live.buckets, ...buckets])]
+      : buckets
+    const nextMarkedAt = live?.quota && quota
+      ? Math.max(live.markedAt, markedAt)
+      : markedAt
+    return {
+      token: ++this.nextToken,
+      until,
+      reason,
+      markedAt: nextMarkedAt,
+      buckets: quota ? mergedBuckets : [],
+      bucketResets,
+      quota,
+      final,
+      nonQuotaUntil,
+      unidentifiedQuotaUntil,
+    }
+  }
+
   private live<K>(marks: Map<K, Mark>, key: K): boolean {
     const entry = marks.get(key)
     if (!entry) return false
@@ -371,6 +597,130 @@ export class ProfileExhaustion {
     }
     return true
   }
+}
+
+export interface QuotaRecoveryWindow {
+  type: string
+  utilization: number | null
+  resetsAt: number | null
+}
+
+export interface QuotaRecoverySdkEntry {
+  rateLimitType?: string
+  status?: string
+  utilization?: number | null
+  resetsAt?: number
+  observedAt: number
+}
+
+export interface QuotaMarkRecoveryInput {
+  mark: Omit<ExhaustionMarkDetail, "id" | "reason">
+  /** True for a per-model weekly mark; false for a profile-wide mark. */
+  modelScoped: boolean
+  windows: readonly QuotaRecoveryWindow[]
+  /** Observation timestamp of the fresh OAuth reading (epoch ms). */
+  observedAt: number
+  stale?: boolean
+  weeklyReservePercent?: number
+  sdkEntries: readonly QuotaRecoverySdkEntry[]
+  now: number
+}
+
+const ACCOUNT_WIDE_QUOTA_WINDOWS: readonly string[] = ["five_hour", "seven_day"]
+/** Readings lag and are rounded, so an account can be refused at a reading just below 100%. */
+const EARLY_END_MAX_UTILIZATION = 0.95
+/** Two readings of one window name its end up to a second apart; a renewed window ends hours later. */
+const WINDOW_RENEWED_MS = 10 * 60_000
+const EARLY_END_PROBATION_MS = 10 * 60_000
+const BENCHED_REFRESH_EXPIRY_MARGIN_MS = 60_000
+
+/** The windows that have to show room before a quota mark may end early: the refused ones, or both account windows when a refusal named none. */
+export function quotaMarkWindows(mark: Pick<ExhaustionMarkDetail, "buckets" | "unidentifiedQuotaUntil">, now: number): string[] {
+  const unidentified = mark.unidentifiedQuotaUntil !== null && mark.unidentifiedQuotaUntil > now
+  return [...new Set([...mark.buckets, ...(unidentified ? ACCOUNT_WIDE_QUOTA_WINDOWS : [])])]
+}
+
+/**
+ * Whether a fresh usage reading ends a live quota mark ahead of its time
+ * (profiles-routing spec, "A fresh usage reading may end a quota bench"). Pure.
+ */
+export function canClearQuotaMarkFromUsage(input: QuotaMarkRecoveryInput): boolean {
+  const { mark, modelScoped, windows, observedAt, stale, weeklyReservePercent, sdkEntries, now } = input
+  if (stale || !mark.quota || mark.final || mark.until <= now) return false
+  if (mark.nonQuotaUntil !== null && mark.nonQuotaUntil > now) return false
+  if (!Number.isFinite(observedAt) || observedAt <= mark.markedAt) return false
+
+  const byType = new Map(windows.map(w => [w.type, w]))
+  const utilizationOf = (type: string): number | null => {
+    const value = byType.get(type)?.utilization
+    return typeof value === "number" && Number.isFinite(value) ? value : null
+  }
+  const hasRoom = (type: string): boolean => {
+    const utilization = utilizationOf(type)
+    if (utilization === null || utilization >= 1) return false
+    if (utilization <= EARLY_END_MAX_UTILIZATION) return true
+    const refusedUntil = mark.bucketResets[type]
+    const resetsAt = byType.get(type)?.resetsAt ?? null
+    return refusedUntil !== undefined && resetsAt !== null && resetsAt - refusedUntil > WINDOW_RENEWED_MS
+  }
+
+  const refused = quotaMarkWindows(mark, now)
+  if (refused.length === 0 || !refused.every(hasRoom)) return false
+  if (
+    refused.includes(WEEKLY_RESERVE_WINDOW)
+    && typeof weeklyReservePercent === "number"
+    && weeklyReservePercent > 0
+    && weeklyReservePercent < 100
+    && (utilizationOf(WEEKLY_RESERVE_WINDOW) ?? 1) >= 1 - weeklyReservePercent / 100
+  ) return false
+
+  if (!modelScoped) {
+    for (const type of ACCOUNT_WIDE_QUOTA_WINDOWS) {
+      const resetsAt = byType.get(type)?.resetsAt ?? null
+      if ((utilizationOf(type) ?? 0) >= 1 && (resetsAt === null || resetsAt > now)) return false
+    }
+  }
+
+  // `overageStatus` is not looked at: it says Extra Usage is off, as it is on
+  // most accounts, and nothing about the plan's own allowance.
+  return !sdkEntries.some(entry => {
+    const type = entry.rateLimitType
+    const rejected = (entry.status === "rejected" || (entry.utilization ?? 0) >= 1)
+      && (entry.resetsAt === undefined || entry.resetsAt > now)
+    if (!rejected) return false
+    // An event without a type is about the account.
+    const about = type === undefined ? ACCOUNT_WIDE_QUOTA_WINDOWS : [type]
+    if (!about.some(window => refused.includes(window) || (!modelScoped && ACCOUNT_WIDE_QUOTA_WINDOWS.includes(window)))) return false
+    // The reading outranks an older event about windows it shows.
+    return entry.observedAt >= observedAt || about.some(window => utilizationOf(window) === null)
+  })
+}
+
+/**
+ * Profiles with a live, identified quota bench mark old enough to warrant a
+ * low-rate background usage refresh. Pure.
+ */
+export function eligibleBenchedRefreshIds(
+  exhaustion: ProfileExhaustion,
+  now: number,
+  minAgeMs: number,
+  lastAttemptAt: ReadonlyMap<string, number>,
+): string[] {
+  const eligible = new Set<string>()
+  const consider = (mark: ExhaustionMarkDetail) => {
+    if (!mark.quota || mark.final) return
+    if (mark.nonQuotaUntil !== null && mark.nonQuotaUntil > now) return
+    if (mark.unidentifiedQuotaUntil !== null && mark.unidentifiedQuotaUntil > now) return
+    if (mark.buckets.length === 0) return
+    if (mark.until <= now + BENCHED_REFRESH_EXPIRY_MARGIN_MS) return
+    if (now - mark.markedAt < minAgeMs) return
+    const last = lastAttemptAt.get(mark.id)
+    if (last !== undefined && now - last < minAgeMs) return
+    eligible.add(mark.id)
+  }
+  for (const mark of exhaustion.detailSnapshot()) consider(mark)
+  for (const mark of exhaustion.modelDetailSnapshot()) consider(mark)
+  return [...eligible]
 }
 
 /**

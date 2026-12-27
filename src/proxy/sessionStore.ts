@@ -28,6 +28,15 @@ import {
   type StoreDatabase,
   type WriteOp,
 } from "./session/storeDatabase"
+import type {
+  PriorityRecoveryStateLookupResult,
+  RecoverPriorityPublicationRollbackOptions,
+} from "./session/bookkeeping/storeTypes"
+export type {
+  PriorityRecoveryStateLookupResult,
+  PriorityRollbackMarker,
+  RecoverPriorityPublicationRollbackOptions,
+} from "./session/bookkeeping/storeTypes"
 
 export interface TranscriptLocator {
   sessionId: string
@@ -1220,19 +1229,22 @@ export type SharedSessionLookupResult =
   | { status: "missing"; existing?: StoredSession; generation?: StoredSessionGeneration }
   | { status: "error"; error: Error }
 
+function readSharedSession(document: SessionStoreDocument, key: string): SharedSessionLookupResult {
+  const session = document.sessions[key]
+  const generation = keyGeneration(key, session, document.meta)
+  if (!session) return { status: "missing", generation }
+  freezeSessionForRead(session)
+  // Versions 1.61.0–1.62.3 stored a user/tool_result UUID even though the SDK's
+  // resumeSessionAt accepts assistant UUIDs only. Replaying once is safer than
+  // resuming that invalid tail and re-triggering full-history cache churn.
+  if (hasLegacyUserDenialBoundary(session)) return { status: "missing", existing: session, generation }
+  return { status: "found", session, generation }
+}
+
 /** Distinguish an authoritative absence from a transient/corrupt read. */
 export function lookupSharedSessionResult(key: string): SharedSessionLookupResult {
   try {
-    const document = currentDocument()
-    const session = document.sessions[key]
-    const generation = keyGeneration(key, session, document.meta)
-    if (!session) return { status: "missing", generation }
-    freezeSessionForRead(session)
-    // Versions 1.61.0–1.62.3 stored a user/tool_result UUID even though the SDK's
-    // resumeSessionAt accepts assistant UUIDs only. Replaying once is safer than
-    // resuming that invalid tail and re-triggering full-history cache churn.
-    if (hasLegacyUserDenialBoundary(session)) return { status: "missing", existing: session, generation }
-    return { status: "found", session, generation }
+    return readSharedSession(currentDocument(), key)
   } catch (error) {
     const normalized = error instanceof Error ? error : new Error(String(error))
     console.error("[sessionStore] read failed:", normalized.message)
@@ -1255,23 +1267,54 @@ export type PriorityAssignmentLookupResult =
   | { status: "missing"; generation: PriorityAssignmentGeneration; attempt?: DurablePriorityAttempt }
   | { status: "error"; error: Error }
 
+function readPriorityAssignment(document: SessionStoreDocument, routeKey: string): PriorityAssignmentLookupResult {
+  const assignment = document.meta.version === PRIORITY_STORE_META_VERSION
+    ? document.meta.priorityAssignments[routeKey]
+    : undefined
+  const generation = priorityAssignmentGeneration(routeKey, assignment, document.meta)
+  const attempt = document.meta.version === PRIORITY_STORE_META_VERSION
+    ? document.meta.priorityAttempts[routeKey]
+    : undefined
+  return assignment
+    ? { status: "found", assignment, generation, attempt }
+    : { status: "missing", generation, attempt }
+}
+
 /** Read one exact durable route. V1 documents authoritatively contain none. */
 export function lookupPriorityAssignmentResult(routeKey: string): PriorityAssignmentLookupResult {
   try {
-    const document = currentDocument()
-    const assignment = document.meta.version === PRIORITY_STORE_META_VERSION
-      ? document.meta.priorityAssignments[routeKey]
-      : undefined
-    const generation = priorityAssignmentGeneration(routeKey, assignment, document.meta)
-    const attempt = document.meta.version === PRIORITY_STORE_META_VERSION
-      ? document.meta.priorityAttempts[routeKey]
-      : undefined
-    return assignment
-      ? { status: "found", assignment, generation, attempt }
-      : { status: "missing", generation, attempt }
+    return readPriorityAssignment(currentDocument(), routeKey)
   } catch (error) {
     const normalized = error instanceof Error ? error : new Error(String(error))
     console.error("[sessionStore] priority route read failed:", normalized.message)
+    return { status: "error", error: normalized }
+  }
+}
+
+/** Everything a fenced priority turn must see settled before its session may go on, read from one document. */
+export function lookupPriorityRecoveryState(
+  routeKey: string,
+  mappingKey: string,
+  rollbackMappingKey?: string,
+): PriorityRecoveryStateLookupResult {
+  try {
+    const document = currentDocument()
+    const marker = document.meta.version === PRIORITY_STORE_META_VERSION
+      ? document.meta.priorityRollbackMappings[routeKey]
+      : undefined
+    return {
+      status: "ok",
+      mapping: readSharedSession(document, mappingKey),
+      ...(rollbackMappingKey && rollbackMappingKey !== mappingKey
+        ? { rollbackMapping: readSharedSession(document, rollbackMappingKey) }
+        : {}),
+      assignment: readPriorityAssignment(document, routeKey),
+      rollbackMarker: marker ? { mappingKey: marker.mappingKey, mappingGeneration: marker.mappingGeneration } : null,
+      mappingRollbackProtected: isPriorityRollbackMapping(document.meta, mappingKey),
+    }
+  } catch (error) {
+    const normalized = error instanceof Error ? error : new Error(String(error))
+    console.error("[sessionStore] priority recovery read failed:", normalized.message)
     return { status: "error", error: normalized }
   }
 }
@@ -1561,6 +1604,21 @@ export async function claimPriorityAttempt(options: {
   return claimed ? { ownerToken } : false
 }
 
+/** Record a pending attempt as one that must not be repeated: only a newer human turn may follow it. */
+function blockAttempt(attempt: DurablePriorityAttempt): void {
+  attempt.blocked = true
+  if (attempt.pendingTurnIssuedAt !== null
+    && (attempt.blockedTurnIssuedAt === null || attempt.pendingTurnIssuedAt > attempt.blockedTurnIssuedAt)) {
+    attempt.blockedTurnDigest = attempt.pendingTurnDigest
+    attempt.blockedTurnIssuedAt = attempt.pendingTurnIssuedAt
+  }
+  attempt.pendingTurnDigest = null
+  attempt.pendingTurnIssuedAt = null
+  attempt.ownerToken = null
+  attempt.generationId = randomUUID()
+  attempt.updatedAt = Date.now()
+}
+
 async function settlePriorityAttempt(
   routeKey: string,
   ownerToken: string,
@@ -1573,17 +1631,7 @@ async function settlePriorityAttempt(
     const attempt = document.meta.priorityAttempts[routeKey]
     if (!attempt || attempt.ownerToken !== ownerToken) return false
     if (disposition === "block") {
-      attempt.blocked = true
-      if (attempt.pendingTurnIssuedAt !== null
-        && (attempt.blockedTurnIssuedAt === null || attempt.pendingTurnIssuedAt > attempt.blockedTurnIssuedAt)) {
-        attempt.blockedTurnDigest = attempt.pendingTurnDigest
-        attempt.blockedTurnIssuedAt = attempt.pendingTurnIssuedAt
-      }
-      attempt.pendingTurnDigest = null
-      attempt.pendingTurnIssuedAt = null
-      attempt.ownerToken = null
-      attempt.generationId = randomUUID()
-      attempt.updatedAt = Date.now()
+      blockAttempt(attempt)
     } else if (attempt.blocked) {
       attempt.pendingTurnDigest = null
       attempt.pendingTurnIssuedAt = null
@@ -1954,8 +2002,26 @@ export interface RollbackSharedSessionAndPriorityAssignmentResult {
 }
 
 /** Restore the exact pre-request authorities after a canceled late publication. */
-export async function rollbackSharedSessionAndPriorityAssignment(
+export function rollbackSharedSessionAndPriorityAssignment(
   options: RollbackSharedSessionAndPriorityAssignmentOptions,
+): Promise<RollbackSharedSessionAndPriorityAssignmentResult | false> {
+  return rollbackPriorityPublication(options, false)
+}
+
+/**
+ * The same rollback for a fenced turn (turnFenceRecovery.ts). Its attempt may
+ * have been settled meanwhile, which the first rollback would refuse; one that
+ * is still pending is blocked in the same transaction when asked to.
+ */
+export function recoverPriorityPublicationRollback(
+  options: RecoverPriorityPublicationRollbackOptions,
+): Promise<RollbackSharedSessionAndPriorityAssignmentResult | false> {
+  return rollbackPriorityPublication(options, true)
+}
+
+async function rollbackPriorityPublication(
+  options: RecoverPriorityPublicationRollbackOptions,
+  recovering: boolean,
 ): Promise<RollbackSharedSessionAndPriorityAssignmentResult | false> {
   options = structuredClone(options)
   let result: RollbackSharedSessionAndPriorityAssignmentResult | false = false
@@ -1970,7 +2036,8 @@ export async function rollbackSharedSessionAndPriorityAssignment(
     ) return false
     const attempt = document.meta.priorityAttempts[options.routeKey]
     if (options.attemptOwnerToken !== undefined) {
-      if (attempt?.ownerToken !== options.attemptOwnerToken) return false
+      const settled = recovering && !attempt?.ownerToken
+      if (!settled && attempt?.ownerToken !== options.attemptOwnerToken) return false
     } else if (attempt) return false
     const expectedRollback = options.previousAssignment
       && options.previousAssignment.mappingKey !== options.key
@@ -2014,6 +2081,10 @@ export async function rollbackSharedSessionAndPriorityAssignment(
       delete document.meta.priorityAssignments[options.routeKey]
     }
     delete document.meta.priorityRollbackMappings[options.routeKey]
+    if (options.settlePendingAttempt === "block" && attempt?.ownerToken) {
+      blockAttempt(attempt)
+      advanceKeySlot(`priority-attempt:${options.routeKey}`, document.meta)
+    }
     advanceKeySlot(priorityGenerationKey(options.routeKey), document.meta)
     const assignmentGeneration = priorityAssignmentGeneration(
       options.routeKey,

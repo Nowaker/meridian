@@ -541,6 +541,12 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     }
   }
 
+  // Meridian's own, naming an error class such as SessionStoreLockTimeoutError
+  // that the branches below would read as a request timeout.
+  if (lower.startsWith("session turn fenced after cleanup failure")) {
+    return { status: 500, type: "api_error", message: errMsg, reason: "session_conflict" }
+  }
+
   // The proxy's own bookkeeping locks and limits. They carry "timed out", so
   // the generic timeout branch below would answer them as a request timeout and
   // send the operator to shrink a context that has nothing to do with it. The

@@ -283,8 +283,9 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   through one forced usage call. The fresh snapshot replaces the shared cache,
   so `/v1/usage/quota/all`, reserves and dispatch see it at once, and the
   windows it shows below their limit clear the refusals remembered for them as
-  a redeemed free reset does (rate-limit buckets, the spent mark, a quota
-  bench). One read per profile, and one for all seats, per 30 seconds; another
+  a redeemed free reset does (rate-limit buckets, the spent mark). A quota
+  bench ends by the rule for any fresh reading (*A fresh usage reading may end
+  a quota bench before its reset*); while one stays, so do its refusals. One read per profile, and one for all seats, per 30 seconds; another
   answers 429 `refresh_too_soon` with `Retry-After`. 200 answers
   `{profile, refreshed, note, usage}`, `usage` in the `/v1/usage/quota/all`
   entry shape; 404 `profile_not_found`, 400 `not_oauth` for an API-key
@@ -486,6 +487,14 @@ User-facing behavior: `docs/profiles.md`. Throttling and `[1m]` bench scope:
   default. An OAuth-usage refinement may only *extend* a cooldown, runs only at
   full utilization, is not awaited, and is skipped for non-`claude-max` and
   billing refusals.
+- **A fresh usage reading may end a quota bench before its reset** (`canClearQuotaMarkFromUsage` in `routing.ts`; coordinator decision 2026-12-27). A reset made outside this process can take a window from 100% to 0% without moving its renewal, and the bench would keep an account with room out for days. Each mark therefore remembers when the refusal was, the windows it named, when those were to renew, and any other refusal it overlaps with; none of that is on an HTTP route.
+  - The reading was asked for after the refusal and shows room in every refused window: 95% or less, or below 100% with a renewal more than ten minutes later than the refused one, which means the window has renewed. Anything between 95% and 100% waits for the reset, because readings lag and are rounded. Measured on one fleet over 48 hours: the first reading asked for after a five-hour or weekly refusal said 100% in 70 of 71 cases where the window had not renewed, and 99% in the other; readings of 77-93% beside a refusal were all older ones shown again.
+  - A refusal for one model's window ends only by that window. A refusal that named no window ends only when both the five hours and the week show room.
+  - A refusal within ten minutes after such an early end makes the next bench final: it runs to its reset. That counts per account, shared-quota twins of the refused profile included. A new login starts over.
+  - An assumed reading (`resetAssumed`), a stale one, a window without a percentage and a refusal that was not about quota never end a bench. Neither does a reading while the other account-wide window is at 100%, a rejection event newer than the reading, or one about an account-wide window the reading does not show. A week above the profile's `weeklyReserve` limit keeps it as well.
+  - Upstream also keeps the bench while an event says Extra Usage is refused (`overageStatus`). Here that is not looked at: it says so on every account whose Extra Usage is off, which was all 20 accounts of the fleet, so no bench would ever have ended.
+  - The readings come from `/v1/usage/quota`, `/v1/usage/quota/all`, a usage refresh, the read a usage reserve asks for, and a background read by the owned server of accounts benched for at least 15 minutes, at most every 15 minutes each. That read is skipped with read-only credentials, on a follower, for final benches, and for accounts served on pushed access, which nothing polls. A follower counts its leader's reading as asked for ten seconds before it was filed, since only the end of that read is known. The read after a refusal only extends the bench, and only while the very mark it was started for is still live.
+  - A usage refresh leaves a bench it may not end, and the refusal behind it, as they are.
 - **A per-model weekly refusal benches only that model.** When Anthropic
   names a per-model weekly bucket (`seven_day_opus`, `seven_day_sonnet`,
   `seven_day_fable`) for a refused request of that same model family, pool
