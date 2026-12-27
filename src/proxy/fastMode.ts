@@ -4,18 +4,13 @@
  */
 
 import type { RequestMetric, RequestSpeed } from "../telemetry/types"
+import { claudeModelEntry } from "./claudeModels"
 import type { TokenUsage } from "./session/lineage"
 
-/**
- * The models Anthropic serves in fast mode on its own API. Claude Code drops
- * the setting by itself for models it knows to lack it, but still sends it for
- * Opus 4.8, whose fast mode Anthropic removed on 2026-11-30 and now refuses.
- * https://code.claude.com/docs/en/fast-mode
- */
-const FAST_MODE_MODELS: ReadonlySet<string> = new Set(["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5", "claude-opus-5"])
-
+/** Whether this very model has fast mode; a model without an entry of its own does not. */
 export function supportsFastMode(model: string): boolean {
-  return FAST_MODE_MODELS.has(model.trim().toLowerCase().replace(/\[1m\]$/, "").replace(/-\d{8}$/, ""))
+  const entry = claudeModelEntry(model)
+  return entry?.exact === true && entry.fastMode === true
 }
 
 function speedOf(value: unknown): RequestSpeed | undefined {

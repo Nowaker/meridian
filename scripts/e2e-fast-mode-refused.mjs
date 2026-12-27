@@ -55,7 +55,7 @@ const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request
 
 Object.assign(process.env, {
   MERIDIAN_CONFIG_DIR: join(root, 'config'), MERIDIAN_SESSION_DIR: join(root, 'sessions'), MERIDIAN_PASSTHROUGH: '1',
-  MERIDIAN_NO_UPDATE_CHECK: '1', MERIDIAN_ROUTING: 'active+priority', MERIDIAN_PROFILE_ORDER: 'first,second',
+  MERIDIAN_NO_UPDATE_CHECK: '1', MERIDIAN_TELEMETRY_PERSIST: '0', MERIDIAN_ROUTING: 'active+priority', MERIDIAN_PROFILE_ORDER: 'first,second',
 })
 // Meridian drops an inherited base URL, so the child gets it here; the dead proxy keeps a made-up token off the network.
 const realQuery = sdk.query
@@ -64,15 +64,24 @@ spyOn(sdk, 'query').mockImplementation(input => realQuery({ ...input, options: {
 } } }))
 const { startProxyServer } = await import('../src/proxy/server.ts')
 const { rateLimitStore } = await import('../src/proxy/rateLimitStore.ts')
+const { telemetryStore } = await import('../src/telemetry/index.ts')
 const reported = []
 const record = rateLimitStore.record.bind(rateLimitStore)
 rateLimitStore.record = (id, info, at) => { reported.push(info?.status); return record(id, info, at) }
 let proxy
-try {
+// A fresh one for each case: every new session books room on its account, and enough of them send the next one
+// elsewhere. A new Meridian reads those bookings back from telemetry.
+const start = async () => {
+  await proxy?.close()
+  rateLimitStore.clear()
+  telemetryStore.clear()
   proxy = await startProxyServer({ port: 0, host: '127.0.0.1', silent: true, defaultProfile: 'first',
     profiles: ['first', 'second'].map(id => ({ id, type: 'oauth-token', oauthToken: `${id}-fixture`, claudeConfigDir: join(root, id) })) })
   if (!proxy.server.listening) await once(proxy.server, 'listening')
-  const url = `http://127.0.0.1:${proxy.server.address().port}`
+  return `http://127.0.0.1:${proxy.server.address().port}`
+}
+try {
+  let url
   const json = async path => (await fetch(url + path)).json()
   const ask = async (session, body) => {
     const response = await fetch(`${url}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-opencode-session': session },
@@ -94,6 +103,7 @@ try {
     const { real, claim, reason } = variant
     const label = `${real ? `recorded ${real.status}` : `${claim}, ${reason || 'no reason'}`}, ${stream ? 'stream' : 'JSON'}`
     refusal = variant
+    url = await start()
     calls.length = 0
     reported.length = 0
     const session = randomUUID()
