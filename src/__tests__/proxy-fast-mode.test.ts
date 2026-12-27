@@ -137,7 +137,7 @@ describe("Claude fast mode through the proxy", () => {
   })
 
   it("keeps the request on record for a model without fast mode, which runs at standard speed", async () => {
-    for (const model of ["claude-opus-5-6", "claude-sonnet-5-5", "claude-opus-4-8"]) {
+    for (const model of ["claude-opus-5-6", "claude-sonnet-5-5", "claude-opus-4-8", "claude-fable-5-3"]) {
       sent = []
       const { row } = await ask(createApp(), { model, speed: "fast" }, `sess-${model}`)
       expect(sent).toEqual([false])
