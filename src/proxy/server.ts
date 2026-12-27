@@ -70,6 +70,7 @@ import { resolveSessionGcLimits } from "./sessionGcLimits"
 import { isClientStop, linkRequestAbort, type RequestAbortLink } from "./requestAbort"
 import { processSessionTree, truncateSessionKey, type SessionTreeRegistration } from "./sessionTree"
 import { StageClock, acceptRequestId, currentStageClock, formatFirstTokenTiming, formatPostFlushTiming, formatUpstreamStartTiming, runWithStageClock, sdkStageObserver, serverTimingComment, stageStart, stageTelemetry, timeStage, withStageHeaders } from "./stageClock"
+import { describeLoadWindow, processLoad } from "./processLoad"
 import { stageWaitMs, upstreamStartMs, upstreamTtftMs } from "../telemetry/stages"
 import {
   CacheKeepaliveScheduler,
@@ -2246,13 +2247,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         ;(params.options ??= {}).spawnClaudeCodeProcess = () => { throw refusal }
       }
       const endTranscriptLock = clock?.start("meridian.lock.transcript")
+      const lockLoadMark = clock ? processLoad.mark() : undefined
+      // The span is split into the time spent waiting for the lifecycle lock
+      // and the time holding it (SPEC: proxy -> Stage timings).
+      let transcriptLockWaitMs = 0
+      const transcriptLockOptions = { ...admissionLifecycleOptions, onLockWait: (waitedMs: number) => { transcriptLockWaitMs += waitedMs } }
       for (const locator of activeLocators) {
-        await ensureTranscriptJournaled(locator, admissionLifecycleOptions)
+        await ensureTranscriptJournaled(locator, transcriptLockOptions)
       }
       if (activeLocators.length > 0) {
-        activeTranscriptLease = await acquireActiveTranscriptLease(activeLocators, admissionLifecycleOptions)
+        activeTranscriptLease = await acquireActiveTranscriptLease(activeLocators, transcriptLockOptions)
       }
       endTranscriptLock?.()
+      clock?.splitLast("meridian.lock.transcript", transcriptLockWaitMs, "wait", "hold")
       signal.throwIfAborted()
       // Unit SDK doubles never create an OS child. Production and real E2E runs
       // always use the gated exact-incarnation writer path.
@@ -2306,6 +2313,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if (custody.nativeStore) {
         await requireSavedClaudeLogin(custody.nativeStore)
         signal.throwIfAborted()
+      }
+      if (clock?.loadMark) {
+        const load = processLoad.since(clock.loadMark)
+        clock.info("meridian-info.loop-lag", load.maxLagMs, describeLoadWindow(load, "arrival"))
+      }
+      if (clock && lockLoadMark) {
+        const load = processLoad.since(lockLoadMark)
+        clock.info("meridian-info.loop-lag", load.maxLagMs, describeLoadWindow(load, "lock"))
       }
       stages.begin()
       sdkQuery = query(params)
@@ -2540,6 +2555,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if (outer && internalHop) return next()
       const clock = new StageClock(acceptRequestId(c.req.header("x-request-id")) ?? randomUUID())
       clock.clientAddress = peerAddress(c)
+      clock.loadMark = processLoad.mark()
       await runWithStageClock(clock, () => next())
       if (!internalHop) c.res = withStageHeaders(c.res, clock)
     })
@@ -18920,6 +18936,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
         stopFollowPolling()
         stopFollowUsagePolling()
         if (useDefaultRefreshScheduler) stopBackgroundRefresh()
+        processLoad.stop()
         stopAuthLifecycleLog()
         stopCredentialWriteInvalidation()
         stopMacosCredentialAccessLog?.()

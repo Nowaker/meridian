@@ -183,6 +183,10 @@ export interface SessionLifecycleOptions {
    * and counts toward a lowered allowance before another claim can start. */
   maxRemainingDeletes?: () => number
   lockWaitMs?: number
+  /** Told, once the lock is held, how long this operation waited for it: the in-process queue plus the lock file. */
+  onLockWait?: (waitedMs: number) => void
+  /** Clock for onLockWait (test seam); defaults to performance.now. */
+  monotonicNow?: () => number
   lockRetryMs?: number
   lockStaleMs?: number
   preparedGraceMs?: number
@@ -1517,6 +1521,8 @@ async function withSidecarLock<T>(
 ): Promise<T> {
   const dir = getStoreDir(options)
   const paths = { sidecar: join(dir, SIDECAR_NAME), lock: join(dir, `${SIDECAR_NAME}.lock`) }
+  const monotonicNow = options.monotonicNow ?? (() => performance.now())
+  const queuedAt = monotonicNow()
   return lifecycleLockQueue.run(paths.lock, options.admissionSignal, async () => {
     await mkdir(dir, { recursive: true, mode: 0o700 })
     await chmod(dir, 0o700)
@@ -1557,6 +1563,7 @@ async function withSidecarLock<T>(
         await candidate.discard()
       }
       options.admissionSignal?.throwIfAborted()
+      options.onLockWait?.(monotonicNow() - queuedAt)
       return await operation(paths)
     } finally {
       // Only the owner may release. A stale-lock recovery must not unlink a successor.

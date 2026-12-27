@@ -16,6 +16,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { subscribe } from "node:diagnostics_channel"
 import type { StageSpan } from "../telemetry/types"
+import type { LoadMark } from "./processLoad"
 import { upstreamTtftMs } from "../telemetry/stages"
 
 export const STAGE_PREFIX = "meridian."
@@ -41,6 +42,8 @@ export class StageClock {
   clientAddress?: string
   /** What the client was already sent: how far it covers (ms since arrival) and how many spans it drew on. Later stages go in stream comments. */
   sent?: { readonly through: number; readonly stages: number; readonly infos: number }
+  /** The process's load when the request arrived (processLoad.ts); absent off the wire. */
+  loadMark?: LoadMark
   private readonly origin: number
   private readonly done: StageSpan[] = []
   private readonly infos: StageSpan[] = []
@@ -90,6 +93,22 @@ export class StageClock {
   info(name: string, durMs: number, detail?: string): void {
     const end = this.elapsed()
     this.infos.push({ name, ...(detail ? { detail } : {}), start: round(end - durMs), dur: round(durMs), attempt: this.attempt })
+  }
+
+  /**
+   * Split the last finished stage of this attempt named `name` in two, end to
+   * end under the same name: its first `firstMs` (capped at the stage) with
+   * `firstDetail`, the rest with `restDetail`. The stages stay disjoint and the
+   * name's total is unchanged, so rows from before the split still compare.
+   */
+  splitLast(name: string, firstMs: number, firstDetail: string, restDetail: string): void {
+    const at = this.done.findLastIndex(span => span.name === name && span.attempt === this.attempt)
+    if (at === -1) return
+    const span = this.done[at]!
+    const first = round(Math.min(Math.max(0, firstMs), span.dur))
+    this.done.splice(at, 1,
+      { ...span, detail: firstDetail, dur: first },
+      { ...span, detail: restDetail, start: round(span.start + first), dur: round(span.dur - first) })
   }
 
   /** Rename the last finished stage of this attempt when it carries `from`. */
