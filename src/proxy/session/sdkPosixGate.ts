@@ -23,14 +23,25 @@ export function posixGateScript(options: SpawnOptions, hasPrivateAccessToken: bo
   ].filter((line): line is string => line !== undefined).join("\n")
 }
 
+/**
+ * The wrapper waits up to 60 s for its gate file, then exits 75. It looks
+ * every 10 ms for the first half second, where a gate normally appears, and
+ * every 100 ms after that, so a full wait costs 645 wake-ups rather than
+ * 6,000. The wait is counted in hundredths of a second.
+ */
 export function spawnPosixGateWrapper(gatePath: string): ChildProcess {
   const wrapper = String.raw`
 gate=$1
-remaining=6000
+waited=0
 while [ ! -r "$gate" ]; do
-  [ "$remaining" -le 0 ] && exit 75
-  remaining=$((remaining - 1))
-  sleep 0.01
+  [ "$waited" -ge 6000 ] && exit 75
+  if [ "$waited" -lt 50 ]; then
+    sleep 0.01
+    waited=$((waited + 1))
+  else
+    sleep 0.1
+    waited=$((waited + 10))
+  fi
 done
 . "$gate"
 exit $?
