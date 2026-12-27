@@ -14,10 +14,13 @@ import type { AccountLimit } from "./accountLimits"
 import type { RestingPlace } from "./renewalWait"
 import {
   requestSize, SessionAdmission,
-  type AccountView, type AdmissionAccount, type AdmissionWindow, type Placement, type TokenCounts,
+  type AccountView, type AdmissionAccount, type AdmissionWindow, type Outlook, type Placement, type SessionOutlook, type TokenCounts,
 } from "./sessionAdmission"
 
 export const SESSION_PLACEMENT_CAPABILITY = "session-placement-v1"
+export const SESSION_OUTLOOK_CAPABILITY = "session-outlook-v1"
+/** How long an answer about the hours left holds. */
+export const OUTLOOK_VALID_MS = 5 * 60_000
 
 const FIVE_MINUTES = 5 * 60_000
 const HOUR = 60 * 60_000
@@ -170,6 +173,16 @@ export class SessionPlacement {
   view(accounts: readonly string[], now: number): AccountView[] {
     const { factsOf } = this.read({ reserves: true, limits: true })
     return this.admission.view(accounts.map(id => this.account(id, factsOf(id))), now)
+  }
+
+  /** How long the named accounts can carry ordinary work. */
+  outlook(accounts: readonly string[], now: number): Outlook {
+    const { factsOf } = this.read({ reserves: true, limits: true })
+    return this.admission.outlook(accounts.map(id => this.account(id, factsOf(id))), now)
+  }
+
+  sessionOutlook(sessionId: string): SessionOutlook | undefined {
+    return this.admission.sessionOutlook(sessionId)
   }
 
   private account(id: string, facts: AccountFacts): AdmissionAccount {
