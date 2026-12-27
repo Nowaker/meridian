@@ -1767,11 +1767,21 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const managed = kind.cvp ? cvpManagedExcludedProfileIds()
       : kind.loanerTier ? claudeLoanerManagedExclusions(kind.loanerTier) : managedExclusionsForWork(kind.preserveHolders)
     const { renewed } = kind
-    return renewed === undefined || !excludedAsSpent(renewed) ? managed
+    return renewed === undefined || !excludedUntilRenewal(renewed) ? managed
       : canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed).filter(id => id !== renewed)
   }
-  /** The supervisor gives no reason but a spent window, or none, for keeping the account out. */
-  const excludedAsSpent = (id: string): boolean => (managedExclusionEvidence?.reasons.get(id) ?? "spent") === "spent"
+  /**
+   * The supervisor gives no reason for keeping the account out that outlasts its
+   * five hours: a spent window, none, or a usage reserve, unless the reserve
+   * known here keeps its week closed.
+   */
+  const excludedUntilRenewal = (id: string): boolean => {
+    const reason = managedExclusionEvidence?.reasons.get(id) ?? "spent"
+    if (reason !== "usage-reserve") return reason === "spent"
+    const reserve = usageReserves()[id]
+    const states = reserve ? usageReserveStates(newestObservedWindows(id), reserve, Date.now()) : []
+    return states.some(state => state.window === "five_hour") && !states.some(state => state.window === "seven_day" && state.held)
+  }
   /** Which accounts the lists leave to such work now. */
   const accessFor = (kind: WorkKind) => evaluateRoutingProfileAccess({
     profiles: kind.profiles,
@@ -2886,12 +2896,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       },
     }
   }
+  /** An account's windows by the newest reading of any source, its own login's or pushed access's. */
+  function newestObservedWindows(profileId: string) {
+    const own = peekOAuthUsage(profileId)
+    const pushed = peekOAuthUsage(pushedAccountKey(profileId))
+    return newestClaudeWindows(pushed && (!own || pushed.fetchedAt > own.fetchedAt) ? pushed : own, rateLimitStore.getAll(profileId))
+  }
   /** Whether an account's used-up five hours are all that closes it, by what has been observed. */
   function closedHome(profileId: string, modelFamily: ClaudeModelFamily, now: number): ClosedHome {
     const settings = loadSettings()
-    const own = peekOAuthUsage(profileId)
-    const pushed = peekOAuthUsage(pushedAccountKey(profileId))
-    const windows = newestClaudeWindows(pushed && (!own || pushed.fetchedAt > own.fetchedAt) ? pushed : own, rateLimitStore.getAll(profileId))
+    const windows = newestObservedWindows(profileId)
     const week = windows.find(w => w.type === "seven_day")
     const five = windows.find(w => w.type === "five_hour")
     const reserve = readUsageReserves(settings.usageReserves)[profileId]
@@ -2914,7 +2928,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // A published limit names a loaner, which is left alone at the start of its five hours unless its week is about to be lost.
         || (limit !== undefined && (limit.useUpFirst !== true || !outlasts(limit.closesAt ?? Number.POSITIVE_INFINITY)))
         || canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), [...userRoutingExcludedProfileIds(), ...routingHeldProfileIds()]).includes(profileId)
-        || !excludedAsSpent(profileId),
+        || !excludedUntilRenewal(profileId),
     }
   }
 

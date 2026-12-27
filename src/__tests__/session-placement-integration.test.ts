@@ -550,12 +550,14 @@ describe("an account that renews within minutes", () => {
       ["off", 8, { renewalWaitMinutes: 0 }],
       ["too long", 15, {}],
       ["excluded for more", 8, { routingManagedExcludedProfiles: ["loaner"], routingManagedExclusionEvidence: { version: 1, observedAt: Date.now(), reasons: { loaner: "loaner-gate" } } }],
+      ["a reserve on more than its five hours", 8, { usageReserves: { loaner: { five_hour: { floor: 95, ceiling: 95 }, seven_day: { floor: 30, ceiling: 30 } } }, routingManagedExcludedProfiles: ["loaner"], routingManagedExclusionEvidence: { version: 1, observedAt: Date.now(), reasons: { loaner: "usage-reserve" } } }],
+      ["a reserve not known here", 8, { routingManagedExcludedProfiles: ["loaner"], routingManagedExclusionEvidence: { version: 1, observedAt: Date.now(), reasons: { loaner: "usage-reserve" } } }],
       ["held", 8, { routingHeldProfiles: ["loaner"] }],
       ["excluded by the user", 8, { routingExcludedProfiles: ["loaner"] }],
       ["a loaner's own limit", 8, { routingAccountLimits: { version: 1, observedAt: Date.now(), limits: { loaner: { sevenDay: 0.9 } } } }],
     ]
     for (const [name, minutes, settings] of cases) {
-      saveSettings({ renewalWaitMinutes: undefined, routingManagedExcludedProfiles: [], routingManagedExclusionEvidence: undefined, routingHeldProfiles: undefined, routingExcludedProfiles: undefined, routingAccountLimits: undefined })
+      saveSettings({ renewalWaitMinutes: undefined, routingManagedExcludedProfiles: [], routingManagedExclusionEvidence: undefined, routingHeldProfiles: undefined, routingExcludedProfiles: undefined, routingAccountLimits: undefined, usageReserves: {} })
       rateLimitStore.clear()
       failing.clear()
       for (const { id } of PROFILES) used(id, 0)
@@ -567,6 +569,22 @@ describe("an account that renews within minutes", () => {
       expect({ name, account: await turn(app, name) }).toEqual({ name, account: "own1" })
     }
     saveSettings({ routingExcludedProfiles: undefined })
+  })
+
+  it("waits behind a reserve on the five hours", async () => {
+    const reserved = { routingManagedExcludedProfiles: ["loaner"], routingManagedExclusionEvidence: { version: 1, observedAt: Date.now(), reasons: { loaner: "usage-reserve" } } }
+    const app = start()
+    saveSettings({ usageReserves: { loaner: { five_hour: { floor: 95, ceiling: 95 } } } })
+    expect(await turn(app, "s")).toBe("loaner")
+    spent("loaner", 8)
+    expect((await ask(app, "s")).status).toBe(429)
+    await put(app, reserved)
+    expect((await ask(app, "s")).status).toBe(429)
+    setSystemTime(new Date(Date.now() + 9 * MIN))
+    failing.clear()
+    await put(app, { ...reserved, routingManagedExclusionEvidence: { ...reserved.routingManagedExclusionEvidence, observedAt: Date.now() } })
+    expect(await turn(app, "s")).toBe("loaner")
+    expect(await turn(app, "new")).toBe("own1")
   })
 
   it("lets a session go that waits when a person makes another account active", async () => {
