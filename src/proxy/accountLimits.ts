@@ -29,7 +29,7 @@ export interface AccountLimitsMap {
   readonly limits: Readonly<Record<string, AccountLimit>>
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
@@ -37,7 +37,7 @@ function isShare(value: unknown): boolean {
   return value === undefined || (typeof value === "number" && value >= 0 && value <= 1)
 }
 
-function isTime(value: unknown): value is number {
+export function isTime(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0
 }
 

@@ -298,6 +298,7 @@ import {
 } from "./usageReserve"
 import { activateProfile } from "./profileActivation"
 import { ACCOUNT_LIMITS_CAPABILITY, acceptAccountLimits, currentAccountLimits } from "./accountLimits"
+import { LOANER_EXCEPTIONS_CAPABILITY, LoanerExceptionStore, type LoanerException } from "./loanerExceptions"
 import { describePlacement, identifyPlacement, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
 import { SPEND_HISTORY_MS, type AdmissionWindow } from "./sessionAdmission"
 import { organizationNames, organizationNeedsRefresh, organizationRecordCurrent, organizationLookupEnabled, refreshOrganizationNameSoon, refreshOrganizationNow, type OrganizationRecord } from "./organizationName"
@@ -1722,6 +1723,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const preserved = cybersecPreservedProfileIds()
     return canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed).filter(id => !preserved.has(id))
   }
+  // Loaners the supervisor opens, two minutes at a time (loanerExceptions.ts).
+  const loanerExceptions = new LoanerExceptionStore()
+  const openedLoaners = (managed: readonly string[] = managedRoutingExcludedProfileIds()): ReadonlyMap<string, LoanerException> => {
+    const now = Date.now()
+    if (!loanerExceptions.current(now)) return new Map()
+    return loanerExceptions.open({
+      now, managed: canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed),
+      reasonOf: id => managedExclusionEvidence?.reasons.get(id),
+      readings: (id, window) => [...usageReadings(id, window), ...usageReadings(pushedAccountKey(id), window)],
+    })
+  }
+  /** The managed list as ordinary work meets it: without the loaners opened for the moment. The pointer and activation keep the list as written. */
+  const managedExclusionsForWork = (preserve: boolean): string[] => {
+    const managed = managedRoutingExcludedProfileIdsFor(preserve)
+    const opened = openedLoaners(managed)
+    return opened.size === 0 ? managed
+      : canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed).filter(id => !opened.has(id))
+  }
   /** What the active pointer must not rest on: preserved profiles only while the machine default keeps work off them, and never a forced one. */
   const pointerUnavailableProfileIdsFor = (profiles: readonly ProfileConfig[]): string[] => {
     return [...new Set([
@@ -2703,6 +2722,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const usage = scope.reserves ? readUsageReserves(settings.usageReserves) : {}
     const weekly = scope.reserves ? parseWeeklyReserves(process.env.MERIDIAN_WEEKLY_RESERVE, settings.weeklyReserve).reserves : new Map<string, number>()
     const published = scope.limits ? currentAccountLimits(settings.routingAccountLimits, now) : { limits: {} }
+    const opened = scope.limits ? openedLoaners() : new Map<string, LoanerException>()
     return {
       limitsGap: published.gap,
       factsOf: profileId => {
@@ -2718,9 +2738,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (reserve) for (const state of usageReserveStates(newestClaudeWindows(own, events), reserve, now)) reserves[state.window] = state.allowancePct / 100
         const kept = weekly.get(profileId)
         if (kept !== undefined) reserves.seven_day = Math.min(reserves.seven_day ?? 1, 1 - kept / 100)
+        const exception = opened.get(profileId)
+        const limit = Object.hasOwn(published.limits, profileId) ? published.limits[profileId] : undefined
         return {
           planWeight: planWeightOf(profileId), observations, reserves,
-          limit: Object.hasOwn(published.limits, profileId) ? published.limits[profileId] : undefined,
+          limit: exception ? { ...exception, useUpFirst: true } : limit,
         }
       },
     }
@@ -2776,11 +2798,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   /** Already-observed weekly usage for one profile: never fetches. */
   function weeklyUsageReadings(profileId: string): WeeklyUsageReading[] {
+    return usageReadings(profileId, WEEKLY_RESERVE_WINDOW)
+  }
+
+  function usageReadings(profileId: string, type: "five_hour" | "seven_day"): WeeklyUsageReading[] {
     const readings: WeeklyUsageReading[] = []
-    const sdk = rateLimitStore.get(profileId, WEEKLY_RESERVE_WINDOW)
+    const sdk = rateLimitStore.get(profileId, type)
     if (sdk) readings.push({ utilization: sdk.utilization, resetsAt: sdk.resetsAt, observedAt: sdk.observedAt })
     const oauth = peekOAuthUsage(profileId)
-    const window = oauth?.windows.find(w => w.type === WEEKLY_RESERVE_WINDOW)
+    const window = oauth?.windows.find(w => w.type === type)
     if (oauth && window) readings.push({ utilization: window.utilization, resetsAt: window.resetsAt, observedAt: oauth.fetchedAt })
     return readings
   }
@@ -5062,7 +5088,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // pins, warms and hops meet the lists as written.
         const plainWork = unpinnedWork && requirements.known.length === 0
         const preserveHolders = !plainWork || preservation.value === "on"
-        const generalManaged = loanerTier ? claudeLoanerManagedExclusions(loanerTier) : managedRoutingExcludedProfileIdsFor(preserveHolders)
+        const generalManaged = loanerTier ? claudeLoanerManagedExclusions(loanerTier) : managedExclusionsForWork(preserveHolders)
         const attestedModel = !loanerTier && isPoolRouting(routingMode) && !requirements.cvp && !requestedProfileId &&
           c.req.header("x-meridian-route-refusal") === "1" &&
           c.req.header("x-request-id") === requestMeta.requestId &&
@@ -5105,8 +5131,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           .filter(p => cyberRouteAllows(p.id))
         // The exclusions a refusal names when they are not the general lists
         // as written: cvp work's own, or those plain work met with
-        // preservation off.
-        const requestExcluded = cvpExcluded ?? (preserveHolders ? undefined
+        // preservation off or a loaner opened for the moment.
+        const opened = loanerTier || requireCvp ? new Map<string, LoanerException>() : openedLoaners()
+        const requestExcluded = cvpExcluded ?? (preserveHolders && opened.size === 0 ? undefined
           : canonicalRoutingExcludedProfileIds(claudePool, mergeRoutingExcludedProfiles(userRoutingExcludedProfileIds(), generalManaged)))
         const refuseNoRestricted = (sessionKey: string | null, lead: string, profiles: NoRoutableProfile[]): Response => {
           claudeLog("routing.no_restricted", { routing: routingMode })
@@ -5517,7 +5544,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 const nextHome = (tried: ReadonlySet<string>): string | undefined => {
                   const open = order.filter(id => !tried.has(id) && !unavailable(id) && loanerAllowed(id))
                   const onPlan = open.filter(id => !extraUsage.lastResort.has(id))
-                  const accounts = onPlan.length > 0 ? onPlan : open
+                  // A loaner opened for the moment goes first: the published order still counts it as closed.
+                  const ordered = onPlan.length > 0 ? onPlan : open
+                  const accounts = opened.size === 0 ? ordered : [...ordered.filter(id => opened.has(id)), ...ordered.filter(id => !opened.has(id))]
                   return placeSession(placement, {
                     accounts: lead !== undefined && accounts.includes(lead) ? [lead, ...accounts.filter(id => id !== lead)] : accounts,
                     forced: forced ?? undefined,
@@ -13677,7 +13706,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         profiles: returnPool(), defaultProfile: finalConfig.defaultProfile, purpose: "work",
         excludedProfileIds: userRoutingExcludedProfileIds(),
         managedExcludedProfileIds: requirements.cvp ? cvpManagedExcludedProfileIds()
-          : managedRoutingExcludedProfileIdsFor(requirements.restricted || preservation.value === "on"),
+          : managedExclusionsForWork(requirements.restricted || preservation.value === "on"),
         heldProfileIds: routingHeldProfileIds(),
       })
       const pinnedPool = () => getEffectiveProfiles(finalConfig.profiles).filter(p => p.id === pinned?.id &&
@@ -14133,6 +14162,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       usageReserves: usageReserves(),
       sessionPlacement: placementSetting(),
       routingAccountLimits: getSetting("routingAccountLimits") ?? null,
+      routingLoanerExceptions: loanerExceptions.current(Date.now()) ?? null,
       // The cybersec switcher's half: what it saved, what `x-meridian-require:
       // cvp` work walks, and who holds access on each model in that order.
       cvpProfileOrder: parseRoutingExcludedProfiles(getSetting("cvpProfileOrder")),
@@ -14151,7 +14181,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -14189,6 +14219,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       cybersecPreservationDefault?: unknown
       sessionPlacement?: unknown
       routingAccountLimits?: unknown
+      routingLoanerExceptions?: unknown
     }
     try { body = await c.req.json() } catch { return c.json({ error: "Invalid JSON" }, 400) }
     if (!body || typeof body !== "object" || Array.isArray(body)) return c.json({ error: "Expected a routing settings object" }, 400)
@@ -14350,6 +14381,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     if (Object.keys(updates).length > 0) saveSettings(updates)
     if (replacesEvidence) managedExclusionEvidence = evidence
+    // It opens an account, so only a same-origin writer sets it; like the
+    // limits it never fails the write that carries it.
+    if (body.routingLoanerExceptions !== undefined) {
+      const refused = isSameOriginRequest(c.req.raw) ? loanerExceptions.refuse(body.routingLoanerExceptions, Date.now()) : "not from this origin"
+      if (refused === undefined) loanerExceptions.set(body.routingLoanerExceptions, Date.now())
+      else {
+        claudeLog("routing.loaner_exceptions_ignored", { reason: refused })
+        diagnosticLog.log({ level: "warn", category: "routing", message: `routingLoanerExceptions ignored: ${refused}` })
+      }
+    }
     if (body.routingManagedChatGptExclusionEvidence !== undefined || changedEvidenceInputs) {
       managedChatGptExclusionEvidence = chatGptEvidence
       managedChatGptEvidencePolicy = chatGptEvidence ? chatGptEvidencePolicy() : undefined
@@ -15034,7 +15075,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       defaultProfile: finalConfig.defaultProfile,
       purpose: "work",
       excludedProfileIds: userRoutingExcludedProfileIds(),
-      managedExcludedProfileIds: managedRoutingExcludedProfileIdsFor(preserve),
+      managedExcludedProfileIds: managedExclusionsForWork(preserve),
       heldProfileIds: routingHeldProfileIdsFor(profiles),
     })
     const unavailable = { claudeRoutability: NO_ROUTABLE_CLAUDE_PROFILE }
@@ -15649,7 +15690,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     c.header("Cache-Control", "no-store")
     const now = Date.now()
     const ids = getEffectiveProfiles(finalConfig.profiles).map(p => p.id)
-    const closed = new Set(routingUnavailableProfileIdsFor(getEffectiveProfiles(finalConfig.profiles)))
+    const opened = openedLoaners()
+    const closed = new Set(routingUnavailableProfileIdsFor(getEffectiveProfiles(finalConfig.profiles)).filter(id => !opened.has(id) ||
+      canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), [...userRoutingExcludedProfileIds(), ...routingHeldProfileIds()]).includes(id)))
     const accounts = placementOn() ? sessionPlacement.view(resolvePriorityOrder(ids, priorityProfileOrderSetting()).order, now) : []
     return c.json({
       version: 1, enabled: placementOn(), asOf: now, first: pickedProfileId() ?? null, forced: forcedProfileId(),

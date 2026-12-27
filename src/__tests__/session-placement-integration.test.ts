@@ -317,6 +317,54 @@ describe("routingAccountLimits", () => {
   })
 })
 
+describe("routingLoanerExceptions", () => {
+  const closed = (reason: string) => ({
+    routingManagedExcludedProfiles: ["loaner"], routingManagedExclusionEvidence: { version: 1, observedAt: Date.now(), reasons: { loaner: reason } },
+    // As published: a closed account comes after the open ones.
+    profileOrder: ["own1", "own2", "own3", "loaner"],
+  })
+  const exception = () => ({ version: 1, observedAt: Date.now(), validUntil: Date.now() + 110_000, profiles: { loaner: { sevenDay: 0.9, fiveHour: 0.9 } } })
+
+  it("opens a closed loaner to new sessions first, leaves running ones alone, and closes it again", async () => {
+    const app = start()
+    await put(app, closed("loaner-gate"))
+    expect(await turn(app, "running")).toBe("own1")
+    const map = exception()
+    await put(app, { routingLoanerExceptions: map })
+    expect(await routing(app)).toMatchObject({ routingLoanerExceptions: map, routingManagedExcludedProfiles: ["loaner"] })
+    expect((await routing(app)).capabilities).toContain("loaner-exceptions-v1")
+    expect(await turn(app, "running")).toBe("own1")
+    expect(await turn(app, "new")).toBe("loaner")
+    expect((await send(app, "POST", "/profiles/active", { profile: "loaner" })).status).toBe(409)
+    await put(app, { routingLoanerExceptions: null })
+    expect(await turn(app, "new")).toBe("own1")
+  })
+
+  it("does not outlive a restart, another reason for closing, or its share of the week", async () => {
+    const app = start()
+    await put(app, { ...closed("loaner-gate"), routingLoanerExceptions: exception() })
+    expect(await turn(app, "a")).toBe("loaner")
+    expect(await turn(start(), "b")).toBe("own1")
+    await put(app, closed("usage-reserve"))
+    expect(await turn(app, "c")).toBe("own1")
+    await put(app, closed("loaner-gate"))
+    expect(await turn(app, "d")).toBe("loaner")
+    rateLimitStore.record("loaner", { status: "allowed", rateLimitType: "seven_day", utilization: 0.9, resetsAt: Math.round(Date.now() / 1000) + 3600 }, Date.now() + 1)
+    expect(await turn(app, "e")).toBe("own1")
+  })
+
+  it("never fails the write that carries it, and is not taken from another origin", async () => {
+    const app = start()
+    await put(app, { ...closed("loaner-gate"), routingLoanerExceptions: { ...exception(), validUntil: Date.now() + 600_000 } })
+    const res = await app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT", headers: { "Content-Type": "application/json", origin: "http://elsewhere.example", "sec-fetch-site": "cross-site" },
+      body: JSON.stringify({ routingLoanerExceptions: exception() }),
+    }))
+    expect([200, 403]).toContain(res.status)
+    expect(await routing(app)).toMatchObject({ routingLoanerExceptions: null, routingManagedExcludedProfiles: ["loaner"] })
+  })
+})
+
 describe("what is visible", () => {
   it("lists homes, room and rereads per account, and records the session key", async () => {
     const app = start()
