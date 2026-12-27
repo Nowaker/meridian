@@ -186,7 +186,7 @@ import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, refusalCategoryOf, type AssistantRefusal, type RefusalCategory, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResultDetails, unparseableToolJsonRejectionError, UnparseableToolJsonError, type CliToolRejectionReason, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, type ClassifiedError, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, nextSseFrame, relayStreamAttempt } from "./sseFailureSniff"
-import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryFrameSent, cyberRetryGap, cyberRetryPingMs, firstRefusalError, takeFirstCyberRefusal, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
+import { CYBER_RETRY_CAPABILITY, CYBER_RETRY_HEADER, CYBER_RETRY_OUTCOME_CAPABILITY, cyberRetryOutcomeOf, restateCyberRetryBody, restateCyberRetryFrames, withCyberRetryOutcome, type CyberRetryOutcome, CyberAffinity, CyberRefusalLog, CyberSplice, cyberRetryFrameSent, cyberRetryGap, cyberRetryPingMs, firstRefusalError, takeFirstCyberRefusal, noteCyberRefusal, noteCyberShown, parseCyberRetryHeader, resetCyberWatch, type CyberAffinityEnd, type CyberAffinityEntry, type CyberRefusalEvent, type CyberRefusalOutcome, type CyberWatch, type FirstVerdict, type RetryOutcome } from "./cyberRetry"
 import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { invalidateAuthStatusOnCredentialChange } from "./authStatusInvalidation"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
@@ -2084,8 +2084,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     let innerMessage: string | undefined
     let recovery: RefusalRecovery | undefined
     let withheld = false
+    let cyberRetry: unknown
     try {
-      const parsed = JSON.parse(errBody) as { error?: { type?: string; code?: string; message?: string; reason?: unknown } }
+      const parsed = JSON.parse(errBody) as { error?: { type?: string; code?: string; message?: string; reason?: unknown; cyber_retry?: unknown } }
       recovery = recoveryOf(parsed)
       if (parsed?.error?.code === LOANER_TIER_UNAVAILABLE_CODE) {
         const confirmedEmpty = internalRes.status === 503 && parsed.error.reason === "tier_empty" &&
@@ -2095,8 +2096,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       withheld = parsed?.error?.code === MODEL_WITHHELD_CODE
       innerType = parsed?.error?.type
       innerMessage = parsed?.error?.message
+      cyberRetry = parsed?.error?.cyber_retry
     } catch { /* not JSON — fall back to the raw text */ }
-    const payload = errorEnvelope(shape, { type: innerType ?? "upstream_error", message: innerMessage ?? errBody, ...(withheld ? { code: MODEL_WITHHELD_CODE } : {}), recovery: recovery ?? unclassifiedRefusal(errBody) })
+    const payload = errorEnvelope(shape, { type: innerType ?? "upstream_error", message: innerMessage ?? errBody, ...(withheld ? { code: MODEL_WITHHELD_CODE } : {}), ...(cyberRetry === undefined ? {} : { cyber_retry: cyberRetry }), recovery: recovery ?? unclassifiedRefusal(errBody) })
     const headers: Record<string, string> = { "Content-Type": "application/json" }
     const drainingHeader = internalRes.headers.get("x-meridian-draining")
     if (drainingHeader) headers["x-meridian-draining"] = drainingHeader
@@ -3887,6 +3889,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
+  /** A JSON error answer again, its cyber refusal now stating `outcome` (the request sent the header). */
+  function restatedReply(text: string, response: Response, outcome: CyberRefusalOutcome | CyberRetryOutcome): Response {
+    const told = outcome === "refused" || outcome === "failed" || outcome === "none" ? outcome : cyberRetryOutcomeOf(outcome)
+    const headers = new Headers(response.headers)
+    headers.delete("content-length")
+    return new Response(restateCyberRetryBody(text, told, true), { status: response.status, headers })
+  }
+
+  /** What the client is told when a second attempt ended as `outcome` after a refusal. */
+  function retryTold(outcome: SecondAttemptOutcome): CyberRetryOutcome {
+    return cyberRetryOutcomeOf(outcome === "unavailable" || outcome === "cancelled" ? "no_cvp_candidate" : outcome === "crashed" ? "retried_failed" : `retried_${outcome}`)
+  }
+
   /** The recorded outcome of a second attempt that ended as `outcome`. */
   function retryOutcome(outcome: SecondAttemptOutcome): CyberRefusalOutcome {
     switch (outcome) {
@@ -3920,14 +3935,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!isEventStream(first)) {
       if (first.ok) return first
       const original = await readErrorBody(first)
-      const reply = (): Response => new Response(original.text, { status: first.status, headers: first.headers })
+      const reply = (outcome: CyberRefusalOutcome): Response => restatedReply(original.text, first, outcome)
       const category = watch.refusal ?? refusalCategoryOf(null, original.message)
-      if (!category) return reply()
+      if (!category) return new Response(original.text, { status: first.status, headers: first.headers })
       const shown: CyberRefusalOutcomeShown = watch.shown ?? "none"
       const declined = declineCyberRetry(category, shown, true, watch.profileId)
       if (declined) {
         record({ mode: "non-stream", category, shown, outcome: declined })
-        return reply()
+        return reply(declined)
       }
       const retryWatch: CyberWatch = { role: "retry" }
       let second: Response
@@ -3935,13 +3950,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         await cyberRetryGap()
         if (requestAbortSignal(c, options).aborted) {
           record({ mode: "non-stream", category, shown, outcome: "cancelled" })
-          return reply()
+          return reply("cancelled")
         }
         second = await runCyberRetry(c, requestMeta, options, watch.profileId!, retryWatch)
       } catch (error) {
         claudeLog("cyber_retry.retry_failed", { error: error instanceof Error ? error.message : String(error) })
         record({ mode: "non-stream", category, shown, outcome: "retried_failed", servedBy: retryWatch.profileId })
-        return reply()
+        return reply("retried_failed")
       }
       if (second.ok) {
         keep(retryWatch.profileId)
@@ -3950,12 +3965,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       const failed = await readErrorBody(second)
       const refusedAgain = retryWatch.refusal ?? refusalCategoryOf(null, failed.message)
-      record({
-        mode: "non-stream", category, shown,
-        outcome: refusedAgain ? "retried_refused" : retryWatch.sdkStarted ? "retried_failed" : "no_cvp_candidate",
-        servedBy: retryWatch.sdkStarted ? retryWatch.profileId : undefined,
-      })
-      return reply()
+      const outcome: CyberRefusalOutcome = refusedAgain ? "retried_refused" : retryWatch.sdkStarted ? "retried_failed" : "no_cvp_candidate"
+      record({ mode: "non-stream", category, shown, outcome, servedBy: retryWatch.sdkStarted ? retryWatch.profileId : undefined })
+      return reply(outcome)
     }
 
     return spliceCyberAnswer(c, requestMeta, options, first, verdict => {
@@ -3965,18 +3977,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const declined = verdict.released ? "not_retried_shown" : declineCyberRetry(category, shown, true, watch.profileId)
       if (declined) {
         record({ mode: "stream", category, shown, outcome: declined })
-        return { kind: "end" }
+        return { kind: "end", told: cyberRetryOutcomeOf(declined) }
       }
       const retryWatch: CyberWatch = { role: "retry" }
+      // No message from the retry, but a CVP account's SDK started: it was
+      // tried, as without a stream (retried_failed), not missing.
+      const ended = (outcome: SecondAttemptOutcome): SecondAttemptOutcome =>
+        outcome === "unavailable" && retryWatch.sdkStarted ? "crashed" : outcome
       return {
         kind: "continue",
         ownRefusal: false,
+        told: outcome => retryTold(ended(outcome)),
         start: () => runCyberRetry(c, requestMeta, options, watch.profileId!, retryWatch),
         settle: outcome => {
           if (outcome === "served") keep(retryWatch.profileId)
+          const settled = ended(outcome)
           record({
-            mode: "stream", category, shown, outcome: retryOutcome(outcome),
-            servedBy: outcome === "unavailable" || outcome === "cancelled" ? undefined : retryWatch.profileId,
+            mode: "stream", category, shown, outcome: retryOutcome(settled),
+            servedBy: settled === "unavailable" || settled === "cancelled" ? undefined : retryWatch.profileId,
           })
         },
       }
@@ -4026,11 +4044,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const reply = (): Response => new Response(failed.text, { status: kept.status, headers: kept.headers })
       const category = watch.refusal ?? refusalCategoryOf(null, failed.message)
       if (category) {
-        recordCyberRefusal(requestMeta, cyberRefusalEvent(requestMeta, plan, watch, {
-          mode: "non-stream", category, shown: watch.shown ?? "none",
-          outcome: declineCyberRetry(category, watch.shown ?? "none", false, watch.profileId) ?? "not_retried_on_cvp",
-        }))
-        return reply()
+        const outcome = declineCyberRetry(category, watch.shown ?? "none", false, watch.profileId) ?? "not_retried_on_cvp"
+        recordCyberRefusal(requestMeta, cyberRefusalEvent(requestMeta, plan, watch, { mode: "non-stream", category, shown: watch.shown ?? "none", outcome }))
+        return restatedReply(failed.text, kept, outcome)
       }
       if (watch.shown !== undefined || !isAccountFailure({ type: failed.type, code: failed.code })) return reply()
       fallBack({ status: kept.status, error: failed.type })
@@ -4038,8 +4054,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if (ordinary.ok || isEventStream(ordinary)) return ordinary
       const refusedThere = await readErrorBody(ordinary)
       const ordinaryCategory = ordinaryWatch.refusal ?? refusalCategoryOf(null, refusedThere.message)
-      if (ordinaryCategory) recordFallbackRefusal("non-stream", ordinaryWatch, ordinaryCategory, ordinaryWatch.shown ?? "none")
-      return new Response(refusedThere.text, { status: ordinary.status, headers: ordinary.headers })
+      if (!ordinaryCategory) return new Response(refusedThere.text, { status: ordinary.status, headers: ordinary.headers })
+      recordFallbackRefusal("non-stream", ordinaryWatch, ordinaryCategory, ordinaryWatch.shown ?? "none")
+      // A CVP account was asked first and ended without an answer.
+      return restatedReply(refusedThere.text, ordinary, "failed")
     }
 
     return spliceCyberAnswer(c, requestMeta, options, kept, (verdict, splice) => {
@@ -4050,11 +4068,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const shown = cyberShown(verdict, watch)
       if (verdict.refused) {
         const category = watch.refusal ?? verdict.category
-        recordCyberRefusal(requestMeta, cyberRefusalEvent(requestMeta, plan, watch, {
-          mode: "stream", category, shown,
-          outcome: declineCyberRetry(category, shown, false, watch.profileId) ?? "not_retried_on_cvp",
-        }))
-        return { kind: "end" }
+        const outcome = declineCyberRetry(category, shown, false, watch.profileId) ?? "not_retried_on_cvp"
+        recordCyberRefusal(requestMeta, cyberRefusalEvent(requestMeta, plan, watch, { mode: "stream", category, shown, outcome }))
+        return { kind: "end", told: cyberRetryOutcomeOf(outcome) }
       }
       if (!isAccountFailure(verdict.error) || shown === "text" || shown === "tool" || shown === "sdk_tool" || shown === "structured") {
         return { kind: "end" }
@@ -4064,6 +4080,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       return {
         kind: "continue",
         ownRefusal: true,
+        // A CVP account was asked first and ended without an answer.
+        told: () => "failed",
         start: async () => {
           const routed = await routeAfterCvpFailure(c, requestMeta, options)
           ordinaryWatch = routed.watch
@@ -4082,11 +4100,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   type SecondAttemptOutcome = RetryOutcome | "cancelled" | "crashed"
 
   type CyberSpliceDecision =
-    | { kind: "end" }
+    | {
+        kind: "end"
+        /** What a cyber refusal ending the answer states about its retry; without it the attempt's own (`none`). */
+        told?: CyberRetryOutcome
+      }
     | {
         kind: "continue"
         /** The second attempt's refusal ends the answer, not the first attempt's ending. */
         ownRefusal: boolean
+        /** What a cyber refusal ending the answer states, once the second attempt ended as `outcome`. */
+        told: (outcome: SecondAttemptOutcome) => CyberRetryOutcome
         start: () => Promise<Response>
         /** Called exactly once, however the second attempt ends or fails to start. */
         settle: (outcome: SecondAttemptOutcome) => void
@@ -4122,6 +4146,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
       }
       const stopReading = () => sink.isCancelled() && !answered()
+      // The request sent the header, so a restated refusal carries the message line too.
+      const told = (frames: readonly string[], outcome: CyberRetryOutcome | undefined): string[] =>
+        outcome ? restateCyberRetryFrames(frames, outcome, true) : [...frames]
       let active: Response = first
       let pings: ReturnType<typeof setInterval> | undefined
       const stopPings = () => { if (pings) clearInterval(pings); pings = undefined }
@@ -4151,7 +4178,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const decision = decide(verdict, splice)
         if (decision.kind === "end") {
           stopPings()
-          if (!sink.isCancelled()) await send(splice.firstHeld())
+          if (!sink.isCancelled()) await send(told(splice.firstHeld(), decision.told))
           return
         }
         pending = decision
@@ -4172,7 +4199,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (!isEventStream(second)) {
           // Nobody could take it: the first attempt's ending stands as it was.
           await discardResponse(second)
-          await send(splice.firstHeld())
+          await send(told(splice.firstHeld(), decision.told("unavailable")))
           settle("unavailable")
           return
         }
@@ -4192,7 +4219,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           return
         }
         const end = splice.retryEnd(decision.ownRefusal)
-        if (!sink.isCancelled()) await send(end.frames)
+        if (!sink.isCancelled()) await send(told(end.frames, decision.told(end.outcome)))
         settle(end.outcome)
       } catch (error) {
         claudeLog("cyber_retry.relay_failed", { error: error instanceof Error ? error.message : String(error), phase })
@@ -4207,8 +4234,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // End the answer where it stands: the first attempt's ending before a
         // second one started, else the second closed as cut short.
         if (!sink.isCancelled()) {
-          await send(phase === "gap" ? splice.firstHeld()
-            : phase === "second" ? splice.retryEnd().frames
+          const crashed = pending?.told(phase === "second" ? "cut" : "crashed")
+          await send(phase === "gap" ? told(splice.firstHeld(), crashed)
+            : phase === "second" ? told(splice.retryEnd().frames, crashed)
             : [errorFrame({ type: "api_error", message: "The answer could not be completed",
                 recovery: unclassifiedRefusal(String(error), requestMeta.requestId) }).trimEnd()])
         }
@@ -4506,6 +4534,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   ) => {
     const requestStartAt = requestMeta.queueEnteredAt
     let refusalEvidence: ClaudeRefusalEvidence | undefined
+    // A cyber refusal states its retry's outcome: `none` from here, restated
+    // by the retry layer once it knows better (profiles-routing spec).
+    const cyberRetryHeader = parseCyberRetryHeader(c.req.header(CYBER_RETRY_HEADER))
+    const cyberRetryLine = cyberRetryHeader.ok && cyberRetryHeader.enabled
+    // The category of the current attempt's refusal row, which outlives the
+    // attempt's own scope so the JSON and handler-error paths read it too:
+    // the CLI's wording, the fallback, changes between versions.
+    let rowRefusal: RefusalCategory | null = null
+    const markCyberRefusal = <E extends RefusalError>(error: E): E =>
+      (rowRefusal ?? requestMeta.cyberWatch?.refusal ?? refusalCategoryOf(null, error.message))?.category === "cyber"
+        ? withCyberRetryOutcome(error, "none", cyberRetryLine)
+        : error
     const recordSdkOAuthRefusal = (profileId: string | undefined, error: unknown): void => {
       if (!profileId || claudeAuthRefusalOf(error) !== "login") return
       const credential = (error instanceof ClaudeSdkOAuthRefusal ? error.credential : undefined) ?? refusalEvidence?.credential
@@ -4945,7 +4985,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           const found = takeFirstCyberRefusal(watch, message, profileId)
           if (!found) return null
           const refusal: AssistantRefusal = { stopDetails: found.stopDetails }
-          noteCyberRefusal(watch, refusal)
+          noteCyberRefusal(watch, { parent_tool_use_id: null, message: { stop_reason: "refusal", stop_details: found.stopDetails } })
           noteCvpRefusal(profileId, { message: { stop_reason: "refusal", stop_details: found.stopDetails } }, body.model)
           claudeLog("cyber_retry.first_refusal_taken", { profile: profileId, from: (message as { type?: string }).type ?? null })
           return { refusal, error: firstRefusalError(found.text) }
@@ -5088,7 +5128,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (requirements.error !== null) {
           return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: requirements.error, recovery: recoveryFor("invalid_request") }), 400)
         }
-        const cyberRetryHeader = parseCyberRetryHeader(c.req.header(CYBER_RETRY_HEADER))
         if (!cyberRetryHeader.ok) {
           return c.json(errorEnvelope("anthropic", { type: "invalid_request_error", message: cyberRetryHeader.error, recovery: recoveryFor("invalid_request") }), 400)
         }
@@ -8177,6 +8216,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           let sawCanonicalResult = false
           let sawResultError = false
           let assistantRefusal: AssistantRefusal | null = null
+          rowRefusal = null
           let mappingInvalidated = false
           const invalidateNonStreamMapping = async (): Promise<boolean> => {
             if (isIndependentSession || mappingInvalidated) return true
@@ -8246,6 +8286,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 compactionNotes.length = 0
                 sawResultError = false
                 assistantRefusal = null
+                rowRefusal = null
                 resetToolUseCausalOrder()
                 if (managedForkTarget) {
                   if (managedCreationAttemptStarted) {
@@ -8450,6 +8491,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     compactionNotes.length = 0
                     sawResultError = false
                     assistantRefusal = null
+                    rowRefusal = null
                     resetToolUseCausalOrder()
                     resetNonStreamRejectionTracking()
                     const attemptQuery = buildQueryOptions({
@@ -8571,6 +8613,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               const firstRefusal = endAtFirstCyberRefusal(message, profile.id)
               if (firstRefusal) {
                 assistantRefusal = firstRefusal.refusal
+                rowRefusal = refusalCategoryOf(assistantRefusal, undefined)
                 throw firstRefusal.error
               }
               // Capture session ID from SDK messages
@@ -8740,7 +8783,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 noteCvpRefusal(profile.id, message, body.model)
                 noteAnsweredModel(message, requestMeta)
                 assistantRefusal = assistantRefusalOf(message)
-                noteCyberRefusal(requestMeta.cyberWatch, assistantRefusal)
+                rowRefusal = refusalCategoryOf(assistantRefusal, undefined)
+                noteCyberRefusal(requestMeta.cyberWatch, message)
                 if (!sawTurnBoundarySignal) releaseHeldDenies("assistant_message")
                 assistantMessages += 1
                 const hasVisibleToolUse = passthrough && contentBlocks.some(b => b.type === "tool_use")
@@ -9662,6 +9706,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             let sawCanonicalResult = false
             let sawResultError = false
             let assistantRefusal: AssistantRefusal | null = null
+            rowRefusal = null
             // The CLI sometimes refuses a client call before the PreToolUse
             // hook runs: a bare tool name, or arguments it cannot parse. A
             // complete streamed call with an explicit, id-matched rejection
@@ -9984,11 +10029,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               }
               // Error precedes message_stop because clients stop reading there.
               // A failed publication must never authorize tool execution.
-              safeEnqueue(encoder.encode(errorFrame({
+              safeEnqueue(encoder.encode(errorFrame(markCyberRefusal({
                 type: classified.type, message: classified.message,
                 ...retryAfterBodyFields(retryAfter),
                 recovery: failureRecovery({ error, message, classified, profileId: profile.id }),
-              })), "handler_error_event")
+              }))), "handler_error_event")
               if (messageStartEmitted) {
                 sendTerminalStop("handler_error_message_stop")
               }
@@ -10025,6 +10070,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   pendingCompactionNotes.length = 0
                   sawResultError = false
                   assistantRefusal = null
+                  rowRefusal = null
                   if (managedForkTarget) {
                     if (managedCreationAttemptStarted) {
                       await rotateManagedCreationTarget("stream_retry")
@@ -10194,6 +10240,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       pendingCompactionNotes.length = 0
                       sawResultError = false
                       assistantRefusal = null
+                      rowRefusal = null
                       resetStreamRejectionTracking()
                       const attemptQuery = buildQueryOptions({
                         prompt: buildFreshPrompt(executionMessages, sanitizeOpts, renderReplayToolName, modelReplayBudget(), "stream_model_fallback", toolResultLimits),
@@ -10363,6 +10410,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   const firstRefusal = endAtFirstCyberRefusal(message, profile.id)
                   if (firstRefusal) {
                     assistantRefusal = firstRefusal.refusal
+                    rowRefusal = refusalCategoryOf(assistantRefusal, undefined)
                     throw firstRefusal.error
                   }
                   if (streamClosed && !awaitingEarlyStopDrain) {
@@ -10441,9 +10489,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   }
                   if (message.type === "assistant") {
                     assistantRefusal = assistantRefusalOf(message)
+                    rowRefusal = refusalCategoryOf(assistantRefusal, undefined)
                     noteCvpRefusal(profile.id, message, body.model)
                     noteAnsweredModel(message, requestMeta)
-                    noteCyberRefusal(requestMeta.cyberWatch, assistantRefusal)
+                    noteCyberRefusal(requestMeta.cyberWatch, message)
                   }
                   if (message.type === "assistant" && !messageStartEmitted) {
                     const unstreamed = (message as { message?: (typeof unstreamedAssistants)[number] }).message
@@ -12555,12 +12604,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 ...speedTelemetry(body),
               })
 
-              const streamErrorFrame = () => errorFrame({
+              const streamErrorFrame = () => errorFrame(markCyberRefusal({
                 type: streamErr.type, code: streamErr.code, message: streamErr.message, ...retryAfterBodyFields(streamRetryAfter),
                 recovery: failureRecovery({
                   error, message: errMsg, classified: streamErr, profileId: profile.id, safeguardRefusal: assistantRefusal !== null,
                 }),
-              })
+              }))
 
               // If we already emitted message_start, close the message cleanly so
               // clients that access usage.input_tokens don't crash on the incomplete response.
@@ -12812,14 +12861,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         })
 
         return new Response(
-          JSON.stringify(errorEnvelope("anthropic", {
+          JSON.stringify(errorEnvelope("anthropic", markCyberRefusal({
             type: classified.type,
             message: classified.message,
             // Mirrored in the body so one field name means one thing on both
             // the JSON and SSE paths; the header above is the contract.
             ...retryAfterBodyFields(retryAfter),
             recovery: failureRecovery({ error, message: errMsg, classified, profileId: attributedProfileId ?? resolvedProfileId }),
-          })),
+          }))),
           {
             status: classified.status,
             headers: { "Content-Type": "application/json", ...retryAfterHeaders(retryAfter) },
@@ -14222,7 +14271,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -17486,6 +17535,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (debugCaptureHeader) internalHeaders[DEBUG_CAPTURE_HEADER] = debugCaptureHeader
     const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
     if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
+    const cyberRetryHeader = c.req.header(CYBER_RETRY_HEADER)
+    if (cyberRetryHeader !== undefined) internalHeaders[CYBER_RETRY_HEADER] = cyberRetryHeader
     const xApiKey = c.req.header("x-api-key")
     if (xApiKey) internalHeaders["x-api-key"] = xApiKey
     const authz = c.req.header("authorization")
@@ -17710,6 +17761,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (debugCaptureHeader) internalHeaders[DEBUG_CAPTURE_HEADER] = debugCaptureHeader
     const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
     if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
+    const cyberRetryHeader = c.req.header(CYBER_RETRY_HEADER)
+    if (cyberRetryHeader !== undefined) internalHeaders[CYBER_RETRY_HEADER] = cyberRetryHeader
 
     const responsesFormat = (rawBody as { text?: { format?: { type?: unknown } | null } }).text?.format
     if (responsesFormat && typeof responsesFormat === "object" && responsesFormat.type !== "text") {

@@ -771,7 +771,7 @@ export interface AnthropicSseEvent {
   content_block?: { type?: string; id?: string; name?: string; input?: unknown }
   delta?: { type?: string; text?: string; partial_json?: string; thinking?: string; stop_reason?: string }
   usage?: AnthropicUsage
-  error?: { type?: unknown; message?: unknown; recovery?: unknown }
+  error?: { type?: unknown; message?: unknown; recovery?: unknown; cyber_retry?: unknown }
 }
 
 export interface ResponsesSseEmission {
@@ -955,7 +955,7 @@ export function createResponsesSseTranslator(ctx: ResponsesCtx) {
       // A turn that fails after its headers closes with `max_tokens` and an
       // error; without the error Codex reads a refusal as a truncated answer.
       case "error": {
-        const { type, message } = event.error ?? {}
+        const { type, message, cyber_retry } = event.error ?? {}
         failed = true
         out.push(emit("response.failed", {
           response: responseEnvelope("failed", {
@@ -963,6 +963,7 @@ export function createResponsesSseTranslator(ctx: ResponsesCtx) {
             error: {
               code: typeof type === "string" ? type : "api_error",
               message: typeof message === "string" ? message : "Upstream stream error",
+              ...(typeof cyber_retry === "string" ? { cyber_retry } : {}),
               recovery: recoveryOf(event) ?? recoveryFor("unclassified"),
             },
           }),
