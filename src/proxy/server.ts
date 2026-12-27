@@ -107,6 +107,7 @@ import { fetchOAuthUsage, fetchOAuthUsageResult, storedOAuthUsageResult, toUsage
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { buildProfileCatalog, cachedProfileCatalog, displayClaudeFacts, listChatGptPlaceholders, profileCatalogSchema, type ChatGptCatalogEntry } from "./profileCatalog"
 import { importProfileCatalog } from "./profileCatalogImport"
+import type { AdoptedRename } from "./profileFormerName"
 import { peekClaudeAuthStatus } from "./models"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
@@ -16665,7 +16666,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const parsed = profileCatalogSchema.safeParse(body)
     if (!parsed.success) return c.json({ code: "invalid_catalog", error: "Expected a version 1 profile catalog" }, 400)
     try {
-      return c.json(await importProfileCatalog(parsed.data, { configured: finalConfig.profiles, connectedChatGpt: chatGptCatalogEntries }))
+      return c.json(await importProfileCatalog(parsed.data, { configured: finalConfig.profiles, connectedChatGpt: chatGptCatalogEntries,
+        onRenamed: rename => followClaudeRename(c, rename, "profile-catalog-import") }))
     } catch {
       return c.json({ code: "catalog_write_failed", error: "Could not import the profile catalog" }, 500)
     }
@@ -17839,6 +17841,38 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return c.html(page.html, page.status as 200, headers)
   })
 
+  /** What this process holds under a Claude profile's old name, moved to the new one. The files and settings have moved already. */
+  const followClaudeRename = (c: Context, rename: Omit<AdoptedRename, "joined"> & { readonly joined?: boolean }, source = "profile-rename"): void => {
+    // The rename moved the persisted pointer; this process holds its
+    // own copy in memory and has to be told as well. A former-name exclusion
+    // follows the alias onto the renamed profile, so choose another eligible
+    // account rather than activating a work-ineligible one.
+    if (getActiveProfileId() === rename.from) {
+      const excludedProfileIds = routingUnavailableProfileIdsFor(rename.profiles)
+      const renamedProfileId = rename.to
+      const nextProfileId = excludedProfileIds.includes(renamedProfileId)
+        ? filterEligibleProfileIds(rename.profiles.map(profile => profile.id), excludedProfileIds)[0]
+        : renamedProfileId
+      applyActiveProfile(nextProfileId, {
+        source,
+        userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
+        origin: c.req.header("origin") ?? c.req.header("referer")?.slice(0, 120) ?? null,
+      })
+    }
+    profileFactsRefresh.forget(rename.from)
+    sessionPlacement.renameAccount(rename.from, rename.to, rename.joined)
+    if (rename.joined) invalidateClaudeAuthStatus(rename.to)
+    claudeLog("profile.renamed", {
+      from: rename.from,
+      to: rename.to,
+      aliases: rename.aliases,
+      joined: rename.joined,
+      userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
+      origin: c.req.header("origin") ?? c.req.header("referer")?.slice(0, 120) ?? null,
+    })
+    plog(`[PROXY] Profile renamed: ${rename.from} -> ${rename.to} (still answers to: ${rename.aliases.join(", ")})`)
+  }
+
   app.post("/profiles/rename", async (c) => {
     let body: { from?: string; to?: string }
     try {
@@ -17884,32 +17918,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // The renamed profile is on disk now; drop the TTL cache so this caller's
     // very next /profiles/list shows the new name instead of its own stale one.
     invalidateDiskProfileCache()
-    // applyProfileRename moved the persisted pointer; this process holds its
-    // own copy in memory and has to be told as well. A former-name exclusion
-    // follows the alias onto the renamed profile, so choose another eligible
-    // account rather than activating a work-ineligible one.
-    if (getActiveProfileId() === body.from) {
-      const excludedProfileIds = routingUnavailableProfileIdsFor(result.profiles)
-      const renamedProfileId = result.to
-      const nextProfileId = excludedProfileIds.includes(renamedProfileId)
-        ? filterEligibleProfileIds(result.profiles.map(profile => profile.id), excludedProfileIds)[0]
-        : renamedProfileId
-      applyActiveProfile(nextProfileId, {
-        source: "profile-rename",
-        userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
-        origin: c.req.header("origin") ?? c.req.header("referer")?.slice(0, 120) ?? null,
-      })
-    }
-    profileFactsRefresh.forget(result.from)
-    sessionPlacement.renameAccount(result.from, result.to)
-    claudeLog("profile.renamed", {
-      from: result.from,
-      to: result.to,
-      aliases: result.aliases,
-      userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
-      origin: c.req.header("origin") ?? c.req.header("referer")?.slice(0, 120) ?? null,
-    })
-    plog(`[PROXY] Profile renamed: ${result.from} -> ${result.to} (still answers to: ${result.aliases.join(", ")})`)
+    followClaudeRename(c, result)
     return c.json({ success: true, from: result.from, to: result.to, aliases: result.aliases })
   })
 

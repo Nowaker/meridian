@@ -5,6 +5,7 @@ import { chatGptNameProblem } from "./chatgpt/profiles"
 import { publishFileSnapshot, withFileLock } from "./lockedFile"
 import { profileCatalogPath, readProfileCatalog, type ChatGptCatalogEntry, type ClaudeCatalogEntry, type ProfileCatalog } from "./profileCatalog"
 import { createProfileSlotAsync, isValidProfileId } from "./profileCli"
+import { adoptCatalogRename, type AdoptedRename } from "./profileFormerName"
 import { publishProfileConfig, readProfileConfigForUpdate, withProfileConfigLock } from "./profileConfigStore"
 import { discoversDiskProfiles, getEffectiveProfiles, invalidateDiskProfileCache, type ProfileConfig } from "./profiles"
 
@@ -20,6 +21,8 @@ type ConnectedSeat = Pick<ChatGptCatalogEntry, "accountUserId" | "name" | "alias
 type LocalProfiles = {
   readonly configured?: ProfileConfig[]
   readonly connectedChatGpt: () => readonly ConnectedSeat[]
+  /** A profile took the name its account has in the catalog; what the running instance holds under the old one follows. */
+  readonly onRenamed: (rename: AdoptedRename) => void
 }
 
 function namesOf(profile: { readonly id: string; readonly aliases?: readonly string[] }): string[] {
@@ -112,6 +115,8 @@ export async function importProfileCatalog(input: ProfileCatalog, local: LocalPr
     const chatgpt = new Map(previous.chatgpt.map(seat => [seat.accountUserId, seat]))
     const report: ImportReport = { created: [], updated: [], unchanged: [], localOnly: [], refused: [] }
     const seen = new Set<string>()
+    const incomingIds = new Set(input.claude.map(entry => entry.id))
+    const claimants = (name: string) => new Set(input.claude.filter(entry => entry.aliases?.includes(name)).map(entry => entry.id)).size
     for (const entry of input.claude) {
       const { id } = entry
       const ref: ProfileRef = { provider: "claude", id }
@@ -120,19 +125,36 @@ export async function importProfileCatalog(input: ProfileCatalog, local: LocalPr
         continue
       }
       seen.add(id)
-      const effective = getEffectiveProfiles(local.configured)
-      const current = effective.find(profile => profile.id === id)
+      let effective = getEffectiveProfiles(local.configured)
+      let current = effective.find(profile => profile.id === id)
       const currentType = current?.oauthToken ? "oauth-token" : current?.type ?? "claude-max"
       if (current && currentType !== entry.type) {
         report.refused.push({ ...ref, reason: "Local Claude profile has a different type" })
         continue
       }
-      const taken = new Set(effective.filter(p => p !== current).flatMap(namesOf))
-      for (const seat of [...local.connectedChatGpt(), ...chatgpt.values()]) {
-        for (const name of [seat.name, ...(seat.aliases ?? [])]) taken.add(name)
-      }
-      taken.add("default")
+      const reserved = new Set(["default", ...[...local.connectedChatGpt(), ...chatgpt.values()].flatMap(seat => [seat.name, ...(seat.aliases ?? [])])])
       const incomingAliases = (entry.aliases ?? []).filter(isValidProfileId)
+      let renamed = false
+      let underOldName = false
+      // Latest name first: a rename appends the name it left.
+      for (const from of entry.type === "claude-max" && discoversDiskProfiles() ? [...incomingAliases].reverse() : []) {
+        const old = effective.find(p => p.id === from)
+        if (!old || incomingIds.has(from) || reserved.has(id) || effective.some(p => p !== old && p.id !== id && p.aliases?.includes(id))) continue
+        const adopted = await adoptCatalogRename(old, entry, { configured: local.configured, cached: claude, contested: claimants(from) > 1 })
+        if (adopted.ok) {
+          renamed = true
+          claude.delete(from)
+          incomingAliases.push(...adopted.rename.aliases)
+          local.onRenamed(adopted.rename)
+        } else {
+          underOldName ||= adopted.sameProfile
+          report.refused.push({ provider: "claude", id: from, reason: `Not renamed to "${id}": ${adopted.reason}` })
+        }
+        effective = getEffectiveProfiles(local.configured)
+        current = effective.find(p => p.id === id)
+      }
+      if (!current && underOldName) continue
+      const taken = new Set([...reserved, ...effective.filter(p => p !== current).flatMap(namesOf)])
       let aliasesChanged = false
       if (!current) {
         if (taken.has(id) || !isValidProfileId(id)) {
@@ -158,7 +180,7 @@ export async function importProfileCatalog(input: ProfileCatalog, local: LocalPr
       const old = claude.get(id)
       const { aliases: _aliases, ...facts } = entry
       claude.set(id, facts)
-      report[!current ? "created" : aliasesChanged || !isDeepStrictEqual(old, facts) ? "updated" : "unchanged"].push(ref)
+      report[!current ? "created" : renamed || aliasesChanged || !isDeepStrictEqual(old, facts) ? "updated" : "unchanged"].push(ref)
     }
     for (const profile of getEffectiveProfiles(local.configured)) {
       if (!seen.has(profile.id)) report.localOnly.push({ provider: "claude", id: profile.id })

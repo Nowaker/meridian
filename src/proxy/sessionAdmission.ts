@@ -567,12 +567,17 @@ export class SessionAdmission {
     return result(best.account.id, home ? "home" : "most_room", best.room, passedOver.filter(p => p.account !== best.account.id))
   }
 
-  /** A renamed account keeps its residents and its history. */
-  renameAccount(from: string, to: string): void {
+  /**
+   * A renamed account keeps its residents and its history. `joined`: `to` was
+   * in use as well, for the same account, so both spendings count and its
+   * readings stay.
+   */
+  renameAccount(from: string, to: string, joined = false): void {
     const state = this.accounts.get(from)
     if (state) {
+      const other = joined ? this.accounts.get(to) : undefined
       this.accounts.delete(from)
-      this.accounts.set(to, state)
+      this.accounts.set(to, other ? { ...other, spends: [...state.spends, ...other.spends].sort((a, b) => a.at - b.at) } : state)
     }
     for (const session of this.sessions.values()) {
       if (session.home === from) session.home = to

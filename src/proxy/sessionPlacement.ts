@@ -154,8 +154,9 @@ export class SessionPlacement {
     })
   }
 
-  renameAccount(from: string, to: string): void {
-    this.admission.renameAccount(from, to)
+  /** `joined`: `to` was in use as well, for the same account. */
+  renameAccount(from: string, to: string, joined = false): void {
+    this.admission.renameAccount(from, to, joined)
   }
 
   /** Homes, sizes and spending from recorded answers, oldest first. `accountOf` gives a renamed account its present name. */
