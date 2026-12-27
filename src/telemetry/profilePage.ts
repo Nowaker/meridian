@@ -20,6 +20,7 @@ import { ICON_REFRESH_SVG, profileActionsCss, profileActionsJs } from "./profile
 import { profileTableCss, profileTableJs } from "./profileTable"
 import { profileTableFactsJs } from "./profileTableFacts"
 import { profileTableRoutingJs } from "./profileTableRouting"
+import { profileSessionsJs } from "./profileSessions"
 
 /**
  * Every text field on this page names a profile, filters the list or takes a
@@ -217,6 +218,7 @@ export const profilePageHtml = `<!DOCTYPE html>
   }
   .switch-btn:hover { background: rgba(88,166,255,0.1); }
   .switch-btn:disabled { opacity: 0.4; cursor: default; }
+  .switch-note { margin-left: 10px; font-size: 12px; color: var(--muted); }
   .switch-btn.current { border-color: var(--border); color: var(--muted); cursor: default; }
   .switch-btn.switch-to { color: var(--brand-bright, var(--accent)); border-color: var(--brand, var(--accent)); }
   .switch-btn.switch-to:hover { background: rgba(var(--brand-rgb, 88,166,255),0.12); border-color: var(--brand-bright, var(--accent)); }
@@ -587,6 +589,7 @@ ${profileActionsJs}
 ${profileTableJs("profiles")}
 ${profileTableFactsJs}
 ${profileTableRoutingJs}
+${profileSessionsJs}
 
 var providersPresent = [];
 // Each card's login state by profile id, and how many cards the login-state
@@ -757,17 +760,21 @@ async function commitRemove(id) {
 var refreshesIssued = 0;
 var refreshDrawn = 0;
 var lastRouting = null;
+// Sessions per account (GET /profiles/sessions), by profile id; empty while session placement is off.
+var sessionsById = Object.create(null);
+function runningSessionsStay() { return !!lastRouting && lastRouting.sessionPlacement === true && lastRouting.routing === 'active+priority'; }
 
 async function refresh() {
   if (editingProfile || removingProfile || detailFactFocused()) return;
   var requestedAt = Date.now();
   var seq = ++refreshesIssued;
   try {
-    var [profilesRes, quotaRes, routingRes, displayRes] = await Promise.all([
+    var [profilesRes, quotaRes, routingRes, displayRes, sessionsRes] = await Promise.all([
       fetch('/profiles/list'),
       fetch('/v1/usage/quota/all').catch(function () { return null; }),
       fetch('/settings/api/routing').catch(function () { return null; }),
       fetch('/settings/api/layout').catch(function () { return null; }),
+      fetch('/profiles/sessions').catch(function () { return null; }),
     ]);
     var profiles = await profilesRes.json();
     var quota = null;
@@ -782,8 +789,16 @@ async function refresh() {
     if (displayRes && displayRes.ok) {
       try { display = await displayRes.json(); } catch (_) { display = null; }
     }
+    var sessions = null;
+    if (sessionsRes && sessionsRes.ok) {
+      try { sessions = await sessionsRes.json(); } catch (_) { sessions = null; }
+    }
     if (seq < refreshDrawn) return;
     refreshDrawn = seq;
+    if (sessions && Array.isArray(sessions.accounts)) {
+      sessionsById = Object.create(null);
+      sessions.accounts.forEach(function (account) { sessionsById[account.account] = account; });
+    }
     if (quota) lastQuota = quota;
     adoptFreeResetDisplay(display);
     if (routing) {
@@ -1481,6 +1496,7 @@ function render(data, quotaData, viewOnly) {
         cells.chatgptReset = { value: p.resets.available, html: esc(formatResets(p.resets, Date.now())) };
       }
       const activate = isActive || p.catalogPlaceholder ? '' : '<button type="button" class="switch-btn switch-to" aria-label="Activate ' + attr(p.id)
+        + (slot.provider === 'claude' && runningSessionsStay() ? '" title="For new sessions. Running ones stay where they are.' : '')
         + '" onclick="switchProfile(' + attr(JSON.stringify(p.id)) + ')">Activate</button>';
       tableRows.push({
         id: p.id, anchorId: profileAnchorElementId(p.id), cells: cells,
@@ -1531,7 +1547,7 @@ function render(data, quotaData, viewOnly) {
     html += '</div>';
     html += feedback;
 
-    html += '<div class="profile-details">' + factRows(profileFacts(p)) + '</div>';
+    html += '<div class="profile-details">' + factRows(profileFacts(p).concat(meridianSessionsFacts(sessionsById[p.id], Date.now()))) + '</div>';
 
     if (needsLogin) html += renderAccessNote(p);
 
@@ -1542,7 +1558,8 @@ function render(data, quotaData, viewOnly) {
     html += renderUsageSection(quotaById[p.id], p);
 
     if (!isActive && !p.catalogPlaceholder) {
-      html += '<button class="switch-btn switch-to" onclick="switchProfile(&quot;'+esc(p.id)+'&quot;)">Switch to ' + esc(p.id) + '</button>';
+      html += '<button class="switch-btn switch-to" onclick="switchProfile(&quot;'+esc(p.id)+'&quot;)">Switch to ' + esc(p.id) + '</button>'
+        + (slot.provider === 'claude' && runningSessionsStay() ? '<span class="switch-note">For new sessions. Running ones stay where they are.</span>' : '');
     } else if (isActive) {
       const currentLabel = routing === 'priority' ? 'Selected for active routing' : 'Currently ' + selectionLabel;
       html += '<button class="switch-btn current" disabled>' + currentLabel + '</button>';

@@ -31,6 +31,7 @@ var meridianProfileActions = (function () {
     var r = await post('/profiles/active', Object.assign({ profile: id }, consent));
     if (r.ok && r.data && r.data.success) {
       if (r.data.forced) meridianDialog.toast(id + ' is forced active until ' + new Date(r.data.forced.until).toLocaleTimeString(), 'ok');
+      else if (r.data.runningSessionsStay) meridianDialog.toast(id + ' now gets new sessions first. Running ones stay on their accounts.', 'ok');
       refreshHeader();
       if (done) await done();
       return true;

@@ -175,11 +175,11 @@ ${profileBarHtml}
     (cache-affine). <strong style="color:var(--text)">Priority</strong> drains the pool in order — highest first —
     and fails over per request when an account runs out; conversations keep their account, and new sessions
     return to the preferred account after its window resets.
-    <strong style="color:var(--text)">Active+priority</strong> keeps you in charge - every request goes to the
-    profile you selected - but the moment that account is refused, the request is re-sent to the next healthy
-    account in the pool order and answered from there, so the client never sees the error. Switching the active
-    profile moves running conversations too, which is the difference from priority. It reuses the same pool
-    order below; the active profile always goes first, wherever it sits in that list.
+    <strong style="color:var(--text)">Active+priority</strong> gives every session an account of its own: the first
+    in the pool order below with room for it, a profile you made active before the others. A running session stays
+    there until the account closes; making another profile active does not move it. With &ldquo;Keep each session on
+    its own account&rdquo; off, every request goes to the active profile instead, running conversations included, and
+    the pool order only fills in when that account is refused.
     An explicit <code>x-meridian-profile</code> header
     always overrides. Changes apply to the next request — no restart needed.
   </p>
@@ -831,7 +831,9 @@ async function loadRouting() {
   h += '<div id="routing-order-wrap" style="margin-top:14px;'+(usesPool?'':'display:none')+'">'
     + '<div style="color:var(--muted);font-size:13px;margin-bottom:8px">'
     + (cfg.routing === 'active+priority'
-        ? 'Fallback order - used when the active profile runs out. The active profile always goes first, wherever it sits in this list.'
+        ? (cfg.sessionPlacement
+          ? 'Pool order, highest priority first. A session goes to the first account with room for it; a profile you made active is offered first.'
+          : 'Fallback order - used when the active profile runs out. The active profile always goes first, wherever it sits in this list.')
         : 'Pool order — highest priority first. Drained top to bottom.')
     + '</div>'
     + (orderEnv ? '<div class="setting-env" style="margin-bottom:8px">' + telemetryEsc(orderEnv) + '</div>' : '')
@@ -861,6 +863,18 @@ async function loadRouting() {
         : '',
     ],
   }) + '</div>';
+  h += '<div style="margin-top:14px">' + settingRowHtml({
+    label: 'Keep each session on its own account',
+    forId: 'routing-session-placement',
+    controlHtml: '<input type="checkbox" id="routing-session-placement"' + (cfg.sessionPlacement ? ' checked' : '') + (cfg.envOverride && cfg.envOverride.sessionPlacement ? ' disabled' : '') + '>',
+    desc: 'For active+priority routing. A session stays on one account while that account can serve it, and gets a new one only when its history has to be loaded again anyway or its account closes: '
+      + 'the first in the pool order with room for it. Off, every running session follows the active profile and loads its history again at each change. On by default.',
+    statusHtml: [
+      nowLine(cfg.sessionPlacement ? 'on' : 'off'),
+      cfg.envOverride && cfg.envOverride.sessionPlacement ? 'Set by <code>MERIDIAN_SESSION_PLACEMENT</code>.' : '',
+      cfg.sessionPlacement && cfg.routing !== 'active+priority' ? 'Not in use: the routing mode is ' + telemetryEsc(cfg.routing) + '.' : '',
+    ],
+  }) + '</div>';
   el.innerHTML = h;
   // The refusal dialog on Home and Profiles links here; the row exists only once loaded.
   if (location.hash === '#routing-force' && !routingForceShown) {
@@ -876,6 +890,18 @@ async function loadRouting() {
       else showSaved();
     } catch {
       meridianDialog.fail('Could not save the forcing setting', null, 'Could not reach Meridian.');
+    }
+    await loadRouting();
+  });
+  document.getElementById('routing-session-placement').addEventListener('change', async (e) => {
+    const box = e.target;
+    box.disabled = true;
+    try {
+      const res = await fetch('/settings/api/routing', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionPlacement: box.checked }) });
+      if (!res.ok) meridianDialog.fail('Could not save session placement', await res.json().catch(() => null), 'Meridian refused the change (HTTP ' + res.status + ').');
+      else showSaved();
+    } catch {
+      meridianDialog.fail('Could not save session placement', null, 'Could not reach Meridian.');
     }
     await loadRouting();
   });
