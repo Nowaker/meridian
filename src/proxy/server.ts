@@ -300,7 +300,7 @@ import {
 import { activateProfile } from "./profileActivation"
 import { ACCOUNT_LIMITS_CAPABILITY, acceptAccountLimits, currentAccountLimits } from "./accountLimits"
 import { LOANER_EXCEPTIONS_CAPABILITY, LoanerExceptionStore, type LoanerException } from "./loanerExceptions"
-import { AutomaticStrategy, chosenStrategy, describeStrategy, parseRoutingStrategies, ROUTING_STRATEGIES, ROUTING_STRATEGY_CAPABILITY, STRATEGY_PROVIDERS, type RoutingStrategy, type StrategyStatus } from "./routingStrategy"
+import { AutomaticStrategy, chatGptStrategy, chosenStrategy, describeStrategy, parseRoutingStrategies, PROVIDER_STRATEGIES, ROUTING_STRATEGY_CAPABILITY, type RoutingStrategy, type StrategyStatus } from "./routingStrategy"
 import { parseRenewalWaitMinutes, RENEWAL_WAIT_CAPABILITY, RENEWAL_WAIT_DEFAULT_MINUTES, RENEWAL_WAIT_MAX_MINUTES, RenewalWaits, type ClosedHome } from "./renewalWait"
 import { describePlacement, identifyPlacement, OUTLOOK_VALID_MS, SESSION_OUTLOOK_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
 import { SPEND_HISTORY_MS, type AdmissionWindow } from "./sessionAdmission"
@@ -2797,10 +2797,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   function strategyStatuses(settings = loadSettings()): Record<"claude" | "chatgpt", StrategyStatus & { readonly text: string }> {
     const setting = claudeStrategySetting(settings)
     const claude = setting === "automatic" ? automaticStrategy() : chosenStrategy(setting, claudeMoveFigures(Date.now()))
-    // A ChatGPT pool moves together, as it always has: what a percent of a seat's window holds is not measured yet.
-    const wanted = settings.routingStrategy?.chatgpt ?? "automatic"
-    const chatgpt: StrategyStatus = wanted === "round-robin" ? chosenStrategy(wanted, null)
-      : { ...chosenStrategy("round-robin", null), setting: wanted, why: wanted === "balanced" ? "not_available" : "unknown" }
+    const chatgpt = chatGptStrategy(settings.routingStrategy?.chatgpt)
     return { claude: { ...claude, text: describeStrategy(claude) }, chatgpt: { ...chatgpt, text: describeStrategy(chatgpt) } }
   }
   /** An instance that follows another one's active profile goes where that one goes. */
@@ -14613,7 +14610,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (body.routingStrategy !== undefined) {
       const strategies = body.routingStrategy === null ? {} : parseRoutingStrategies(body.routingStrategy)
       if (!strategies) {
-        return c.json({ error: `routingStrategy must name ${STRATEGY_PROVIDERS.join(" or ")} with one of ${ROUTING_STRATEGIES.join(", ")}, or be null` }, 400)
+        const choices = Object.entries(PROVIDER_STRATEGIES).map(([provider, strategies]) => `${provider} (${strategies.join(", ")})`).join(" or ")
+        return c.json({ error: `routingStrategy must name ${choices}, or be null` }, 400)
       }
       updates.routingStrategy = body.routingStrategy === null ? undefined : { ...(updates.routingStrategy ?? getSetting("routingStrategy")), ...strategies }
       if (body.routingStrategy === null || strategies.claude) updates.sessionPlacement = undefined

@@ -870,14 +870,14 @@ async function loadRouting() {
     var fixed = pair[0] === 'claude' && cfg.envOverride && cfg.envOverride.sessionPlacement;
     h += '<div style="margin-top:14px">' + settingRowHtml({
       label: 'How ' + pair[1] + ' accounts share the work',
-      forId: 'routing-strategy-' + pair[0],
-      controlHtml: '<select id="routing-strategy-' + pair[0] + '" data-strategy="' + pair[0] + '" class="feature-select"' + (fixed ? ' disabled' : '') + '>'
+      forId: pair[0] === 'claude' ? 'routing-strategy-claude' : '',
+      controlHtml: pair[0] !== 'claude' ? '' : '<select id="routing-strategy-' + pair[0] + '" data-strategy="' + pair[0] + '" class="feature-select"' + (fixed ? ' disabled' : '') + '>'
         + Object.keys(strategyNames).map(function (id) { return '<option value="' + id + '"' + (status.setting === id ? ' selected' : '') + '>' + strategyNames[id] + '</option>'; }).join('')
         + '</select>',
       desc: pair[0] === 'claude'
         ? 'For active+priority routing. Balanced: every session gets an account of its own, the first in the pool order with room for it, and stays there. '
           + 'Round-robin: all work is on one account until it closes or another becomes active, then every session moves and loads its history again. Automatic balances where that move would cost too much of an account.'
-        : 'Round-robin: all work is on the active seat until it closes, then it moves to the next. Balancing ChatGPT seats is not available yet.',
+        : 'All work is on the active seat until it closes, then it moves to the next. There is nothing to choose here.',
       statusHtml: [
         nowLine(telemetryEsc(status.inUse)),
         telemetryEsc(status.text),
