@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setSessionStoreDir, storeSharedSession } from "../proxy/sessionStore"
-import { createCacheKeepaliveRunner, type CacheKeepaliveRecipe } from "../proxy/cacheKeepaliveRunner"
+import { cacheKeepaliveOptions, createCacheKeepaliveRunner, type CacheKeepaliveRecipe } from "../proxy/cacheKeepaliveRunner"
 import type { SemaphoreLease } from "../proxy/concurrency"
 
 let dir = ""
@@ -69,4 +69,9 @@ describe("cache keepalive runner permits", () => {
     expect(calls.released).toBe(1)
     expect(calls.queries).toBe(0)
   })
+})
+
+it("keeps a fast turn's settings for its beats, at standard speed", () => {
+  expect(cacheKeepaliveOptions({ cwd, settings: { fastMode: true, autoMemoryEnabled: false } }))
+    .toEqual({ cwd, settings: { fastMode: false, autoMemoryEnabled: false } })
 })

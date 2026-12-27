@@ -30,6 +30,13 @@ export interface ClaudeModelEntry {
    * so relatives never inherit it (haikuCompatibility.ts).
    */
   readonly refusedThinking?: "not-adaptive" | "disabled-or-omitted"
+  /**
+   * Anthropic serves it in fast mode on its own API. Relatives never inherit
+   * it: Claude Code still sends fast for a model that lost it (Opus 4.8, since
+   * 2026-11-30), and Anthropic refuses that (fastMode.ts).
+   * https://code.claude.com/docs/en/fast-mode
+   */
+  readonly fastMode?: true
 }
 
 const LONG = { window: LONG_CONTEXT } as const
@@ -37,8 +44,8 @@ const BASE = { window: BASE_CONTEXT } as const
 
 export const CLAUDE_MODELS = {
   "claude-opus-5-6": { ...LONG, adaptiveOnly: true, refusedThinking: "not-adaptive" },
-  "claude-opus-5-5": { ...LONG, adaptiveOnly: true },
-  "claude-opus-5": LONG,
+  "claude-opus-5-5": { ...LONG, adaptiveOnly: true, fastMode: true },
+  "claude-opus-5": { ...LONG, fastMode: true },
   "claude-opus-4-8": LONG,
   "claude-opus-4-7": LONG,
   "claude-opus-4-6": { ...LONG, longContextTier: "plan" },
@@ -60,11 +67,11 @@ export const CLAUDE_MODELS = {
   "claude-3-5-haiku": BASE,
   "claude-3-haiku": BASE,
 
-  "claude-fable-5-2": { ...LONG, adaptiveOnly: true },
+  "claude-fable-5-2": { ...LONG, adaptiveOnly: true, fastMode: true },
   "claude-fable-5-1": LONG,
   "claude-fable-5": LONG,
 
-  "claude-mythos-5-2": { ...LONG, adaptiveOnly: true },
+  "claude-mythos-5-2": { ...LONG, adaptiveOnly: true, fastMode: true },
   "claude-mythos-5-1": { ...LONG, adaptiveOnly: true },
   "claude-mythos-5": LONG,
 } as const satisfies Record<string, ClaudeModelEntry>

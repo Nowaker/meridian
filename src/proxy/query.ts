@@ -247,6 +247,8 @@ export interface QueryContext {
   sharedMemory?: boolean
   /** Run the WebFetch domain safety check (hostname sent to api.anthropic.com) */
   webFetchPreflight?: boolean
+  /** Run this one query in Claude fast mode; see SPEC.md, "Fast mode". */
+  fastMode?: boolean
   /** `cleanupPeriodDays` for Claude Code's own retention cleanup, as resolved
    *  by transcriptRetention.ts. Anything but a positive integer (0 = off, the
    *  default) passes no period, exactly as before #1261. Required so a new call
@@ -800,6 +802,9 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
         // the check. `webFetchPreflight` is the positive form the settings
         // UI shows; the SDK setting is the negative one.
         skipWebFetchPreflight: ctx.webFetchPreflight === false,
+        // Per request and always explicit, so one fast turn never leaves the
+        // conversation's next one fast. See SPEC.md, "Fast mode".
+        fastMode: ctx.fastMode === true,
         // Opt-in retention (transcriptRetention.ts): only a positive integer
         // is ever sent; off sends no key at all. See src/proxy/SPEC.md.
         ...(Number.isSafeInteger(ctx.transcriptRetentionDays) && ctx.transcriptRetentionDays > 0

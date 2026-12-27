@@ -65,9 +65,10 @@ export interface CacheKeepaliveRecipe {
 export function cacheKeepaliveOptions(options: Options): Options {
   const {
     abortController, hooks, stderr, spawnClaudeCodeProcess, mcpServers,
-    resume, resumeSessionAt, forkSession, sessionId, ...shape
+    resume, resumeSessionAt, forkSession, sessionId, settings, ...shape
   } = options
-  return shape
+  // The client asked for its own turn in fast mode, never for a beat.
+  return { ...shape, ...(settings ? { settings: typeof settings === "string" ? settings : { ...settings, fastMode: false } } : {}) }
 }
 
 /** The cache fields of one SDK message's usage, when it carries any. */
