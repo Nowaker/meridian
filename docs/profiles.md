@@ -392,7 +392,7 @@ With `routing = "active+priority"`, every session lives on one account and stays
 - `round-robin`: all work is on one account until it closes or you activate another; then every conversation moves and loads its history again.
 - `automatic` (default): balanced while moving all running sessions once would cost more than 5% of the five hours of your smallest account, spent or not, round-robin once it has been under 2.5% for an hour.
 
-`MERIDIAN_SESSION_PLACEMENT=0` forces round-robin, `1` balanced. ChatGPT seats are always round-robin for now.
+`MERIDIAN_SESSION_PLACEMENT=0` forces round-robin, `1` balanced. ChatGPT seats are always round-robin: OpenAI keeps most of a session's cache when it changes seat, so there is next to nothing to save by balancing them.
 
 ### Priority failover routing
 

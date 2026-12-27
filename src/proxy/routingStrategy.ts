@@ -12,8 +12,9 @@ export const ROUTING_STRATEGY_CAPABILITY = "routing-strategy-v1"
 export const ROUTING_STRATEGIES = ["automatic", "balanced", "round-robin"] as const
 export type RoutingStrategy = typeof ROUTING_STRATEGIES[number]
 export type StrategyInUse = Exclude<RoutingStrategy, "automatic">
-export const STRATEGY_PROVIDERS = ["claude", "chatgpt"] as const
-export type StrategyProvider = typeof STRATEGY_PROVIDERS[number]
+/** ChatGPT seats are never balanced: OpenAI keeps most of a session's cache across them, so a move costs next to nothing. */
+export const PROVIDER_STRATEGIES = { claude: ROUTING_STRATEGIES, chatgpt: ["automatic", "round-robin"] } as const satisfies Record<string, readonly RoutingStrategy[]>
+export type StrategyProvider = keyof typeof PROVIDER_STRATEGIES
 export type RoutingStrategies = Partial<Record<StrategyProvider, RoutingStrategy>>
 
 /** Moving every running session once may cost this share of an account's window. */
@@ -31,7 +32,7 @@ export interface MoveFigures {
   readonly windowUnits: number
 }
 
-export type StrategyReason = "set" | "above" | "below" | "between" | "unknown" | "not_available"
+export type StrategyReason = "set" | "above" | "below" | "between" | "unknown" | "shared_cache"
 
 export interface StrategyStatus {
   readonly setting: RoutingStrategy
@@ -54,10 +55,10 @@ export function parseRoutingStrategies(value: unknown): RoutingStrategies | unde
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
   const out: RoutingStrategies = {}
   for (const [provider, strategy] of Object.entries(value)) {
-    const known = STRATEGY_PROVIDERS.find(p => p === provider)
-    const named = ROUTING_STRATEGIES.find(s => s === strategy)
-    if (!known || !named) return undefined
-    out[known] = named
+    if (provider !== "claude" && provider !== "chatgpt") return undefined
+    const named = PROVIDER_STRATEGIES[provider].find(s => s === strategy)
+    if (!named) return undefined
+    out[provider] = named
   }
   return out
 }
@@ -65,6 +66,11 @@ export function parseRoutingStrategies(value: unknown): RoutingStrategies | unde
 /** A strategy somebody chose. */
 export function chosenStrategy(setting: StrategyInUse, figures: MoveFigures | null): StrategyStatus {
   return { setting, inUse: setting, since: null, why: "set", figures, share: shareOf(figures), ...LIMITS }
+}
+
+/** ChatGPT: automatic is round-robin there, and so is a `balanced` saved before that choice went away. */
+export function chatGptStrategy(setting: RoutingStrategy | undefined): StrategyStatus {
+  return { ...chosenStrategy("round-robin", null), setting: setting === "round-robin" ? setting : "automatic", why: "shared_cache" }
 }
 
 export class AutomaticStrategy {
@@ -106,7 +112,7 @@ const percent = (share: number): string => `${Number((100 * share).toFixed(100 *
 /** The status in one sentence, for a person. */
 export function describeStrategy(status: StrategyStatus): string {
   const { setting, inUse, why, figures, share } = status
-  if (why === "not_available") return `Round-robin: Meridian cannot balance these accounts yet.`
+  if (why === "shared_cache") return "Round-robin: OpenAI keeps most of a session's cache when it changes seat, so there is next to nothing to save by balancing."
   const cost = figures && share !== null
     ? `moving ${figures.sessions === 1 ? "the one running session" : `the ${figures.sessions} running sessions`} once would use ${percent(share)} of ${figures.account}'s ${figures.window === "five_hour" ? "five hours" : "week"}`
     : undefined

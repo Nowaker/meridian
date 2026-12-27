@@ -1,7 +1,7 @@
 /** Balanced, round-robin or automatic, the pure rule: `proxy/routingStrategy.ts`. */
 import { describe, expect, it } from "bun:test"
 import { SessionAdmission } from "../proxy/sessionAdmission"
-import { AutomaticStrategy, chosenStrategy, describeStrategy, parseRoutingStrategies, type MoveFigures } from "../proxy/routingStrategy"
+import { AutomaticStrategy, chatGptStrategy, chosenStrategy, describeStrategy, parseRoutingStrategies, type MoveFigures } from "../proxy/routingStrategy"
 
 const MIN = 60_000
 const HOUR = 60 * MIN
@@ -57,14 +57,20 @@ describe("what a person reads", () => {
     expect(describeStrategy(strategy.decide(cost(0.84), T0))).toBe("Balanced, chosen automatically: moving the 31 running sessions once would use 84% of small's five hours; the limit is 5%.")
     expect(describeStrategy(strategy.decide(null, T0))).toBe("Balanced, until it is known what moving the running sessions would cost.")
     expect(describeStrategy(chosenStrategy("round-robin", { ...cost(0.012), sessions: 1 }))).toBe("Round-robin, as set: moving the one running session once would use 1.2% of small's five hours.")
-    expect(describeStrategy({ ...chosenStrategy("round-robin", null), setting: "balanced", why: "not_available" })).toContain("cannot balance")
   })
 })
 
 describe("routingStrategy", () => {
+  it("is round-robin for ChatGPT whatever is saved", () => {
+    expect([undefined, "automatic", "balanced", "round-robin"].map(saved => {
+      const { setting, inUse, why } = chatGptStrategy(saved as Parameters<typeof chatGptStrategy>[0])
+      return [setting, inUse, why]
+    })).toEqual([["automatic", "round-robin", "shared_cache"], ["automatic", "round-robin", "shared_cache"], ["automatic", "round-robin", "shared_cache"], ["round-robin", "round-robin", "shared_cache"]])
+  })
+
   it("takes known providers and strategies only", () => {
     expect(parseRoutingStrategies({ claude: "balanced", chatgpt: "automatic" })).toEqual({ claude: "balanced", chatgpt: "automatic" })
     expect(parseRoutingStrategies({})).toEqual({})
-    for (const bad of [{ claude: "sticky" }, { gemini: "balanced" }, { claude: null }, [], "balanced", 1]) expect(parseRoutingStrategies(bad)).toBeUndefined()
+    for (const bad of [{ claude: "sticky" }, { chatgpt: "balanced" }, { gemini: "balanced" }, { claude: null }, [], "balanced", 1]) expect(parseRoutingStrategies(bad)).toBeUndefined()
   })
 })
