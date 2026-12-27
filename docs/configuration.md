@@ -537,7 +537,15 @@ read once at startup.
   hostname, breadcrumbs, tracing or profiling. Token-shaped strings
   (JWTs, `sk-…` keys, `Bearer` values, Google OAuth tokens, URL credentials
   and query strings, `access_token=`-style pairs) are replaced with
-  `<redacted>` before anything is written.
+  `<redacted>`, and e-mail addresses with `<email>`, before anything is
+  written.
+- **Messages are cut where data starts.** An error's message is kept up to its
+  first quotation, bracket or line break and at most 200 characters; `<cut>`
+  marks the rest. The engine's own `TypeError`, `ReferenceError` and
+  `RangeError` keep the short names they quote, such as `reading 'id'`. A
+  thrown value that is not an `Error` is reported by its kind and field names
+  only. A system error's `code` and `syscall` are sent as tags, never its path.
+  Text that a message repeats without quoting it cannot be recognised.
 - **It never changes whether Meridian crashes.** A crash still exits exactly
   as it would without reporting; an error Meridian recovers from is still
   recovered from.
