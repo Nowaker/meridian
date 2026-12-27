@@ -2,8 +2,8 @@
  * Turning a thrown value into a Sentry event, and an event into the envelope a
  * Sentry-protocol collector (GlitchTip, Sentry) ingests.
  *
- * Pure leaf module: no clock, no network, no filesystem, no imports from the
- * tree. Everything is a function of its arguments.
+ * Pure module: no clock, no network, no filesystem, and no imports from the
+ * tree but `messagePolicy.ts`. Everything is a function of its arguments.
  *
  * Only what grouping and reading an issue need is sent: the exception chain,
  * its stack frames, the Meridian release and runtime, and how the error
@@ -11,8 +11,12 @@
  * Those are where credentials live, and a collector that receives them has to
  * be treated as a credential store. Error messages still routinely quote a
  * token (an HTTP client echoing its Authorization header, a URL with a signed
- * query), so every string that leaves goes through `scrubSecrets` first.
+ * query), so every string that leaves goes through `scrubSecrets` first. They
+ * also quote what was being worked on, so a message is then cut where data
+ * starts (`messagePolicy.ts`).
  */
+
+import { describeNonError, sendableMessage, systemErrorTags } from "./messagePolicy"
 
 export type Mechanism = "onuncaughtexception" | "onunhandledrejection"
 
@@ -68,6 +72,8 @@ const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\b([a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>]*)\?[^\s#"'<>]*/gi, `$1?${REDACTED}`],
   // URL userinfo: scheme://user:password@host
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/gi, `$1${REDACTED}@`],
+  // E-mail addresses: account logins, and profile directories named after them.
+  [/\b[A-Za-z0-9._%+-]+(?:@|%40)(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b/g, "<email>"],
   // key=value / "key": "value" pairs whose key names a credential. An
   // Authorization value with a scheme was already handled above.
   [
@@ -99,7 +105,6 @@ export function scrubSecrets(text: string, options: { readonly opaque?: boolean 
 
 const FRAME = /^\s*at (?:(?:async )?(.*?) \()?(.*?):(\d+):(\d+)\)?\s*$/
 const MAX_FRAMES = 60
-const MAX_VALUE = 2_000
 const MAX_CAUSES = 5
 
 /**
@@ -129,26 +134,37 @@ export function parseStack(stack: string, packageRoot: string): SentryFrame[] {
   return frames.slice(0, MAX_FRAMES).reverse()
 }
 
-function truncate(text: string): string {
-  return text.length > MAX_VALUE ? `${text.slice(0, MAX_VALUE)}...` : text
+/** The stack without its heading, whose lines are the message's and may look like frames. */
+function framesOf(error: Error): string | undefined {
+  if (typeof error.stack !== "string") return undefined
+  const at = error.message === "" ? -1 : error.stack.indexOf(error.message)
+  return at === -1 ? error.stack : error.stack.slice(at + error.message.length)
 }
 
+/** Nothing past this is looked at; what is kept is far shorter. */
+const MAX_READ = 2_000
+
 function describe(value: unknown): { type: string; value: string; stack?: string } {
-  if (value instanceof Error) {
-    return {
-      type: truncate(scrubSecrets(value.name || "Error")),
-      value: truncate(scrubSecrets(value.message)),
-      ...(typeof value.stack === "string" ? { stack: value.stack } : {}),
-    }
+  if (!(value instanceof Error)) return { type: "NonErrorThrown", value: describeNonError(value) }
+  const stack = framesOf(value)
+  const read = (text: unknown) => scrubSecrets(String(text).slice(0, MAX_READ))
+  return {
+    type: sendableMessage(read(value.name || "Error")),
+    value: sendableMessage(read(value.message), value),
+    ...(stack === undefined ? {} : { stack }),
   }
-  let text: string
-  try {
-    text = typeof value === "string" ? value : JSON.stringify(value) ?? String(value)
-  } catch {
-    // A circular or throwing value still has a String() form.
-    text = String(value)
+}
+
+/** The thrown value and what caused it, outermost first. */
+function causesOf(thrown: unknown): unknown[] {
+  const causes: unknown[] = []
+  let current = thrown
+  while (causes.length <= MAX_CAUSES && !causes.includes(current)) {
+    causes.push(current)
+    if (!(current instanceof Error) || current.cause === undefined) break
+    current = current.cause
   }
-  return { type: "NonErrorThrown", value: truncate(scrubSecrets(text)) }
+  return causes
 }
 
 /** The thrown value and its `cause` chain, outermost cause first as Sentry expects. */
@@ -158,23 +174,16 @@ export function exceptionChain(
   handled: boolean,
   packageRoot: string,
 ): SentryException[] {
-  const chain: SentryException[] = []
-  const seen = new Set<unknown>()
-  let current: unknown = thrown
-  while (chain.length <= MAX_CAUSES && !seen.has(current)) {
-    seen.add(current)
-    const described = describe(current)
+  return causesOf(thrown).map((cause): SentryException => {
+    const described = describe(cause)
     const frames = described.stack === undefined ? [] : parseStack(described.stack, packageRoot)
-    chain.push({
+    return {
       type: described.type,
       value: described.value,
       ...(frames.length > 0 ? { stacktrace: { frames } } : {}),
       mechanism: { type: mechanism, handled },
-    })
-    if (!(current instanceof Error) || current.cause === undefined) break
-    current = current.cause
-  }
-  return chain.reverse()
+    }
+  }).reverse()
 }
 
 export function buildEvent(input: {
@@ -196,7 +205,7 @@ export function buildEvent(input: {
     logger: "meridian",
     ...(input.release !== undefined ? { release: input.release } : {}),
     environment: "production",
-    tags: { mechanism: input.mechanism },
+    tags: { mechanism: input.mechanism, ...systemErrorTags(causesOf(input.thrown)) },
     exception: { values: exceptionChain(input.thrown, input.mechanism, input.handled, input.packageRoot) },
     contexts: { runtime: { name: input.runtime.name, version: input.runtime.version } },
   }
