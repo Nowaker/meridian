@@ -2824,18 +2824,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     return planWeights.get(profileId) ?? null
   }
+  /** On a Mac a login is a Keychain item, so one is opened only for a size the catalog lacks, and not again for hours. */
+  const PLAN_FROM_LOGIN_MAX_AGE_MS = 6 * 60 * 60_000
+  const planFromLoginAt = new Map<string, number>()
   async function readPlanWeights(): Promise<Map<string, number>> {
     const saved = new Map(cachedProfileCatalog().claude.map(entry => [entry.id, entry]))
+    const now = Date.now()
     const weights = await Promise.all(getEffectiveProfiles(finalConfig.profiles).map(async profile => {
-      const store = credentialStoreForProfile(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, profile.id))
-      const plan: StoredPlanFields = store ? await getStoredPlanFields(store).catch(() => ({})) : {}
-      const subscriptionType = peekClaudeAuthStatus(profile.id)?.subscriptionType || plan.subscriptionType
       const shared = saved.get(profile.id)
-      const weight = planAllowance({ ...plan, subscriptionType }).weight ?? planAllowance({
+      const cataloged = planAllowance({
         subscriptionType: shared?.subscriptionType, rateLimitTier: shared?.rateLimitTier,
         seatTier: shared?.planLabel?.startsWith("Team") ? shared.planLabel : undefined,
       }).weight
-      return [profile.id, weight] as const
+      if (cataloged !== null) return [profile.id, cataloged] as const
+      if (now - (planFromLoginAt.get(profile.id) ?? Number.NEGATIVE_INFINITY) < PLAN_FROM_LOGIN_MAX_AGE_MS) return [profile.id, planWeights.get(profile.id) ?? null] as const
+      planFromLoginAt.set(profile.id, now)
+      const store = credentialStoreForProfile(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, profile.id))
+      const plan: StoredPlanFields = store ? await getStoredPlanFields(store).catch(() => ({})) : {}
+      const subscriptionType = peekClaudeAuthStatus(profile.id)?.subscriptionType || plan.subscriptionType
+      return [profile.id, planAllowance({ ...plan, subscriptionType }).weight] as const
     }))
     return new Map(weights.flatMap(([id, weight]) => weight === null ? [] : [[id, weight] as const]))
   }
