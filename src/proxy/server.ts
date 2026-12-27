@@ -1725,11 +1725,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
   // Loaners the supervisor opens, four minutes at a time (loanerExceptions.ts).
   const loanerExceptions = new LoanerExceptionStore()
-  const openedLoaners = (managed: readonly string[] = managedRoutingExcludedProfileIds()): ReadonlyMap<string, LoanerException> => {
+  /** `preserve` as for the managed list. The supervisor judges by this instance's default, so a request that turns preservation on is judged here. */
+  const openedLoaners = (preserve: boolean): ReadonlyMap<string, LoanerException> => {
     const now = Date.now()
     if (!loanerExceptions.current(now)) return new Map()
+    const keepsHolders = preserve && !cybersecPreservationDefault()
     return loanerExceptions.open({
-      now, managed: canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed),
+      now, managed: canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managedRoutingExcludedProfileIdsFor(preserve))
+        .filter(id => !keepsHolders || !holdsCvpAccess(id)),
       reasonOf: id => managedExclusionEvidence?.reasons.get(id),
       readings: (id, window) => [...usageReadings(id, window), ...usageReadings(pushedAccountKey(id), window)],
     })
@@ -1737,7 +1740,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** The managed list as ordinary work meets it: without the loaners opened for the moment. The pointer and activation keep the list as written. */
   const managedExclusionsForWork = (preserve: boolean): string[] => {
     const managed = managedRoutingExcludedProfileIdsFor(preserve)
-    const opened = openedLoaners(managed)
+    const opened = openedLoaners(preserve)
     return opened.size === 0 ? managed
       : canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed).filter(id => !opened.has(id))
   }
@@ -2722,7 +2725,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const usage = scope.reserves ? readUsageReserves(settings.usageReserves) : {}
     const weekly = scope.reserves ? parseWeeklyReserves(process.env.MERIDIAN_WEEKLY_RESERVE, settings.weeklyReserve).reserves : new Map<string, number>()
     const published = scope.limits ? currentAccountLimits(settings.routingAccountLimits, now) : { limits: {} }
-    const opened = scope.limits ? openedLoaners() : new Map<string, LoanerException>()
+    const opened = scope.limits ? openedLoaners(false) : new Map<string, LoanerException>()
     return {
       limitsGap: published.gap,
       factsOf: profileId => {
@@ -5132,7 +5135,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // The exclusions a refusal names when they are not the general lists
         // as written: cvp work's own, or those plain work met with
         // preservation off or a loaner opened for the moment.
-        const opened = loanerTier || requireCvp ? new Map<string, LoanerException>() : openedLoaners()
+        const opened = loanerTier || requireCvp ? new Map<string, LoanerException>() : openedLoaners(preserveHolders)
         const requestExcluded = cvpExcluded ?? (preserveHolders && opened.size === 0 ? undefined
           : canonicalRoutingExcludedProfileIds(claudePool, mergeRoutingExcludedProfiles(userRoutingExcludedProfileIds(), generalManaged)))
         const refuseNoRestricted = (sessionKey: string | null, lead: string, profiles: NoRoutableProfile[]): Response => {
@@ -5544,9 +5547,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 const nextHome = (tried: ReadonlySet<string>): string | undefined => {
                   const open = order.filter(id => !tried.has(id) && !unavailable(id) && loanerAllowed(id))
                   const onPlan = open.filter(id => !extraUsage.lastResort.has(id))
-                  // A loaner opened for the moment goes first: the published order still counts it as closed.
-                  const ordered = onPlan.length > 0 ? onPlan : open
-                  const accounts = opened.size === 0 ? ordered : [...ordered.filter(id => opened.has(id)), ...ordered.filter(id => !opened.has(id))]
+                  const accounts = onPlan.length > 0 ? onPlan : open
                   return placeSession(placement, {
                     accounts: lead !== undefined && accounts.includes(lead) ? [lead, ...accounts.filter(id => id !== lead)] : accounts,
                     forced: forced ?? undefined,
@@ -15690,7 +15691,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     c.header("Cache-Control", "no-store")
     const now = Date.now()
     const ids = getEffectiveProfiles(finalConfig.profiles).map(p => p.id)
-    const opened = openedLoaners()
+    const opened = openedLoaners(cybersecPreservationDefault())
     const closed = new Set(routingUnavailableProfileIdsFor(getEffectiveProfiles(finalConfig.profiles)).filter(id => !opened.has(id) ||
       canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), [...userRoutingExcludedProfileIds(), ...routingHeldProfileIds()]).includes(id)))
     const accounts = placementOn() ? sessionPlacement.view(resolvePriorityOrder(ids, priorityProfileOrderSetting()).order, now) : []

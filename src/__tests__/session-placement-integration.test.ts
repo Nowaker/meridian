@@ -34,6 +34,7 @@ const { __setFetchOAuthUsageOverride } = await import("../proxy/oauthUsage")
 const { rateLimitStore } = await import("../proxy/rateLimitStore")
 const { saveSettings, getSetting } = await import("../settings")
 const { telemetryStore } = await import("../telemetry")
+const { forgetCvpAccess, recordCvpRefusal } = await import("../proxy/cvpAccess")
 
 const PROFILES = ["loaner", "own1", "own2", "own3"].map(id => ({ id, claudeConfigDir: `/tmp/meridian-sp-${id}` }))
 type App = { fetch: (r: Request) => Response | Promise<Response> }
@@ -93,7 +94,7 @@ beforeEach(async () => {
   saveSettings({
     routing: "active+priority", profileOrder: ["loaner", "own1", "own2", "own3"], activeProfile: undefined, activeProfilePicked: undefined, sessionPlacement: undefined,
     routingAccountLimits: undefined, routingManagedExcludedProfiles: [], forcedActiveProfile: undefined, allowForcingForbiddenProfile: undefined,
-    routingManagedExclusionEvidence: undefined, usageReserves: {},
+    routingManagedExclusionEvidence: undefined, usageReserves: {}, cybersecPreservationDefault: undefined,
   })
   for (const { id } of PROFILES) used(id, 0)
 })
@@ -320,12 +321,10 @@ describe("routingAccountLimits", () => {
 describe("routingLoanerExceptions", () => {
   const closed = (reason: string) => ({
     routingManagedExcludedProfiles: ["loaner"], routingManagedExclusionEvidence: { version: 1, observedAt: Date.now(), reasons: { loaner: reason } },
-    // As published: a closed account comes after the open ones.
-    profileOrder: ["own1", "own2", "own3", "loaner"],
   })
   const exception = () => ({ version: 1, observedAt: Date.now(), validUntil: Date.now() + 110_000, profiles: { loaner: { sevenDay: 0.9, fiveHour: 0.9 } } })
 
-  it("opens a closed loaner to new sessions first, leaves running ones alone, and closes it again", async () => {
+  it("opens a closed loaner to new sessions where the order has it, leaves running ones alone, and closes it again", async () => {
     const app = start()
     await put(app, closed("loaner-gate"))
     expect(await turn(app, "running")).toBe("own1")
@@ -336,8 +335,24 @@ describe("routingLoanerExceptions", () => {
     expect(await turn(app, "running")).toBe("own1")
     expect(await turn(app, "new")).toBe("loaner")
     expect((await send(app, "POST", "/profiles/active", { profile: "loaner" })).status).toBe(409)
+    await put(app, { profileOrder: ["own2", "loaner", "own1", "own3"] })
+    expect(await turn(app, "newer")).toBe("own2")
+    expect(await turn(app, "new")).toBe("loaner")
     await put(app, { routingLoanerExceptions: null })
-    expect(await turn(app, "new")).toBe("own1")
+    expect(await turn(app, "new")).toBe("own2")
+  })
+
+  it("keeps a CVP holder from a request that turns preservation on where the default is off", async () => {
+    recordCvpRefusal("loaner", "claude-opus-5-6", { type: "active", tier: "c" })
+    try {
+      const app = start()
+      saveSettings({ cybersecPreservationDefault: false })
+      await put(app, { ...closed("loaner-gate"), routingLoanerExceptions: exception() })
+      expect(await turn(app, "plain")).toBe("loaner")
+      expect(await turn(app, "preserving", { headers: { "x-meridian-cybersec-preservation": "on" } })).toBe("own1")
+    } finally {
+      forgetCvpAccess("loaner")
+    }
   })
 
   it("does not outlive a restart, another reason for closing, or its share of the week", async () => {
