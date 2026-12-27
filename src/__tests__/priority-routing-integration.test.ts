@@ -23,6 +23,7 @@ import { assistantMessage, messageStart, textBlockStart, textDelta, blockStop, m
 import { createPriorityAttestation } from "../../plugin/priority-attestation"
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript"
 import { requestOptions } from "../../plugin/pi/headers"
+import { ensureTokenRouteSecret, TOKEN_ROUTE_SECRET_HEADER } from "../proxy/tokenRouteSecret"
 import type { PriorityFailbackPolicy } from "../proxy/routing"
 import type { DurablePriorityAssignment } from "../proxy/sessionStore"
 
@@ -276,7 +277,7 @@ installMcpToolsMock(() => ({
   createOpencodeMcpServer: () => ({ type: "sdk", name: "opencode", instance: {} }),
 }))
 
-const { createProxyServer, clearSessionCache } = await import("../proxy/server")
+const { createProxyServer, startProxyServer, clearSessionCache } = await import("../proxy/server")
 const { resetProcessSdkSemaphoreForTests } = await import("../proxy/concurrency")
 const { resetActiveProfile } = await import("../proxy/profiles")
 const { __setFetchOAuthUsageOverride } = await import("../proxy/oauthUsage")
@@ -4521,6 +4522,94 @@ describe("external quota reset recovery (#1632)", () => {
       nowSpy.mockRestore()
     }
   }, 20_000)
+
+  it("a usage refresh ends a bench whose refusal is long forgotten, and leaves one at 97% alone", async () => {
+    const start = Date.now()
+    const reset = start + 3 * 24 * 60 * 60_000
+    let now = start
+    const nowSpy = spyOn(Date, "now").mockImplementation(() => now)
+    const reading = (utilization: number) => __setFetchOAuthUsageOverride(async () => ({
+      windows: [{ type: "seven_day", utilization, resetsAt: reset }], extraUsage: null, bankedResets: null, fetchedAt: now,
+    }))
+    const refresh = (app: ReturnType<typeof createPoolApp>) => app.fetch(new Request("http://localhost/profiles/work/usage/refresh", { method: "POST" }))
+    try {
+      rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt: reset }, start)
+      const app = createPoolApp()
+      failingDirs.add("prof-work")
+      await post(app, {}, "conv-refresh-ends-bench")
+      await waitForRefinement()
+      now += 60_000
+      reading(0.97)
+      expect((await refresh(app)).status).toBe(200)
+      expect(await health(app)).toMatchObject({ exhausted: [{ id: "work" }], spent: [{ profileId: "work" }] })
+
+      now += 19 * 60 * 60_000
+      expect((await health(app)).spent).toEqual([])
+      reading(0)
+      expect((await refresh(app)).status).toBe(200)
+      expect((await health(app)).exhausted).toEqual([])
+    } finally {
+      nowSpy.mockRestore()
+    }
+  }, 20_000)
+
+  it("the owned server reads a benched account again after 15 minutes, but not one served on pushed access", async () => {
+    let now = Date.now()
+    const reset = now + 3 * 24 * 60 * 60_000
+    const configDir = mkdtempSync(join(tmpdir(), "meridian-benched-refresh-"))
+    const savedConfigDir = process.env.MERIDIAN_CONFIG_DIR
+    process.env.MERIDIAN_CONFIG_DIR = configDir
+    const ticks: Array<() => void> = []
+    const realSetInterval = globalThis.setInterval
+    const intervalSpy = spyOn(globalThis, "setInterval").mockImplementation(((callback: () => void, delay?: number, ...rest: unknown[]) => {
+      if (delay === 15 * 60_000) ticks.push(callback)
+      return realSetInterval(callback, delay, ...rest)
+    }) as typeof setInterval)
+    const nowSpy = spyOn(Date, "now").mockImplementation(() => now)
+    let instance: Awaited<ReturnType<typeof startProxyServer>> | undefined
+    try {
+      rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt: reset }, now)
+      instance = await startProxyServer({
+        port: 0, host: "127.0.0.1", silent: true, defaultProfile: "work",
+        profiles: [{ id: "work", claudeConfigDir: join(configDir, "prof-work") }, { id: "personal", claudeConfigDir: join(configDir, "prof-personal") }],
+      })
+      const base = `http://127.0.0.1:${(instance.server.address() as AddressInfo).port}`
+      failingDirs.add("prof-work")
+      const answered = await fetch(`${base}/v1/messages`, {
+        method: "POST", headers: { "content-type": "application/json", "x-opencode-session": "conv-benched-tick" },
+        body: JSON.stringify({ model: "sonnet", stream: false, messages: [{ role: "user", content: "hello" }] }),
+      })
+      expect(answered.status).toBe(200)
+      await waitForRefinement()
+      const read: string[] = []
+      __setFetchOAuthUsageOverride(async opts => {
+        read.push(String(opts?.profileId))
+        return { windows: [{ type: "seven_day", utilization: 1, resetsAt: reset }], extraUsage: null, bankedResets: null, fetchedAt: now }
+      })
+      const tick = async () => { for (const run of ticks) run(); await waitForRefinement() }
+      await tick()
+      expect(read).toEqual([])
+      now += 16 * 60_000
+      await tick()
+      expect(read).toEqual(["work"])
+
+      const pushed = await fetch(`${base}/profiles/injected-tokens`, {
+        method: "POST", headers: { "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
+        body: JSON.stringify({ version: 1, generatedAt: new Date(now).toISOString(), source: "synthetic-master", chatgpt: [], claude: [{ id: "work", accessToken: "synthetic-pushed", expiresAt: now + 8 * 3_600_000 }] }),
+      })
+      expect(pushed.status).toBeLessThan(300)
+      now += 16 * 60_000
+      await tick()
+      expect(read).toEqual(["work"])
+    } finally {
+      nowSpy.mockRestore()
+      intervalSpy.mockRestore()
+      await instance?.close()
+      if (savedConfigDir === undefined) delete process.env.MERIDIAN_CONFIG_DIR
+      else process.env.MERIDIAN_CONFIG_DIR = savedConfigDir
+      rmSync(configDir, { recursive: true, force: true })
+    }
+  }, 30_000)
 
   it("lifts a weekly bench via GET /v1/usage/quota/all and preserves unrelated profiles", async () => {
     const start = Date.now()
