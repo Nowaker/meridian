@@ -379,6 +379,7 @@ src/
 ├── claudeModelId.ts           ← Which Claude model an id names, and which known one stands in for a new release (PURE; proxy and telemetry)
 ├── errorReporting/            ← Opt-in crash reporting to a GlitchTip/Sentry DSN (off without one)
 │   ├── event.ts               ← Thrown value → scrubbed Sentry event/envelope (PURE)
+│   ├── messagePolicy.ts       ← How much of an error's message may leave, and what is said of a thrown non-Error (PURE)
 │   ├── deliver.ts             ← Spool → collector; self-contained so a dying process can run it detached
 │   └── index.ts               ← Process hooks, spool writes, delivery scheduling
 ├── utils/

@@ -167,6 +167,88 @@ describe("event and envelope", () => {
   })
 })
 
+describe("what an error's text may say", () => {
+  const sent = (thrown: unknown) => {
+    const event = buildEvent({
+      eventId: "0".repeat(32), timestampMs: 0, thrown, mechanism: "onunhandledrejection", handled: true,
+      packageRoot: "/nowhere", runtime: { name: "bun", version: "1" },
+    })
+    return { event, text: event.exception.values.map((value) => `${value.type}: ${value.value}`) }
+  }
+  const thrownBy = (run: () => unknown): unknown => {
+    try { return run() } catch (error) { return error }
+  }
+  const PROMPT = "a private prompt"
+
+  it.each([
+    ["an e-mail address", new Error("login for jane.doe@example.com expired"), "Error: login for <email> expired"],
+    ["a quoted body", new Error(`upstream said {"content":"${PROMPT}"}`), "Error: upstream said <cut>"],
+    ["a quoted word", new Error(`no model called '${PROMPT}'`), "Error: no model called <cut>"],
+    ["a list", new Error(`messages [${PROMPT}]`), "Error: messages <cut>"],
+    ["a second line", new Error(`request failed\n${PROMPT}`), "Error: request failed <cut>"],
+    ["an apostrophe", new Error("You've hit your weekly limit"), "Error: You've hit your weekly limit"],
+    ["nothing but a body", new Error(`{"content":"${PROMPT}"}`), "Error: <cut>"],
+  ])("handles %s in an Error's message", (_, thrown, expected) => {
+    expect(sent(thrown).text).toEqual([expected])
+  })
+
+  it("cuts a long message", () => {
+    expect(sent(new Error("word ".repeat(100))).text[0]!.length).toBeLessThan(220)
+  })
+
+  it("does not repeat the input of a JSON error", () => {
+    const { text } = sent(thrownBy(() => JSON.parse(PROMPT)))
+    expect(text[0]).toStartWith("SyntaxError: ")
+    expect(text[0]).not.toContain('"')
+    expect(text[0]).not.toContain("private")
+  })
+
+  it("keeps what the engine wrote itself", () => {
+    const missing = undefined as unknown as { id: string }
+    expect(sent(new TypeError("Cannot read properties of undefined (reading 'id')")).text).toEqual(["TypeError: Cannot read properties of undefined (reading 'id')"])
+    expect(sent(thrownBy(() => missing.id)).text[0]).toContain("id")
+    expect(sent(thrownBy(() => new Array(-1))).text[0]).toStartWith("RangeError: ")
+  })
+
+  it("trusts neither a quoted value in such an error, nor a subclass, nor one with a code", () => {
+    expect(sent(new TypeError(`Header 'x-note' has invalid value: '${PROMPT}'`)).text).toEqual(["TypeError: Header <cut>"])
+    expect(sent(thrownBy(() => new Headers({ "x-note": `${PROMPT}\n` + "x\u0000" }))).text[0]).not.toContain("private")
+    expect(sent(thrownBy(() => new URL(PROMPT))).text[0]).not.toContain("private")
+    expect(sent(new TypeError(`cannot use 'id' of '${PROMPT} that goes on for quite a while'`)).text).toEqual(["TypeError: cannot use 'id' of <cut>"])
+    expect(sent(new TypeError(`cannot use '${PROMPT}`)).text).toEqual(["TypeError: cannot use <cut>"])
+    expect(sent(new (class InvalidThing extends TypeError {})(`got "${PROMPT}"`)).text[0]).not.toContain("private")
+    expect(sent(Object.assign(new TypeError(`Received '${PROMPT}'`), { code: "ERR_INVALID_ARG_TYPE" })).text).toEqual(["TypeError: Received <cut>"])
+  })
+
+  it("says what kind of value was thrown, never the value", () => {
+    expect(sent({ status: 400, request: { messages: [{ content: PROMPT }] }, "jane.doe@example.com": 1 }).text).toEqual(["NonErrorThrown: Object with fields status, request"])
+    expect(sent(PROMPT).text).toEqual(["NonErrorThrown: string"])
+    expect(sent([PROMPT]).text).toEqual(["NonErrorThrown: Array"])
+    expect(sent(undefined).text).toEqual(["NonErrorThrown: undefined"])
+    expect(sent(null).text).toEqual(["NonErrorThrown: null"])
+    expect(sent(new Proxy({}, { ownKeys() { throw new Error(PROMPT) } })).text).toEqual(["NonErrorThrown: Object"])
+  })
+
+  it("holds causes to the same rules", () => {
+    expect(sent(new Error("outer", { cause: new Error(`body {"content":"${PROMPT}"}`) })).text).toEqual(["Error: body <cut>", "Error: outer"])
+    expect(sent(new Error("outer", { cause: PROMPT })).text).toEqual(["NonErrorThrown: string", "Error: outer"])
+  })
+
+  it("names a system error by code and call, without its path", () => {
+    const { event, text } = sent(new Error("could not save", { cause: thrownBy(() => readFileSync("/nowhere/profiles/jane.doe/token.json")) }))
+    expect(event.tags).toEqual({ mechanism: "onunhandledrejection", code: "ENOENT", syscall: "open" })
+    expect(text[0]).toContain("ENOENT")
+    expect(JSON.stringify(event)).not.toContain("jane.doe")
+    expect(sent(Object.assign(new Error("x"), { code: PROMPT, syscall: 7 })).event.tags).toEqual({ mechanism: "onunhandledrejection" })
+  })
+
+  it("takes no line of the message for a stack frame", () => {
+    const { event } = sent(new Error("request failed\n    at a private prompt (/jane.doe/notes:1:2)"))
+    expect(JSON.stringify(event)).not.toMatch(/private|jane/)
+    expect(event.exception.values[0]!.stacktrace!.frames.length).toBeGreaterThan(0)
+  })
+})
+
 describe("delivery", () => {
   function spoolFiles(dir: string, count: number): void {
     mkdirSync(dir, { recursive: true })
