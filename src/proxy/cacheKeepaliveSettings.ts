@@ -60,10 +60,12 @@ export function cacheKeepaliveSettingsState() {
   }
 }
 
-export async function cacheKeepaliveSettingsResponse(request: Request, log: (line: string) => void): Promise<Response> {
+/** `chatgpt` adds what the ChatGPT side keeps and did, where this instance serves it. */
+export async function cacheKeepaliveSettingsResponse(request: Request, log: (line: string) => void, chatgpt?: () => object): Promise<Response> {
+  const state = () => ({ ...cacheKeepaliveSettingsState(), ...(chatgpt ? { chatgpt: chatgpt() } : {}) })
   const headers = { "Cache-Control": "no-store" }
   const refuse = (status: number, error: string) => Response.json({ error }, { status, headers })
-  if (request.method === "GET") return Response.json(cacheKeepaliveSettingsState(), { headers })
+  if (request.method === "GET") return Response.json(state(), { headers })
   if (!isSameOriginRequest(request)) return refuse(403, "Cache keepalive settings require a same-origin request")
   let input: unknown
   try { input = await request.json() }
@@ -89,5 +91,5 @@ export async function cacheKeepaliveSettingsResponse(request: Request, log: (lin
     const now = cacheKeepaliveInForce()
     log(`[PROXY] Cache keepalive updated: ${now.mode} (${now.source}), at most ${now.maxBeats} beats per idle period (${now.maxBeatsSource})`)
   }
-  return Response.json(cacheKeepaliveSettingsState(), { headers })
+  return Response.json(state(), { headers })
 }

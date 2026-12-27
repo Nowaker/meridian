@@ -473,6 +473,11 @@ export class CacheKeepaliveScheduler<R> {
       })
   }
 
+  /** What is tracked now, for a caller whose recipes hold memory. */
+  tracked(): { readonly key: string; readonly recipe: R; readonly lastTurnAt: number }[] {
+    return [...this.entries].map(([key, { recipe, state }]) => ({ key, recipe, lastTurnAt: state.lastTurnAt }))
+  }
+
   /** Sessions currently tracked. */
   get size(): number {
     return this.entries.size

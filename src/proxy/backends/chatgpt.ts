@@ -25,14 +25,16 @@
  * `hooks` option; see ChatGptHooks.
  */
 import { randomUUID } from "node:crypto"
+import { CACHE_KEEPALIVE_TIMEOUT_MS } from "../cacheKeepalive"
 import { meridianWarmAttribution, readClientAttribution } from "../clientIdentity"
 import { AssignmentStore, type ProfileExhaustion } from "../routing"
 import { isImageEndpoint, type UpstreamBackend, type UpstreamRequest } from "../upstream/backend"
 import { adaptResponsesBody, type BodyAdaptation, type ReasoningSummaryLevel } from "../chatgpt/body"
 import { chatGptFetchDiagnostic, type ChatGptDispatchDiagnostic } from "../chatgpt/dispatchFailure"
 import { buildCodexImagesRequest, buildCodexRequest } from "../chatgpt/request"
+import { pingBody, type KeptRequest, type PingResult, type ServedRequest } from "../chatgpt/keepalive"
 import { isModelRefusal, sniffChatGptFailure, type ChatGptFailureKind } from "../chatgpt/stream"
-import { aggregateResponsesStream, tapResponsesStream, type ChatGptUsage, type TapSummary } from "../chatgpt/tap"
+import { aggregateResponsesStream, tapResponsesStream, usageFromResponse, type ChatGptUsage, type TapSummary } from "../chatgpt/tap"
 import { chatGptCooldownUntil, chatGptCreditsFromHeaders, chatGptRateLimitFromHeaders, creditsCanServe, type ChatGptRateLimit } from "../chatgpt/windows"
 import type { CodexCredits, CodexUsageWindow } from "../codex/types"
 import type { ChatGptCreditsPolicy, ChatGptFreeSeatOrder } from "../chatgpt/features"
@@ -212,6 +214,8 @@ export interface ChatGptBackendOptions<Ctx> {
   usageReserve?: (seat: string) => { profile: string; reserve: UsageReserve } | null
   /** The operator's Reasoning Summary level, read per turn; undefined keeps the client's. */
   reasoningSummary?: () => ReasoningSummaryLevel | undefined
+  /** A pool turn on plan quota was answered in full: what a keepalive beat could repeat. */
+  served?: (request: ServedRequest, context: Ctx) => void
   hooks?: ChatGptHooks
   fetchImpl?: UpstreamFetch
   now?: () => number
@@ -250,6 +254,12 @@ export interface ChatGptBackend<Ctx> extends UpstreamBackend<Ctx> {
    * no window proves nothing and leaves the bench.
    */
   releaseRenewedBenches(): void
+  /**
+   * One keepalive beat on the seat that answered last, and on no other. It
+   * says nothing about the seat to anybody: whatever comes back, no seat is
+   * benched, no conversation moves and no pushed access is refused.
+   */
+  keepWarm(kept: KeptRequest, signal: AbortSignal): Promise<PingResult>
   /** Drop everything learned about a removed seat: observed windows, credits, refusals, bench. */
   forgetSeat(seat: string): void
 }
@@ -457,6 +467,32 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       return opens.length > 0 ? Math.min(...opens) : null
     },
     planSeatAvailable,
+
+    async keepWarm(kept, signal) {
+      const { seat, model } = kept
+      if (!planSeatAvailable(seat, model)) return { sent: false, reason: "seat_unavailable" }
+      const credential = await source.credentials(seat, { model, spendCredits: false })
+      if (!credential.ok) return { sent: false, reason: credential.reason }
+      const body = pingBody(kept)
+      const { url, headers } = buildCodexRequest(body, credential.account)
+      const timeout = AbortSignal.timeout(CACHE_KEEPALIVE_TIMEOUT_MS)
+      const outcome = (status: number, error: string | null, response: Record<string, unknown> | null = null): PingResult =>
+        ({ sent: true, status, error, usage: usageFromResponse(response), model: typeof response?.model === "string" ? response.model : null })
+      let upstream: Response
+      try {
+        upstream = asEventStream(await dispatch(url, { method: "POST", headers, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.any([signal, timeout]) }))
+      } catch {
+        if (timeout.aborted) return outcome(0, "timeout")
+        return { sent: false, reason: signal.aborted ? "stopped" : "upstream_unreachable" }
+      }
+      const sniffed = await sniffChatGptFailure(upstream)
+      if (sniffed.failure || !upstream.ok) {
+        void sniffed.body.cancel().catch(() => {})
+        return outcome(upstream.status, sniffed.failure?.kind ?? "request_refused")
+      }
+      const response = await aggregateResponsesStream(sniffed.body)
+      return outcome(upstream.status, response === null ? "interrupted" : response.status === "completed" ? null : `response_${String(response.status)}`, response)
+    },
 
     forgetSeat(seat) {
       quotaBenchedAt.delete(seat)
@@ -778,6 +814,10 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
             }
             const onDone = (summary: TapSummary) => {
               noteUpstreamTotal(clock)
+              if (summary.outcome === "completed" && !summary.interrupted && summary.usage && model !== undefined
+                && route.kind === "pool" && !route.loanerTier && !route.warm && !onCredits && !debugCapture.capture) {
+                options.served?.({ seat, model, body: outbound, contextTokens: summary.usage.inputTokens }, request.context)
+              }
               report({
               status: upstream.status, seat, model: summary.model ?? model ?? null, usage: summary.usage,
               ...(onCredits ? { servedOnCredits: true } : {}),
