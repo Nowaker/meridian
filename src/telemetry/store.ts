@@ -98,9 +98,9 @@ export class MemoryTelemetryStore implements ITelemetryStore {
     return results
   }
 
-  getUsageSteps(since: number): UsageStep[] {
+  getUsageSteps(since: number, provider: "claude" | "chatgpt" = "claude"): UsageStep[] {
     return this.getRecent({ limit: this.capacity, since }).reverse().flatMap((m): UsageStep[] =>
-      m.error !== null || m.adapter === "chatgpt" || m.profileId === undefined || m.inputTokens === undefined ? [] : [{
+      m.error !== null || (m.adapter === "chatgpt") !== (provider === "chatgpt") || m.profileId === undefined || m.inputTokens === undefined ? [] : [{
         timestamp: m.timestamp, adapter: m.adapter, profileId: m.profileId, sessionKey: m.sessionKey, keepalive: isCacheKeepaliveMetric(m),
         clientSessionId: m.clientSessionId, model: m.requestModel ?? m.model, inputTokens: m.inputTokens, outputTokens: m.outputTokens ?? 0,
         cacheReadInputTokens: m.cacheReadInputTokens ?? 0, cacheCreationInputTokens: m.cacheCreationInputTokens ?? 0,

@@ -362,7 +362,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
     }
   }
 
-  getUsageSteps(since: number): UsageStep[] {
+  getUsageSteps(since: number, provider: "claude" | "chatgpt" = "claude"): UsageStep[] {
     const text = (value: unknown): string | undefined => typeof value === "string" ? value : undefined
     try {
       const rows = this.db.prepare(`
@@ -370,7 +370,7 @@ class SqliteTelemetryStore implements ITelemetryStore {
           input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens
         FROM metrics
         WHERE timestamp >= ? AND error IS NULL AND profile_id IS NOT NULL AND input_tokens IS NOT NULL
-          AND (adapter IS NULL OR adapter != 'chatgpt')
+          AND ${provider === "chatgpt" ? "adapter = 'chatgpt'" : "(adapter IS NULL OR adapter != 'chatgpt')"}
         ORDER BY timestamp, id`).all(since) as Record<string, unknown>[]
       return rows.map(r => ({
         timestamp: Number(r.timestamp), adapter: text(r.adapter), profileId: String(r.profile_id),

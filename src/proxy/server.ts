@@ -24,6 +24,7 @@ import { startRenewalSchedule } from './chatgpt/owned'
 import { startResetSchedule } from './chatgpt/resetScheduler'
 import { ChatGptTurnLedger, chatGptTokenFields, createChatGptAdmission, createChatGptParityBackend, createUnpricedModelWarning, decorateChatGptTurn, type ChatGptTurnNotes } from './chatgpt/parity'
 import { BURN_SPARSE_WINDOW_MS, creditBurn } from './chatgpt/creditRates'
+import { ChatGptOutlook, type SeatReading } from './chatgpt/outlook'
 import { chatGptFeatureCapabilities, effectiveCreditsPolicy, forcedReasoningSummary, getChatGptFeatures, resetAutoRedeemSettings, resetChatGptFeatures, updateChatGptFeatures, validateChatGptFeatureUpdate } from './chatgpt/features'
 import { resolveModelPricing } from '../telemetry/pricing'
 import { getPricingOverrides } from '../telemetry/pricingStore'
@@ -36,7 +37,7 @@ import { capacityObservationIsFresh, CYBERSEC_PRESERVATION_HEADER, parseManagedE
 import { CHATGPT_MANAGED_PROTECTION_REASONS, chatGptRefusalPoolKey, proveChatGptRouteRefusal } from './chatgpt/routeRefusal'
 import { createCodexClientVersion } from './chatgpt/clientVersion'
 import { CHATGPT_WARM_MODELS, chatGptRefusalDiagnosis, chatGptWarmBody, createChatGptProfileSurface } from './chatgpt/profileSurface'
-import { chatGptNameProblem, seatWindows, type ChatGptProfile } from './chatgpt/profiles'
+import { chatGptNameProblem, findChatGptProfile, seatWindows, type ChatGptProfile } from './chatgpt/profiles'
 import { applyChatGptRemoval, applyChatGptRename } from './chatgpt/seatOps'
 import { chatGptResetLedgerPath, chatGptStorePath } from './chatgpt/paths'
 import { createResetRedeemer, resetCreditKey, type ResetRedeemResult } from './chatgpt/resetRedeem'
@@ -303,7 +304,7 @@ import { LOANER_EXCEPTIONS_CAPABILITY, LoanerExceptionStore, type LoanerExceptio
 import { AutomaticStrategy, chatGptStrategy, chosenStrategy, describeStrategy, parseRoutingStrategies, PROVIDER_STRATEGIES, ROUTING_STRATEGY_CAPABILITY, type RoutingStrategy, type StrategyStatus } from "./routingStrategy"
 import { parseRenewalWaitMinutes, RENEWAL_WAIT_CAPABILITY, RENEWAL_WAIT_DEFAULT_MINUTES, RENEWAL_WAIT_MAX_MINUTES, RenewalWaits, type ClosedHome } from "./renewalWait"
 import { describePlacement, identifyPlacement, OUTLOOK_VALID_MS, SESSION_OUTLOOK_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
-import { SPEND_HISTORY_MS, type AdmissionWindow } from "./sessionAdmission"
+import { SPEND_HISTORY_MS, type AdmissionWindow, type Outlook } from "./sessionAdmission"
 import { organizationNames, organizationNeedsRefresh, organizationRecordCurrent, organizationLookupEnabled, refreshOrganizationNameSoon, refreshOrganizationNow, type OrganizationRecord } from "./organizationName"
 import { findDuplicateProfiles, type IdentifiedProfile } from "./duplicateProfiles"
 import { ProfileFactsRefresh } from "./profileFactsRefresh"
@@ -13743,6 +13744,43 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
+  const chatGptOutlook = new ChatGptOutlook()
+  let chatGptWatchedAt = 0
+  /** The seats ordinary work may use now. */
+  const openChatGptSeats = (seats: ReadonlyMap<string, SeatReading>): SeatReading[] => {
+    const route = chatGptProfiles?.route(undefined, "work")
+    if (route?.kind !== "pool" || !chatGptProfiles || !chatGptBackend) return []
+    const benched = new Set(chatGptExhaustion.snapshot().map(mark => mark.id))
+    // Most Codex models refuse a free seat.
+    return chatGptProfiles.profiles().filter(({ seat, eligible, planTier }) => eligible && planTier !== "free" && !benched.has(seat) && !route.excluded.has(seat)
+      && chatGptProfiles.loginState(seat) !== "needs_login" && !chatGptBackend.seatCreditState(seat).planSpent && chatGptBackend.reserveHold(seat) === null)
+      .flatMap(({ seat }) => seats.get(seat) ?? [])
+  }
+  /** Every seat's newest known windows, noted for the outlook. Never fetches. */
+  const watchChatGptSeats = (now: number): ReadonlyMap<string, SeatReading> => {
+    chatGptWatchedAt = now
+    const reserves = usageReserves()
+    const entries = new Map(chatGptProfiles?.quotaEntries().map(entry => [entry.id, entry]) ?? [])
+    const seats = new Map((chatGptProfiles?.profiles() ?? []).map(profile => {
+      const pushed = seatWindows({ usage: pushedChatGptUsage?.entries.find(entry => entry.id === profile.seat) })
+      const listed = entries.get(profile.id)
+      const reading = listed && (listed.fetchedAt ?? 0) >= (pushed.fetchedAt ?? 0) ? listed : pushed
+      const reserve = reserves[profile.id]
+      const limits = Object.fromEntries((reserve ? usageReserveStates(reading.windows, reserve, now) : []).map(state => [state.window, state.allowancePct / 100]))
+      return [profile.seat, { id: profile.id, planWeight: profile.allowanceWeight, reading, limits }] as const
+    }))
+    chatGptOutlook.watch([...seats.values()])
+    return seats
+  }
+  /** How long the seats can go on. Asking also has their usage read again where that is due, for the next answer. */
+  const chatGptHoursLeft = (now: number): Outlook => {
+    if (!chatGptProfiles || !chatGptEnabled()) return { hoursLeft: null, atLeast: false, unknownBecause: "not_measured_yet", unmeasured: [] }
+    const open = openChatGptSeats(watchChatGptSeats(now))
+    void refreshChatGptUsage()
+    if (open.some(({ reading }) => now - (reading.fetchedAt ?? 0) > PUSHED_OUTLOOK_READ_MS)) refreshPushedChatGptUsage(now)
+    return chatGptOutlook.outlook(open, now)
+  }
+
   const recordChatGptTurn = (event: ChatGptTurnEvent, notes: ChatGptTurnNotes | undefined): void => {
     const usage = event.usage
     const decoration = decorateChatGptTurn(event, notes, chatGptPricing)
@@ -13750,6 +13788,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (usage && pricedModel) warnUnpricedChatGptModel(pricedModel)
     const profileId = event.seat ? chatGptProfiles?.profileIdFor(event.seat) ?? event.seat : undefined
     const tokens = usage ? chatGptTokenFields(usage) : undefined
+    if (tokens && profileId !== undefined && !decoration.error) {
+      const at = Date.now()
+      chatGptOutlook.served({
+        account: profileId, sessionId: event.clientSessionId, model: pricedModel ?? "", at,
+        tokens: { input: tokens.inputTokens, output: tokens.outputTokens, cacheRead: tokens.cacheReadInputTokens, cacheWrite: tokens.cacheCreationInputTokens },
+      })
+      // Each answer states its seat's windows; what others used shows between two readings.
+      if (at - chatGptWatchedAt >= 60_000) watchChatGptSeats(at)
+    }
     telemetryStore.record({
       requestId: event.requestId,
       clientSessionId: event.clientSessionId,
@@ -13954,6 +14001,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       .finally(() => { pushedUsageRead = undefined })
   }
   let pushedChatGptUsage: CodexUsageResponse | null = null
+  /** A reading proves room for 15 minutes. */
+  const PUSHED_OUTLOOK_READ_MS = 10 * 60_000
+  const refreshPushedChatGptUsage = (now: number): void => {
+    const pool = chatGptSource?.pushedUsagePool?.()
+    if (!pool?.pool?.accounts.length) return
+    readPushedUsage("chatgpt", chatGptRefusalPoolKey(pool) ?? "", now, async () => {
+      pushedChatGptUsage = await getCodexUsage({ loadPool: () => pool })
+    })
+  }
   app.get("/profiles/route-availability", async (c) => {
     const provider = c.req.query("provider")
     const model = c.req.query("model")
@@ -14089,9 +14145,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     })
     if (eligible.length === 0 && !tier && [...pushedSeats].some(inRoute)) {
       void chatGptCatalog.refresh()
-      readPushedUsage("chatgpt", chatGptRefusalPoolKey(pushedPool) ?? "", now, async () => {
-        pushedChatGptUsage = await getCodexUsage({ loadPool: () => pushedPool })
-      })
+      refreshPushedChatGptUsage(now)
     }
     return c.json(routeAvailability(query, eligible, now))
   })
@@ -16007,12 +16061,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const times = { asOf: now, validUntil: now + OUTLOOK_VALID_MS }
     const outlook = {
       version: 1, claude: { ...claude, ...times },
-      // Nobody has measured yet how much work a percent of a seat's window holds.
-      chatgpt: { hoursLeft: null, atLeast: false, unknownBecause: "not_measured_yet", unmeasured: [], ...times },
+      chatgpt: { ...chatGptHoursLeft(now), ...times },
     }
     const sessionId = c.req.query("session")
     if (sessionId) {
-      const { account = null, warmUntil = null, contextTokens = null } = sessionPlacement.sessionOutlook(sessionId) ?? {}
+      // A session that changed provider is where its later turn went.
+      const [latest] = [sessionPlacement.sessionOutlook(sessionId), chatGptOutlook.session(sessionId)]
+        .flatMap(found => found ?? []).sort((a, b) => b.at - a.at)
+      const { account = null, warmUntil = null, contextTokens = null } = latest ?? {}
       return c.json({ version: 1, outlook, session: { id: sessionId, account, warmUntil, contextTokens } })
     }
     const accounts = placementOn() ? sessionPlacement.view(resolvePriorityOrder(profiles.map(p => p.id), priorityProfileOrderSetting()).order, now) : []
@@ -18808,6 +18864,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     sessionPlacement.restore(steps, id => findProfileByIdOrAlias(profiles, id)?.id ?? id)
     // Reading plan sizes opens every login, which an instance without placement does not do at its start.
     if (placementOn()) refreshPlanWeights()
+    const seats = chatGptProfiles?.profiles() ?? []
+    chatGptOutlook.restore(telemetryStore.getUsageSteps(Date.now() - SPEND_HISTORY_MS, "chatgpt"), id => findChatGptProfile(seats, id)?.id ?? id)
     plog(`[PROXY] PLACEMENT homes read back from ${steps.length} answered requests`)
   })
   return proxyServer

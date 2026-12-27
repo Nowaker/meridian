@@ -613,6 +613,7 @@ describe("what is visible", () => {
       expect(Object.keys(view).sort()).toEqual(["outlook", "session", "version"])
       expect(view.outlook.claude).toMatchObject({ hoursLeft: 24, atLeast: true, unmeasured: [] })
       expect(view.outlook.claude.validUntil - view.outlook.claude.asOf).toBe(300_000)
+      // This Meridian serves no ChatGPT.
       expect(view.outlook.chatgpt).toMatchObject({ hoursLeft: null, unknownBecause: "not_measured_yet" })
       expect(view.session).toMatchObject({ id: "s", account, contextTokens: 50_010 })
       expect(view.session.warmUntil).toBeGreaterThanOrEqual(before + 3_600_000)
