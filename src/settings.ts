@@ -37,6 +37,12 @@ function settingsFile(): string {
   return configPath("settings.json")
 }
 
+export interface CacheKeepaliveDefault {
+  enabled: boolean
+  /** Beats per idle period. MERIDIAN_CACHE_KEEPALIVE_MAX_BEATS wins. */
+  maxBeats: number
+}
+
 export interface MeridianSettings {
   /** Last active profile ID — restored on proxy startup */
   activeProfile?: string
@@ -202,6 +208,9 @@ export interface MeridianSettings {
    *  Re-read per turn and per scheduler tick. `"client"` tracks sessions but
    *  beats only when a client asks (`POST /v1/sessions/:key/cache-beat`). */
   cacheKeepalive?: boolean | "client"
+  /** The default of whoever runs this instance, where a person set no
+   *  `cacheKeepalive`. Written through `PUT /settings/api/cache-keepalive`. */
+  cacheKeepaliveSupervisor?: CacheKeepaliveDefault
   /** Name the machine Meridian runs on beside the site header's status, so
    *  several instances can be told apart at a glance. Off unless switched on,
    *  because it also publishes the hostname in the unauthenticated /health. */

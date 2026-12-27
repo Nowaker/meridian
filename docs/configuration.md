@@ -1389,9 +1389,20 @@ left idle for more than an hour, such as a user away at a meeting.
 
 Turn it on with `MERIDIAN_CACHE_KEEPALIVE=1`, or `"cacheKeepalive": true` in
 `settings.json` (the environment wins, and `MERIDIAN_CACHE_KEEPALIVE=0`
-forces it off). Both are re-read on every turn and every scheduler tick, so
+forces it off). Settings are re-read on every turn and every scheduler tick, so
 no restart is needed. There is no request header for it: the operator
 decides.
+
+`PUT /settings/api/cache-keepalive` changes it on a running instance:
+
+| Field | Meaning |
+|---|---|
+| `cacheKeepalive` | Your own choice: `true`, `false`, `"client"`, or `null` to unset it. |
+| `supervisor` | The default of a program that runs this instance for you: `{ "enabled": true, "maxBeats": 3 }` (1 to 24), or `null`. It applies while you made no choice of your own; its `maxBeats` applies either way, unless `MERIDIAN_CACHE_KEEPALIVE_MAX_BEATS` is set. |
+
+`GET` answers the same two values, what is in force (`mode`, `maxBeats`) and
+who decided it (`source`, `maxBeatsSource`: `env`, `setting`, `supervisor` or
+`default`).
 
 When it is on:
 

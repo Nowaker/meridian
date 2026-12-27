@@ -264,7 +264,8 @@ export interface CacheKeepaliveSchedulerOptions<R> {
   now?: () => number
   intervalMs?: number
   ttlMs?: number
-  maxBeats?: number
+  /** Re-read whenever it is needed, so a change applies to idle periods under way. */
+  maxBeats?: () => number
   /** Shortest time between the cache's last read and a client-requested beat. */
   clientMinGapMs?: number
   settleMs?: number
@@ -298,19 +299,22 @@ export class CacheKeepaliveScheduler<R> {
   /** Separate from entries: a stopped beat counts until its SDK child is joined. */
   private readonly running = new Set<AbortController>()
   private readonly now: () => number
-  private readonly timing: CacheKeepaliveTiming
+  private readonly fixedTiming: Omit<CacheKeepaliveTiming, "maxBeats">
   private readonly maxInFlight: number
   private stopped = false
 
   constructor(private readonly options: CacheKeepaliveSchedulerOptions<R>) {
     this.now = options.now ?? Date.now
-    this.timing = {
+    this.fixedTiming = {
       intervalMs: options.intervalMs ?? CACHE_KEEPALIVE_INTERVAL_MS,
       ttlMs: options.ttlMs ?? PROMPT_CACHE_TTL_MS,
-      maxBeats: options.maxBeats ?? CACHE_KEEPALIVE_MAX_BEATS,
       settleMs: options.settleMs ?? CACHE_KEEPALIVE_SETTLE_MS,
     }
     this.maxInFlight = Math.max(1, options.maxInFlight ?? CACHE_KEEPALIVE_DEFAULT_MAX_IN_FLIGHT)
+  }
+
+  private get timing(): CacheKeepaliveTiming {
+    return { ...this.fixedTiming, maxBeats: this.options.maxBeats?.() ?? CACHE_KEEPALIVE_MAX_BEATS }
   }
 
   /** A real turn on `key` started: the session is no longer idle. */
