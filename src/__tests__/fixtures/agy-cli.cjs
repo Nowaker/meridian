@@ -397,7 +397,12 @@ async function main(inputPrompt) {
   if (!replayedResults.length && tools.length && !prompt.includes("SKIP_TOOLS")) {
     // The live-input-tool case checks a tool response that carries no live usage of its own.
     if (process.env.AGY_FIXTURE_CONTEXT_PRIMING !== 'live-input-tool') report(marked ?? [100, 0, 5])
-    const calls = Array.from({ length: Number(prompt.match(/PARALLEL(\d+)/)?.[1] ?? 1) }, (_, n) => rpc('tools/call', { name: tools[0].name, arguments: { key: `probe${n}` } }))
+    // LATE_FROM<n> sends the calls from number n on only once the test's gate answers.
+    const lateFrom = Number(prompt.match(/LATE_FROM(\d+)/)?.[1] ?? Infinity)
+    const calls = Array.from({ length: Number(prompt.match(/PARALLEL(\d+)/)?.[1] ?? 1) }, async (_, n) => {
+      if (n >= lateFrom) await fetch(process.env.AGY_FIXTURE_LATE_GATE)
+      return rpc('tools/call', { name: tools[0].name, arguments: { key: `probe${n}` } })
+    })
     if (prompt.includes('RPC_RETRY')) calls.push(rpc('tools/call', {name:tools[0].name,arguments:{key:'probe0'}},2))
     const results = await Promise.all(calls)
     if (prompt.includes('FAIL_CONTINUATION_504')) { setInterval(() => {}, 1000); return }
