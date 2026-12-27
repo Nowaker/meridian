@@ -2775,11 +2775,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     ]))
     return profiles.filter(p => (p.type ?? "claude-max") === "claude-max" && !out.has(p.id)).map(p => p.id)
   }
+  const claudeMoveFigures = (now: number) => plansRead() ? sessionPlacement.moveFigures(poolAccounts(), now) : null
   function automaticStrategy(now = Date.now()): StrategyStatus {
     if (automaticStatus && now - automaticAt < AUTOMATIC_EVERY_MS && now >= automaticAt) return automaticStatus
+    // Without plan sizes every account looks small, so the first look waits for them.
+    if (!plansRead()) return automaticStatus ??= automaticClaude.decide(null, now)
     const before = automaticStatus?.inUse
     automaticAt = now
-    automaticStatus = automaticClaude.decide(sessionPlacement.moveFigures(poolAccounts(), now), now)
+    automaticStatus = automaticClaude.decide(claudeMoveFigures(now), now)
     if (before !== undefined && before !== automaticStatus.inUse) {
       const line = `Claude accounts: ${describeStrategy(automaticStatus)}`
       claudeLog("routing.strategy_changed", { provider: "claude", inUse: automaticStatus.inUse, share: automaticStatus.share })
@@ -2795,7 +2798,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** What each provider does and why, for the settings route and the pages. */
   function strategyStatuses(settings = loadSettings()): Record<"claude" | "chatgpt", StrategyStatus & { readonly text: string }> {
     const setting = claudeStrategySetting(settings)
-    const claude = setting === "automatic" ? automaticStrategy() : chosenStrategy(setting, sessionPlacement.moveFigures(poolAccounts(), Date.now()))
+    const claude = setting === "automatic" ? automaticStrategy() : chosenStrategy(setting, claudeMoveFigures(Date.now()))
     // A ChatGPT pool moves together, as it always has: what a percent of a seat's window holds is not measured yet.
     const wanted = settings.routingStrategy?.chatgpt ?? "automatic"
     const chatgpt: StrategyStatus = wanted === "round-robin" ? chosenStrategy(wanted, null)
@@ -2813,16 +2816,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
   const PLAN_WEIGHTS_MAX_AGE_MS = 10 * 60_000
   let planWeights = new Map<string, number>()
+  let planWeightsRead = false
   let planWeightsAt = Number.NEGATIVE_INFINITY
   /** Plan sizes, read in the background; an unread one counts as unknown until then. */
   function planWeightOf(profileId: string): number | null {
+    refreshPlanWeights()
+    return planWeights.get(profileId) ?? null
+  }
+  /** Whether plan sizes have been read since the start; asks for them when they are due. */
+  function plansRead(): boolean {
+    refreshPlanWeights()
+    return planWeightsRead
+  }
+  function refreshPlanWeights(): void {
     if (Date.now() - planWeightsAt > PLAN_WEIGHTS_MAX_AGE_MS) {
       planWeightsAt = Date.now()
       void readPlanWeights().then(read => { planWeights = read }, error => {
         claudeLog("placement.plans_unread", { error: error instanceof Error ? error.message : String(error) })
-      })
+      }).finally(() => { planWeightsRead = true })
     }
-    return planWeights.get(profileId) ?? null
   }
   /** On a Mac a login is a Keychain item, so one is opened only for a size the catalog lacks, and not again for hours. */
   const PLAN_FROM_LOGIN_MAX_AGE_MS = 6 * 60 * 60_000
@@ -18796,7 +18808,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const profiles = getEffectiveProfiles(finalConfig.profiles)
     sessionPlacement.restore(steps, id => findProfileByIdOrAlias(profiles, id)?.id ?? id)
     // Reading plan sizes opens every login, which an instance without placement does not do at its start.
-    if (placementOn()) planWeightOf("")
+    if (placementOn()) refreshPlanWeights()
     plog(`[PROXY] PLACEMENT homes read back from ${steps.length} answered requests`)
   })
   return proxyServer
