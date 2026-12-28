@@ -609,7 +609,7 @@ export const SCRATCHPAD_COUNTER_INSTRUCTION =
   `You are running in passthrough mode where the client executes tools in its own environment. ` +
   `Do not use any scratchpad directory advertised in the system prompt or environment. ` +
   `All temporary files, scratch files, and work products belong under the client's project working directory ` +
-  `or system temporary directory as requested by the user.\n` +
+  `or in the client's \`$TMPDIR\`.\n` +
   `</meridian-note>`
 
 /**
