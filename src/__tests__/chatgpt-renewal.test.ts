@@ -333,6 +333,16 @@ describe("a seat read while its exchange is in flight", () => {
     expect(view(source, "old")).toMatchObject({ eligible: false, reason: "requires_reauth" })
   })
 
+  it("on a read-only instance, is out once its access token has run out, until the owner renews it", async () => {
+    await seed([account("lapsed", NOW - 11 * DAY)])
+    const source = createOwnedCredentialSource({ storePath, now: () => clock, readOnly: true })!
+    held.push(source)
+    expect(view(source, "lapsed")).toMatchObject({ eligible: false, reason: "expired" })
+    expect(await source.credentials("lapsed")).toEqual({ ok: false, reason: "no_authority" })
+    await seed([account("lapsed", NOW)])
+    expect(view(source, "lapsed")).toMatchObject({ eligible: true })
+  })
+
   it("on a read-only instance, does not trust a stamp dated in the future", async () => {
     // Another host's clock ahead of this one must not hold a lost sign-in
     // as healthy for the size of the skew.

@@ -412,6 +412,45 @@ test("ChatGPT retires a refused injection, prefers a live local seat, and accept
   }
 })
 
+test("a read-only instance serves a pushed token for its own seat once that seat's token has run out", async () => {
+  process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+  const store = (ends: number) => writeFileSync(join(root, "chatgpt-accounts.json"), JSON.stringify({ version: 1, accounts: [{ ...account, expiresAt: ends }] }))
+  store(Date.now() - 3_600_000)
+  const bearers: (string | null)[] = []
+  const originalFetch = globalThis.fetch
+  const upstream = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input)
+    if (url.hostname !== "chatgpt.com" || !url.pathname.endsWith("/codex/responses")) return Response.json({}, { status: 503 })
+    bearers.push(new Headers(init?.headers).get("authorization"))
+    return new Response('event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_fixture","model":"gpt-6-luna","status":"completed","output":[]}}\n\n',
+      { headers: { "content-type": "text/event-stream" } })
+  }, { preconnect: originalFetch.preconnect }))
+  const proxy = createProxyServer({ silent: true })
+  const headers = { host: "localhost:3981", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() }
+  const push = async () => (await proxy.app.fetch(new Request("http://localhost:3981/profiles/injected-tokens", { method: "POST", headers,
+    body: JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), claude: [],
+      chatgpt: [{ name: "chat-seat", accountUserId: seatId, accountId: account.accountId, email: account.email, accessToken: "pushed", expiresAt }] }),
+  }), loopback)).json()
+  const sendTurn = async () => {
+    const res = await proxy.app.fetch(new Request("http://localhost/v1/responses", { method: "POST", headers,
+      body: JSON.stringify({ model: "gpt-6-luna", stream: false, input: "synthetic" }) }))
+    await res.text()
+    return res.status
+  }
+  try {
+    expect(await push()).toEqual({ accepted: { claude: [], chatgpt: ["chat-seat"] }, ignored: [] })
+    expect(await sendTurn()).toBe(200)
+    store(expiresAt)
+    expect(await sendTurn()).toBe(200)
+    expect(bearers).toEqual(["Bearer pushed", `Bearer ${chatGptToken}`])
+    expect(await push()).toEqual({ accepted: { claude: [], chatgpt: [] }, ignored: [{ name: "chat-seat", reason: "own_credential" }] })
+  } finally {
+    await proxy.closeBackend?.()
+    proxy.chatGpt?.release()
+    upstream.mockRestore()
+  }
+})
+
 test("the first ChatGPT push enables dispatch metadata without an owned store or instance restart", async () => {
   delete process.env.MERIDIAN_CHATGPT_CREDENTIALS
   const app = makeApp()

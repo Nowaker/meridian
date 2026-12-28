@@ -278,6 +278,9 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
     return age >= 0 && age < EXCHANGE_TIMEOUT_MS + 5_000
   }
 
+  const hasUsableToken = (account: ChatGptAccount): account is ChatGptAccount & { accessToken: string } =>
+    Boolean(account.accessToken) && account.expiresAt !== null && account.expiresAt - now() > ACCESS_TOKEN_BUFFER_MS
+
   const usagePool = (accounts: readonly ChatGptAccount[]): CodexPoolResult => ({
     error: null, pool: { path: storePath, accounts: accounts.map(account => ({
       accountUserId: account.accountUserId, accountId: account.accountId, email: account.email,
@@ -294,13 +297,16 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
         const pending = account.exchangeStartedAt !== null && !exchangeOut(account)
         const claims = decodeCodexToken(account.accessToken)
         const retryAt = pending ? null : refusalOf(account)?.nextAt ?? null
+        // A read-only instance cannot renew: once the token has run out, the
+        // seat is out until the store's owner renews it.
+        const expired = readOnly && !pending && !hasUsableToken(account)
         return {
           id: account.accountUserId,
           accountId: account.accountId,
           email: account.email,
           planType: claims?.planType ?? null,
-          eligible: !pending,
-          ...(pending ? { reason: "requires_reauth" as const } : {}),
+          eligible: !pending && !expired,
+          ...(pending ? { reason: "requires_reauth" as const } : expired ? { reason: "expired" as const } : {}),
           expiresAt: account.expiresAt,
           signedInAt: claims?.signedInAt ?? null,
           ...(retryAt !== null ? { renewalRetryAt: retryAt } : {}),
@@ -319,7 +325,7 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
       if (readOnly) {
         const account = reader.readAccount(seat)
         if (!account) return { ok: false, reason: "unknown" }
-        if (account.accessToken && account.expiresAt !== null && account.expiresAt - now() > ACCESS_TOKEN_BUFFER_MS) {
+        if (hasUsableToken(account)) {
           return { ok: true, account: { accountUserId: seat, accountId: account.accountId, accessToken: account.accessToken } }
         }
         return { ok: false, reason: "no_authority" }
@@ -330,7 +336,7 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
       if (!store || !refresher || !holdsLease()) return { ok: false, reason: "no_authority" }
       const account = store.readAccount(seat)
       if (!account) return { ok: false, reason: "unknown" }
-      if (account.accessToken && account.expiresAt !== null && account.expiresAt - now() > ACCESS_TOKEN_BUFFER_MS) {
+      if (hasUsableToken(account)) {
         return { ok: true, account: { accountUserId: seat, accountId: account.accountId, accessToken: account.accessToken } }
       }
       const outcome = await refresher.refreshAccount(seat)

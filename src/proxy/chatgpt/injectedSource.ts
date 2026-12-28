@@ -3,7 +3,9 @@ import { decodeCodexToken } from "../codex/token"
 import type { ChatGptCredentialSource, ChatGptSeatView } from "./source"
 
 export function chatGptSeatBlocksInjection(seat: ChatGptSeatView, mode: ChatGptCredentialSource["mode"], now = Date.now()): boolean {
-  return mode !== "owned" || seat.reason !== "requires_reauth" || (seat.expiresAt !== null && seat.expiresAt > now)
+  if (mode !== "owned") return true
+  // "expired": a read-only instance's login ran out, and it may not renew it.
+  return seat.reason !== "expired" && (seat.reason !== "requires_reauth" || (seat.expiresAt !== null && seat.expiresAt > now))
 }
 
 export function withInjectedChatGptSeats(own: ChatGptCredentialSource | undefined, tokens: InjectedAccessTokens): ChatGptCredentialSource {
