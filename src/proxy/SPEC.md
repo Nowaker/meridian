@@ -393,6 +393,16 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     `MERIDIAN_CACHE_KEEPALIVE_MAX_BEATS` changes it) bounds the cost of a session that never comes back. A real turn ends the
     period (and no beat runs while one is running); auxiliary/independent
     requests never touch the schedule.
+  - *What is kept is plain data.* A recipe outlives its request by hours. A
+    function made in the request handler keeps the handler's whole scope
+    alive, and with it the client's body and the prompt; two such functions
+    held every tracked session's last request, which came to 3.6 GB on an
+    instance with some 180 conversations. So a recipe holds the inputs of the
+    client tools and the request as the exclusion lists see it, and the beat
+    builds the server and asks the lists itself. The built tool definitions
+    stay bounded by count that way too.
+    `keepalive-request-memory.test.ts` checks that a finished request is
+    garbage while its session is tracked, for Claude and ChatGPT.
   - *Main conversations only.* Subagent and one-shot requests (OpenCode's
     title and summary, delegated children) are never tracked: the live A/B
     showed OpenCode's title request keyed apart and carrying the full prefix,
@@ -575,9 +585,9 @@ response response.created → response.in_progress → output_item.added →
 - **Keepalive needs two SDK slots.** A beat never takes the last free permit,
   so with `MERIDIAN_MAX_CONCURRENT=1` keepalive never runs.
 - **Keepalive tracking is unbounded in count.** Each tracked session holds its
-  latest request recipe (system prompt, tool definitions) for up to about
-  three idle hours; a busy shared instance with keepalive on holds one per
-  active session.
+  latest request recipe (system prompt, tool definitions, but never the
+  request itself) for up to about three idle hours; a busy shared instance
+  with keepalive on holds one per active session.
 - **Bun misses early disconnects:** under Bun the HTTP server does not notice a
   client that leaves before the first byte (a startup warning says so).
 - **Anthropic server tools** (`web_search_*`, `web_fetch_*`) cannot be produced

@@ -285,7 +285,7 @@ import { CHATGPT_LOGIN_CALLBACK_PATH, CHATGPT_LOGIN_EXPIRED, createChatGptLogin 
 import { createHookDispatcher, HOOK_EVENTS, HOOK_LIMITS, hookTargetLabel, parseHookSettings, resolveHookTargets } from "./hooks"
 import { createOAuthCallbackRegistry, normalizePublicUrl, requestPublicOrigin } from "./oauthCallbacks"
 import { renderLoginCallbackPage } from "../telemetry/loginCallbackPage"
-import { filterEligibleProfileIds, mergeRoutingExcludedProfiles, parseRoutingExcludedProfiles } from "./routingExclusions"
+import { filterEligibleProfileIds, mergeRoutingExcludedProfiles, parseRoutingExcludedProfiles, type WorkKind } from "./routingExclusions"
 import { canonicalRoutingExcludedProfileIds, evaluateRoutingProfileAccess, noEligibleProfilesResponse, profileExcludedResponse, profileHasCvpResponse, profileHeldResponse, profileNoCvpResponse, replacementForExcludedActive } from "./routingExclusionRuntime"
 import {
   describeUsageReserveHold,
@@ -626,8 +626,8 @@ interface RequestMeta {
   retainSessionTurnFence?: (record: SessionTurnFenceRecord) => void
   /** Who the request belongs to for account placement, which keeps count while it is off as well. */
   placement?: PlacementIdentity
-  /** Whether work like this request's may use an account at the time of asking. */
-  mayUseAccount?: (profileId: string) => boolean
+  /** This request as the exclusion lists see it, for asking them again later. */
+  workKind?: WorkKind
   /** This request's `GET /inflight` entry; shared by every failover attempt. */
   inflight?: InflightHandle
   /**
@@ -1839,17 +1839,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return opened.size === 0 ? managed
       : canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed).filter(id => !opened.has(id))
   }
-  /** A request as the exclusion lists see it. Small on purpose: a kept-warm session holds on to it for hours. */
-  interface WorkKind {
-    readonly profiles: readonly ProfileConfig[]
-    readonly warm: boolean
-    readonly requested: string | undefined
-    readonly cvp: boolean
-    readonly loanerTier: LoanerTier | undefined
-    readonly preserveHolders: boolean
-    /** An account this session waited for that has just renewed: the supervisor's list still says it is spent. */
-    readonly renewed?: string
-  }
   const managedExclusionsFor = (kind: WorkKind): string[] => {
     const managed = kind.cvp ? cvpManagedExcludedProfileIds()
       : kind.loanerTier ? claudeLoanerManagedExclusions(kind.loanerTier) : managedExclusionsForWork(kind.preserveHolders)
@@ -1879,7 +1868,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     managedExcludedProfileIds: managedExclusionsFor(kind),
     heldProfileIds: kind.loanerTier ? claudeLoanerHeld(kind.loanerTier) : routingHeldProfileIds(),
   })
-  const mayUseAccountFor = (kind: WorkKind) => (profileId: string): boolean => {
+  const mayUseAccount = (kind: WorkKind, profileId: string): boolean => {
     const { access } = accessFor(kind)
     return access.kind === "allowed" && access.eligibleProfileIds.includes(profileId)
   }
@@ -2568,7 +2557,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         benched: recipe.extendedContext && isExtendedContextKnownUnavailable(recipe.profileId, recipe.benchSessionKey),
         reserveHeld: currentWeeklyReserveHolds([recipe.profileId]).has(recipe.profileId),
         drawsExtraUsage: profileDrawsExtraUsage(recipe.profileId),
-        closed: !recipe.mayUse(recipe.profileId),
+        closed: recipe.work !== undefined && !mayUseAccount(recipe.work, recipe.profileId),
         now: Date.now(),
       }),
       keptWarm: (recipe, usage, at) => {
@@ -2856,8 +2845,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** The accounts open to ordinary work now, `subscriptions` only or all. */
   function openAccounts(subscriptions = true): string[] {
     const profiles = getEffectiveProfiles(finalConfig.profiles)
-    const mayUse = mayUseAccountFor({ profiles, warm: false, requested: undefined, cvp: false, loanerTier: undefined, preserveHolders: cybersecPreservationDefault() })
-    return profiles.filter(p => (!subscriptions || (p.type ?? "claude-max") === "claude-max") && mayUse(p.id) && !priorityExhaustion.isExhausted(p.id)).map(p => p.id)
+    const work: WorkKind = { profiles, warm: false, requested: undefined, cvp: false, loanerTier: undefined, preserveHolders: cybersecPreservationDefault() }
+    return profiles.filter(p => (!subscriptions || (p.type ?? "claude-max") === "claude-max") && mayUseAccount(work, p.id) && !priorityExhaustion.isExhausted(p.id)).map(p => p.id)
   }
   /**
    * The subscriptions ordinary work uses at some time, closed ones included: a
@@ -6138,7 +6127,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
         const routingAccess = accessFor({ ...workKind, renewed })
         // A hop asks by its candidate's name; the lists the request itself met decide.
-        if (!options.forcedProfileId) requestMeta.mayUseAccount = mayUseAccountFor(workKind)
+        if (!options.forcedProfileId) requestMeta.workKind = workKind
         switch (routingAccess.access.kind) {
           case "explicit_excluded":
             return profileExcludedResponse(routingAccess.access.profileId, decidedBy())
@@ -8711,6 +8700,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // Tool cache: if the client omits tools on a continuation request but
       // previously sent them, reuse the cached set to preserve prompt cache.
       let passthroughMcp: ReturnType<typeof createPassthroughMcpServer> | undefined
+      let passthroughBuild: Parameters<typeof sharedPassthroughMcpServer> | undefined
       if (passthrough && registrationTools.length > 0) {
         const toolSetKey = computeToolSetKey(registrationTools)
         // An auxiliary request runs beside the working turn and may carry a
@@ -8739,12 +8729,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Mode is part of the cache identity.
         const cacheKey = `${toolSetKey}|${buildDefer}|${clientToolSearch}`
         if (cachedMcp && cachedMcp.key === cacheKey) {
-          passthroughMcp = sharedPassthroughMcpServer(...cachedMcp.build)
+          passthroughBuild = cachedMcp.build
+          passthroughMcp = sharedPassthroughMcpServer(...passthroughBuild)
         } else {
-          const build: Parameters<typeof sharedPassthroughMcpServer> = [sharedToolList(registrationTools), coreNamesForDefer, passthroughMcpName, pinnedDefer]
-          passthroughMcp = sharedPassthroughMcpServer(...build)
+          passthroughBuild = [sharedToolList(registrationTools), coreNamesForDefer, passthroughMcpName, pinnedDefer]
+          passthroughMcp = sharedPassthroughMcpServer(...passthroughBuild)
           if (mcpCacheKey) {
-            sessionMcpCache.set(mcpCacheKey, { key: cacheKey, build })
+            sessionMcpCache.set(mcpCacheKey, { key: cacheKey, build: passthroughBuild })
             if (cachedMcp) {
               plog(`[PROXY] ${requestMeta.requestId} tools_changed: tool definitions rebuilt (prompt cache likely invalidates)`)
             }
@@ -8770,20 +8761,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // subagent source under the primary key, which must keep its schedule.
       if (cacheKeepaliveKey && !isIndependentSession && !isSubagentRequest) {
         if (!requestMeta.injectedClaude && !requestMeta.debugCapture && passthrough && profileSessionId && profile.type === "claude-max" && cacheKeepaliveEnabled()) {
-          const keepaliveMcp = passthroughMcp
           requestMeta.cacheKeepalive = {
             key: cacheKeepaliveKey,
             recipe: {
               mappingKey: profileSessionId,
-              createMcpServers: () => {
-                if (!keepaliveMcp) return {}
-                return { [keepaliveMcp.serverName]: keepaliveMcp.createServer() }
-              },
+              passthroughTools: passthroughBuild,
               adapterName: adapter.name,
               profileId: profile.id,
               profileType: profile.type,
               sessionKey: requestTags.sessionKey || undefined,
-              mayUse: requestMeta.mayUseAccount ?? (() => true),
+              work: requestMeta.workKind,
               implicitDefaultProfile: !hasProfiles(finalConfig.profiles),
               benchSessionKey,
               model,

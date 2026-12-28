@@ -1,3 +1,6 @@
+import type { LoanerTier } from "./loanerTiers"
+import type { ProfileConfig } from "./profiles"
+
 export type RoutingPurpose = "work" | "warm"
 
 type ResolveRoutingAccessInput = {
@@ -17,6 +20,18 @@ type ResolveRoutingAccessInput = {
    */
   readonly managedExcludedProfileIds?: readonly string[]
   readonly explicitProfileId?: string
+}
+
+/** A request as the exclusion lists see it. Plain data: a kept-warm session holds on to it for hours. */
+export interface WorkKind {
+  readonly profiles: readonly ProfileConfig[]
+  readonly warm: boolean
+  readonly requested: string | undefined
+  readonly cvp: boolean
+  readonly loanerTier: LoanerTier | undefined
+  readonly preserveHolders: boolean
+  /** An account this session waited for that has just renewed: the supervisor's list still says it is spent. */
+  readonly renewed?: string
 }
 
 export type RoutingAccess =

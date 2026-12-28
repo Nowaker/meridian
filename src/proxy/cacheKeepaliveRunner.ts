@@ -29,29 +29,35 @@ import {
   type CacheTierUsage,
 } from "./cacheKeepalive"
 import type { SemaphoreLease } from "./concurrency"
+import { sharedPassthroughMcpServer } from "./passthroughTools"
 import { rateLimitStore } from "./rateLimitStore"
+import type { WorkKind } from "./routingExclusions"
 import type { TokenUsage } from "./session/lineage"
 import type { TranscriptLocator } from "./sessionLifecycle"
 import { lookupSharedSessionResult } from "./sessionStore"
 import { computeCacheHitRate } from "./tokenUsage"
 
-/** What a beat needs to repeat a session's latest real request shape. */
+/**
+ * What a beat needs to repeat a session's latest real request shape.
+ *
+ * Plain data, no functions: it outlives its request by hours, and a function
+ * made in the request handler would keep that whole request in memory with it.
+ */
 export interface CacheKeepaliveRecipe {
   /** Durable mapping key; each beat resumes its current SDK session. */
   mappingKey: string
   /** Options of the latest real request, without per-attempt fields. */
   options: Options
-  /** A private MCP server for the beat. A server instance takes one
-   *  transport connection, and the session's next turn builds its own. */
-  createMcpServers: () => NonNullable<Options["mcpServers"]>
+  /** What the turn's client tools were built from; absent without tools. */
+  passthroughTools?: Readonly<Parameters<typeof sharedPassthroughMcpServer>>
   adapterName: string
   /** The account the mapping was published under. Beats never fail over. */
   profileId: string
   profileType: string
   /** The session's key in account placement; absent for work beside a conversation. */
   sessionKey?: string
-  /** Whether work like the session's may use an account now. */
-  mayUse: (profileId: string) => boolean
+  /** The session's work as the exclusion lists see it; absent when they were not asked. */
+  work?: WorkKind
   implicitDefaultProfile?: boolean
   /** Session key the [1m] bench is scoped to, when the client has one. */
   benchSessionKey?: string
@@ -83,6 +89,14 @@ export function cacheTierUsageOf(message: SDKMessage): CacheTierUsage | undefine
 export function currentCacheKeepaliveSessionId(recipe: CacheKeepaliveRecipe): string | undefined {
   const mapping = lookupSharedSessionResult(recipe.mappingKey)
   return mapping.status === "found" ? mapping.session.claudeSessionId : undefined
+}
+
+/** A private MCP server for the beat. A server instance takes one transport
+ *  connection, and the session's next turn builds its own. */
+function beatMcpServers({ passthroughTools }: CacheKeepaliveRecipe): NonNullable<Options["mcpServers"]> {
+  if (!passthroughTools) return {}
+  const { serverName, createServer } = sharedPassthroughMcpServer(...passthroughTools)
+  return { [serverName]: createServer() }
 }
 
 export interface CacheKeepaliveRunnerDeps {
@@ -143,7 +157,7 @@ export function createCacheKeepaliveRunner(deps: CacheKeepaliveRunnerDeps) {
         // A transcript near the context limit must not turn a beat into a
         // summarization request; the next real turn decides that.
         env: { ...recipe.options.env, DISABLE_AUTO_COMPACT: "1" },
-        mcpServers: recipe.createMcpServers(),
+        mcpServers: beatMcpServers(recipe),
         abortController: abort,
         resume: sessionId,
         forkSession: true,
