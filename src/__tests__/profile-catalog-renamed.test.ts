@@ -68,9 +68,9 @@ function plantHistory(dir: string) {
   writeFileSync(join(dir, "projects", "work", "session.jsonl"), "{}\n")
 }
 
-function plantLogin(dir: string, accessToken = "synthetic-own-access", expires = expiresAt) {
+function plantLogin(dir: string, accessToken = "synthetic-own-access", expires = expiresAt, refreshToken = accessToken && "synthetic-own-refresh") {
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken, refreshToken: accessToken && "synthetic-own-refresh", expiresAt: expires } }))
+  writeFileSync(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken, refreshToken, expiresAt: expires } }))
 }
 
 const makeApp = (profiles?: ProfileConfig[]) => createProxyServer({ silent: true, ...(profiles ? { profiles } : {}) }).app
@@ -198,6 +198,68 @@ describe("both names are here", () => {
       expect(onDisk()).toEqual(before)
       rmSync(join(dir, ".credentials.json"))
     }
+  })
+})
+
+describe("a login without an access token is left under the old name", () => {
+  const leftover = (dir: string) => plantLogin(dir, "", 0, "synthetic-leftover-refresh")
+  const plantPair = () => {
+    plant({ id: "team-5x", claudeConfigDir: dirOf(".add-fixture"), aliases: ["first-name"] }, { id: "team-20x", claudeConfigDir: dirOf("team-20x") })
+    leftover(dirOf(".add-fixture"))
+    organizations.rememberOrganization("team-5x", sameAccount)
+  }
+  const expectBoth = async (app = makeApp()) => {
+    const before = onDisk()
+    expect((await importCatalog(app, incoming)).refused).toMatchObject([{ id: "team-5x", reason: expect.stringContaining("login") }])
+    expect(onDisk()).toEqual(before)
+  }
+
+  test("a machine that never renews joins them, keeps what is stored, and serves on pushed access", async () => {
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+    plantPair()
+    const file = join(dirOf(".add-fixture"), ".credentials.json")
+    const stored = readFileSync(file, "utf8")
+    const app = makeApp()
+    await push(app, "team-20x")
+    expect(await importCatalog(app, incoming)).toMatchObject({ updated: [claude("team-20x")], refused: [] })
+    expect(onDisk()).toEqual([{ id: "team-20x", claudeConfigDir: dirOf(".add-fixture"), aliases: ["first-name", "team-5x"] }])
+    expect(readFileSync(file, "utf8")).toBe(stored)
+    expect(await (await push(app, "team-20x")).json()).toMatchObject({ accepted: { claude: ["team-20x"] } })
+    expect(await list(app)).toMatchObject([{ id: "team-20x", credentialSource: "injected" }])
+  })
+
+  test("a machine that renews its own logins leaves both", async () => {
+    plantPair()
+    await expectBoth()
+  })
+
+  test("so does one that never renews, when the account is not known to be the same", async () => {
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+    plantPair()
+    organizations.rememberOrganization("team-5x", { ...sameAccount, organizationUuid: null })
+    const app = makeApp()
+    await push(app, "team-20x")
+    await expectBoth(app)
+  })
+
+  test("so does one where the join would delete what is stored", async () => {
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+    plantPair()
+    plantHistory(dirOf("team-20x"))
+    const app = makeApp()
+    await push(app, "team-20x")
+    await expectBoth(app)
+    expect(existsSync(join(dirOf(".add-fixture"), ".credentials.json"))).toBe(true)
+  })
+
+  test("so does one where the leftover is under the new name", async () => {
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+    plantPair()
+    rmSync(join(dirOf(".add-fixture"), ".credentials.json"))
+    leftover(dirOf("team-20x"))
+    const app = makeApp()
+    await push(app, "team-20x")
+    await expectBoth(app)
   })
 })
 

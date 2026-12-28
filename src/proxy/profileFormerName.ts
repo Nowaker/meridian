@@ -10,6 +10,7 @@ import { readdirSync } from "node:fs"
 import { join } from "node:path"
 import { getSetting, saveSettings } from "../settings"
 import { renewalInProgress } from "./claudeRenewalCustody"
+import { isCredentialsReadOnly } from "./credentialsMode"
 import { organizationNames } from "./organizationName"
 import type { ClaudeCatalogEntry, ClaudeCatalogFacts } from "./profileCatalog"
 import { applyProfileRemove } from "./profileRemove"
@@ -53,9 +54,16 @@ export async function adoptCatalogRename(old: ProfileConfig, entry: ClaudeCatalo
   }
   const disk = new Set(loadProfilesFromDisk().map(profile => profile.id))
   if (both.some(({ id }) => !disk.has(id) || context.configured?.some(profile => profile.id === id))) return kept("it is not defined in this machine's profiles.json")
+  // A read-only instance never renews: there a refresh token without an access
+  // token serves nothing, and its account is renewed where the entry comes from.
+  const oldFacts = [organizationNames()[from], context.cached.get(from)]
+  const sameAccount = (["accountUuid", "organizationUuid"] as const).every(key => entry[key] && oldFacts.some(facts => facts?.[key] === entry[key]))
+  let leftover = false
   for (const profile of both) {
-    const problem = await loginProblem(profile)
-    if (problem) return kept(problem)
+    const login = await storedLogin(profile)
+    if (login === "none") continue
+    leftover = login === "leftover" && profile === old && sameAccount && isCredentialsReadOnly()
+    if (!leftover) return kept(login === "leftover" ? `"${profile.id}" has its own login here, without an access token` : login.problem)
   }
 
   // Nothing below waits, so no request sees the names halfway.
@@ -64,6 +72,7 @@ export async function adoptCatalogRename(old: ProfileConfig, entry: ClaudeCatalo
   let profiles: ProfileConfig[]
   if (slot && !holdsNothing(slot)) {
     if (!holdsNothing(old)) return kept(`both it and "${to}" have a history here`)
+    if (leftover) return kept(`its folder holds a login without an access token, and joining it with "${to}" would delete that`)
     const removed = applyProfileRemove(from)
     if (!removed.ok) return kept(removed.error)
     aliases = [...(slot.aliases ?? []), ...(old.aliases ?? []), from]
@@ -84,16 +93,16 @@ export async function adoptCatalogRename(old: ProfileConfig, entry: ClaudeCatalo
   return { ok: true, rename: { from, to, aliases, profiles, joined: slot !== undefined } }
 }
 
-/** Why a profile's login forbids moving it, or undefined when it provably has none. */
-async function loginProblem({ id, claudeConfigDir }: ProfileConfig): Promise<string | undefined> {
-  if (!claudeConfigDir) return `"${id}" uses this machine's own Claude login`
+/** `none` only when that is proven; `leftover` is a refresh token whose access token is gone. */
+async function storedLogin({ id, claudeConfigDir }: ProfileConfig): Promise<"none" | "leftover" | { readonly problem: string }> {
+  if (!claudeConfigDir) return { problem: `"${id}" uses this machine's own Claude login` }
   const store = createPlatformCredentialStore({ claudeConfigDir })
-  if (renewalInProgress(id, store)) return `the login of "${id}" is being renewed`
+  if (renewalInProgress(id, store)) return { problem: `the login of "${id}" is being renewed` }
   const stored = await readStoredCredentialSnapshot(store, "authoritative")
-  if (stored.presence === "present" || stored.refreshTokenId) return `"${id}" has its own login here`
+  if (stored.presence === "present") return { problem: `"${id}" has its own login here` }
   // A null read means both "nothing stored" and "could not look"; the store knows which.
-  if (stored.presence === "unknown" && await store.unreadable?.() !== false) return `the login of "${id}" could not be read`
-  return undefined
+  if (stored.presence === "unknown" && await store.unreadable?.() !== false) return { problem: `the login of "${id}" could not be read` }
+  return stored.refreshTokenId ? "leftover" : "none"
 }
 
 /** What `claude auth status` leaves in a folder that never served anything. The login is judged apart. */
