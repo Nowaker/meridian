@@ -8,6 +8,7 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { installSdkMock } from "./sdkMock"
@@ -672,12 +673,96 @@ describe("ChatGPT image generation", () => {
 })
 
 describe("ChatGPT dispatch diagnostics", () => {
+  it.each([
+    { endpoint: "responses", elapsed: 2_000, repeatReset: false, expectedCalls: 2, status: 200 },
+    { endpoint: "responses", elapsed: 120, repeatReset: true, expectedCalls: 2, status: 502 },
+    { endpoint: "responses", elapsed: 2_001, repeatReset: false, expectedCalls: 1, status: 502 },
+    { endpoint: "images/generations", elapsed: 2_001, repeatReset: false, expectedCalls: 1, status: 502 },
+  ])("handles a pre-header TCP reset on $endpoint at $elapsed ms (second reset: $repeatReset)", async ({ endpoint, elapsed, repeatReset, expectedCalls, status }) => {
+    const calls: Array<{ port: number | undefined; authorization: string | undefined; body: string }> = []
+    let warmPort: number | undefined
+    let currentTime = Date.now()
+    const upstream = createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      if (warmPort === undefined) {
+        warmPort = req.socket.remotePort
+        res.setHeader("content-type", "text/event-stream")
+        res.end(await completed().text())
+        return
+      }
+      calls.push({ port: req.socket.remotePort, authorization: req.headers.authorization, body: Buffer.concat(chunks).toString() })
+      if (calls.length === 1 || repeatReset) {
+        currentTime += elapsed
+        req.socket.resetAndDestroy()
+      }
+      else {
+        res.setHeader("content-type", "text/event-stream")
+        res.end(await completed().text())
+      }
+    })
+    await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve))
+    const address = upstream.address()
+    if (address === null || typeof address === "string") throw new Error("Loopback server did not bind TCP")
+    const url = `http://127.0.0.1:${address.port}`
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+      (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+        String(input) === `${CODEX_PREFIX}responses` || String(input) === `${CODEX_PREFIX}${endpoint}`
+          ? realFetch(url, init) : mockFetch(input, init),
+      { preconnect: realFetch.preconnect },
+    ))
+    const stderr = spyOn(console, "error").mockImplementation(() => undefined)
+    const clock = spyOn(Date, "now").mockImplementation(() => currentTime)
+    try {
+      writePool([account(0), account(1)])
+      const { app } = await server("follow-external")
+      const warm = await app.fetch(responses(LUNA))
+      expect(warm.status).toBe(200)
+      await warm.text()
+      const request = endpoint === "responses" ? responses(LUNA) : new Request(`http://localhost/v1/${endpoint}`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-image-2", prompt: "A lighthouse" }),
+      })
+      const response = await app.fetch(request)
+      expect(response.status).toBe(status)
+      await response.text()
+      expect(calls).toHaveLength(expectedCalls)
+      expect(calls[0]?.port).toBe(warmPort)
+      expect(calls.map(call => call.authorization)).toEqual(Array(expectedCalls).fill("Bearer at-0"))
+      const [metric] = telemetryStore.getRecent({ limit: 1 })
+      expect(metric).toMatchObject({ status })
+      const log = stderr.mock.calls.map(call => call.join(" ")).find(line => line.includes(` ${metric?.requestId} chatgpt `))
+      if (expectedCalls === 2) {
+        expect(calls[1]?.port).not.toBe(warmPort)
+        expect(calls[1]?.body).toBe(calls[0]?.body)
+        expect(metric?.chatGptFetchResetRetries).toBe(1)
+        expect(log).toContain("fetch_reset_retries=1")
+      } else {
+        expect(metric?.chatGptFetchResetRetries).toBeUndefined()
+        expect(log).toContain("error_code=ECONNRESET")
+        expect(log).not.toContain("fetch_reset_retries=")
+      }
+    } finally {
+      clock.mockRestore()
+      fetchSpy.mockRestore()
+      stderr.mockRestore()
+      upstream.closeAllConnections()
+      upstream.close()
+    }
+  })
+
   const message = "private-fixture-message https://example.test/?token=fixture-query-value"
   const unknownName = "PrivateFixtureError"
   const unknownCode = "PRIVATE_FIXTURE_CODE"
   const getterMessage = "private-fixture-getter-error"
+  const reset = Object.assign(new Error(message), { code: "ECONNRESET" })
 
   const cases = [
+    {
+      scenario: "a socket reset arrives after the request is cancelled",
+      abort: true, result: reset,
+      reason: "cancelled", name: "Error", code: "ECONNRESET",
+    },
     {
       scenario: "the request aborts with a generic fetch rejection",
       abort: true, result: new Error(message),
@@ -715,7 +800,7 @@ describe("ChatGPT dispatch diagnostics", () => {
       scenario: "a response throws during stream relabeling after fetch succeeds",
       abort: false,
       result: Object.defineProperty(new Response("fixture"), "headers", {
-        get() { throw new TypeError(getterMessage) },
+        get() { throw reset },
       }),
       reason: "upstream_unreachable", name: undefined, code: undefined,
     },
@@ -743,6 +828,7 @@ describe("ChatGPT dispatch diagnostics", () => {
         const [metric] = telemetryStore.getRecent({ limit: 1 })
         expect(metric).toMatchObject({ adapter: "chatgpt", status: 502, error: reason })
         for (const key of ["errorStage", "errorName", "errorCode"]) expect(metric).not.toHaveProperty(key)
+        expect(metric?.chatGptFetchResetRetries).toBeUndefined()
 
         const logs = stderr.mock.calls.map(call => call.join("\n"))
         const turnLogs = logs.filter(line => line.includes(` ${metric?.requestId} chatgpt `))

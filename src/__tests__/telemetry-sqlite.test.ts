@@ -77,6 +77,12 @@ describe("SqliteTelemetryStore", () => {
     expect(recent[1]!.requestId).toBe("r1")
   })
 
+  it("persists the fetch reset retry count even for a failed ChatGPT turn", () => {
+    const metric = makeMetric({ adapter: "chatgpt", status: 502, error: "upstream_unreachable", chatGptFetchResetRetries: 1 })
+    store.record(metric)
+    expect(store.getRecent({ limit: 1 })).toMatchObject([{ requestId: metric.requestId, status: 502, chatGptFetchResetRetries: 1 }])
+  })
+
   it("respects limit parameter", () => {
     for (let i = 0; i < 10; i++) {
       store.record(makeMetric({ timestamp: 1000 + i }))

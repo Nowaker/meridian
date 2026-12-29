@@ -253,6 +253,7 @@ export interface RequestMetric extends RequestAttribution {
   /** ChatGPT only: hidden reasoning tokens. Already INSIDE outputTokens and
    *  priced there - informational, never added to cost again. */
   reasoningOutputTokens?: number
+  chatGptFetchResetRetries?: number
 
   /** ChatGPT only: the model the client asked for, when a Fallback Model
    *  retry served this request on `model` instead. */

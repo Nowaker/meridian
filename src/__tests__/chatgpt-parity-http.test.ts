@@ -448,8 +448,8 @@ describe("ChatGPT dispatch diagnostics", () => {
         }
         throw transportError
       },
-      seats: ["acct-a", "acct-b"],
-      fields: { attempts: "1", error: "upstream_unreachable", error_stage: "fetch", error_name: "TypeError", error_code: "ECONNRESET" },
+      seats: ["acct-a", "acct-b", "acct-b"],
+      fields: { attempts: "1", error: "upstream_unreachable", error_stage: "fetch", error_name: "TypeError", error_code: "ECONNRESET", fetch_reset_retries: "1" },
     },
     {
       label: "does not infer cancellation from an AbortError name alone",
@@ -488,7 +488,7 @@ describe("ChatGPT dispatch diagnostics", () => {
         const summaries = output.filter(line => line.startsWith("[PROXY]") && line.includes(" chatgpt model=") && line.includes(" attempts="))
         expect(summaries).toHaveLength(1)
         expect(output.join("\n")).not.toMatch(/synthetic-private-value|SyntheticPrivate|error_stage=spoofed/)
-        expect(Object.fromEntries((summaries[0] ?? "").matchAll(/\b(attempts|error(?:_stage|_name|_code)?)=(\S+)/g).map(match => [match[1], match[2]])))
+        expect(Object.fromEntries((summaries[0] ?? "").matchAll(/\b(attempts|error(?:_stage|_name|_code)?|fetch_reset_retries)=(\S+)/g).map(match => [match[1], match[2]])))
           .toEqual(fields)
         expect(telemetryStore.getRecent({ limit: 5 })).toMatchObject([{ adapter: "chatgpt", status: 502, error: fields.error }])
       } finally {

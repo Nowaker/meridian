@@ -78,6 +78,8 @@ export interface ChatGptAttempt {
 
 /** One per client turn, success or failure. Carries no credential. */
 export interface ChatGptTurnEvent extends RequestAttribution, Partial<ChatGptDispatchDiagnostic> {
+  readonly chatGptFetchResetRetries?: number
+  readonly fetchResetRetrySeats?: readonly string[]
   requestId: string
   startedAt: number
   requestModel: string | null
@@ -547,6 +549,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         ? { body: parsed, clientWantsStream: parsed.stream === true, applied: [] }
         : adaptResponsesBody(parsed, { reasoningSummary: options.reasoningSummary?.() })
       const attempts: ChatGptAttempt[] = []
+      const fetchResetRetrySeats: string[] = []
 
       const report = (fields: Partial<ChatGptTurnEvent> & { status: number }) => {
         hooks?.onTurn?.({
@@ -555,6 +558,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           stream: adapted.clientWantsStream, adaptations: adapted.applied, attempts,
           usage: null, ttfbMs: null, durationMs: now() - startedAt, error: null,
           reasoningSummaryEvents: 0, ...(requestSource ? { requestSource } : {}), ...attribution,
+          ...(fetchResetRetrySeats.length ? { chatGptFetchResetRetries: fetchResetRetrySeats.length, fetchResetRetrySeats } : {}),
           ...(clock ? { stages: clock.snapshot(), ...(clock.clientAddress ? { clientAddress: clock.clientAddress } : {}) } : {}),
           ...fields,
         })
@@ -746,6 +750,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         dispatched.add(seat)
 
         let retriedAuth = false
+        let retriedReset = false
         for (;;) {
           if (loanerAllows && (!loanerAllows(seat) || onCredits || !planSeatAvailable(seat, model, route.kind === "pool" ? route.loanerTier : undefined) ||
               model !== undefined && options.planLacksModel?.(seat, model))) break
@@ -755,9 +760,21 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           let upstream: Response
           clock?.beginAttempt()
           try {
-            upstream = debugCapture.capture
-              ? await chatGptCaptureResponse({ requestId, provider: "chatgpt", profileId: seat, profileType: "chatgpt", requestedModel: model }, url, headers, outbound)
-              : await timeUpstreamFetch(clock, () => dispatch(url, { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal }))
+            if (debugCapture.capture) {
+              upstream = await chatGptCaptureResponse({ requestId, provider: "chatgpt", profileId: seat, profileType: "chatgpt", requestedModel: model }, url, headers, outbound)
+            } else {
+              const init: RequestInit = { method: "POST", headers, body: outbound, redirect: "error", signal: inbound.signal }
+              const fetchStartedAt = now()
+              try {
+                upstream = await timeUpstreamFetch(clock, () => dispatch(url, init))
+              } catch (error) {
+                if (retriedReset || inbound.signal.aborted || now() - fetchStartedAt > 2_000 ||
+                    chatGptFetchDiagnostic(error).errorCode !== "ECONNRESET") throw error
+                retriedReset = true
+                fetchResetRetrySeats.push(seat)
+                upstream = await timeUpstreamFetch(clock, () => dispatch(url, { ...init, keepalive: false }))
+              }
+            }
           } catch (error) {
             const reason = inbound.signal.aborted ? "cancelled" : "upstream_unreachable"
             return failDispatch(reason, chatGptFetchDiagnostic(error))
