@@ -85,7 +85,8 @@ const signed = (session: string, message: string, issuedAt: number): Record<stri
   "x-meridian-opencode-turn": createPriorityAttestation({ generation: "oc1", sessionId: session, agentId: "build", humanMessageId: message, issuedAt }, TURN_KEY)!,
 })
 
-const KEYS = ["MERIDIAN_OPENCODE_ATTESTATION_KEY", "MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_SESSION_PLACEMENT"] as const
+const KEYS = ["MERIDIAN_OPENCODE_ATTESTATION_KEY", "MERIDIAN_ROUTING", "MERIDIAN_PROFILE_ORDER", "MERIDIAN_SESSION_PLACEMENT",
+  "MERIDIAN_TRANSCRIPT_MAX_IDLE_HOURS", "MERIDIAN_TRANSCRIPT_MAX_PROFILE_MB"] as const
 const savedEnv = Object.fromEntries(KEYS.map(key => [key, process.env[key]]))
 
 beforeEach(async () => {
@@ -363,6 +364,13 @@ describe("reading the settings", () => {
   }
 
   it("adds at most two reads to a turn that stays and three to one that is placed, with four accounts", async () => {
+    // A committed turn starts the session GC sweep without waiting for it, and
+    // a sweep still running absorbs the next one, so its two settings reads
+    // (conversation retention) land in whichever window it finishes in: on a
+    // slow runner one window held four more than another. The environment
+    // wins over the file there; these are the defaults, so nothing else changes.
+    process.env.MERIDIAN_TRANSCRIPT_MAX_IDLE_HOURS = "72"
+    process.env.MERIDIAN_TRANSCRIPT_MAX_PROFILE_MB = "1024"
     // Automatic looks at the accounts once a minute besides.
     saveSettings({ routingStrategy: { claude: "balanced" } })
     const app = start()
