@@ -112,6 +112,8 @@ export interface CodexUsageDeps {
   loadPool?: () => CodexPoolResult
   fetchImpl?: typeof fetch
   now?: number
+  /** Read the plan windows and credits alone, not what only a card shows (banked resets, workspace name). */
+  windowsOnly?: boolean
 }
 
 export interface CodexUsageReading {
@@ -158,7 +160,7 @@ export async function getCodexUsage(deps: CodexUsageDeps = {}): Promise<CodexUsa
   if (pool.accounts.length === 0) return { entries: [], error: "not_configured", asOf: now }
 
   const entries = await Promise.all(
-    pool.accounts.map((account) => resolveAccount(account, now, deps.fetchImpl)),
+    pool.accounts.map((account) => resolveAccount(account, now, deps)),
   )
   // Named once every lookup has settled: a seat whose own token cannot be used
   // is named through a sibling in its workspace, whose lookup may finish after
@@ -177,7 +179,7 @@ function workspaceNameOf(account: CodexPoolAccount): string | null {
 async function resolveAccount(
   account: CodexPoolAccount,
   now: number,
-  fetchImpl: typeof fetch | undefined,
+  deps: Pick<CodexUsageDeps, "fetchImpl" | "windowsOnly">,
 ): Promise<CodexUsageEntry> {
   const claims = decodeCodexToken(account.accessToken)
   const key = cacheKey(account)
@@ -189,7 +191,7 @@ async function resolveAccount(
 
   let outcome: CodexUsageOutcome
   try {
-    outcome = await obtainUsage(account, key, now, fetchImpl)
+    outcome = await obtainUsage(account, key, now, deps)
   } catch {
     // Promise.all rejects on the first failure, so an unforeseen throw here
     // would take the whole card grid down with one account.
@@ -199,7 +201,7 @@ async function resolveAccount(
   if (outcome.usage) {
     lastGood.set(key, { usage: outcome.usage, fetchedAt: outcome.usage.fetchedAt })
     // Only once a usage read has shown this token good for this account.
-    await learnWorkspaceName(account, now, fetchImpl)
+    if (!deps.windowsOnly) await learnWorkspaceName(account, now, deps.fetchImpl)
     return toEntry(account, claims, outcome.usage, false, null, null)
   }
 
@@ -216,7 +218,7 @@ async function obtainUsage(
   account: CodexPoolAccount,
   key: string,
   now: number,
-  fetchImpl: typeof fetch | undefined,
+  { fetchImpl, windowsOnly }: Pick<CodexUsageDeps, "fetchImpl" | "windowsOnly">,
 ): Promise<CodexUsageOutcome> {
   const heldOff = heldOffUntil.get(key)
   if (heldOff) {
@@ -234,7 +236,7 @@ async function obtainUsage(
       accessToken: account.accessToken,
       email: account.email,
     },
-    { fetchImpl, now },
+    { fetchImpl, now, windowsOnly },
   )).then((outcome) => {
     if (outcome.error) {
       const cooldown = cooldownFor(outcome.error)

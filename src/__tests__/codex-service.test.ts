@@ -160,6 +160,15 @@ describe("codex usage service", () => {
     expect(calls).toHaveLength(0)
   })
 
+  test("asks once for the windows alone, leaving out what only a card shows", async () => {
+    const account = poolAccount(1)
+    const { impl, calls } = stubFetch(serveAll([account]))
+    const { entries: [entry] } = await getCodexUsage({ settings: {}, loadPool: pool([account]), fetchImpl: impl, now: NOW, windowsOnly: true })
+    expect(calls).toHaveLength(1)
+    expect(entry).toMatchObject({ error: null, fetchedAt: NOW, resetCredits: null, workspaceName: null })
+    expect(entry!.windows.length).toBeGreaterThan(0)
+  })
+
   test("is on for an untouched install and renders the account", async () => {
     const account = poolAccount(1)
     const { impl } = stubFetch(serveAll([account]))

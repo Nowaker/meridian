@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test"
-import { PushedUsageReads } from "../proxy/pushedUsageReads"
+import { PushedUsageReads, settledWithin } from "../proxy/pushedUsageReads"
 
 const NOW = 1_800_000_000_000
 const settled = () => new Promise(resolve => setImmediate(resolve))
@@ -58,5 +58,78 @@ describe("reading the usage of accounts on pushed access", () => {
     reads.start("claude", [read("later")])
     await settled()
     expect(order).toEqual(["seat", "later"])
+  })
+
+  describe("for a refused turn", () => {
+    const held = () => {
+      setSystemTime(new Date(NOW))
+      const order: string[] = []
+      const open = new Map<string, () => void>()
+      const reads = new PushedUsageReads(() => {})
+      const read = (key: string, digest = "bearer", enough = true) => ({ key, digest, run: async () => {
+        order.push(`${key}:${digest}`)
+        await new Promise<void>(resolve => { open.set(key, () => { open.delete(key); resolve() }) })
+        return enough
+      } })
+      const answer = async (key: string) => { open.get(key)!(); await settled() }
+      return { order, open, reads, read, answer }
+    }
+    const isSettled = async (work: Promise<unknown>) => { let done = false; void work.then(() => { done = true }); await settled(); return done }
+
+    it("reads all of them, four at once", async () => {
+      const { open, reads, read, answer } = held()
+      const all = reads.readAll(["a", "b", "c", "d", "e", "f"].map(key => read(key)))
+      expect([...open.keys()]).toEqual(["a", "b", "c", "d"])
+      await answer("b")
+      expect([...open.keys()]).toEqual(["a", "c", "d", "e"])
+      for (const key of ["a", "c", "d", "e"]) await answer(key)
+      expect(await isSettled(all)).toBe(false)
+      await answer("f")
+      expect(await isSettled(all)).toBe(true)
+    })
+
+    it("shares what is already being read, by another turn or by a round, and leaves a round's next account to it", async () => {
+      const { order, reads, read, answer } = held()
+      reads.start("chatgpt", [read("a", "bearer", false), read("b")])
+      const [one, other] = [reads.readAll([read("a"), read("b")]), reads.readAll([read("b")])]
+      expect(order).toEqual(["a:bearer", "b:bearer"])
+      await answer("b")
+      expect([await isSettled(one), await isSettled(other)]).toEqual([false, true])
+      await answer("a")
+      expect(await isSettled(one)).toBe(true)
+      // The round went on past "a" and found "b" read.
+      expect(order).toEqual(["a:bearer", "b:bearer"])
+    })
+
+    it("reads an access again only after two minutes, but a new one at once", async () => {
+      const { order, reads, read, answer } = held()
+      const first = reads.readAll([read("a")])
+      const renewed = reads.readAll([read("a", "renewed")])
+      expect(order).toEqual(["a:bearer", "a:renewed"])
+      await answer("a")
+      void first; void renewed
+      setSystemTime(new Date(NOW + 119_999))
+      expect(await isSettled(reads.readAll([read("a", "renewed")]))).toBe(true)
+      expect(order).toHaveLength(2)
+    })
+
+    it("says when the reading it would wait for began: a queued one is still to begin, one too recent never comes", async () => {
+      const { reads, read, answer } = held()
+      expect(reads.startOf(read("a"))).toBe(NOW)
+      void reads.readAll(["a", "b", "c", "d", "e"].map(key => read(key)))
+      setSystemTime(new Date(NOW + 500))
+      expect(reads.startOf(read("a"))).toBe(NOW)
+      expect(reads.startOf(read("e"))).toBe(Number.POSITIVE_INFINITY)
+      await answer("a")
+      expect(reads.startOf(read("a"))).toBeUndefined()
+      expect(reads.startOf(read("e"))).toBe(NOW + 500)
+    })
+
+    it("waits no longer than its work, and goes on after a failure of it", async () => {
+      const never = new AbortController().signal
+      await settledWithin(Promise.reject(new Error("unread")), 60_000, never)
+      await settledWithin(Promise.resolve(), 60_000, never)
+      await settledWithin(new Promise(() => {}), 60_000, AbortSignal.abort())
+    })
   })
 })

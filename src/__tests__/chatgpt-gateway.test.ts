@@ -7,7 +7,7 @@
  * Claude path, where the same plugin does run.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -48,6 +48,7 @@ const { __setChatGptLoginListenOverride } = await import("../proxy/chatgpt/login
 const { authLifecycleFor, noteRefreshRejected } = await import("../proxy/authLifecycle")
 const { chatGptAuthLifecycleKey } = await import("../proxy/chatgpt/refresh")
 const { ensureTokenRouteSecret, TOKEN_ROUTE_SECRET_HEADER } = await import("../proxy/tokenRouteSecret")
+const { REFUSAL_READ_WAIT_MS } = await import("../proxy/pushedUsageReads")
 
 const NOW = Date.now()
 const CODEX_PREFIX = "https://chatgpt.com/backend-api/codex/"
@@ -3297,6 +3298,22 @@ describe("what a ChatGPT refusal says of its end", () => {
   }, 10_000)
 })
 
+/** The access another machine pushes for a seat; `issue` tells a later one of the same seat apart. */
+const pushedAccess = (seat: number, issue = 0) => {
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url")
+  return `${part({ alg: "RS256" })}.${part({ exp: Math.floor(NOW / 1000) + 8 * 3600, iat: issue, "https://api.openai.com/auth": {
+    chatgpt_account_id: `workspace-${seat}`, chatgpt_account_user_id: `user-${seat}__workspace-${seat}`, chatgpt_user_id: `user-${seat}`, chatgpt_plan_type: "pro" } })}.sig`
+}
+const pushedSeat = (seat: number, issue = 0) => ({ name: `seat-${seat}`, accountUserId: `user-${seat}__workspace-${seat}`, accountId: `workspace-${seat}`,
+  email: null, accessToken: pushedAccess(seat, issue), expiresAt: NOW + 8 * 3_600_000 })
+const pushSeats = async (app: Awaited<ReturnType<typeof server>>["app"], seats: readonly ReturnType<typeof pushedSeat>[]) => {
+  const pushed = await app.fetch(new Request("http://127.0.0.1/profiles/injected-tokens", {
+    method: "POST", headers: { host: "127.0.0.1:3456", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
+    body: JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), source: "master", claude: [], chatgpt: seats }),
+  }), LOOPBACK_PEER)
+  expect(await pushed.json()).toMatchObject({ accepted: { chatgpt: seats.map(seat => seat.name) } })
+}
+
 describe("route availability on pushed ChatGPT seats alone", () => {
   const clock = Date.now
   let ahead = 0
@@ -3306,12 +3323,7 @@ describe("route availability on pushed ChatGPT seats alone", () => {
   type Answer = { available: boolean; routable_allotment: number; observed_at: number | null; reason?: string }
   type App = Awaited<ReturnType<typeof server>>["app"]
   const at = (ms: number) => { ahead = ms }
-  const token = (seat: number) => {
-    const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url")
-    return `${part({ alg: "RS256" })}.${part({ exp: Math.floor(NOW / 1000) + 8 * 3600, "https://api.openai.com/auth": {
-      chatgpt_account_id: `workspace-${seat}`, chatgpt_account_user_id: `user-${seat}__workspace-${seat}`, chatgpt_user_id: `user-${seat}`, chatgpt_plan_type: "pro" } })}.sig`
-  }
-  const usageReads = () => whamCalls.filter(call => call.url.endsWith("/wham/usage")).map(call => [0, 1, 2].find(seat => call.authorization === `Bearer ${token(seat)}`))
+  const usageReads = () => whamCalls.filter(call => call.url.endsWith("/wham/usage")).map(call => [0, 1, 2].find(seat => call.authorization === `Bearer ${pushedAccess(seat)}`))
   const ask = async (app: App, headers: Record<string, string> = {}, wanted = model) => (await (await app.fetch(new Request(
     `http://localhost/profiles/route-availability?provider=chatgpt&model=${wanted}&variant=low`, { headers }))).json()) as Answer
   /** Asks until the background reads the first question started have ended in `wanted`. */
@@ -3328,12 +3340,7 @@ describe("route availability on pushed ChatGPT seats alone", () => {
     process.env.MERIDIAN_CHATGPT_STORE_PATH = join(dir, "no-login-of-its-own.json")
     process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
     const { app } = await server("owned")
-    const pushed = await app.fetch(new Request("http://127.0.0.1/profiles/injected-tokens", {
-      method: "POST", headers: { host: "127.0.0.1:3456", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
-      body: JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), source: "master", claude: [], chatgpt: Array.from({ length: seats }, (_, seat) => ({
-        name: `seat-${seat}`, accountUserId: `user-${seat}__workspace-${seat}`, accountId: `workspace-${seat}`, email: null, accessToken: token(seat), expiresAt: NOW + 8 * 3_600_000 })) }),
-    }), LOOPBACK_PEER)
-    expect(await pushed.json()).toMatchObject({ accepted: { chatgpt: Array.from({ length: seats }, (_, seat) => `seat-${seat}`) } })
+    await pushSeats(app, Array.from({ length: seats }, (_, seat) => pushedSeat(seat)))
     return app
   }
   const turn = async (app: App) => { await (await app.fetch(responses({ ...LUNA, model }))).text() }
@@ -3346,7 +3353,7 @@ describe("route availability on pushed ChatGPT seats alone", () => {
     Date.now = () => clock() + ahead
     catalog = () => Response.json({ models: [{ slug: model, visibility: "list", available_in_plans: ["pro"], supported_reasoning_levels: [{ effort: "low" }] }] })
     wham = (url, authorization) => {
-      const seat = [0, 1, 2].find(candidate => authorization === `Bearer ${token(candidate)}`)
+      const seat = [0, 1, 2].find(candidate => authorization === `Bearer ${pushedAccess(candidate)}`)
       return url.endsWith("/wham/usage") && seat !== undefined ? usageOf(seat) ?? Response.json({ user_id: `user-${seat}`, account_id: `workspace-${seat}`, plan_type: "pro",
         rate_limit: { primary_window: { used_percent: used[seat] ?? 20, limit_window_seconds: 604_800, reset_at: Math.floor(NOW / 1000) + 86_400 } } }) : undefined
     }
@@ -3432,4 +3439,428 @@ describe("route availability on pushed ChatGPT seats alone", () => {
     expect(last).toMatchObject({ available: false, routable_allotment: 0, observed_at: null, reason })
     expect(JSON.stringify(last)).not.toContain("seat-0")
   }, 10_000)
+})
+
+describe("a refused GPT turn on pushed seats", () => {
+  type PushedSeat = {
+    /** Percent of the week used, as its last answer and its reading say. */
+    readonly used: number
+    /** What its reading says, where that differs from its last answer. */
+    readonly reads?: number
+    readonly weekInS?: number
+    /** Its last turn was refused with a 429 that named no window. */
+    readonly limited?: true
+    readonly managed?: string
+    readonly reserve?: number
+    /** Its usage cannot be read. */
+    readonly unreadable?: true
+    /** The instance's own login serves it, not a push. */
+    readonly own?: true
+  }
+  const model = "gpt-6.2-sol"
+  const clock = Date.now
+  const spent = { used: 100, weekInS: 7200 } as const
+  const resetAt = (inS: number) => Math.floor(NOW / 1000) + inS
+  type App = Awaited<ReturnType<typeof server>>["app"]
+  let ahead = 0
+  let seats: readonly PushedSeat[] = []
+  let onUsageRead: (seat: number) => void = () => undefined
+  const usageReads = () => whamCalls.filter(call => call.url.endsWith("/wham/usage")).map(call => seatOf(call.authorization))
+  const seatOf = (authorization: string | null) => {
+    const claims = JSON.parse(Buffer.from(authorization?.split(".")[1] ?? "e30", "base64url").toString()) as Record<string, { chatgpt_user_id?: string } | undefined>
+    return Number(claims["https://api.openai.com/auth"]?.chatgpt_user_id?.slice("user-".length) ?? -1)
+  }
+  /** The background reads of a refusal run on answers the mock gives at once. */
+  const settled = async () => { for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve)) }
+  const turn = async (app: App, given: { headers?: Record<string, string>; effort?: string; signal?: AbortSignal } = {}) => {
+    const requestId = crypto.randomUUID()
+    const asked = responses({ ...LUNA, model, reasoning: { effort: given.effort ?? "low" } }, { "x-meridian-route-refusal": "1", "x-request-id": requestId, ...given.headers })
+    const response = await app.fetch(given.signal ? new Request(asked, { signal: given.signal }) : asked)
+    const text = await response.text()
+    // A client that has left is answered with nothing at all.
+    const error = (text && response.headers.get("content-type")?.includes("json") ? (JSON.parse(text) as { error?: Record<string, unknown> }).error : undefined) ?? {}
+    expect(response.headers.get("x-meridian-route-refusal")).toBe(error.route_refusal ? "1" : null)
+    return { status: response.status, reason: (error.route_refusal as { reason?: string } | undefined)?.reason ?? null, resetAt: error.reset_at ?? null }
+  }
+  const limited = () => new Response(JSON.stringify({ detail: "usage limit" }), { status: 429, headers: { "content-type": "application/json" } })
+  const until = async (done: () => boolean) => {
+    const deadline = AbortSignal.timeout(8_000)
+    while (!done()) { if (deadline.aborted) throw new Error("never"); await new Promise(resolve => setImmediate(resolve)) }
+  }
+  let letGo = () => {}
+  /** Holds every usage answer back until it is let go. */
+  const heldReads = () => {
+    const open = new Set<() => void>()
+    letGo = () => { for (const answer of [...open]) answer() }
+    const held = { open, letGo }
+    const answered = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith("/wham/usage")) {
+        const { promise, resolve } = Promise.withResolvers<void>()
+        const answer = () => { open.delete(answer); resolve() }
+        open.add(answer)
+        // Asked now, answered later: the mock's record keeps the order of the questions.
+        const response = answered(input, init)
+        await promise
+        return response
+      }
+      return answered(input, init)
+    }) as typeof fetch
+    return held
+  }
+  /** The waits of refused turns, seen by the timer that bounds each. */
+  const waits = () => {
+    const begun: { end: () => void; ended: boolean; listening: boolean }[] = []
+    const [set, clear] = [globalThis.setTimeout, globalThis.clearTimeout]
+    const timers = new Map<unknown, (typeof begun)[number]>()
+    const spies = [
+      spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) => {
+        const timer = set(handler, ms, ...rest)
+        if (ms === REFUSAL_READ_WAIT_MS) {
+          const wait = { end: handler, ended: false, listening: false }
+          begun.push(wait)
+          timers.set(timer, wait)
+        }
+        return timer
+      }) as typeof setTimeout),
+      spyOn(globalThis, "clearTimeout").mockImplementation(((timer: Parameters<typeof clearTimeout>[0]) => {
+        const wait = timers.get(timer)
+        if (wait) wait.ended = true
+        clear(timer)
+      }) as typeof clearTimeout),
+      ...(["addEventListener", "removeEventListener"] as const).map(name => {
+        const real = AbortSignal.prototype[name]
+        return spyOn(AbortSignal.prototype, name).mockImplementation(function (this: AbortSignal, ...args: Parameters<typeof real>) {
+          const wait = begun.find(candidate => candidate.end === args[1])
+          if (wait) wait.listening = name === "addEventListener"
+          real.apply(this, args)
+        } as typeof real)
+      }),
+    ]
+    return { begun, restore: () => { for (const spy of spies) spy.mockRestore() } }
+  }
+  const proven = (reason: string, inS: number) => ({ status: 429, reason, resetAt: new Date(resetAt(inS) * 1000).toISOString() })
+
+  /** An instance whose seats have each answered, or refused, one turn, so that none takes another. */
+  const instance = async (given: readonly PushedSeat[], mode = "follow-external") => {
+    seats = given
+    writePool(given.flatMap((seat, n) => seat.own ? [account(n, { accessToken: pushedAccess(n), planType: "pro", expiresAt: NOW + 8 * 3_600_000 })] : []))
+    const { app } = await server(mode)
+    await pushSeats(app, given.flatMap((seat, n) => seat.own ? [] : [pushedSeat(n)]))
+    await (await app.fetch(new Request("http://localhost/v1/models"))).text()
+    const names = (await (await app.fetch(new Request("http://localhost/profiles/list"))).json() as { profiles: { id: string; seat?: string }[] }).profiles
+    const id = (n: number) => names.find(profile => profile.seat === `user-${n}__workspace-${n}`)!.id
+    respond = call => {
+      const seat = given[Number(call.accountId!.slice("workspace-".length))]!
+      return seat.limited ? limited()
+        : completed("pong", codexWindows([{ minutes: 10080, used: seat.used, resetInS: seat.weekInS ?? 7200 }]))
+    }
+    for (const n of given.keys()) await (await app.fetch(responses({ ...LUNA, model }, { "x-meridian-profile": id(n) }))).text()
+    ahead += 1_000
+    const saved = await app.fetch(new Request("http://localhost/settings/api/routing", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({
+      routingManagedExcludedProfiles: given.flatMap((seat, n) => seat.managed ? [id(n)] : []),
+      usageReserves: Object.fromEntries(given.flatMap((seat, n) => seat.reserve ? [[id(n), { seven_day: { floor: seat.reserve, ceiling: seat.reserve } }]] : [])),
+      routingManagedChatGptExclusionEvidence: { version: 1, observedAt: Date.now() - 100, reasons: Object.fromEntries(given.flatMap((seat, n) => seat.managed ? [[id(n), seat.managed]] : [])) },
+    }) }))
+    expect(saved.status).toBe(200)
+    if (given.some(seat => seat.own)) {
+      ahead += 31_000
+      await (await app.fetch(new Request("http://localhost/v1/usage/quota/all"))).text()
+    }
+    upstreamCalls = []
+    whamCalls = []
+    return Object.assign(app, { seatId: id })
+  }
+
+  beforeEach(() => {
+    resetCodexUsageCache()
+    ahead = 0
+    onUsageRead = () => undefined
+    Date.now = () => clock() + ahead
+    catalog = () => Response.json({ models: [{ slug: model, visibility: "list", available_in_plans: ["pro"], supported_reasoning_levels: [{ effort: "low" }] }] })
+    wham = (url, authorization) => {
+      const n = seatOf(authorization), seat = seats[n]
+      if (!url.endsWith("/wham/usage") || !seat) return undefined
+      onUsageRead(n)
+      if (seat.unreadable) return undefined
+      return Response.json({ user_id: `user-${n}`, account_id: `workspace-${n}`, plan_type: "pro",
+        credits: { has_credits: false, unlimited: false, overage_limit_reached: false, balance: "0" },
+        rate_limit: { primary_window: { used_percent: seat.reads ?? seat.used, limit_window_seconds: 604_800, reset_at: resetAt(seat.weekInS ?? 7200) } } })
+    }
+  })
+  afterEach(async () => {
+    // A read left open would keep its slot in the usage service.
+    globalThis.fetch = mockFetch as typeof fetch
+    letGo()
+    letGo = () => {}
+    await settled()
+    Date.now = clock
+  })
+
+  it.each<[string, readonly PushedSeat[], ReturnType<typeof proven> | null]>([
+    ["all spent", [spent, { used: 100, weekInS: 3600 }], proven("quota_exhausted", 3600)],
+    ["one at its own usage reserve, one spent", [{ used: 96, weekInS: 10_800, reserve: 95 }, spent], proven("reserve_held", 7200)],
+    ["one kept out as spent, one spent", [{ used: 20, managed: "spent" }, spent], proven("quota_exhausted", 7200)],
+    ["one kept out for its reserve, one spent", [{ used: 20, managed: "weekly-reserve" }, spent], proven("reserve_held", 7200)],
+    ["one known spent from a 429 alone", [{ ...spent, limited: true }], proven("quota_exhausted", 7200)],
+    ["one of its own spent, one pushed spent", [{ ...spent, own: true }, { used: 100, weekInS: 3600 }], proven("quota_exhausted", 3600)],
+    ["one spent, one that cannot be read", [spent, { ...spent, unreadable: true }], null],
+    ["one spent, one refused by a 429 though its plan has room", [spent, { used: 40, limited: true }], null],
+    ["one spent by its last answer, with room by its reading", [spent, { used: 100, reads: 40 }], null],
+  ])("is proven by a reading of every seat it could reach, which it waits for: %s", async (_name, given, expected) => {
+    const app = await instance(given)
+    const answer = await turn(app)
+    if (expected) expect(answer).toEqual(expected)
+    else expect(answer.reason).toBeNull()
+    expect(usageReads().toSorted()).toEqual(given.flatMap((seat, n) => seat.managed || seat.own ? [] : [n]))
+    expect(upstreamCalls).toEqual([])
+  })
+
+  it("is proven on the second try after the last seat's 429, with 11 seats read in 300 ms each", async () => {
+    const last = 10
+    const app = await instance([...Array.from({ length: last }, () => spent), { ...spent, used: 20, reads: 100 }])
+    const answered = globalThis.fetch
+    let open = 0, most = 0
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (!String(input).startsWith(WHAM_PREFIX)) return answered(input, init)
+      most = Math.max(most, ++open)
+      try {
+        const response = answered(input, init)
+        await new Promise(resolve => setTimeout(resolve, 300))
+        return await response
+      } finally { open-- }
+    }) as typeof fetch
+    respond = limited
+    const refused = await turn(app)
+    // The refusal the provider gave is answered as ever, before any reading is in.
+    expect(refused).toMatchObject({ status: 429, reason: null })
+    expect(open).toBe(4)
+    expect(await turn(app)).toEqual(proven("quota_exhausted", 7200))
+    expect(usageReads().toSorted((a, b) => a - b)).toEqual(Array.from({ length: last + 1 }, (_, n) => n))
+    expect(whamCalls).toHaveLength(last + 1)
+    expect(most).toBe(4)
+    expect(upstreamCalls.map(call => call.accountId)).toEqual([`workspace-${last}`])
+  }, 10_000)
+
+  it("counts a reading begun in the very millisecond of the 429", async () => {
+    const app = await instance([{ ...spent, used: 20, reads: 100 }])
+    const frozen = Date.now()
+    Date.now = () => frozen
+    respond = limited
+    expect((await turn(app)).reason).toBeNull()
+    expect((await turn(app)).reason).toBe("quota_exhausted")
+    expect(usageReads()).toEqual([0])
+  })
+
+  it("shares the readings of turns refused at the same time", async () => {
+    const app = await instance([spent, spent, { ...spent, limited: true }])
+    const held = heldReads()
+    const both = [turn(app), turn(app)]
+    await until(() => held.open.size === 3)
+    await settled()
+    expect(usageReads().toSorted()).toEqual([0, 1, 2])
+    held.letGo()
+    expect((await Promise.all(both)).map(({ reason }) => reason)).toEqual(["quota_exhausted", "quota_exhausted"])
+    expect(usageReads().toSorted()).toEqual([0, 1, 2])
+  })
+
+  it.each(["the client leaves", "no reading comes in time"] as const)("ends its wait without a proof when %s, and leaves nothing behind", async how => {
+    const app = await instance([spent])
+    const held = heldReads(), seen = waits(), client = new AbortController()
+    try {
+      const refused = turn(app, { signal: client.signal })
+      await until(() => seen.begun.length === 1)
+      expect(seen.begun[0]).toMatchObject({ ended: false, listening: true })
+      if (how === "the client leaves") client.abort()
+      else seen.begun[0]!.end()
+      expect((await refused).reason).toBeNull()
+      expect(seen.begun).toHaveLength(1)
+      expect(seen.begun[0]).toMatchObject({ ended: true, listening: false })
+      expect(held.open.size).toBe(1)
+      // The reading goes on, for the next turn.
+      held.letGo()
+      await settled()
+      expect((await turn(app)).reason).toBe("quota_exhausted")
+      expect(usageReads()).toEqual([0])
+    } finally {
+      seen.restore()
+    }
+  })
+
+  it.each<[string, readonly PushedSeat[], (app: Awaited<ReturnType<typeof instance>>) => Parameters<typeof turn>[1] | void]>([
+    ["is pinned", [spent, spent], app => ({ headers: { "x-meridian-profile": app.seatId(0) } })],
+    ["meets a manual hold", [spent, spent], app => { saveSettings({ routingHeldProfiles: [app.seatId(0)] }) }],
+    ["asks for what no plan offers", [spent, spent], () => ({ effort: "unknown" })],
+    ["meets a seat kept out without a stated reason", [spent, spent], app => { saveSettings({ routingManagedExcludedProfiles: [app.seatId(0)] }) }],
+    ["could reach a seat of the instance's own with room by its reading", [{ used: 100, reads: 40, own: true }, spent], () => undefined],
+  ])("does not wait when it %s", async (_name, given, change) => {
+    const app = await instance(given)
+    heldReads()
+    const seen = waits()
+    try {
+      const asked = change(app) ?? {}
+      expect((await turn(app, asked)).reason).toBeNull()
+      expect(seen.begun).toEqual([])
+    } finally {
+      seen.restore()
+    }
+  })
+
+  it("does not wait for a seat whose access lapsed", async () => {
+    const app = await instance([spent, { used: 20 }])
+    respond = () => refused()
+    await turn(app)
+    heldReads()
+    const seen = waits()
+    try {
+      expect((await turn(app)).reason).toBeNull()
+      expect(seen.begun).toEqual([])
+    } finally {
+      seen.restore()
+    }
+  })
+
+  it("is judged anew after the wait: a seat kept out meanwhile without a reason, or access replaced meanwhile, leaves it unproven", async () => {
+    for (const change of ["excluded", "replaced"] as const) {
+      resetCodexUsageCache()
+      saveSettings({ routingManagedExcludedProfiles: undefined })
+      const app = await instance([spent, spent])
+      const held = heldReads()
+      const refused = turn(app)
+      await until(() => held.open.size === 2)
+      if (change === "excluded") saveSettings({ routingManagedExcludedProfiles: [app.seatId(0)] })
+      else await pushSeats(app, [pushedSeat(0, 1), pushedSeat(1)])
+      held.letGo()
+      expect((await refused).reason).toBeNull()
+      globalThis.fetch = mockFetch as typeof fetch
+    }
+  })
+
+  it("does not settle a 429 by a reading begun before it, nor wait for that", async () => {
+    const app = await instance([{ used: 20, reads: 100 }])
+    const held = heldReads()
+    await (await app.fetch(new Request(`http://localhost/profiles/route-availability?provider=chatgpt&model=${model}&variant=low`))).text()
+    await until(() => held.open.size === 1)
+    ahead += 1_000
+    respond = limited
+    await turn(app)
+    const seen = waits()
+    try {
+      // Still running, and of no use to this turn.
+      expect((await turn(app)).reason).toBeNull()
+      held.letGo()
+      await settled()
+      expect((await turn(app)).reason).toBeNull()
+      expect(seen.begun).toEqual([])
+      expect(usageReads()).toEqual([0])
+    } finally {
+      seen.restore()
+    }
+    globalThis.fetch = mockFetch as typeof fetch
+    ahead += 120_000
+    expect((await turn(app)).reason).toBe("quota_exhausted")
+    expect(usageReads()).toEqual([0, 0])
+    expect(upstreamCalls).toHaveLength(1)
+  })
+
+  it.each([["alone", []], ["beside a pushed one", [spent]]] as const)("takes a 429 of a seat of the instance's own for its plan once polling says so, and asks for no reading of it: %s", async (_name, pushed) => {
+    const app = await instance([{ used: 20, own: true }, ...pushed])
+    seats = [{ ...spent, own: true }, ...pushed]
+    const seen = waits()
+    try {
+      respond = limited
+      await turn(app)
+      ahead += 1_000
+      expect((await turn(app)).reason).toBeNull()
+      await settled()
+      expect(usageReads()).toEqual(pushed.map(() => 1))
+      ahead += 30_000
+      await (await app.fetch(new Request("http://localhost/v1/usage/quota/all"))).text()
+      expect((await turn(app)).reason).toBe("quota_exhausted")
+      expect(seen.begun).toEqual([])
+      expect(upstreamCalls).toHaveLength(1)
+    } finally {
+      seen.restore()
+    }
+  })
+
+  it("reads each access at most every two minutes, however many turns are refused", async () => {
+    const app = await instance([spent, spent])
+    for (let turns = 0; turns < 5; turns++) { await turn(app); await settled(); ahead += 10_000 }
+    expect(usageReads()).toEqual([0, 1])
+    ahead += 90_000
+    // The readings are older than two minutes now.
+    expect((await turn(app)).reason).toBe("quota_exhausted")
+    expect(usageReads()).toEqual([0, 1, 0, 1])
+    expect(upstreamCalls).toEqual([])
+  })
+
+  it("does not read a pool its supervisor keeps out whole", async () => {
+    const app = await instance([{ used: 20, managed: "spent" }, { used: 20, managed: "spent" }])
+    expect((await turn(app)).reason).toBe("quota_exhausted")
+    await settled()
+    expect(usageReads()).toEqual([])
+  })
+
+  it("proves nothing by a reading of access a push has replaced", async () => {
+    const app = await instance([{ ...spent, unreadable: undefined }])
+    expect((await turn(app)).reason).toBe("quota_exhausted")
+    await pushSeats(app, [pushedSeat(0, 1)])
+    seats = [{ ...spent, unreadable: true }]
+    expect((await turn(app)).reason).toBeNull()
+    expect(whamCalls.map(call => call.authorization)).toEqual([`Bearer ${pushedAccess(0)}`, `Bearer ${pushedAccess(0, 1)}`])
+  })
+
+  it.each([true, false])("proves nothing when a push replaces a seat's access while the turn is being refused (replaced=%s)", async replaced => {
+    saveSettings({ chatgpt: { creditsPolicy: "reserve" } })
+    const app = await instance([{ ...spent, own: true }, spent])
+    await turn(app)
+    await settled()
+    // The turn has the instance's own usage read again before it gives up: the push arrives in that wait.
+    ahead += 31_000
+    const file = join(process.env.MERIDIAN_CONFIG_DIR!, "injected-tokens.json")
+    const next = JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), generation: crypto.randomUUID(), claude: [], chatgpt: [pushedSeat(1, 1)] })
+    let arrived = 0
+    onUsageRead = seat => {
+      if (seat !== 0 || !replaced) return
+      arrived++
+      writeFileSync(`${file}.next`, next, { mode: 0o600 })
+      renameSync(`${file}.next`, file)
+    }
+    whamCalls = []
+    expect((await turn(app)).reason).toBe(replaced ? null : "quota_exhausted")
+    expect(usageReads()).toContain(0)
+    expect(arrived).toBe(replaced ? 1 : 0)
+  })
+
+  it("judges a seat by the push alone when its own login here has lapsed", async () => {
+    process.env.MERIDIAN_CHATGPT_STORE_PATH = join(dir, "lapsed.json")
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+    try {
+      const lapsed = pushedAccess(0, 9)
+      writeFileSync(process.env.MERIDIAN_CHATGPT_STORE_PATH, JSON.stringify({ version: 1, accounts: [{
+        accountUserId: "user-0__workspace-0", accountId: "workspace-0", email: null, refreshToken: "rt-0",
+        accessToken: lapsed, expiresAt: NOW - 1, tokenRotatedAt: null, exchangeStartedAt: null }] }))
+      const app = await instance([spent], "owned")
+      await turn(app)
+      await settled()
+      ahead += 1_000
+      expect(await turn(app)).toEqual(proven("quota_exhausted", 7200))
+      expect(whamCalls.map(call => call.authorization)).not.toContain(`Bearer ${lapsed}`)
+    } finally {
+      delete process.env.MERIDIAN_CREDENTIALS_READONLY
+    }
+  })
+
+  it("proves nothing while the access pushed for another seat has been refused", async () => {
+    const app = await instance([spent, { used: 20 }])
+    respond = () => refused()
+    await turn(app)
+    upstreamCalls = []
+    await turn(app)
+    await settled()
+    ahead += 1_000
+    expect((await turn(app)).reason).toBeNull()
+    expect(upstreamCalls).toEqual([])
+  })
 })

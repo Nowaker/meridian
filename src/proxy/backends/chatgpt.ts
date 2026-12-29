@@ -199,7 +199,10 @@ export interface ChatGptBackendOptions<Ctx> {
    * a backend nobody configured does not spend money.
    */
   creditsPolicy?: (seat: string) => ChatGptCreditsPolicy
-  routeRefusalProof?: (input: ChatGptRefusalInput, context: Ctx) => ChatGptRouteRefusalProof | undefined
+  /** Proves a turn refused before any dispatch. It may wait a moment for evidence on its way, never past `signal`. */
+  routeRefusalProof?: (input: ChatGptRefusalInput, context: Ctx, signal: AbortSignal) => Promise<ChatGptRouteRefusalProof | undefined>
+  /** Told of a turn refused by the seats it was sent to, so that the evidence its repetition needs is on its way. */
+  routeRefused?: (input: ChatGptRefusalInput, context: Ctx) => void
   /** True only when current evidence shows the seat's plan does not offer `model`; unknown is false. */
   planLacksModel?: (seat: string, model: string) => boolean
   /** The profile id a seat is known by, for the seats a refusal names. */
@@ -977,14 +980,16 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       if (fallback) return fallback
 
       const message = source.describeUnavailable(reasons)
-      if (refusalBinding && route.kind === "pool" &&
-          dispatched.size === 0 && queue.length === 0 && sittingOut.length === 0 && !inbound.signal.aborted) {
-        const proof = options.routeRefusalProof?.({
+      if (refusalBinding && route.kind === "pool" && !inbound.signal.aborted) {
+        const input: ChatGptRefusalInput = {
           binding: refusalBinding, poolKey: refusalPoolKey, excluded: route.excluded, listed: new Set(listed), reserveHeld, uncertainty,
           newerSeatEvidence: (seat, at) => (observed.get(seat)?.at ?? 0) > at || (observedCredits.get(seat)?.at ?? 0) > at ||
             refusesModel(seat, model) || (reserveRefusedUntil.get(reserveKey(seat, model)) ?? 0) > now(),
-        }, request.context)
-        if (proof) {
+        }
+        const unsent = dispatched.size === 0 && queue.length === 0 && sittingOut.length === 0
+        if (!unsent) options.routeRefused?.(input, request.context)
+        const proof = unsent ? await options.routeRefusalProof?.(input, request.context, inbound.signal) : undefined
+        if (proof && !inbound.signal.aborted) {
           return fail(chatGptNoRoutableResponse({ requestId, profiles: unroutable, now: now(), decidedBy: decidedBy(), attested: { binding: refusalBinding, proof } }),
             "chatgpt_no_routable_account")
         }

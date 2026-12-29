@@ -33,10 +33,10 @@ import { computeSummary, isCacheKeepaliveMetric } from '../telemetry/percentiles
 import { CATALOG_CLIENT_VERSION, chatGptModelList, createChatGptModelCatalog, type CatalogModel } from './chatgpt/catalog'
 import { createHash } from 'node:crypto'
 import { chatGptRouteEvidence, claudeReturnEvidence, isExactClaudeWireModel, routeAvailability, type RouteUnavailableReason, type RouteUsage } from './routeAvailability'
-import { PushedUsageReads, type PushedUsageRead } from './pushedUsageReads'
+import { PushedUsageReads, REFUSAL_READ_WAIT_MS, settledWithin, type PushedUsageRead } from './pushedUsageReads'
 import { freshFamilyPlanExhaustion, freshPlanExhaustion } from './freshPlanExhaustion'
 import { capacityObservationIsFresh, CYBERSEC_PRESERVATION_HEADER, parseManagedExclusionEvidence, POLICY_PRESERVED_REASON, resolveCybersecPreservation, type ManagedExclusionEvidence } from './managedExclusionEvidence'
-import { CHATGPT_MANAGED_PROTECTION_REASONS, chatGptRefusalPoolKey, proveChatGptRouteRefusal } from './chatgpt/routeRefusal'
+import { CHATGPT_MANAGED_PROTECTION_REASONS, chatGptRefusalPoolKey, proveChatGptRouteRefusal, type ChatGptRefusalInput, type ChatGptRouteRefusalProof } from './chatgpt/routeRefusal'
 import { createCodexClientVersion } from './chatgpt/clientVersion'
 import { CHATGPT_WARM_MODELS, chatGptRefusalDiagnosis, chatGptWarmBody, createChatGptProfileSurface } from './chatgpt/profileSurface'
 import { chatGptNameProblem, findChatGptProfile, observedUsageWindows, seatWindows, type ChatGptProfile } from './chatgpt/profiles'
@@ -48,6 +48,7 @@ import { createResetScheduler, type ResetEvent } from './chatgpt/resetScheduler'
 import { codexBindingWindow } from './codex/windows'
 import { codexUsageReadings, currentCodexUsageEvidence, forgetCodexUsage, getCodexUsage, type CodexUsageReading } from './codex/service'
 import type { CodexUsageEntry, CodexUsageResponse } from './codex/types'
+import type { CodexAccountUsage } from './codex/usage'
 import { createUpstreamRegistry, isImageEndpoint, UnknownProviderError, type UpstreamEndpoint } from './upstream/backend'
 import { createClaudeBackend } from './upstream/claude'
 import { providerForModel } from './upstream/provider'
@@ -14801,6 +14802,105 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const byUser = new Set([...userRoutingExcludedProfileIds(), ...configuredRoutingHeldProfileIds()])
     return [profile.id, profile.seat, ...profile.aliases].some(id => byUser.has(id)) ? "account_excluded" : undefined
   }
+  /**
+   * What proves a refused turn now, and the readings it only lacks: their
+   * end, when that could still complete the proof. Starts those readings.
+   */
+  const judgeChatGptRefusal = (input: ChatGptRefusalInput, c: Context): { readonly proof?: ChatGptRouteRefusalProof; readonly readings?: Promise<unknown> } => {
+    if (chatGptBodyOverrides.has(c) || !chatGptSource?.isServing() || !chatGptProfiles) return {}
+    const features = getChatGptFeatures()
+    const admitted = chatGptLedger.open(c, features).features
+    if (features.fallbackModel || admitted.fallbackModel || features.maxBudgetUsd > 0 || admitted.maxBudgetUsd > 0) return {}
+    const currentRoute = chatGptProfiles.route(undefined, "work")
+    if (currentRoute.kind !== "pool" || currentRoute.excluded.size !== input.excluded.size ||
+        [...currentRoute.excluded].some(seat => !input.excluded.has(seat))) return {}
+    const manual = new Set([...userRoutingExcludedProfileIds(), ...configuredRoutingHeldProfileIds()])
+    const profiles = chatGptProfiles.profiles()
+    const namedIn = (list: ReadonlySet<string>) => (profile: ChatGptProfile) =>
+      [profile.id, profile.seat, ...profile.aliases].some(id => list.has(id))
+    if (profiles.some(namedIn(manual))) return {}
+    // A pool the supervisor keeps out whole is refused by its policy, which
+    // is known also where no reading proves capacity.
+    const managed = namedIn(new Set(managedRoutingExcludedProfileIds()))
+    const blocked = profiles.length > 0 && profiles.every(profile => input.excluded.has(profile.seat) && managed(profile))
+      ? { reason: "managed_pool_blocked" } as const : undefined
+    if (!chatGptCatalog) return { proof: blocked }
+    const bySeat = new Map(profiles.map(profile => [profile.seat, profile.id]))
+    const seats = [...bySeat.keys()]
+    const pushed = new Set(profiles.filter(profile => profile.injected).map(profile => profile.seat))
+    // A kept-out seat's own reading only dates when it opens.
+    const usageEvidence = new Map([
+      ...[...currentCodexUsageEvidence(chatGptSource.usagePool())].filter(([seat]) => !pushed.has(seat)),
+      ...currentCodexUsageEvidence(chatGptSource.pushedUsagePool?.() ?? { error: null, pool: null }),
+    ].filter(([seat]) => input.excluded.has(seat)))
+    // The seats the turn could reach must be exactly those whose credentials
+    // are witnessed. One kept out needs no credentials to stay out.
+    const reachable = new Set(seats.filter(seat => !input.excluded.has(seat)))
+    if (reachable.size > 0) {
+      const pool = chatGptSource.refusalPool?.(input.binding.model, input.excluded)
+      if (!pool?.pool || chatGptRefusalPoolKey(pool) !== input.poolKey) return {}
+      const witnessed = pool.pool.accounts.map(account => account.accountUserId)
+      if (witnessed.length !== reachable.size || new Set(witnessed).size !== witnessed.length ||
+          witnessed.some(seat => !seat || !reachable.has(seat))) return {}
+      for (const [seat, usage] of currentCodexUsageEvidence(pool)) usageEvidence.set(seat, usage)
+    }
+    const now = Date.now()
+    const reserves = usageReserves()
+    // A turn that finds a seat spent benches it for a cause unknown; a
+    // reading begun since says whether that was its plan. One begun in the
+    // same millisecond counts: it left after the refusal had been decided.
+    const readSinceRefusal = (seat: string) => (usageEvidence.get(seat)?.fetchedAt ?? -1) >= (chatGptRefusedAt.get(seat) ?? 0)
+    const benches = chatGptExhaustion.snapshot().filter(mark => mark.reason !== "quota_spent")
+    const entries = [...(chatGptUsage?.entries ?? []).filter(entry => !pushed.has(entry.id)), ...[...pushed].flatMap(seat => pushedChatGptUsage.get(seat) ?? [])]
+    /** The proof as it stands, or as it would once the `awaited` seats, and the model list, are read and bear the refusal out. */
+    const prove = (awaited: ReadonlySet<string> = new Set(), listAwaited = false) => {
+      const expected = profiles.filter(profile => awaited.has(profile.seat)).map(({ seat, subscriptionType }): [string, CodexAccountUsage] => [seat, {
+        identityConfirmed: true, creditsProvenEmpty: true, planType: subscriptionType, email: null, resetCredits: null, credits: null, fetchedAt: now,
+        windows: [{ type: "7d", utilization: input.reserveHeld.has(seat) ? 0 : 1, resetsAt: now + 3_600_000, limitWindowSeconds: 604_800 }],
+      }])
+      // Its own login's refusal is no matter to a pushed seat: the push serves it.
+      const explained = new Set(benches.filter(({ id, reason }) => reason === "requires_reauth" ? pushed.has(id)
+        : reason === "rate_limited" && (awaited.has(id) || readSinceRefusal(id))).map(mark => mark.id))
+      const uncertain = new Set(benches.map(mark => mark.id).filter(seat => !explained.has(seat)))
+      return proveChatGptRouteRefusal({ ...input, uncertainty: new Set([...input.uncertainty].filter(seat => !explained.has(seat))) }, {
+        managed: managedChatGptEvidencePolicy === chatGptEvidencePolicy() ? managedChatGptExclusionEvidence : undefined,
+        now, seats, usageEvidence: new Map([...usageEvidence, ...expected]),
+        entries: [...entries.filter(entry => !awaited.has(entry.id)), ...expected.map(([id, { planType: slug, windows, fetchedAt }]) =>
+          ({ id, plan: slug === null ? null : { slug, label: slug, multiplier: null }, windows, fetchedAt, stale: false, error: null, failure: null }))],
+        profile: seat => bySeat.get(seat),
+        blocked: seat => uncertain.has(seat) || chatGptProfiles.loginState(seat) !== "authenticated",
+        currentReserve: seat => {
+          if (awaited.has(seat)) return input.reserveHeld.get(seat) ?? null
+          const id = bySeat.get(seat)
+          const reserve = id ? reserves[id] : undefined
+          const usage = usageEvidence.get(seat)
+          return reserve && usage ? usageReserveHold(seatWindows({ usage: { ...usage, stale: false } }).windows, reserve, now) : null
+        },
+        creditsPolicy: seat => effectiveCreditsPolicy(features, seat).policy,
+        routeListed: listAwaited || chatGptCatalog.routeListed(input.binding.model, input.binding.variant),
+        routeOffered: plan => listAwaited || chatGptCatalog.routeOffered(input.binding.model, input.binding.variant, plan),
+      })
+    }
+    const proof = prove()
+    const reachablePushed = [...pushed].filter(seat => reachable.has(seat))
+    if (proof || reachablePushed.length === 0) return { proof: proof ?? blocked }
+    // Nothing polls these seats. One that no reading could prove, such as
+    // one refusing the model, is not read.
+    const unread = new Set(reachablePushed.filter(seat => {
+      const at = usageEvidence.get(seat)?.fetchedAt
+      if (input.newerSeatEvidence(seat, now)) return false
+      return at === undefined || !capacityObservationIsFresh(at, now) || !readSinceRefusal(seat) || input.newerSeatEvidence(seat, at)
+    }))
+    const reads = pushedChatGptReads(seat => unread.has(seat), () => false)
+    const listRead = chatGptCatalog.refresh()
+    const listAwaited = !chatGptCatalog.isCurrent() && listRead !== undefined
+    const inTime = reads.length === unread.size && reads.every(read => {
+      const at = pushedUsageReads.startOf(read)
+      return at !== undefined && at >= (chatGptRefusedAt.get(read.key) ?? 0) && !input.newerSeatEvidence(read.key, at)
+    })
+    const readings = Promise.all([pushedUsageReads.readAll(reads), listAwaited ? listRead : undefined])
+    return inTime && (unread.size > 0 || listAwaited) && prove(unread, listAwaited) ? { readings } : {}
+  }
   const chatGptBackend = chatGptSource ? createChatGptBackend<Context>({
     source: chatGptSource,
     // Rebuilt rather than forwarded: dispatch has already read this body to
@@ -14833,59 +14933,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     profileId: (seat) => chatGptProfiles?.profileIdFor(seat) ?? seat,
     seatNeeds: chatGptSeatNeeds,
     refusalOrigin: decidedBy,
-    routeRefusalProof: (input, c) => {
-      if (chatGptBodyOverrides.has(c) || !chatGptSource.isServing() || !chatGptProfiles) return
-      const features = getChatGptFeatures()
-      const admitted = chatGptLedger.open(c, features).features
-      if (features.fallbackModel || admitted.fallbackModel || features.maxBudgetUsd > 0 || admitted.maxBudgetUsd > 0) return
-      const currentRoute = chatGptProfiles.route(undefined, "work")
-      if (currentRoute.kind !== "pool" || currentRoute.excluded.size !== input.excluded.size ||
-          [...currentRoute.excluded].some(seat => !input.excluded.has(seat))) return
-      const manual = new Set([...userRoutingExcludedProfileIds(), ...configuredRoutingHeldProfileIds()])
-      const profiles = chatGptProfiles.profiles()
-      const namedIn = (list: ReadonlySet<string>) => (profile: ChatGptProfile) =>
-        [profile.id, profile.seat, ...profile.aliases].some(id => list.has(id))
-      if (profiles.some(namedIn(manual))) return
-      // A pool the supervisor keeps out whole is refused by its policy, which
-      // is known also where no reading proves capacity.
-      const managed = namedIn(new Set(managedRoutingExcludedProfileIds()))
-      const blocked = profiles.length > 0 && profiles.every(profile => input.excluded.has(profile.seat) && managed(profile))
-        ? { reason: "managed_pool_blocked" } as const : undefined
-      if (!chatGptCatalog) return blocked
-      const bySeat = new Map(profiles.map(profile => [profile.seat, profile.id]))
-      const uncertain = new Set(chatGptExhaustion.snapshot().filter(mark => mark.reason !== "quota_spent").map(mark => mark.id))
-      const seats = [...bySeat.keys()]
-      // A kept-out seat's own reading only dates when it opens.
-      const usageEvidence = new Map([...currentCodexUsageEvidence(chatGptSource.usagePool())].filter(([seat]) => input.excluded.has(seat)))
-      // The seats the turn could reach must be exactly those whose credentials
-      // are witnessed. One kept out needs no credentials to stay out.
-      const reachable = new Set(seats.filter(seat => !input.excluded.has(seat)))
-      if (reachable.size > 0) {
-        const pool = chatGptSource.refusalPool?.(input.binding.model, input.excluded)
-        if (!pool?.pool || chatGptRefusalPoolKey(pool) !== input.poolKey) return
-        const witnessed = pool.pool.accounts.map(account => account.accountUserId)
-        if (witnessed.length !== reachable.size || new Set(witnessed).size !== witnessed.length ||
-            witnessed.some(seat => !seat || !reachable.has(seat))) return
-        for (const [seat, usage] of currentCodexUsageEvidence(pool)) usageEvidence.set(seat, usage)
-      }
-      const now = Date.now()
-      const reserves = usageReserves()
-      return proveChatGptRouteRefusal(input, {
-        managed: managedChatGptEvidencePolicy === chatGptEvidencePolicy() ? managedChatGptExclusionEvidence : undefined,
-        now, seats, entries: chatGptUsage?.entries ?? [], usageEvidence,
-        profile: seat => bySeat.get(seat),
-        blocked: seat => uncertain.has(seat) || chatGptProfiles.loginState(seat) !== "authenticated",
-        currentReserve: seat => {
-          const id = bySeat.get(seat)
-          const reserve = id ? reserves[id] : undefined
-          const usage = usageEvidence.get(seat)
-          return reserve && usage ? usageReserveHold(seatWindows({ usage: { ...usage, stale: false } }).windows, reserve, now) : null
-        },
-        creditsPolicy: seat => effectiveCreditsPolicy(features, seat).policy,
-        routeListed: chatGptCatalog.routeListed(input.binding.model, input.binding.variant),
-        routeOffered: plan => chatGptCatalog.routeOffered(input.binding.model, input.binding.variant, plan),
-      }) ?? blocked
+    routeRefusalProof: async (input, c, signal) => {
+      const { proof, readings } = judgeChatGptRefusal(input, c)
+      if (!readings) return proof
+      await settledWithin(readings, REFUSAL_READ_WAIT_MS, signal)
+      // Seats, lists and pushes may have changed meanwhile: judged anew.
+      return signal.aborted ? undefined : judgeChatGptRefusal(input, c).proof
     },
+    routeRefused: (input, c) => { judgeChatGptRefusal(input, c) },
     reasoningSummary: () => forcedReasoningSummary(getChatGptFeatures()),
     // A Fallback Model answered with another model, whose cache the next turn does not read.
     served: (request, context) => { if (!chatGptBodyOverrides.has(context)) keepableTurns.get(context)?.served(request) },
@@ -14972,7 +15027,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const seat = account.accountUserId
       const pool = { error: null, pool: { path: "injected-access", accounts: [account] } }
       return !seat || !wanted(seat) ? [] : [{ key: seat, digest: chatGptRefusalPoolKey(pool) ?? "", run: async () => {
-        const { entries: [entry] } = await getCodexUsage({ loadPool: () => pool })
+        const { entries: [entry] } = await getCodexUsage({ loadPool: () => pool, windowsOnly: true })
         if (entry) pushedChatGptUsage.set(seat, entry)
         return enough(seat, codexUsageReadings(pool).get(seat))
       } }]

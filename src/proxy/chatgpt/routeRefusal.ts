@@ -40,7 +40,7 @@ export function chatGptRefusalBinding(headers: Headers, body: Record<string, unk
 }
 
 /** When a spent seat serves again: once the last of its spent windows renews. */
-function chatGptPlanExhaustedUntil(entry: CodexUsageEntry, now: number): number | null {
+function chatGptPlanExhaustedUntil(entry: Pick<CodexUsageEntry, "windows">, now: number): number | null {
   const resets = entry.windows.flatMap(window => window.utilization === 1 && window.resetsAt !== null &&
     window.resetsAt > now && (window.limitWindowSeconds ?? 0) > 0 ? [window.resetsAt] : [])
   return resets.length > 0 ? Math.max(...resets) : null
@@ -67,7 +67,7 @@ export interface ChatGptRefusalInput {
  */
 export function proveChatGptRouteRefusal(input: ChatGptRefusalInput, fleet: {
   readonly seats: readonly string[]
-  readonly entries: readonly CodexUsageEntry[]
+  readonly entries: readonly Pick<CodexUsageEntry, "id" | "plan" | "windows" | "fetchedAt" | "stale" | "error" | "failure">[]
   readonly usageEvidence: ReadonlyMap<string, CodexAccountUsage>
   readonly managed?: ManagedExclusionEvidence
   readonly now: number

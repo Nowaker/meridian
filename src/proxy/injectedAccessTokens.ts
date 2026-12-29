@@ -103,6 +103,12 @@ export class InjectedAccessTokens {
       .map(entry => ({ ...entry, generation: snapshot.generation, source: snapshot.source }))
   }
 
+  /** The pushed seats whose access has run out or was refused, so that nothing serves or reads them until the next push. */
+  chatgptLapsed(): string[] {
+    const usable = new Set(this.chatgpt().map(entry => entry.accountUserId))
+    return (this.current()?.chatgpt ?? []).map(entry => entry.accountUserId).filter(seat => !usable.has(seat))
+  }
+
   /** Whether this instance serves on another Meridian's logins: it holds pushed access that has not lapsed. */
   holdsLiveAccess(): boolean {
     const snapshot = this.current()

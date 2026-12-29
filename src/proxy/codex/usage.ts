@@ -79,6 +79,8 @@ export interface FetchCodexUsageOptions {
   fetchImpl?: typeof fetch
   timeoutMs?: number
   now?: number
+  /** Leave the banked resets unread: one request instead of two. */
+  windowsOnly?: boolean
 }
 
 export async function fetchCodexAccountUsage(
@@ -108,7 +110,7 @@ export async function fetchCodexAccountUsage(
     return { usage: null, error: "identity_mismatch" }
   }
 
-  const resetCredits = await collectResetCredits(
+  const resetCredits = options.windowsOnly ? null : await collectResetCredits(
     doFetch,
     token,
     credentials.accountId,
