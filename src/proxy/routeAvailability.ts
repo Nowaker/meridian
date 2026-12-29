@@ -4,6 +4,7 @@ import { claudeFamilyAllowanceBuckets } from "./freshPlanExhaustion"
 import type { RateLimitEntry } from "./rateLimitStore"
 import { newestClaudeWindows } from "./usageReserve"
 import type { LoanerTier } from "./loanerTiers"
+import type { CodexUsageReading } from "./codex/service"
 
 const MAX_USAGE_AGE_MS = 30_000
 const ANSWERED_USAGE_MAX_AGE_MS = 5 * 60_000
@@ -15,7 +16,13 @@ interface RouteQuery {
   readonly loaner_tier?: LoanerTier
 }
 
-type Usage = {
+/** Why an account is not available, the reasons nearest to a yes last. */
+export type RouteUnavailableReason =
+  | "unsupported_request" | "pool_routing_off" | "tier_not_published" | "no_account"
+  | "account_excluded" | "login_unusable" | "account_held_back" | "model_not_offered" | "no_room"
+  | "refused_since_reading" | "usage_unconfirmed" | "usage_unread" | "usage_read_failed" | "usage_stale" | "models_unread"
+
+export type RouteUsage = {
   readonly fetchedAt: number | null
   readonly stale?: boolean
   readonly error?: unknown
@@ -24,11 +31,13 @@ type Usage = {
   readonly validUntil?: number
 }
 
-export function routeAvailability(route: RouteQuery, eligible: readonly Usage[], now: number) {
+/** Each candidate account's usage evidence, or why it has none. */
+export function routeAvailability(route: RouteQuery, candidates: readonly (RouteUsage | RouteUnavailableReason)[], now: number) {
   let allotment = 0
   let observedAt: number | null = null
   let validUntil: number | null = null
-  for (const usage of eligible) {
+  for (const usage of candidates) {
+    if (typeof usage === "string") continue
     const at = usage.fetchedAt
     if (usage.stale || usage.error || usage.failure || at === null || !Number.isFinite(at) || now < at || now - at > MAX_USAGE_AGE_MS) continue
     if (usage.windows.length === 0) continue
@@ -43,7 +52,7 @@ export function routeAvailability(route: RouteQuery, eligible: readonly Usage[],
       remaining = Math.min(remaining, 1 - utilization)
       expires = Math.min(expires, resetsAt)
     }
-    if (remaining > allotment && (!route.loaner_tier || Number.isSafeInteger(expires) && expires > now)) {
+    if ((remaining > allotment || (allotment > 0 && remaining === allotment && at > (observedAt ?? at))) && (!route.loaner_tier || Number.isSafeInteger(expires) && expires > now)) {
       observedAt = at
       allotment = remaining
       validUntil = expires
@@ -53,13 +62,51 @@ export function routeAvailability(route: RouteQuery, eligible: readonly Usage[],
     ...(route.loaner_tier ? { valid_until: validUntil } : {}) }
 }
 
+/**
+ * When an account was last known to have room: a clean reading at most 30
+ * seconds old, or its last answered turn at most 30 seconds old on top of a
+ * reading at most five minutes old, whichever is newer. The second keeps a
+ * busy account whose usage is read rarely, or whose reads are being
+ * rate-limited. A refusal since the reading rules out both.
+ */
+function roomObservedAt(input: {
+  readonly now: number
+  readonly readAt: number
+  readonly readingFailed: boolean
+  readonly answeredAt: number | undefined
+  readonly refusedAt: number | undefined
+}): number | RouteUnavailableReason {
+  const { now, readAt, readingFailed, answeredAt, refusedAt } = input
+  if (refusedAt !== undefined && refusedAt >= readAt) return "refused_since_reading"
+  const recent = (at: number, maxAge: number) => Number.isFinite(at) && at <= now && now - at <= maxAge
+  const observed: number[] = []
+  if (!readingFailed && recent(readAt, MAX_USAGE_AGE_MS)) observed.push(readAt)
+  if (answeredAt !== undefined && recent(answeredAt, MAX_USAGE_AGE_MS) && recent(readAt, ANSWERED_USAGE_MAX_AGE_MS)) observed.push(answeredAt)
+  return observed.length > 0 ? Math.max(...observed) : readingFailed ? "usage_read_failed" : "usage_stale"
+}
+
+/** One ChatGPT seat's evidence, by the rule of `roomObservedAt`. */
+export function chatGptRouteEvidence(input: {
+  readonly now: number
+  /** What reading the seat with its current credential gave; undefined when never read. */
+  readonly reading: CodexUsageReading | undefined
+}): RouteUsage | RouteUnavailableReason {
+  const { now, reading } = input
+  if (!reading) return "usage_unread"
+  const { usage, failed: readingFailed } = reading
+  if (!usage) return "usage_read_failed"
+  if (usage.identityConfirmed !== true) return "usage_unconfirmed"
+  const fetchedAt = roomObservedAt({ now, readAt: usage.fetchedAt, readingFailed, answeredAt: undefined, refusedAt: undefined })
+  return typeof fetchedAt === "string" ? fetchedAt : { fetchedAt, windows: usage.windows }
+}
+
 const CLAUDE_WIRE_ID = /^claude-(?:opus|fable|mythos|sonnet|haiku)-\d+(?:-\d+)*$/
 
 export function isExactClaudeWireModel(model: string): boolean {
   return model === CLAUDE_WIRE_ID.exec(model)?.[0]
 }
 
-export function claudeReturnUsage(model: string, snapshot: OAuthUsageSnapshot, sdk: readonly RateLimitEntry[]): Usage | undefined {
+export function claudeReturnUsage(model: string, snapshot: OAuthUsageSnapshot, sdk: readonly RateLimitEntry[]): RouteUsage | undefined {
   const family = claudeModelFamily(model)
   const modelSlug = model.slice("claude-".length).replaceAll("-", "_")
   const exactScope = `seven_day_${modelSlug}`
@@ -86,13 +133,7 @@ export function claudeReturnUsage(model: string, snapshot: OAuthUsageSnapshot, s
   return { fetchedAt: snapshot.fetchedAt, windows }
 }
 
-/**
- * One account's return evidence, observed at the newer of two times: a clean
- * usage reading at most 30 seconds old, or the account's last answered turn
- * at most 30 seconds old on top of a reading at most five minutes old. The
- * second keeps a busy account whose usage reads are being rate-limited. A
- * refusal since the reading rules out both.
- */
+/** One Claude account's return evidence, by the rule of `roomObservedAt`. */
 export function claudeReturnEvidence(model: string, input: {
   readonly now: number
   /** The last good reading taken with the current credential. */
@@ -102,14 +143,11 @@ export function claudeReturnEvidence(model: string, input: {
   readonly answeredAt: number | undefined
   readonly refusedAt: number | undefined
   readonly sdk: readonly RateLimitEntry[]
-}): Usage | undefined {
-  const { now, reading, answeredAt, refusedAt } = input
-  if (!reading || (refusedAt !== undefined && refusedAt >= reading.fetchedAt)) return undefined
+}): RouteUsage | RouteUnavailableReason {
+  const { now, reading, readingFailed, answeredAt, refusedAt } = input
+  if (!reading) return readingFailed ? "usage_read_failed" : "usage_unread"
   const usage = claudeReturnUsage(model, reading, input.sdk)
-  if (!usage) return undefined
-  const recent = (at: number, maxAge: number) => Number.isFinite(at) && at <= now && now - at <= maxAge
-  const observed: number[] = []
-  if (!input.readingFailed && recent(reading.fetchedAt, MAX_USAGE_AGE_MS)) observed.push(reading.fetchedAt)
-  if (answeredAt !== undefined && recent(answeredAt, MAX_USAGE_AGE_MS) && recent(reading.fetchedAt, ANSWERED_USAGE_MAX_AGE_MS)) observed.push(answeredAt)
-  return observed.length > 0 ? { ...usage, fetchedAt: Math.max(...observed) } : undefined
+  if (!usage) return "usage_unconfirmed"
+  const fetchedAt = roomObservedAt({ now, readAt: reading.fetchedAt, readingFailed, answeredAt, refusedAt })
+  return typeof fetchedAt === "string" ? fetchedAt : { ...usage, fetchedAt }
 }

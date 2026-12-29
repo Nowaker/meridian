@@ -28,6 +28,7 @@ const { createProxyServer } = await import("../proxy/server")
 const { setSessionStoreDir } = await import("../proxy/sessionStore")
 const { clearOAuthUsageForProfile } = await import("../proxy/oauthUsage")
 const { clearAccountModels, fetchAccountModels } = await import("../proxy/accountModels")
+const { resetCodexUsageCache } = await import("../proxy/codex/service")
 const launches: string[] = []
 const initial = "synthetic-first-access"
 const renewed = "synthetic-renewed-access"
@@ -655,6 +656,69 @@ test.each([true, false])("route availability turns positive for a signed-out acc
   expect(authorizations).toEqual([`Bearer ${renewed}`, `Bearer ${renewed}`])
   expect(launches).toEqual([])
 }, 10_000)
+
+test("route availability reaches every pushed Claude account, and a slow Claude read keeps no ChatGPT seat waiting", async () => {
+  process.env.MERIDIAN_ROUTING = "priority"
+  process.env.MERIDIAN_PROFILE_ORDER = "a,b,c"
+  const model = "claude-sonnet-4-6", sol = "gpt-6.2-sol"
+  const ids = ["a", "b", "c"]
+  configured.splice(0, configured.length, ...ids.map(id => ({ id, claudeConfigDir: join(root, id) })))
+  for (const id of ids) { clearOAuthUsageForProfile(`${id} (pushed)`); clearAccountModels(`${id} (pushed)`) }
+  resetCodexUsageCache()
+  const start = Date.now(), expiresAt = start + 3_600_000
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url")
+  const seat = `${part({ alg: "RS256" })}.${part({ exp: Math.floor(expiresAt / 1000), "https://api.openai.com/auth": {
+    chatgpt_account_id: "workspace", chatgpt_account_user_id: "user__workspace", chatgpt_user_id: "user", chatgpt_plan_type: "pro" } })}.sig`
+  const usageReads: Array<string | undefined> = []
+  let hold: Promise<void> | undefined
+  const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(String(input)), bearer = new Headers(init?.headers).get("authorization")
+    const resets_at = new Date(Date.now() + 3_600_000).toISOString(), reset_at = Math.floor(Date.now() / 1000) + 3600
+    if (url.pathname === "/api/oauth/usage") {
+      const id = ids.find(candidate => bearer === `Bearer pushed-${candidate}`)
+      usageReads.push(id)
+      await hold
+      return Response.json({ five_hour: { utilization: id === "c" ? 20 : 100, resets_at }, seven_day: { utilization: 40, resets_at }, extra_usage: { is_enabled: false } })
+    }
+    if (url.pathname === "/v1/models") return Response.json({ data: [{ id: model, capabilities: { effort: { supported: true, high: { supported: true } } } }] })
+    if (url.pathname.endsWith("/codex/models")) return Response.json({ models: [{ slug: sol, visibility: "list", available_in_plans: ["pro"], supported_reasoning_levels: [{ effort: "high" }] }] })
+    if (url.pathname.endsWith("/wham/usage")) return Response.json({ user_id: "user", account_id: "workspace", plan_type: "pro",
+      rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 604_800, reset_at } } })
+    return new Response("{}", { status: 503 })
+  }, { preconnect: globalThis.fetch.preconnect }))
+  const ask = async (provider: string, wanted: string) => await (await proxy.app.fetch(new Request(
+    `http://localhost/profiles/route-availability?provider=${provider}&model=${wanted}&variant=high`))).json() as { available: boolean; reason?: string }
+  const until = async (done: () => Promise<boolean> | boolean) => {
+    const deadline = AbortSignal.timeout(8_000)
+    while (!await done()) { if (deadline.aborted) throw new Error("never"); await new Promise(resolve => setImmediate(resolve)) }
+  }
+  try {
+    const push = { version: 1, generatedAt: new Date().toISOString(), generation: randomUUID(), source: "master",
+      claude: ids.map(id => ({ id, accessToken: `pushed-${id}`, expiresAt })),
+      chatgpt: [{ name: "seat", accountUserId: "user__workspace", accountId: "workspace", email: null, accessToken: seat, expiresAt }] }
+    writeFileSync(join(root, "injected-tokens.json"), JSON.stringify(push), { mode: 0o600 })
+    // Questions far enough apart that the first accounts are due again before the last was read.
+    for (const [question, id] of ids.entries()) {
+      setSystemTime(new Date(start + question * 121_000))
+      await ask("claude", model)
+      await until(() => usageReads.length > question)
+      expect(usageReads.at(-1)).toBe(id)
+    }
+    await until(async () => (await ask("claude", model)).available)
+
+    const release = Promise.withResolvers<void>()
+    hold = release.promise
+    setSystemTime(new Date(start + 3 * 121_000))
+    const before = usageReads.length
+    await ask("claude", model)
+    await until(() => usageReads.length > before)
+    await until(async () => (await ask("chatgpt", sol)).available)
+    release.resolve()
+    expect(launches).toEqual([])
+  } finally {
+    network.mockRestore()
+  }
+}, 20_000)
 
 test.each([
   { listed: "fixture-profile (pushed)", cut: true },

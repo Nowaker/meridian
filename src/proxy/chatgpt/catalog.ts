@@ -136,6 +136,8 @@ export interface ChatGptModelCatalog {
   routeListed(model: string, effort: string): boolean
   routeOffered(model: string, effort: string, plan: string): boolean
   routeValidUntil(model: string, effort: string, plan: string): number | undefined
+  /** Whether the catalog read is recent enough to decide anything about a route. */
+  isCurrent(): boolean
   /** True only when the fresh catalog lists `model` without the seat's plan; anything unknown is false. */
   seatLacksModel(seat: string, model: string): boolean
   /** Re-read the catalog when due. Concurrent calls share one read; undefined when not due. */
@@ -249,6 +251,7 @@ export function createChatGptModelCatalog(options: ChatGptModelCatalogOptions): 
     routeListed: (model, effort) => current()?.models.some(entry => entry.slug === model && entry.plans !== null && entry.efforts?.includes(effort)) ?? false,
     routeOffered: (model, effort, plan) => routeValidUntil(model, effort, plan) !== undefined,
     routeValidUntil,
+    isCurrent: () => current() !== null,
     seatLacksModel(seat, model) {
       const view = source.seats().find(candidate => candidate.id === seat)
       const plan = view && planOf(view, options.planTypes?.() ?? new Map())

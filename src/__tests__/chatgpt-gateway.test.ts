@@ -3296,3 +3296,90 @@ describe("what a ChatGPT refusal says of its end", () => {
     expect(upstreamCalls).toEqual([])
   }, 10_000)
 })
+
+describe("route availability on pushed ChatGPT seats alone", () => {
+  const clock = Date.now
+  let ahead = 0
+  let used: Record<number, number> = {}
+  let usageOf: (seat: number) => Response | undefined = () => undefined
+  const model = "gpt-6.2-sol"
+  type Answer = { available: boolean; routable_allotment: number; observed_at: number | null; reason?: string }
+  type App = Awaited<ReturnType<typeof server>>["app"]
+  const at = (ms: number) => { ahead = ms }
+  const token = (seat: number) => {
+    const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url")
+    return `${part({ alg: "RS256" })}.${part({ exp: Math.floor(NOW / 1000) + 8 * 3600, "https://api.openai.com/auth": {
+      chatgpt_account_id: `workspace-${seat}`, chatgpt_account_user_id: `user-${seat}__workspace-${seat}`, chatgpt_user_id: `user-${seat}`, chatgpt_plan_type: "pro" } })}.sig`
+  }
+  const usageReads = () => whamCalls.filter(call => call.url.endsWith("/wham/usage")).map(call => [0, 1, 2].find(seat => call.authorization === `Bearer ${token(seat)}`))
+  const ask = async (app: App, headers: Record<string, string> = {}, wanted = model) => (await (await app.fetch(new Request(
+    `http://localhost/profiles/route-availability?provider=chatgpt&model=${wanted}&variant=low`, { headers }))).json()) as Answer
+  /** Asks until the background reads the first question started have ended in `wanted`. */
+  const until = async (app: App, wanted: (answer: Answer) => boolean) => {
+    const deadline = AbortSignal.timeout(8_000)
+    for (;;) {
+      const answer = await ask(app)
+      if (wanted(answer)) return answer
+      if (deadline.aborted) throw new Error(`still ${JSON.stringify(answer)}`)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+  const pushedServer = async (seats: number) => {
+    process.env.MERIDIAN_CHATGPT_STORE_PATH = join(dir, "no-login-of-its-own.json")
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+    const { app } = await server("owned")
+    const pushed = await app.fetch(new Request("http://127.0.0.1/profiles/injected-tokens", {
+      method: "POST", headers: { host: "127.0.0.1:3456", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
+      body: JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), source: "master", claude: [], chatgpt: Array.from({ length: seats }, (_, seat) => ({
+        name: `seat-${seat}`, accountUserId: `user-${seat}__workspace-${seat}`, accountId: `workspace-${seat}`, email: null, accessToken: token(seat), expiresAt: NOW + 8 * 3_600_000 })) }),
+    }), LOOPBACK_PEER)
+    expect(await pushed.json()).toMatchObject({ accepted: { chatgpt: Array.from({ length: seats }, (_, seat) => `seat-${seat}`) } })
+    return app
+  }
+  const turn = async (app: App) => { await (await app.fetch(responses({ ...LUNA, model }))).text() }
+
+  beforeEach(() => {
+    resetCodexUsageCache()
+    ahead = 0
+    used = {}
+    usageOf = () => undefined
+    Date.now = () => clock() + ahead
+    catalog = () => Response.json({ models: [{ slug: model, visibility: "list", available_in_plans: ["pro"], supported_reasoning_levels: [{ effort: "low" }] }] })
+    wham = (url, authorization) => {
+      const seat = [0, 1, 2].find(candidate => authorization === `Bearer ${token(candidate)}`)
+      return url.endsWith("/wham/usage") && seat !== undefined ? usageOf(seat) ?? Response.json({ user_id: `user-${seat}`, account_id: `workspace-${seat}`, plan_type: "pro",
+        rate_limit: { primary_window: { used_percent: used[seat] ?? 20, limit_window_seconds: 604_800, reset_at: Math.floor(NOW / 1000) + 86_400 } } }) : undefined
+    }
+  })
+  afterEach(() => {
+    Date.now = clock
+    delete process.env.MERIDIAN_CREDENTIALS_READONLY
+  })
+
+  it("is read again once its reading has lapsed, at most every two minutes", async () => {
+    const app = await pushedServer(1)
+    expect(await ask(app)).toMatchObject({ available: false })
+    await until(app, answer => answer.available)
+    at(60_000)
+    expect(await ask(app)).toMatchObject({ available: false, observed_at: null })
+    expect(usageReads()).toEqual([0])
+    at(125_000)
+    await until(app, answer => answer.available)
+    expect(usageReads()).toEqual([0, 0])
+    expect(upstreamCalls).toEqual([])
+  }, 10_000)
+
+  it("asks one seat after another, so a quiet instance keeps an answer", async () => {
+    const app = await pushedServer(3)
+    used = { 0: 100 }
+    await until(app, answer => answer.available)
+    expect(usageReads()).toEqual([0, 1])
+    // A yes that is about to lapse has the next seat read while it still stands.
+    at(20_000)
+    expect(await ask(app)).toMatchObject({ available: true })
+    await until(app, answer => answer.observed_at! > clock() + 10_000)
+    expect(usageReads()).toEqual([0, 1, 2])
+    at(45_000)
+    expect(await ask(app)).toMatchObject({ available: true })
+  }, 10_000)
+})

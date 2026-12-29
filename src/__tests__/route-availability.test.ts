@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { routeAvailability, claudeReturnEvidence, claudeReturnUsage } from "../proxy/routeAvailability"
+import { routeAvailability, chatGptRouteEvidence, claudeReturnEvidence, claudeReturnUsage, type RouteUnavailableReason } from "../proxy/routeAvailability"
 import type { CodexUsageWindow } from "../proxy/codex/types"
 
 const NOW = 1_800_000_000_000
@@ -28,6 +28,30 @@ describe("exact ChatGPT work-route availability", () => {
     const response = routeAvailability(request, [entry], NOW)
 
     expect(response).toEqual({ ...request, version: 1, available: false, routable_allotment: 0, observed_at: null })
+  })
+
+  it("names the newest observation among accounts with as much room", () => {
+    expect(routeAvailability(request, [{ ...live, fetchedAt: NOW - 25_000 }, live, { ...live, fetchedAt: NOW - 9_000 }], NOW).observed_at).toBe(NOW - 1_000)
+  })
+})
+
+describe("a ChatGPT seat's evidence", () => {
+  const usage = { fetchedAt: NOW - 20_000, identityConfirmed: true, windows, planType: "pro", email: null, resetCredits: null, credits: null }
+  const judge = (input: Partial<Parameters<typeof chatGptRouteEvidence>[0]>) => chatGptRouteEvidence({
+    now: NOW, reading: { usage, failed: false }, ...input })
+
+  it("stands on a clean reading of the last 30 seconds", () => {
+    expect(judge({})).toEqual({ fetchedAt: usage.fetchedAt, windows })
+  })
+
+  it.each<[RouteUnavailableReason, Parameters<typeof judge>[0]]>([
+    ["usage_unread", { reading: undefined }],
+    ["usage_read_failed", { reading: { usage: null, failed: true } }],
+    ["usage_read_failed", { reading: { usage: { ...usage, fetchedAt: NOW - 1_000 }, failed: true } }],
+    ["usage_unconfirmed", { reading: { usage: { ...usage, identityConfirmed: false }, failed: false } }],
+    ["usage_stale", { reading: { usage: { ...usage, fetchedAt: NOW - 30_001 }, failed: false } }],
+  ])("is %s without that", (reason, input) => {
+    expect(judge(input)).toBe(reason)
   })
 })
 
@@ -97,7 +121,7 @@ describe("exact Claude Opus return availability", () => {
     const answered = (input: Partial<Parameters<typeof claudeReturnEvidence>[1]>) =>
       routeAvailability(claude, [claudeReturnEvidence(claude.model, {
         now: NOW, reading, readingFailed: true, answeredAt: NOW - 5_000, refusedAt: undefined, sdk: [], ...input,
-      })].filter(usage => usage !== undefined), NOW)
+      })], NOW)
     const unavailable = { ...claude, version: 1, available: false, routable_allotment: 0, observed_at: null }
 
     it("counts on a reading up to five minutes old, observed when it answered", () => {

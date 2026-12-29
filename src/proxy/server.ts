@@ -32,20 +32,22 @@ import { getPricingOverrides } from '../telemetry/pricingStore'
 import { computeSummary, isCacheKeepaliveMetric } from '../telemetry/percentiles'
 import { CATALOG_CLIENT_VERSION, chatGptModelList, createChatGptModelCatalog, type CatalogModel } from './chatgpt/catalog'
 import { createHash } from 'node:crypto'
-import { claudeReturnEvidence, isExactClaudeWireModel, routeAvailability } from './routeAvailability'
+import { chatGptRouteEvidence, claudeReturnEvidence, isExactClaudeWireModel, routeAvailability, type RouteUnavailableReason, type RouteUsage } from './routeAvailability'
+import { PushedUsageReads, type PushedUsageRead } from './pushedUsageReads'
 import { freshFamilyPlanExhaustion, freshPlanExhaustion } from './freshPlanExhaustion'
 import { capacityObservationIsFresh, CYBERSEC_PRESERVATION_HEADER, parseManagedExclusionEvidence, POLICY_PRESERVED_REASON, resolveCybersecPreservation, type ManagedExclusionEvidence } from './managedExclusionEvidence'
 import { CHATGPT_MANAGED_PROTECTION_REASONS, chatGptRefusalPoolKey, proveChatGptRouteRefusal } from './chatgpt/routeRefusal'
 import { createCodexClientVersion } from './chatgpt/clientVersion'
 import { CHATGPT_WARM_MODELS, chatGptRefusalDiagnosis, chatGptWarmBody, createChatGptProfileSurface } from './chatgpt/profileSurface'
 import { chatGptNameProblem, findChatGptProfile, seatWindows, type ChatGptProfile } from './chatgpt/profiles'
+import type { ChatGptSeatView } from './chatgpt/source'
 import { applyChatGptRemoval, applyChatGptRename } from './chatgpt/seatOps'
 import { chatGptResetLedgerPath, chatGptStorePath } from './chatgpt/paths'
 import { createResetRedeemer, resetCreditKey, type ResetRedeemResult } from './chatgpt/resetRedeem'
 import { createResetScheduler, type ResetEvent } from './chatgpt/resetScheduler'
 import { codexBindingWindow } from './codex/windows'
-import { currentCodexUsageEvidence, forgetCodexUsage, getCodexUsage } from './codex/service'
-import type { CodexUsageResponse } from './codex/types'
+import { codexUsageReadings, currentCodexUsageEvidence, forgetCodexUsage, getCodexUsage, type CodexUsageReading } from './codex/service'
+import type { CodexUsageEntry, CodexUsageResponse } from './codex/types'
 import { createUpstreamRegistry, isImageEndpoint, UnknownProviderError, type UpstreamEndpoint } from './upstream/backend'
 import { createClaudeBackend } from './upstream/claude'
 import { providerForModel } from './upstream/provider'
@@ -14660,7 +14662,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const reserves = usageReserves()
     const entries = new Map(chatGptProfiles?.quotaEntries().map(entry => [entry.id, entry]) ?? [])
     const seats = new Map((chatGptProfiles?.profiles() ?? []).map(profile => {
-      const pushed = seatWindows({ usage: pushedChatGptUsage?.entries.find(entry => entry.id === profile.seat) })
+      const pushed = seatWindows({ usage: pushedChatGptUsage.get(profile.seat) })
       const listed = entries.get(profile.id)
       const reading = listed && (listed.fetchedAt ?? 0) >= (pushed.fetchedAt ?? 0) ? listed : pushed
       const reserve = reserves[profile.id]
@@ -14674,9 +14676,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const chatGptHoursLeft = (now: number): Outlook => {
     if (!chatGptProfiles || !chatGptEnabled()) return { hoursLeft: null, atLeast: false, unknownBecause: "not_measured_yet", unmeasured: [] }
     const seats = watchChatGptSeats(now)
-    const open = openChatGptProfiles().flatMap(({ seat }) => seats.get(seat) ?? [])
+    const openSeats = openChatGptProfiles().map(({ seat }) => seat)
+    const open = openSeats.flatMap(seat => seats.get(seat) ?? [])
     void refreshChatGptUsage()
-    if (open.some(({ reading }) => now - (reading.fetchedAt ?? 0) > PUSHED_OUTLOOK_READ_MS)) refreshPushedChatGptUsage(now)
+    const lapsed = new Set(openSeats.filter(seat => now - (seats.get(seat)?.reading.fetchedAt ?? 0) > PUSHED_OUTLOOK_READ_MS))
+    pushedUsageReads.start("chatgpt", pushedChatGptReads(seat => lapsed.has(seat), () => false))
     return chatGptOutlook.outlook(open, now)
   }
 
@@ -14947,31 +14951,28 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     },
   }) : undefined
   let returnModelRead: Promise<unknown> | undefined
-  // Nothing polls the usage of an account served on pushed access, so its
-  // return evidence is read when a client asks: one read at a time, and the
-  // same bearer again only after two minutes, since the instance that owns
-  // the login polls the same rate-limited endpoint (followUsage.ts).
-  const PUSHED_USAGE_READ_INTERVAL_MS = 2 * 60_000
-  const pushedUsageReadAt = new Map<string, { readonly digest: string; readonly at: number }>()
-  let pushedUsageRead: Promise<unknown> | undefined
-  const readPushedUsage = (key: string, digest: string, now: number, read: () => Promise<unknown>): void => {
-    const last = pushedUsageReadAt.get(key)
-    if (pushedUsageRead || (last?.digest === digest && now - last.at < PUSHED_USAGE_READ_INTERVAL_MS)) return
-    pushedUsageReadAt.set(key, { digest, at: now })
-    pushedUsageRead = read()
-      .catch(error => { claudeLog("route_availability.pushed_read_failed", { key, error: error instanceof Error ? error.message : String(error) }) })
-      .finally(() => { pushedUsageRead = undefined })
-  }
-  let pushedChatGptUsage: CodexUsageResponse | null = null
+  const pushedUsageReads = new PushedUsageReads((key, error) => {
+    claudeLog("route_availability.pushed_read_failed", { key, error: error instanceof Error ? error.message : String(error) })
+  })
+  /** The newest usage read of each seat served on pushed access. */
+  const pushedChatGptUsage = new Map<string, CodexUsageEntry>()
   /** A reading proves room for 15 minutes. */
   const PUSHED_OUTLOOK_READ_MS = 10 * 60_000
-  const refreshPushedChatGptUsage = (now: number): void => {
-    const pool = chatGptSource?.pushedUsagePool?.()
-    if (!pool?.pool?.accounts.length) return
-    readPushedUsage("chatgpt", chatGptRefusalPoolKey(pool) ?? "", now, async () => {
-      pushedChatGptUsage = await getCodexUsage({ loadPool: () => pool })
+  const pushedChatGptReads = (wanted: (seat: string) => boolean, enough: (seat: string, reading: CodexUsageReading | undefined) => boolean): PushedUsageRead[] =>
+    (chatGptSource?.pushedUsagePool?.().pool?.accounts ?? []).flatMap(account => {
+      const seat = account.accountUserId
+      const pool = { error: null, pool: { path: "injected-access", accounts: [account] } }
+      return !seat || !wanted(seat) ? [] : [{ key: seat, digest: chatGptRefusalPoolKey(pool) ?? "", run: async () => {
+        const { entries: [entry] } = await getCodexUsage({ loadPool: () => pool })
+        if (entry) pushedChatGptUsage.set(seat, entry)
+        return enough(seat, codexUsageReadings(pool).get(seat))
+      } }]
     })
-  }
+  /** A yes this old has the next account read, so that a quiet instance is not without an answer when it lapses. */
+  const PUSHED_READ_AHEAD_MS = 15_000
+  const pushedReadWanted = (query: Parameters<typeof routeAvailability>[0], judged: readonly (RouteUsage | RouteUnavailableReason)[], now: number) =>
+    !judged.some(usage => typeof usage !== "string" && usage.fetchedAt !== null && now - usage.fetchedAt < PUSHED_READ_AHEAD_MS &&
+      routeAvailability(query, [usage], now).available)
   app.get("/profiles/route-availability", async (c) => {
     const provider = c.req.query("provider")
     const model = c.req.query("model")
@@ -14995,9 +14996,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const preservation = resolveCybersecPreservation(c.req.header(CYBERSEC_PRESERVATION_HEADER), cybersecPreservationDefault())
       const pinned = pin === undefined ? undefined : findProfileByIdOrAlias(getEffectiveProfiles(finalConfig.profiles), pin.trim())
       if (!isExactClaudeWireModel(model) || unknownModels.withheld(model) || !normalizeEffort(variant) || requirements.error !== null || preservation.error !== null ||
-        (tier !== undefined && (pin !== undefined || requirements.cvp)) || (pin === undefined ? !unpinnedPool() : !pinned)) {
-        return c.json(routeAvailability(query, [], now))
+        (tier !== undefined && (pin !== undefined || requirements.cvp))) {
+        return c.json(routeAvailability(query, ["unsupported_request"], now))
       }
+      if (pin === undefined ? !unpinnedPool() : !pinned) return c.json(routeAvailability(query, [pin !== undefined ? "no_account" : "pool_routing_off"], now))
       const family = claudeModelFamily(model)
       // Restricted and cvp work's return is judged over the accounts it may reach.
       const returnPool = () => getEffectiveProfiles(finalConfig.profiles).filter(p =>
@@ -15032,84 +15034,103 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }).catch(() => ({ account, store: own, pushed: undefined, evidenceKey: account.id, credential: undefined }))]
       }))
       const checkedAt = Date.now()
-      if (!pinned && !unpinnedPool()) return c.json(routeAvailability(query, [], checkedAt))
+      if (!pinned && !unpinnedPool()) return c.json(routeAvailability(query, ["pool_routing_off"], checkedAt))
       const projection = tier ? loanerTiers.projection("anthropic", tier, checkedAt) : undefined
       const routable = candidates(checkedAt).map(profile => profile.id)
       const weekly = tier || pinned ? undefined : weeklyReserveHolds(routable,
         parseWeeklyReserves(process.env.MERIDIAN_WEEKLY_RESERVE, getSetting("weeklyReserve")).reserves, weeklyUsageReadings, checkedAt)
       const reserves = usageReserves()
       let catalogProbe: (typeof observed)[number] | undefined
-      const eligible = observed.flatMap(candidate => {
+      const reads: PushedUsageRead[] = []
+      const judged = observed.flatMap((candidate): (RouteUsage | RouteUnavailableReason)[] => {
         const { account: { id }, store, pushed, evidenceKey, credential } = candidate
-        if (!routable.includes(id) || weekly?.has(id) || (!pinned && priorityExhaustion.isExhausted(id, family)) || drawsExtraUsageOn(id, evidenceKey) ||
-          typeof credential?.accessToken !== "string" || !credential.accessToken || !Number.isFinite(credential.expiresAt) || credential.expiresAt <= checkedAt ||
-          authLifecycleFor(store.refreshKey)?.firstUnauthedAt !== undefined) return []
+        if (!routable.includes(id)) return ["account_excluded"]
+        if (weekly?.has(id) || (!pinned && priorityExhaustion.isExhausted(id, family)) || drawsExtraUsageOn(id, evidenceKey)) return ["account_held_back"]
+        if (typeof credential?.accessToken !== "string" || !credential.accessToken || !Number.isFinite(credential.expiresAt) || credential.expiresAt <= checkedAt ||
+          authLifecycleFor(store.refreshKey)?.firstUnauthedAt !== undefined) return ["login_unusable"]
         const tokenDigest = createHash("sha256").update(credential.accessToken).digest("hex")
         // A login refused a moment ago is not back because an older reading of it was clean.
         const served = pushed ? { kind: "injected", id: pushed.generation } as const : { kind: "own", id: tokenDigest } as const
-        if ([served, undefined].some(login => claudeSdkOAuthRejections.retryAt(id, login, checkedAt) !== undefined)) return []
+        if ([served, undefined].some(login => claudeSdkOAuthRejections.retryAt(id, login, checkedAt) !== undefined)) return ["login_unusable"]
         const snapshot = peekLastGoodOAuthUsage(evidenceKey, tokenDigest)
-        if (pushed && !tier && (!snapshot || checkedAt - snapshot.fetchedAt > 30_000)) {
-          readPushedUsage(evidenceKey, tokenDigest, checkedAt, () =>
-            fetchOAuthUsageResult({ profileId: evidenceKey, store, force: true, refreshImpl: async () => false }))
-        }
-        if (!snapshot?.extraUsage) return []
+        if (pushed) reads.push({ key: evidenceKey, digest: tokenDigest, run: async () => {
+          await fetchOAuthUsageResult({ profileId: evidenceKey, store, force: true, refreshImpl: async () => false })
+          // One account per question: Anthropic refuses a reader that asks for many at once.
+          return true
+        } })
+        if (snapshot && !snapshot.extraUsage) return ["usage_unconfirmed"]
         const usage = claudeReturnEvidence(model, { now: checkedAt, reading: snapshot,
-          readingFailed: !peekSuccessfulOAuthUsage(evidenceKey, tokenDigest), answeredAt: claudeAnsweredAt.get(id),
+          readingFailed: storedOAuthUsageResult(evidenceKey).failure !== null, answeredAt: claudeAnsweredAt.get(id),
           refusedAt: spentProfiles.get(id)?.at, sdk: rateLimitStore.getAll(id) })
-        if (!usage || !routeAvailability({ provider, model, variant }, [usage], checkedAt).available ||
-            (tier !== "unrestricted" && usageReserveHold(usage.windows, reserves[id], checkedAt))) return []
+        if (typeof usage === "string" || !routeAvailability({ provider, model, variant }, [usage], checkedAt).available) return [usage]
+        if (tier !== "unrestricted" && usageReserveHold(usage.windows, reserves[id], checkedAt)) return ["account_held_back"]
         const catalogUntil = accountModelEffortValidUntil(evidenceKey, query, { now: checkedAt, tokenDigest })
         if (catalogUntil !== undefined) return tier
-          ? projection ? [{ ...usage, validUntil: Math.min(projection.validUntil, catalogUntil, credential.expiresAt) }] : []
+          ? projection ? [{ ...usage, validUntil: Math.min(projection.validUntil, catalogUntil, credential.expiresAt) }] : ["tier_not_published"]
           : [usage]
-        if (!tier && accountModelReadDue(evidenceKey, checkedAt, tokenDigest)) catalogProbe ??= candidate
-        return []
+        if (!accountModelReadDue(evidenceKey, checkedAt, tokenDigest)) return ["model_not_offered"]
+        if (!tier) catalogProbe ??= candidate
+        return ["models_unread"]
       })
-      if (eligible.length === 0 && !returnModelRead && catalogProbe) {
+      const answer = routeAvailability(query, judged.length > 0 ? judged
+        : [returnPool().length === 0 ? "no_account" : routable.length === 0 ? (tier && !projection ? "tier_not_published" : "account_excluded") : "usage_unread"], checkedAt)
+      if (!tier && pushedReadWanted(query, judged, checkedAt)) pushedUsageReads.start("claude", reads)
+      if (!answer.available && !returnModelRead && catalogProbe) {
         const { account, store, evidenceKey } = catalogProbe
         returnModelRead = fetchAccountModels({ cacheKey: evidenceKey, force: true,
           auth: () => resolveDesignAuthHeaders({ designToken: null, profile: account, credentialStore: store }),
         }).then(models => { unknownModels.notice((models ?? []).map(model => model.id)) }).finally(() => { returnModelRead = undefined })
       }
-      return c.json(routeAvailability(query, eligible, checkedAt))
+      return c.json(answer)
     }
     if ((tier && pin !== undefined) || c.req.header(ROUTING_REQUIRE_HEADER) !== undefined) {
-      return c.json(routeAvailability(query, [], now))
+      return c.json(routeAvailability(query, ["unsupported_request"], now))
     }
     const route = tier ? chatGptLoanerRoute(tier, now) : chatGptProfiles?.route(pin, "work")
+    if (route?.kind === "refuse") return c.json(routeAvailability(query, ["account_excluded"], now))
     if ((route?.kind !== "pool" && route?.kind !== "pinned") || !chatGptSource?.isServing() || !chatGptBackend || !chatGptCatalog) {
-      return c.json(routeAvailability(query, [], now))
+      return c.json(routeAvailability(query, ["no_account"], now))
     }
-    const inRoute = (seat: string) => route.kind === "pinned" ? seat === route.seat : !route.excluded.has(seat)
-    const seats = new Map(chatGptSource.seats(model).map(seat => [seat.id, seat]))
-    const pushedPool = chatGptSource.pushedUsagePool?.() ?? { error: null, pool: null }
-    const pushedSeats = new Set((pushedPool.pool?.accounts ?? []).flatMap(account => account.accountUserId ? [account.accountUserId] : []))
-    const current = new Map([...currentCodexUsageEvidence(chatGptSource.usagePool()), ...currentCodexUsageEvidence(pushedPool)])
     const projection = tier ? loanerTiers.projection("openai", tier, now) : undefined
-    const entries = [
-      ...(chatGptUsage?.entries ?? []).filter(entry => !pushedSeats.has(entry.id)),
-      ...(pushedChatGptUsage?.entries ?? []).filter(entry => pushedSeats.has(entry.id)),
-    ]
-    const eligible = entries.flatMap(entry => {
-      const seat = seats.get(entry.id)
-      const evidence = current.get(entry.id)
-      if (evidence?.identityConfirmed !== true || evidence.fetchedAt !== entry.fetchedAt ||
-          entry.plan === null || !seat?.eligible || seat.expiresAt === null || seat.expiresAt <= now ||
-          !inRoute(entry.id) || chatGptProfiles?.loginState(entry.id) !== "authenticated" ||
-          !chatGptBackend.planSeatAvailable(entry.id, model, tier)) return []
-      const catalogUntil = chatGptCatalog.routeValidUntil(model, variant, entry.plan.slug)
-      if (catalogUntil === undefined) return []
-      if (!tier) return [entry]
-      const id = chatGptProfiles?.profileIdFor(entry.id)
-      return id && projection?.order.includes(id)
-        ? [{ ...entry, validUntil: Math.min(projection.validUntil, catalogUntil, seat.expiresAt) }] : []
-    })
-    if (eligible.length === 0 && !tier && [...pushedSeats].some(inRoute)) {
-      void chatGptCatalog.refresh()
-      refreshPushedChatGptUsage(now)
+    if (tier && !projection) return c.json(routeAvailability(query, ["tier_not_published"], now))
+    const seats = new Map(chatGptSource.seats(model).map(seat => [seat.id, seat]))
+    const inTier = (seat: string) => {
+      const id = chatGptProfiles?.profileIdFor(seat)
+      return !projection || (id !== undefined && projection.order.includes(id))
     }
-    return c.json(routeAvailability(query, eligible, now))
+    /** Why no reading could make this seat available now. */
+    const seatClosed = (seat: ChatGptSeatView): RouteUnavailableReason | undefined =>
+      !seat.eligible || seat.expiresAt === null || seat.expiresAt <= now || chatGptProfiles?.loginState(seat.id) !== "authenticated" ? "login_unusable"
+        : (route.kind === "pool" && route.excluded.has(seat.id)) || !inTier(seat.id) ? "account_excluded"
+        : !chatGptBackend.planSeatAvailable(seat.id, model, tier) ? "account_held_back" : undefined
+    const judgeSeat = (seat: ChatGptSeatView, reading: CodexUsageReading | undefined, at: number): RouteUsage | RouteUnavailableReason => {
+      const closed = seatClosed(seat)
+      if (closed) return closed
+      const plan = reading?.usage?.planType ?? seat.planType
+      const catalogUntil = plan ? chatGptCatalog.routeValidUntil(model, variant, plan) : undefined
+      if (plan && catalogUntil === undefined && chatGptCatalog.isCurrent()) return "model_not_offered"
+      const usage = chatGptRouteEvidence({ now: at, reading })
+      if (typeof usage === "string" || !routeAvailability({ provider, model, variant }, [usage], at).available) return usage
+      if (catalogUntil === undefined) return "models_unread"
+      return projection ? { ...usage, validUntil: Math.min(projection.validUntil, catalogUntil, seat.expiresAt ?? 0) } : usage
+    }
+    // A pushed seat may have a lapsed login of its own here; a reading taken with that one says nothing.
+    const own = [...codexUsageReadings(chatGptSource.usagePool())].filter(([seat]) => !seats.get(seat)?.injected)
+    const readings = new Map([...own, ...codexUsageReadings(chatGptSource.pushedUsagePool?.() ?? { error: null, pool: null })])
+    const asked = [...seats.values()].filter(seat => route.kind === "pool" || seat.id === route.seat)
+    const judged = asked.map(seat => judgeSeat(seat, readings.get(seat.id), now))
+    if (!tier && pushedReadWanted(query, judged, now)) {
+      const reads = pushedChatGptReads(id => {
+        const seat = asked.find(candidate => candidate.id === id)
+        return seat !== undefined && seatClosed(seat) === undefined
+      }, (id, reading) => {
+        const at = Date.now()
+        return routeAvailability(query, [judgeSeat(seats.get(id)!, reading, at)], at).available
+      })
+      if (reads.length > 0) void chatGptCatalog.refresh()
+      pushedUsageReads.start("chatgpt", reads)
+    }
+    return c.json(routeAvailability(query, judged, now))
   })
   if (chatGptBackend) {
     chatGptObserved = () => chatGptBackend.observedLimits()

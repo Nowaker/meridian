@@ -114,17 +114,34 @@ export interface CodexUsageDeps {
   now?: number
 }
 
-/** A successful usage observation still bound to the credential currently in the pool. */
-export function currentCodexUsageEvidence({ pool, error }: CodexPoolResult): ReadonlyMap<string, CodexAccountUsage> {
-  const result = new Map<string, CodexAccountUsage>()
+export interface CodexUsageReading {
+  /** The last good reading; null once the credential was refused or named another account. */
+  readonly usage: CodexAccountUsage | null
+  /** Whether a later read of it failed. */
+  readonly failed: boolean
+}
+
+/** What reading each seat with the credential currently in the pool gave; a seat never read with it is absent. */
+export function codexUsageReadings({ pool, error }: CodexPoolResult): ReadonlyMap<string, CodexUsageReading> {
+  const result = new Map<string, CodexUsageReading>()
   if (!pool || error) return result
   for (const seat of pool.accounts) {
     if (!seat.accountUserId) continue
     const key = cacheKey(seat)
-    const current = lastGood.get(key)
-    if (current && !failureRuns.has(key)) result.set(seat.accountUserId, current.usage)
+    const good = lastGood.get(key)
+    const failure = failureRuns.get(key)
+    if (!good && !failure) continue
+    result.set(seat.accountUserId, {
+      usage: good && (!failure || isTransient(failure.reason)) ? good.usage : null,
+      failed: failure !== undefined,
+    })
   }
   return result
+}
+
+/** A successful usage observation still bound to the credential currently in the pool. */
+export function currentCodexUsageEvidence(pool: CodexPoolResult): ReadonlyMap<string, CodexAccountUsage> {
+  return new Map([...codexUsageReadings(pool)].flatMap(([seat, { usage, failed }]) => usage && !failed ? [[seat, usage] as const] : []))
 }
 
 export async function getCodexUsage(deps: CodexUsageDeps = {}): Promise<CodexUsageResponse> {
