@@ -15,7 +15,7 @@ import { InjectedClaudeRefresh, InjectedClaudeAccessRefused, isExplicitClaudeAcc
 import { claudeAuthRefusalOf, ClaudeSdkAuthenticationFailed, ClaudeSdkOAuthRefusal, ClaudeSdkOAuthRejections } from "./claudeSdkOAuthRefusal"
 import { unclassifiedRefusal } from "./unclassifiedRefusal"
 import { errorEnvelope, errorFrame, errorFrameOf, REFUSAL_RECOVERY_CAPABILITY, recoveryFor, recoveryOf, withRecovery, type ErrorShape, type RecoveryReason, type RefusalError, type RefusalRecovery } from "./refusal"
-import { injectedTokenRoutes } from "./injectedTokenRoutes"
+import { injectedTokenRoutes, trustedLoopback } from "./injectedTokenRoutes"
 import { heapDiagnostics } from "./heapDiagnostics"
 import { ensureTokenRouteSecret } from "./tokenRouteSecret"
 import { chatGptSeatBlocksInjection, withInjectedChatGptSeats } from "./chatgpt/injectedSource"
@@ -106,7 +106,7 @@ import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { describeClaudeRenewalNotice, heldClaudeRenewal, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, storedOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekLastGoodOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, type OAuthUsageResult, type OAuthUsageSnapshot } from "./oauthUsage"
+import { fetchOAuthUsage, fetchOAuthUsageResult, storedLocalOAuthUsageResult, storedOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekLastGoodOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, type OAuthUsageResult, type OAuthUsageSnapshot } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { buildProfileCatalog, cachedProfileCatalog, displayClaudeFacts, listChatGptPlaceholders, profileCatalogSchema, type ChatGptCatalogEntry } from "./profileCatalog"
 import { importProfileCatalog } from "./profileCatalogImport"
@@ -284,7 +284,7 @@ import { authKeepaliveTargets, findProfileByIdOrAlias, resolveProfile, unknownPi
 import { CACHE_TTL_HEADER, cacheTtlFromHeader, invalidCacheTtlResponse } from "./cacheTtl"
 import { applyProfileRemove } from "./profileRemove"
 import { adoptedProfiles, followStatus, isFollowEnabled, startFollowPolling, stopFollowPolling, logFollowBanner, FOLLOW_POLL_INTERVAL_MS } from "./followActive"
-import { startFollowUsagePolling, stopFollowUsagePolling } from "./followUsage"
+import { configureFollowUsage, followedUsageAuthority, followUsageInstanceId, getEffectiveFollowUsageFrom, isIndependentFollowUsageEnabled, startFollowUsagePolling, stopFollowUsagePolling } from "./followUsage"
 import { CHATGPT_LOGIN_CALLBACK_PATH, CHATGPT_LOGIN_EXPIRED, createChatGptLogin } from "./chatgpt/login"
 import { createHookDispatcher, HOOK_EVENTS, HOOK_LIMITS, hookTargetLabel, parseHookSettings, resolveHookTargets } from "./hooks"
 import { createOAuthCallbackRegistry, normalizePublicUrl, requestPublicOrigin } from "./oauthCallbacks"
@@ -375,7 +375,7 @@ import {
   retryAfterBodyFields,
   OVERLOADED_RETRY_AFTER_SECONDS,
 } from "./retryAfter"
-import { getSetting, isLowFableUsePercent, loadSettings, LOW_FABLE_USE_PERCENT, resolveFableResetDisplay, setSetting, saveSettings, TELEMETRY_SETTING_LIMITS, type MeridianSettings } from "../settings"
+import { getSetting, isLowFableUsePercent, loadSettings, LOW_FABLE_USE_PERCENT, parseFollowUsageFrom, resolveFableResetDisplay, resolveFollowUsageFrom, setSetting, saveSettings, TELEMETRY_SETTING_LIMITS, type MeridianSettings } from "../settings"
 import { headerSettingsResponse, healthHostname, permitsLocalBrowserWrite } from "../headerSettings"
 import { claudeExecutableSettingsResponse } from "./claudeExecutableSettings"
 import { createClaudeProbeOwner } from "./claudeProbeOwnership"
@@ -2981,7 +2981,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const own = peekOAuthUsage(profileId)
         const events = rateLimitStore.getAll(profileId)
         const observations: WindowObservation[] = [
-          ...[own, peekOAuthUsage(pushedAccountKey(profileId))].flatMap(snapshot => snapshot === undefined ? []
+          ...[own, peekOAuthUsage(pushedAccountKey(profileId), { followedProfileId: profileId, locallyOwned: false })].flatMap(snapshot => snapshot === undefined ? []
             : snapshot.windows.map(w => ({ type: w.type, utilization: w.utilization, resetsAt: w.resetsAt, at: snapshot.fetchedAt }))),
           ...events.map(e => ({ type: e.rateLimitType, utilization: e.utilization, resetsAt: e.resetsAt, at: e.observedAt })),
         ]
@@ -3002,7 +3002,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** An account's windows by the newest reading of any source, its own login's or pushed access's. */
   function newestObservedWindows(profileId: string) {
     const own = peekOAuthUsage(profileId)
-    const pushed = peekOAuthUsage(pushedAccountKey(profileId))
+    const pushed = peekOAuthUsage(pushedAccountKey(profileId), { followedProfileId: profileId, locallyOwned: false })
     return newestClaudeWindows(pushed && (!own || pushed.fetchedAt > own.fetchedAt) ? pushed : own, rateLimitStore.getAll(profileId))
   }
   /** Whether an account's used-up five hours are all that closes it, by what has been observed. */
@@ -3139,7 +3139,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   /** The same for a login whose readings are kept under a key of their own (a pushed one). */
   function drawsExtraUsageOn(profileId: string, readingKey: string): boolean {
-    const reading = peekOAuthUsage(readingKey)
+    const reading = peekOAuthUsage(readingKey, { followedProfileId: profileId, locallyOwned: profileId === readingKey })
     // An assumed reading says something new about the plan only when the week
     // itself was reset; otherwise what the SDK last reported stands.
     const oauth = reading?.resetAssumed && !reading.resetAssumed.windows.includes(WEEKLY_RESERVE_WINDOW) ? undefined : reading
@@ -15125,15 +15125,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // A login refused a moment ago is not back because an older reading of it was clean.
         const served = pushed ? { kind: "injected", id: pushed.generation } as const : { kind: "own", id: tokenDigest } as const
         if ([served, undefined].some(login => claudeSdkOAuthRejections.retryAt(id, login, checkedAt) !== undefined)) return ["login_unusable"]
-        const snapshot = peekLastGoodOAuthUsage(evidenceKey, tokenDigest)
-        if (pushed) reads.push({ key: evidenceKey, digest: tokenDigest, run: async () => {
-          await fetchOAuthUsageResult({ profileId: evidenceKey, store, force: true, refreshImpl: async () => false })
+        const followOptions = { followedProfileId: id, locallyOwned: !pushed }
+        const authority = isIndependentFollowUsageEnabled() ? followedUsageAuthority(id, followOptions) : { kind: "local" as const }
+        const snapshot = authority.kind === "followed" ? authority.snapshot
+          : authority.kind === "covered" ? undefined : peekLastGoodOAuthUsage(evidenceKey, tokenDigest)
+        if (pushed && (authority.kind === "local" || authority.kind === "fallback")) reads.push({ key: evidenceKey, digest: tokenDigest, run: async () => {
+          await fetchOAuthUsageResult({ profileId: evidenceKey, ...followOptions, store, force: true, refreshImpl: async () => false })
           // One account per question: Anthropic refuses a reader that asks for many at once.
           return true
         } })
         if (snapshot && !snapshot.extraUsage) return ["usage_unconfirmed"]
         const usage = claudeReturnEvidence(model, { now: checkedAt, reading: snapshot,
-          readingFailed: storedOAuthUsageResult(evidenceKey).failure !== null, answeredAt: claudeAnsweredAt.get(id),
+          readingFailed: storedOAuthUsageResult(evidenceKey, followOptions).failure !== null, answeredAt: claudeAnsweredAt.get(id),
           refusedAt: spentProfiles.get(id)?.at, sdk: rateLimitStore.getAll(id) })
         if (typeof usage === "string" || !routeAvailability({ provider, model, variant }, [usage], checkedAt).available) return [usage]
         if (tier !== "unrestricted" && usageReserveHold(usage.windows, reserves[id], checkedAt)) return ["account_held_back"]
@@ -15562,6 +15565,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       forcedActiveProfile: liveForced(),
       forcedActiveChatGptProfile: liveForcedSeat(),
       usageReserves: usageReserves(),
+      followUsageFrom: getEffectiveFollowUsageFrom(),
       sessionPlacement: placementSetting(),
       routingStrategy: strategyStatuses(),
       renewalWaitMinutes: renewalWaitMinutes(),
@@ -15590,11 +15594,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       saved: {
         routing: getSetting("routing") ?? null,
         profileOrder: getSetting("profileOrder") ?? null,
+        followUsageFrom: getSetting("followUsageFrom") ?? null,
       },
       envOverride: {
         routing: Boolean(process.env.MERIDIAN_ROUTING),
         profileOrder: Boolean(process.env.MERIDIAN_PROFILE_ORDER),
         sessionPlacement: env("SESSION_PLACEMENT") !== undefined,
+        followUsageFrom: env("FOLLOW_USAGE_FROM") !== undefined,
         renewalWaitMinutes: parseRenewalWaitMinutes(envIntValue("RENEWAL_WAIT_MINUTES")) !== undefined,
       },
       // The variable behind each override, for the page to name beside the
@@ -15618,6 +15624,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers?: unknown
       allowForcingForbiddenProfile?: unknown
       usageReserves?: unknown
+      followUsageFrom?: unknown
       cvpProfileOrder?: unknown
       cvpActiveProfile?: unknown
       cvpManagedExcludedProfiles?: unknown
@@ -15633,6 +15640,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // One form submits routing, order and exclusions together, so a later
     // field failing validation must not leave an earlier one already written.
     const updates: Partial<MeridianSettings> = {}
+    if (Object.hasOwn(body, "followUsageFrom")) {
+      if (!trustedLoopback(c) || c.req.raw.headers.has("cookie")) return c.json({ error: "followUsageFrom requires a direct loopback request without cookies" }, 403)
+      const source = parseFollowUsageFrom(body.followUsageFrom)
+      if (source === undefined) return c.json({ error: "followUsageFrom must be an HTTP(S) origin or null" }, 400)
+      updates.followUsageFrom = source
+    }
     if (body.routing !== undefined) {
       if (typeof body.routing !== "string" || !ROUTING_MODES.includes(body.routing as RoutingMode)) {
         return c.json({ error: `routing must be one of: ${ROUTING_MODES.join(", ")}` }, 400)
@@ -15804,7 +15817,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         ? { version: 1, observedAt: evidence.observedAt, reasons: Object.fromEntries(evidence.reasons) }
         : undefined
     }
-    if (Object.keys(updates).length > 0) saveSettings(updates)
+    if (Object.keys(updates).length > 0) {
+      const saved = saveSettings(updates)
+      if (updates.followUsageFrom !== undefined) {
+        configureFollowUsage({ source: resolveFollowUsageFrom(saved), ownOrigin: new URL(c.req.url).origin, instanceId: followUsageInstanceId })
+        startFollowUsagePolling()
+      }
+    }
     if (replacesEvidence) managedExclusionEvidence = evidence
     // It opens an account, so only a same-origin writer sets it; like the
     // limits it never fails the write that carries it.
@@ -17519,6 +17538,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!known) return undefined
     return {
       profileId: pushedAccountKey(account.id),
+      followedProfileId: account.id,
+      locallyOwned: false,
       store: injection ? pushedClaudeStore(injection) : undefined,
       refreshImpl: async () => false,
     }
@@ -17526,9 +17547,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   async function readClaudeUsageNow(target: ClaudeRefreshTarget) {
     const pushed = target.singleAccount ? undefined : await claudeAllowanceAccess(target.account)
+    const usageAuthority = followedUsageAuthority(target.id, { locallyOwned: !pushed })
     const onFreshSnapshot = (snapshot: OAuthUsageSnapshot, observedAt: number) => reconcileQuotaUsage(target.id, snapshot, observedAt)
     const result = pushed
-      ? pushed.store ? await fetchOAuthUsageResult({ ...pushed, force: true, onFreshSnapshot }) : { ...storedOAuthUsageResult(pushed.profileId), snapshot: null, error: "no_token" as const }
+      ? pushed.store ? await fetchOAuthUsageResult({ ...pushed, force: true, onFreshSnapshot }) : storedOAuthUsageResult(pushed.profileId, pushed)
       : await fetchOAuthUsageResult({
           profileId: target.singleAccount ? undefined : target.id,
           claudeConfigDir: target.account.env.CLAUDE_CONFIG_DIR,
@@ -17537,13 +17559,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         })
     const fresh = result.snapshot !== null && result.snapshot.stale !== true
     // The reading has ended every bench it may; one that is left keeps the refusals behind it.
-    if (fresh && !priorityExhaustion.isBenched(target.id)) clearResetProfileHealth(target.id, openedWindowTypes(result.snapshot!.windows))
+    if (fresh && !(isIndependentFollowUsageEnabled() && usageAuthority.kind === "followed") && !priorityExhaustion.isBenched(target.id)) clearResetProfileHealth(target.id, openedWindowTypes(result.snapshot!.windows))
     claudeLog("usage.refresh_requested", { profile: target.id, refreshed: fresh, error: result.error })
     const read = { fresh, error: result.error, failureReason: result.failure?.reason ?? null, hadReading: (result.snapshot ?? result.lastGood) !== null }
     return {
       refreshed: fresh,
       state: usageReadState(read) as RefreshPartState,
-      note: pushed && !pushed.store ? "The access pushed for this account has run out, so its usage could not be read." : claudeRefreshNote(read),
+      note: pushed && !pushed.store && !result.snapshot ? "The access pushed for this account has run out, so its usage could not be read." : claudeRefreshNote(read),
       usage: { ...toUsageEntry(result), spent: spentProfiles.get(target.id) ?? null },
     }
   }
@@ -19595,14 +19617,27 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // meaning exactly — set when there was nothing fresh AND no recent-enough
   // reading to stand in — so a consumer ignoring the new fields is unaffected.
   /** The reading taken with pushed access where it is the newer one, or the only one. Read only when somebody asked for it. */
-  function newerUsage(own: OAuthUsageResult, profileId: string): OAuthUsageResult {
-    const pushed = storedOAuthUsageResult(pushedAccountKey(profileId))
+  function newerUsage(own: OAuthUsageResult, profileId: string, cachedLocalOnly = false): OAuthUsageResult {
+    const pushed = cachedLocalOnly ? storedLocalOAuthUsageResult(pushedAccountKey(profileId))
+      : storedOAuthUsageResult(pushedAccountKey(profileId), { followedProfileId: profileId, locallyOwned: false })
     const at = (own.snapshot ?? own.lastGood)?.fetchedAt ?? Number.NEGATIVE_INFINITY
     return pushed.snapshot && pushed.snapshot.fetchedAt > at && injectedTokens.claude(profileId).state !== "missing" ? pushed : own
   }
 
   app.get("/v1/usage/quota/all", async (c) => {
     const profilesList = getEffectiveProfiles(finalConfig.profiles)
+    if (c.req.query("cached") === "1") {
+      const profiles = profilesList.length > 0 ? profilesList : [{ id: "default", type: "claude-max" }]
+      return c.json({
+        instanceId: followUsageInstanceId,
+        profiles: profiles.map(profile => ({
+          id: profile.id,
+          type: profile.type ?? "claude-max",
+          ...toUsageEntry(newerUsage(storedLocalOAuthUsageResult(profile.id), profile.id, true)),
+        })),
+        asOf: Date.now(),
+      }, 200, { "Cache-Control": "no-store" })
+    }
     const activeId = resolveActiveProfileId(profilesList.map(p => p.id)) || finalConfig.defaultProfile || profilesList[0]?.id || null
     // A profile's usage reserve as its card draws it, judged on the readings
     // dispatch judges it on: a card must not call a profile available that
@@ -20223,6 +20258,8 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     // Armed here, not before serve(), because the self-follow guard needs the
     // port actually bound — the configured one may be 0.
     startFollowPolling({ host: finalConfig.host, port })
+    const host = finalConfig.host.includes(":") && !finalConfig.host.startsWith("[") ? `[${finalConfig.host}]` : finalConfig.host
+    configureFollowUsage({ source: resolveFollowUsageFrom(loadSettings()), ownOrigin: `http://${host}:${port}`, instanceId: followUsageInstanceId })
     startFollowUsagePolling()
     logFollowBanner(getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing")))
     if (!finalConfig.silent) {

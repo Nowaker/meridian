@@ -8,20 +8,10 @@
  * while the first kept fetching normally. The loser has no way to tell that
  * apart from a broken account by looking at its own result.
  *
- * So a follower does not ask Anthropic at all. It reads the figures the
- * instance it already follows has ALREADY paid for, over the same loopback
- * connection it uses for the active profile, and reports them as its own.
- * One poll covers every profile, so the cost to the followed instance is one
- * cached read per interval no matter how many accounts exist.
- *
- * This is deliberately not a general cache-sharing mechanism: it is on only
- * under MERIDIAN_FOLLOW_ACTIVE, which already declares "that instance is the
- * authority and I am the copy".
- *
- * Degradation matches followActive.ts: the poll is background, the request
- * path never waits on it, and a follower with no followed figures falls
- * straight through to its own credential read. Being unable to reach the
- * followed instance must not be worse than not following at all.
+ * Independent followers use the peer's cache only. During an outage, local
+ * usage reads resume gradually. The legacy active-profile follower keeps its
+ * original fetch and fallback behavior. Neither mode waits on a peer poll in
+ * the request path.
  *
  * Leaf module — no imports from server.ts, session/ or profiles.ts. The
  * oauthUsage import is types-only, so there is no runtime cycle with the
@@ -29,7 +19,9 @@
  */
 
 import { followTarget } from "./followActive"
+import { randomUUID } from "node:crypto"
 import { claudeLog } from "../logger"
+import { parseFollowUsageFrom } from "../settings"
 import type { OAuthBankedResets, OAuthExtraUsageInfo, OAuthUsageSnapshot, OAuthUsageWindow, ResetAssumed } from "./oauthUsage"
 
 /**
@@ -74,6 +66,109 @@ interface FollowedUsage {
 let followed: FollowedUsage | undefined
 let timer: ReturnType<typeof setInterval> | undefined
 let generation = 0
+let polling = false
+
+export const followUsageInstanceId = randomUUID()
+
+interface IndependentSource {
+  origin: string
+  instanceId: string
+  availableAt: number
+  covered?: Set<string>
+  snapshots: Map<string, OAuthUsageSnapshot>
+  inFlight?: AbortController
+  unsupported?: boolean
+}
+
+let independent: IndependentSource | undefined
+let configuredOrigin: string | null = null
+let configuredInstanceId: string | undefined
+let configuredIsOwnOrigin = false
+let selfPeer = false
+let fallbackInFlight = false
+let nextFallbackAt = 0
+const fallbackWaiters = new Map<string, number>()
+const fallbackCadence = 30_000 + Math.floor(Math.random() * 15_000)
+
+export function configureFollowUsage({ source, ownOrigin, instanceId }: {
+  source: string | null
+  ownOrigin: string
+  instanceId: string
+}): void {
+  source = parseFollowUsageFrom(source) ?? null
+  const own = source !== null && source === parseFollowUsageFrom(ownOrigin)
+  if (source === configuredOrigin && instanceId === configuredInstanceId && own === configuredIsOwnOrigin) return
+  const previous = configuredOrigin
+  configuredOrigin = source
+  configuredInstanceId = instanceId
+  configuredIsOwnOrigin = own
+  if (!source && !previous) return
+  generation++
+  independent?.inFlight?.abort()
+  followed = undefined
+  fallbackWaiters.clear()
+  selfPeer = own
+  independent = source && !own
+    ? { origin: source, instanceId, availableAt: Date.now(), snapshots: new Map() }
+    : undefined
+  if (own) claudeLog("follow_usage.self", { url: source })
+  if (polling && (source || previous)) {
+    if (timer) clearInterval(timer)
+    timer = undefined
+    startFollowUsagePolling()
+  }
+}
+
+export function isIndependentFollowUsageEnabled(): boolean {
+  return independent !== undefined
+}
+
+export function getEffectiveFollowUsageFrom(): string | null {
+  return independent?.origin ?? null
+}
+
+type FollowedUsageAuthority =
+  | { kind: "followed"; snapshot: OAuthUsageSnapshot }
+  | { kind: "covered" }
+  | { kind: "local" }
+  | { kind: "fallback" }
+
+export function followedUsageAuthority(profileId: string, { locallyOwned = true } = {}): FollowedUsageAuthority {
+  const source = independent
+  if (!source) {
+    const snapshot = followedUsageSnapshot(profileId)
+    return snapshot ? { kind: "followed", snapshot } : { kind: "local" }
+  }
+  if (locallyOwned && source.covered && !source.covered.has(profileId)) return { kind: "local" }
+  const now = Date.now()
+  if (now - source.availableAt >= FOLLOW_USAGE_MAX_AGE_MS) return { kind: "fallback" }
+  const snapshot = source.snapshots.get(profileId)
+  if (!snapshot) return { kind: "covered" }
+  return {
+    kind: "followed",
+    snapshot: !snapshot.stale && (now - source.availableAt > FOLLOW_USAGE_STALE_AFTER_MS || now - snapshot.fetchedAt > FOLLOW_USAGE_STALE_AFTER_MS || snapshot.fetchedAt > now)
+      ? { ...snapshot, stale: true }
+      : snapshot,
+  }
+}
+
+export function acquireFollowUsageFallback(profileId: string, identity?: { locallyOwned?: boolean }): (() => void) | undefined {
+  const now = Date.now()
+  if (followedUsageAuthority(profileId, identity).kind !== "fallback") return undefined
+  for (const [id, lastRequestedAt] of fallbackWaiters) {
+    if (now - lastRequestedAt > 2 * FOLLOW_USAGE_POLL_INTERVAL_MS) fallbackWaiters.delete(id)
+  }
+  fallbackWaiters.set(profileId, now)
+  if (fallbackInFlight || now < nextFallbackAt || fallbackWaiters.keys().next().value !== profileId) return undefined
+  fallbackWaiters.delete(profileId)
+  fallbackInFlight = true
+  nextFallbackAt = now + fallbackCadence
+  let released = false
+  return () => {
+    if (!released) fallbackInFlight = false
+    released = true
+  }
+}
 
 function asFiniteOrNull(raw: unknown): number | null {
   return typeof raw === "number" && Number.isFinite(raw) ? raw : null
@@ -177,6 +272,11 @@ export function readFollowedUsage(body: unknown): Map<string, OAuthUsageSnapshot
  * the id the quota routes report, so the unscoped account is `default`.
  */
 export function followedUsageSnapshot(profileId: string): OAuthUsageSnapshot | undefined {
+  if (independent) {
+    const authority = followedUsageAuthority(profileId)
+    return authority.kind === "followed" ? authority.snapshot : undefined
+  }
+  if (selfPeer) return undefined
   if (!followed || !followTarget()) return undefined
   const age = Date.now() - followed.fetchedAt
   if (age > FOLLOW_USAGE_MAX_AGE_MS) return undefined
@@ -187,6 +287,8 @@ export function followedUsageSnapshot(profileId: string): OAuthUsageSnapshot | u
 
 /** One poll of the followed instance's usage. Never throws. */
 export async function pollFollowedUsage(): Promise<void> {
+  if (independent) return pollIndependentUsage(independent)
+  if (selfPeer) return
   const target = followTarget()
   if (!target) return
   const started = generation
@@ -215,16 +317,82 @@ export async function pollFollowedUsage(): Promise<void> {
   }
 }
 
+async function pollIndependentUsage(source: IndependentSource): Promise<void> {
+  if (source.inFlight || source.unsupported) return
+  const controller = new AbortController()
+  source.inFlight = controller
+  try {
+    const response = await fetch(`${source.origin}/v1/usage/quota/all?cached=1`, {
+      headers: { Accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(FOLLOW_USAGE_FETCH_TIMEOUT_MS)]),
+    })
+    if (!response.ok) {
+      claudeLog("follow_usage.upstream_error", { url: source.origin, status: response.status })
+      return
+    }
+    const body: unknown = await response.json()
+    if (independent !== source || controller.signal.aborted || !body || typeof body !== "object") return
+    if ("instanceId" in body && body.instanceId === source.instanceId) {
+      selfPeer = true
+      independent = undefined
+      if (timer) clearInterval(timer)
+      timer = undefined
+      claudeLog("follow_usage.self", { url: source.origin })
+      return
+    }
+    if (!("instanceId" in body) || typeof body.instanceId !== "string" || !body.instanceId) {
+      if ("profiles" in body && Array.isArray(body.profiles)) {
+        source.unsupported = true
+        if (timer) clearInterval(timer)
+        timer = undefined
+        claudeLog("follow_usage.unsupported_peer", { url: source.origin })
+      }
+      return
+    }
+    if (!("profiles" in body) || !Array.isArray(body.profiles)) return
+    const covered = new Set<string>()
+    const usable: unknown[] = []
+    for (const entry of body.profiles as unknown[]) {
+      if (!entry || typeof entry !== "object" || !("id" in entry) || typeof entry.id !== "string" || !entry.id) return
+      covered.add(entry.id)
+      if ("fetchedAt" in entry && typeof entry.fetchedAt === "number" && Number.isFinite(entry.fetchedAt) && entry.fetchedAt > 0) {
+        usable.push(entry.fetchedAt > Date.now() ? { ...entry, stale: true } : entry)
+      }
+    }
+    const snapshots = readFollowedUsage({ profiles: usable })
+    for (const id of covered) {
+      const previous = source.snapshots.get(id)
+      const next = snapshots.get(id)
+      if (previous && (!next || next.fetchedAt < previous.fetchedAt || (previous.stale && next.fetchedAt === previous.fetchedAt))) {
+        snapshots.set(id, { ...previous, stale: true })
+      }
+    }
+    if (Date.now() - source.availableAt >= FOLLOW_USAGE_MAX_AGE_MS) fallbackWaiters.clear()
+    source.covered = covered
+    source.snapshots = snapshots
+    source.availableAt = Date.now()
+  } catch (err) {
+    if (!controller.signal.aborted) claudeLog("follow_usage.fetch_failed", { url: source.origin, error: err instanceof Error ? err.message : String(err) })
+  } finally {
+    if (source.inFlight === controller) source.inFlight = undefined
+  }
+}
+
 /** Start background polling. No-op when not following. */
 export function startFollowUsagePolling(): void {
-  if (timer || !followTarget()) return
+  polling = true
+  if (timer || selfPeer || independent?.unsupported || (!independent && !followTarget())) return
   void pollFollowedUsage()
   timer = setInterval(() => void pollFollowedUsage(), FOLLOW_USAGE_POLL_INTERVAL_MS)
   timer.unref?.()
 }
 
 export function stopFollowUsagePolling(): void {
+  polling = false
   generation++
+  independent?.inFlight?.abort()
+  if (independent) independent.inFlight = undefined
   if (!timer) return
   clearInterval(timer)
   timer = undefined
@@ -234,6 +402,14 @@ export function stopFollowUsagePolling(): void {
 export function resetFollowedUsage(): void {
   stopFollowUsagePolling()
   followed = undefined
+  independent = undefined
+  configuredOrigin = null
+  configuredInstanceId = undefined
+  configuredIsOwnOrigin = false
+  selfPeer = false
+  fallbackInFlight = false
+  nextFallbackAt = 0
+  fallbackWaiters.clear()
 }
 
 /** Test-only — seed followed figures without a network round trip. */

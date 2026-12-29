@@ -25,7 +25,7 @@ interface EnvSourceBody { name: string; value: string | null; secret: boolean }
 interface RoutingSettingsResponse {
   routing: string
   profileOrder: string[]
-  saved: { routing: string | null; profileOrder: string[] | null }
+  saved: { routing: string | null; profileOrder: string[] | null; followUsageFrom: string | null }
   envOverride: { routing: boolean; profileOrder: boolean }
   envSources: { routing: EnvSourceBody | null; profileOrder: EnvSourceBody | null }
 }
@@ -72,13 +72,13 @@ describe("routing settings route", () => {
     const body = await get()
     expect(body.routing).toBe("sticky")
     expect(body.profileOrder).toEqual(["personal", "work"])
-    expect(body.saved).toEqual({ routing: "sticky", profileOrder: ["personal", "work"] })
+    expect(body.saved).toEqual({ routing: "sticky", profileOrder: ["personal", "work"], followUsageFrom: null })
     expect(body.envSources).toEqual({ routing: null, profileOrder: null })
   })
 
   it("reports nothing saved as null", async () => {
     const body = await get()
-    expect(body.saved).toEqual({ routing: null, profileOrder: null })
+    expect(body.saved).toEqual({ routing: null, profileOrder: null, followUsageFrom: null })
   })
 
   it("names MERIDIAN_ROUTING and its value beside the saved mode it outranks", async () => {
