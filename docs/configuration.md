@@ -1403,7 +1403,7 @@ The request line says what happened with `pull=`:
 | `replay:off` | `sessionPull` is false, or `MERIDIAN_SESSION_PULL=0` |
 | `replay:peer-unknown`, `replay:no-secret` | The header names no HTTPS origin on this Meridian's peer list, or this Meridian holds no secret |
 | `replay:no-session`, `replay:side-call`, `replay:subagent` | Not a conversation's own turn with a valid session id |
-| `replay:local-current` | This Meridian's own copy is one the request continues cleanly: nothing to pull |
+| `replay:local-current` | This Meridian's own copy is one the request continues cleanly: nothing to pull, or the pull is not used |
 | `replay:local-route`, `replay:local-mapping` | This Meridian's own copy is not one mapping on one account, the one its route names |
 | `replay:account-not-home` | The bundle is of another account than the one the conversation lives on here |
 | `replay:peer-slow`, `replay:peer-failed`, `replay:peer-refused` | The other Meridian took longer than 2 seconds, failed, or does not hold the conversation (or is answering a turn of it) |
@@ -1411,7 +1411,8 @@ The request line says what happened with `pull=`:
 | `replay:session-mismatch`, `replay:lineage` | The bundle is of another session, or this request does not continue its history |
 | `replay:account-missing`, `replay:account-unproven`, `replay:account-unavailable` | This Meridian does not serve that account, cannot prove it is the same login (no UUID known on both sides, or one differs), or cannot use it now |
 | `replay:other-account` | The turn ran on another account after the bundle's account refused it |
-| `replay:path`, `replay:local-newer`, `replay:local-changed`, `replay:unwritable`, `replay:store` | The transcript could not be put where Claude Code reads it, this Meridian holds more of the conversation than the bundle, its own copy changed meanwhile, or the mapping could not be published |
+| `replay:local-newer`, `replay:local-changed` | This Meridian holds more of the conversation than the bundle, or its own copy changed meanwhile |
+| `replay:path`, `replay:exists`, `replay:unwritable`, `replay:store` | The transcript could not be put where Claude Code reads it (it is always written under a new session id, never over or into a file of this Meridian's own), or the mapping could not be published |
 
 ### Stopping a turn
 

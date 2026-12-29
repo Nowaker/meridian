@@ -42,7 +42,7 @@ const { setSessionStoreDir, lookupSharedSession } = await import("../proxy/sessi
 const { computeLineageHash, computeMessageHashes, computeMessageBlockHashes } = await import("../proxy/session/lineage")
 const transfer = await import("../proxy/sessionTransfer")
 const {
-  SESSION_FROM_HEADER, checkSessionBundle, claudeProjectDirName, decodeSessionBundle, encodeSessionBundle, exportSessionBundle, transcriptPath, writeTranscriptFile,
+  SESSION_FROM_HEADER, checkSessionBundle, claudeProjectDirName, createTranscriptFile, decodeSessionBundle, encodeSessionBundle, exportSessionBundle, transcriptPath,
 } = transfer
 const { rememberOrganization } = await import("../proxy/organizationName")
 const { Hono } = await import("hono")
@@ -50,6 +50,7 @@ const { httpSessionBundleSource, sessionTransferRoute, SessionPullRefusal } = aw
 const { bearerSecret, readSessionTransferSecrets, sessionTransferSecretMatches } = await import("../proxy/sessionTransferSecret")
 const { CacheKeepaliveScheduler } = await import("../proxy/cacheKeepalive")
 const { configPath } = await import("../configDir")
+const { openCodePrimaryAgentContextHash } = await import("../proxy/adapters/opencodeAgentContext")
 const bearer = (secret: string) => ({ authorization: `Bearer ${secret}` })
 type SessionBundle = import("../proxy/sessionTransfer").SessionBundle
 type SessionBundleSource = import("../proxy/sessionTransfer").SessionBundleSource
@@ -70,7 +71,7 @@ beforeEach(() => { root = mkdtempSync(join(tmpdir(), "meridian-transfer-")) })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 /** A peer's mapping after one turn of `[first]` answered `one`, its transcript on disk. */
-function peerSession(history: Message[] = [user("first")], transcript = TRANSCRIPT): StoredSession {
+function peerSession(history: Message[] = [user("first")], transcript = TRANSCRIPT, overrides: Partial<StoredSession> = {}): StoredSession {
   const locator = { sessionId: CLAUDE_SESSION, configDir: join(root, "peer-config"), projectDir: join(root, "peer-project") }
   mkdirSync(locator.projectDir, { recursive: true })
   const path = transcriptPath(locator)!
@@ -81,6 +82,7 @@ function peerSession(history: Message[] = [user("first")], transcript = TRANSCRI
     lineageHash: computeLineageHash(history as any), messageHashes: computeMessageHashes(history as any),
     messageBlockHashes: computeMessageBlockHashes(history as any), sdkMessageUuids: [null, REPLY_UUID],
     currentTranscript: locator,
+    ...overrides,
   }
 }
 
@@ -112,21 +114,20 @@ describe("where Claude Code keeps a transcript", () => {
 })
 
 describe("writing a pulled transcript", () => {
-  it("creates it through a temporary file, readable only by this user", () => {
+  it("creates it whole, readable only by this user, and leaves no temporary file", () => {
     const path = join(root, "projects", "p", `${CLAUDE_SESSION}.jsonl`)
-    expect(writeTranscriptFile(path, Buffer.from(TRANSCRIPT))).toBe("created")
+    expect(createTranscriptFile(path, Buffer.from(TRANSCRIPT))).toBe("created")
     expect(readFileSync(path, "utf8")).toBe(TRANSCRIPT)
     expect(statSync(path).mode & 0o777).toBe(0o600)
     expect(readdirSync(dirname(path))).toEqual([`${CLAUDE_SESSION}.jsonl`])
   })
 
-  it("replaces a file only with a transcript that extends it, never one of this Meridian's own it lacks", () => {
+  it("never writes over a file already there", () => {
     const path = join(root, `${CLAUDE_SESSION}.jsonl`)
-    writeFileSync(path, TRANSCRIPT)
-    expect(writeTranscriptFile(path, Buffer.from(TRANSCRIPT))).toBe("unchanged")
-    expect(writeTranscriptFile(path, Buffer.from(`${TRANSCRIPT}{"later":1}\n`))).toBe("extended")
-    expect(writeTranscriptFile(path, Buffer.from(TRANSCRIPT))).toBe("local-newer")
-    expect(readFileSync(path, "utf8")).toBe(`${TRANSCRIPT}{"later":1}\n`)
+    writeFileSync(path, "own\n")
+    expect(createTranscriptFile(path, Buffer.from(TRANSCRIPT))).toBe("exists")
+    expect(readFileSync(path, "utf8")).toBe("own\n")
+    expect(readdirSync(root)).toEqual([`${CLAUDE_SESSION}.jsonl`])
   })
 })
 
@@ -287,6 +288,11 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     expect({ status: response.status, error: body.error?.message }).toEqual({ status: 200, error: undefined })
     return queries.at(-1)!
   }
+  /** The transcripts in an account's project folder whose content is the peer's. */
+  const installedTranscripts = (account: string, cwd: string): string[] => {
+    const dir = dirname(transcriptPath({ sessionId: CLAUDE_SESSION, configDir: configDir(account), projectDir: cwd })!)
+    return existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith(".jsonl")).map(name => readFileSync(join(dir, name), "utf8")) : []
+  }
   const requestLine = (): string | undefined => logSpy.mock.calls.map((call: unknown[]) => String(call[0]))
     .filter((line: string) => line.includes("adapter=") && line.includes("msgCount=")).at(-1)
   const pullField = (): string | undefined => requestLine()?.match(/ pull=(\S+)/)?.[1]
@@ -300,9 +306,8 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     expect(query.configDir).toBe(configDir("acct2"))
     // Resumed through Meridian's managed fork of the pulled session, as every resume is.
     expect(query.resume).toBeDefined()
-    expect(requestLine()).toContain(`lineage=continuation session=${CLAUDE_SESSION.slice(0, 8)} pull=resumed`)
-    const installed = transcriptPath({ sessionId: CLAUDE_SESSION, configDir: configDir("acct2"), projectDir: query.cwd })!
-    expect(readFileSync(installed, "utf8").startsWith(TRANSCRIPT)).toBe(true)
+    expect(requestLine()).toMatch(/ lineage=continuation session=[0-9a-f]{8} pull=resumed /)
+    expect(installedTranscripts("acct2", query.cwd!)).toEqual([TRANSCRIPT])
     expect(lookupSharedSession("acct2:ses_moved")).toBeDefined()
     expect(lookupSharedSession("acct1:ses_moved")).toBeUndefined()
   })
@@ -329,7 +334,10 @@ describe("a request for a session that moved here (opencode, active+priority)", 
   // The way back: the conversation ran here on acct1, moved, took a turn on
   // the other Meridian (`elsewhere`), and returns. This copy lacks that turn.
   const back = [user("first"), assistant("ok"), user("second"), assistant("elsewhere"), user("third")]
-  const peerAfterMove = () => fromPeer({ "acct1:ses_moved": peerSession([user("first"), assistant("ok"), user("second")]) })
+  // As the peer published it: under the same primary agent the signed turns name.
+  const peerAfterMove = () => fromPeer({ "acct1:ses_moved": peerSession([user("first"), assistant("ok"), user("second")], undefined, {
+    resumeContextHash: openCodePrimaryAgentContextHash("primary", "build"),
+  }) })
 
   it("replaces its own older copy with the pulled one when the conversation comes back", async () => {
     const app = start()
@@ -340,7 +348,7 @@ describe("a request for a session that moved here (opencode, active+priority)", 
 
     expect(asked).toHaveLength(1)
     expect(query.configDir).toBe(configDir("acct1"))
-    expect(requestLine()).toContain(`lineage=continuation session=${CLAUDE_SESSION.slice(0, 8)} pull=resumed`)
+    expect(requestLine()).toMatch(/ lineage=continuation session=[0-9a-f]{8} pull=resumed /)
     expect(requestLine()).not.toContain("replay=")
   })
 
@@ -350,6 +358,8 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     source = peerAfterMove()
     await send(app, back, { ...signed("m2", 2_000), [SESSION_FROM_HEADER]: PEER })
     expect(pullField()).toBe("resumed")
+    expect(requestLine()).toMatch(/ lineage=continuation session=[0-9a-f]{8} pull=resumed /)
+    expect(requestLine()).not.toContain("replay=")
 
     const next = await send(app, [...back, assistant("ok"), user("fourth")], signed("m3", 3_000))
 
@@ -371,6 +381,34 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     // would have been without the pull.
     await send(app, back, signed("m3", 3_000))
     expect(requestLine()).not.toContain("pull=")
+  })
+
+  it("resumes its own old transcript untouched after a return whose turn failed, once the user undoes to before it", async () => {
+    const app = start()
+    const first = await send(app, [user("first")], signed("m1", 1_000))
+    const oldSession = lookupSharedSession("acct1:ses_moved")!.claudeSessionId
+    const oldFile = transcriptPath({ sessionId: oldSession, configDir: configDir("acct1"), projectDir: first.cwd })!
+    mkdirSync(dirname(oldFile), { recursive: true })
+    writeFileSync(oldFile, '{"turn":"first"}\n')
+
+    // Return, and the turn fails after the install.
+    source = peerAfterMove()
+    failNext = true
+    await (await post(app, back, { ...signed("m2", 2_000), [SESSION_FROM_HEADER]: PEER })).text()
+    expect(pullField()).toBe("resumed")
+
+    // Undo to the old point, then the next turn: no header, the history as it was.
+    const undone = await send(app, [user("first"), assistant("ok"), user("again")], signed("m3", 3_000))
+
+    // Whichever copy holds the conversation now, the turn never continues
+    // over the undone steps: its own old transcript was never written to,
+    // and the pulled copy, if it stayed, resumes only up to the undo point.
+    expect(undone.resume).toBeDefined()
+    expect(readFileSync(oldFile, "utf8")).toBe('{"turn":"first"}\n')
+    const line = requestLine()!
+    const resumedOld = line.includes(`lineage=continuation session=${oldSession.slice(0, 8)} `)
+    const undoneToTheMessage = line.includes(` lineage=undo session=`) && line.includes(` rollback=${REPLY_UUID.slice(0, 8)}`)
+    expect({ resumedOld, undoneToTheMessage, line }).toMatchObject(resumedOld ? { resumedOld: true } : { undoneToTheMessage: true })
   })
 
   const routingApi = (app: { fetch: (r: Request) => Response | Promise<Response> }, method: string, body?: unknown) => app.fetch(new Request("http://localhost/settings/api/routing", {
@@ -446,20 +484,19 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     expect(pullField()).toBe("replay:peer-slow")
   })
 
-  it("keeps a transcript of this Meridian's own that the pulled one does not contain", async () => {
+  it("never changes a transcript file of this Meridian's own: the pulled one gets a name of its own", async () => {
     source = fromPeer({ "acct2:ses_moved": peerSession() })
     const app = start()
     const probe = await send(app, [user("probe")], { "x-opencode-session": "ses_probe" })
-    const target = transcriptPath({ sessionId: CLAUDE_SESSION, configDir: configDir("acct2"), projectDir: probe.cwd })!
-    mkdirSync(dirname(target), { recursive: true })
-    writeFileSync(target, '{"own":"newer"}\n')
+    const own = transcriptPath({ sessionId: CLAUDE_SESSION, configDir: configDir("acct2"), projectDir: probe.cwd })!
+    mkdirSync(dirname(own), { recursive: true })
+    writeFileSync(own, '{"own":"transcript"}\n')
 
-    const query = await send(app, turn, { [SESSION_FROM_HEADER]: PEER })
+    await send(app, turn, { [SESSION_FROM_HEADER]: PEER })
 
-    expect(query.resume).toBeUndefined()
-    expect(pullField()).toBe("replay:local-newer")
-    expect(readFileSync(target, "utf8")).toBe('{"own":"newer"}\n')
-    expect(existsSync(target)).toBe(true)
+    expect(pullField()).toBe("resumed")
+    expect(readFileSync(own, "utf8")).toBe('{"own":"transcript"}\n')
+    expect(installedTranscripts("acct2", probe.cwd!).sort()).toEqual([TRANSCRIPT, '{"own":"transcript"}\n'].sort())
   })
 })
 

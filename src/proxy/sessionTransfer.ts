@@ -13,7 +13,7 @@
  * paths, and the account by profile id and identity. Never a login or token.
  */
 import { randomBytes } from "node:crypto"
-import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { linkSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { z } from "zod"
 import type { SessionState } from "./session/lineage"
@@ -263,31 +263,24 @@ export function sessionStateOf(mapping: BundledMapping | StoredSession): Session
   }
 }
 
-/** `created`: no file was there; `extended`: the bundle's transcript continued the one that was. */
-export type TranscriptWrite = "created" | "extended" | "unchanged" | "local-newer" | "unwritable"
-
 /**
- * Put a transcript where Claude Code reads it: through a temporary file in the
- * same directory and a rename, so a reader sees the old file or the new one.
- * A file already there is replaced only when the new transcript extends it; a
- * transcript of this Meridian's own that the bundle does not contain stays.
+ * Put a pulled transcript where Claude Code reads it, under a session id of
+ * its own: created through a temporary file and a link, so a reader sees no
+ * file or the whole one, and never over a file already there. A copy resumes
+ * byte for byte under another name (measured with Claude Code 2.1.354): the
+ * id names the file, and the prompt Claude Code sends does not contain it.
  */
-export function writeTranscriptFile(path: string, transcript: Buffer): TranscriptWrite {
-  let existing: Buffer | undefined
-  try { existing = readFileSync(path) } catch { existing = undefined }
-  if (existing !== undefined) {
-    if (existing.equals(transcript)) return "unchanged"
-    if (existing.byteLength > transcript.byteLength || !transcript.subarray(0, existing.byteLength).equals(existing)) return "local-newer"
-  }
+export function createTranscriptFile(path: string, transcript: Buffer): "created" | "exists" | "unwritable" {
   const temporary = join(dirname(path), `.${randomBytes(8).toString("hex")}.transfer.tmp`)
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     writeFileSync(temporary, transcript, { mode: 0o600, flag: "wx" })
-    renameSync(temporary, path)
-    return existing === undefined ? "created" : "extended"
-  } catch {
+    linkSync(temporary, path)
+    return "created"
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EEXIST" ? "exists" : "unwritable"
+  } finally {
     try { unlinkSync(temporary) } catch { /* never created */ }
-    return "unwritable"
   }
 }
 
