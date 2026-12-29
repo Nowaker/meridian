@@ -16,6 +16,16 @@ test("catalog parsing keeps only version 1 identity and plan fields", () => {
   expect(profileCatalogSchema.safeParse({ ...input, version: 2 }).success).toBe(false)
 })
 
+test("catalog accepts optional aliases but rejects non-string alias entries", () => {
+  const catalog = buildProfileCatalog({ claude: [], chatgpt: [] })
+  const seat = { name: "work-gpt", accountUserId: "acct-user" }
+
+  const valid = { ...catalog, chatgpt: [{ ...seat, aliases: ["old-work"] }] }
+  expect(profileCatalogSchema.parse(valid)).toEqual(valid)
+  const invalid = { ...catalog, chatgpt: [{ ...seat, aliases: [42] }] }
+  expect(profileCatalogSchema.safeParse(invalid).success).toBe(false)
+})
+
 test("Claude catalog supplies missing fields, but never fills them from a different known account", () => {
   const cached = { accountUuid: "master-id", email: "work@example.test", organizationName: "Work", planLabel: "Team Premium" }
   expect(displayClaudeFacts({ accountUuid: "master-id", planLabel: "Team Standard" }, cached)).toMatchObject({

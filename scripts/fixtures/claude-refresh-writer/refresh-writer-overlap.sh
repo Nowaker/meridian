@@ -8,7 +8,7 @@ case "${1:-real}" in
     cache=${BUN_INSTALL_CACHE_DIR:-$HOME/.bun/install/cache}
     sdk=$cache/@anthropic-ai/claude-agent-sdk@0.2.141@@@1
     cli=$cache/@anthropic-ai/claude-code-linux-x64@2.1.322@@@1/claude
-    zod=$cache/zod@4.4.3@@@1
+    zod=$cache/zod@4.6.6@@@1
     deps=${MERIDIAN_FIXTURE_DEPS:-$worktree/node_modules}
     if [[ ! -r $sdk/sdk.mjs || ! -x $cli || ! -r $zod/package.json || ! -d $deps/zod || ! -d $deps/@anthropic-ai/claude-agent-sdk ]]; then
       printf '%s\n' pinned-fixture-inputs-missing
