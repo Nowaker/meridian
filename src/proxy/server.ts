@@ -105,7 +105,7 @@ import { createClaudeSignInLog } from "./claudeSignInLog"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { describeClaudeRenewalNotice, heldClaudeRenewal, noteClaudeTokenRejected, onClaudeRenewalNotice, retryClaudeRenewals, settleClaudeRenewals } from "./claudeRenewalCustody"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
-import { fetchOAuthUsage, fetchOAuthUsageResult, storedLocalOAuthUsageResult, storedOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekLastGoodOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, type OAuthUsageResult, type OAuthUsageSnapshot } from "./oauthUsage"
+import { fetchOAuthUsage, fetchOAuthUsageResult, storedLocalOAuthUsageResult, storedOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekLastGoodOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, quotaResetBody, redeemOAuthQuotaResetOnce, OAUTH_USAGE_UPSTREAM_TIMEOUT_MS, type OAuthUsageResult, type OAuthUsageSnapshot } from "./oauthUsage"
 import { isSameOriginRequest, isSameOriginCookieWrite, isSecureCookieRequest } from "../sameOrigin"
 import { buildProfileCatalog, cachedProfileCatalog, displayClaudeFacts, listChatGptPlaceholders, profileCatalogSchema, type ChatGptCatalogEntry } from "./profileCatalog"
 import { importProfileCatalog } from "./profileCatalogImport"
@@ -579,6 +579,7 @@ function recordRequestMetric(metric: RequestMetric): void {
 
 /** Reads each instance's session homes back from telemetry; run by the owned server only, like the transcript sweep. */
 const placementRestores = new WeakMap<ProxyServer, () => void>()
+const followUsageObservers = new WeakMap<ProxyServer, (profileId: string, snapshot: OAuthUsageSnapshot) => void>()
 
 const STAGE_TIMED_ROUTES = [
   "/v1/messages", "/messages", "/v1/responses", "/v1/chat/completions", "/v1/images/generations", "/v1/images/edits",
@@ -15756,7 +15757,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (Object.keys(updates).length > 0) {
       const saved = saveSettings(updates)
       if (updates.followUsageFrom !== undefined) {
-        configureFollowUsage({ source: resolveFollowUsageFrom(saved), ownOrigin: new URL(c.req.url).origin, instanceId: followUsageInstanceId })
+        configureFollowUsage({ source: resolveFollowUsageFrom(saved), ownOrigin: new URL(c.req.url).origin, instanceId: followUsageInstanceId, onFreshSnapshot: reconcileFollowedQuotaUsage })
         startFollowUsagePolling()
       }
     }
@@ -18410,6 +18411,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
   }
 
+  function reconcileFollowedQuotaUsage(profileId: string, snapshot: OAuthUsageSnapshot): void {
+    reconcileQuotaUsage(profileId, snapshot, snapshot.fetchedAt - OAUTH_USAGE_UPSTREAM_TIMEOUT_MS)
+  }
+
   /** End the quota benches a fresh usage reading proves over; everything else keeps waiting for its reset. */
   function reconcileQuotaUsage(profileId: string, snapshot: OAuthUsageSnapshot, observedAt: number): void {
     const now = Date.now()
@@ -20007,6 +20012,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
 
   idleTranscriptSweeps.set(proxyServer, transcriptSweep)
+  followUsageObservers.set(proxyServer, reconcileFollowedQuotaUsage)
   placementRestores.set(proxyServer, () => {
     const steps = telemetryStore.getUsageSteps(Date.now() - SPEND_HISTORY_MS)
     const profiles = getEffectiveProfiles(finalConfig.profiles)
@@ -20195,7 +20201,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     // port actually bound — the configured one may be 0.
     startFollowPolling({ host: finalConfig.host, port })
     const host = finalConfig.host.includes(":") && !finalConfig.host.startsWith("[") ? `[${finalConfig.host}]` : finalConfig.host
-    configureFollowUsage({ source: resolveFollowUsageFrom(loadSettings()), ownOrigin: `http://${host}:${port}`, instanceId: followUsageInstanceId })
+    configureFollowUsage({ source: resolveFollowUsageFrom(loadSettings()), ownOrigin: `http://${host}:${port}`, instanceId: followUsageInstanceId, onFreshSnapshot: followUsageObservers.get(proxy) })
     startFollowUsagePolling()
     logFollowBanner(getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing")))
     if (!finalConfig.silent) {

@@ -36,7 +36,7 @@ test("retains capture time, distinguishes cold and unlisted profiles, and paces 
     expect(init?.redirect).toBe("error")
     return Response.json({ instanceId: "peer", profiles: [
       { id: "warm", fetchedAt, stale: true, windows: [{ type: "five_hour", utilization: 12 }] },
-      { id: "cold" },
+      { id: "cold", fetchedAt: null, windows: [] },
     ] })
   }, { preconnect: realFetch.preconnect })
   await pollFollowedUsage()
@@ -74,15 +74,23 @@ test("discards late results after a target change and rejects a self alias", asy
   expect(followedUsageAuthority("local").kind).toBe("local")
 })
 
-test("does not keep polling an older peer that ignored the cache-only handshake", async () => {
+test("retries a malformed reply and imports only Claude readings from an older peer", async () => {
+  const fetchedAt = Date.now() - 25_000
+  const resetsAt = fetchedAt + 60_000
+  const reading = { fetchedAt, windows: [{ type: "five_hour", utilization: 12, resetsAt }], stale: false }
   configureFollowUsage({ source, ownOrigin, instanceId })
   let calls = 0
   globalThis.fetch = Object.assign(async () => {
     calls++
-    return Response.json({ profiles: [] })
+    return Response.json({ asOf: fetchedAt + 500, profiles: calls === 1 ? [{ id: "invalid" }] : [
+      { id: "default", isActive: true, ...reading, extraUsage: null, bankedResets: null, error: null, failure: null, spent: null, reserve: {} },
+      { id: "chatgpt:seat", isActive: true, type: "chatgpt", provider: "chatgpt", ...reading },
+    ] })
   }, { preconnect: realFetch.preconnect })
   await pollFollowedUsage()
-  await pollFollowedUsage()
-  expect(calls).toBe(1)
   expect(followedUsageAuthority("local").kind).toBe("covered")
+  await pollFollowedUsage()
+  expect(calls).toBe(2)
+  expect(followedUsageAuthority("default")).toMatchObject({ kind: "followed", snapshot: { fetchedAt, windows: reading.windows } })
+  expect(followedUsageAuthority("chatgpt:seat").kind).toBe("local")
 })

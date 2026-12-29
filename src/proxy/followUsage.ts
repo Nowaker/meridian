@@ -76,8 +76,9 @@ interface IndependentSource {
   availableAt: number
   covered?: Set<string>
   snapshots: Map<string, OAuthUsageSnapshot>
+  readonly latestFreshByProfile: Map<string, number>
+  onFreshSnapshot?: (profileId: string, snapshot: OAuthUsageSnapshot) => void
   inFlight?: AbortController
-  unsupported?: boolean
 }
 
 let independent: IndependentSource | undefined
@@ -90,14 +91,18 @@ let nextFallbackAt = 0
 const fallbackWaiters = new Map<string, number>()
 const fallbackCadence = 30_000 + Math.floor(Math.random() * 15_000)
 
-export function configureFollowUsage({ source, ownOrigin, instanceId }: {
+export function configureFollowUsage({ source, ownOrigin, instanceId, onFreshSnapshot }: {
   source: string | null
   ownOrigin: string
   instanceId: string
+  readonly onFreshSnapshot?: IndependentSource["onFreshSnapshot"]
 }): void {
   source = parseFollowUsageFrom(source) ?? null
   const own = source !== null && source === parseFollowUsageFrom(ownOrigin)
-  if (source === configuredOrigin && instanceId === configuredInstanceId && own === configuredIsOwnOrigin) return
+  if (source === configuredOrigin && instanceId === configuredInstanceId && own === configuredIsOwnOrigin) {
+    if (independent) independent.onFreshSnapshot = onFreshSnapshot
+    return
+  }
   const previous = configuredOrigin
   configuredOrigin = source
   configuredInstanceId = instanceId
@@ -109,7 +114,7 @@ export function configureFollowUsage({ source, ownOrigin, instanceId }: {
   fallbackWaiters.clear()
   selfPeer = own
   independent = source && !own
-    ? { origin: source, instanceId, availableAt: Date.now(), snapshots: new Map() }
+    ? { origin: source, instanceId, availableAt: Date.now(), snapshots: new Map(), latestFreshByProfile: new Map(), onFreshSnapshot }
     : undefined
   if (own) claudeLog("follow_usage.self", { url: source })
   if (polling && (source || previous)) {
@@ -318,7 +323,7 @@ export async function pollFollowedUsage(): Promise<void> {
 }
 
 async function pollIndependentUsage(source: IndependentSource): Promise<void> {
-  if (source.inFlight || source.unsupported) return
+  if (source.inFlight) return
   const controller = new AbortController()
   source.inFlight = controller
   try {
@@ -341,24 +346,29 @@ async function pollIndependentUsage(source: IndependentSource): Promise<void> {
       claudeLog("follow_usage.self", { url: source.origin })
       return
     }
-    if (!("instanceId" in body) || typeof body.instanceId !== "string" || !body.instanceId) {
-      if ("profiles" in body && Array.isArray(body.profiles)) {
-        source.unsupported = true
-        if (timer) clearInterval(timer)
-        timer = undefined
-        claudeLog("follow_usage.unsupported_peer", { url: source.origin })
-      }
-      return
-    }
+    if ("instanceId" in body && (typeof body.instanceId !== "string" || !body.instanceId)) return
     if (!("profiles" in body) || !Array.isArray(body.profiles)) return
     const covered = new Set<string>()
     const usable: unknown[] = []
     for (const entry of body.profiles as unknown[]) {
-      if (!entry || typeof entry !== "object" || !("id" in entry) || typeof entry.id !== "string" || !entry.id) return
-      covered.add(entry.id)
-      if ("fetchedAt" in entry && typeof entry.fetchedAt === "number" && Number.isFinite(entry.fetchedAt) && entry.fetchedAt > 0) {
-        usable.push(entry.fetchedAt > Date.now() ? { ...entry, stale: true } : entry)
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return
+      const profile = entry as { id?: unknown; type?: unknown; provider?: unknown; windows?: unknown; fetchedAt?: unknown; stale?: unknown; error?: unknown }
+      if (typeof profile.id !== "string" || !profile.id) return
+      if (profile.type === "chatgpt" || profile.provider === "chatgpt") continue
+      if (!Array.isArray(profile.windows) || covered.has(profile.id)) return
+      if (profile.stale !== undefined && typeof profile.stale !== "boolean") return
+      if (profile.error != null && typeof profile.error !== "string") return
+      const fetchedAt = asFiniteOrNull(profile.fetchedAt)
+      if (profile.fetchedAt === null ? profile.windows.length !== 0 : fetchedAt === null || fetchedAt <= 0) return
+      for (const raw of profile.windows as unknown[]) {
+        if (!raw || typeof raw !== "object") return
+        const window = raw as { type?: unknown; utilization?: unknown; resetsAt?: unknown }
+        if (typeof window.type !== "string" || !window.type) return
+        if (window.utilization != null && asFiniteOrNull(window.utilization) === null) return
+        if (window.resetsAt != null && asFiniteOrNull(window.resetsAt) === null) return
       }
+      covered.add(profile.id)
+      if (fetchedAt !== null) usable.push(fetchedAt > Date.now() ? { ...entry, stale: true } : entry)
     }
     const snapshots = readFollowedUsage({ profiles: usable })
     for (const id of covered) {
@@ -372,6 +382,12 @@ async function pollIndependentUsage(source: IndependentSource): Promise<void> {
     source.covered = covered
     source.snapshots = snapshots
     source.availableAt = Date.now()
+    for (const [id, snapshot] of snapshots) {
+      if (snapshot.stale || snapshot.fetchedAt > source.availableAt || source.availableAt - snapshot.fetchedAt > FOLLOW_USAGE_STALE_AFTER_MS) continue
+      if (snapshot.fetchedAt <= (source.latestFreshByProfile.get(id) ?? 0)) continue
+      source.latestFreshByProfile.set(id, snapshot.fetchedAt)
+      source.onFreshSnapshot?.(id, snapshot)
+    }
   } catch (err) {
     if (!controller.signal.aborted) claudeLog("follow_usage.fetch_failed", { url: source.origin, error: err instanceof Error ? err.message : String(err) })
   } finally {
@@ -382,7 +398,7 @@ async function pollIndependentUsage(source: IndependentSource): Promise<void> {
 /** Start background polling. No-op when not following. */
 export function startFollowUsagePolling(): void {
   polling = true
-  if (timer || selfPeer || independent?.unsupported || (!independent && !followTarget())) return
+  if (timer || selfPeer || (!independent && !followTarget())) return
   void pollFollowedUsage()
   timer = setInterval(() => void pollFollowedUsage(), FOLLOW_USAGE_POLL_INTERVAL_MS)
   timer.unref?.()
