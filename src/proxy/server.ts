@@ -14382,8 +14382,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** Per seat, its last turn answered on the plan and its last refusal: what a usage reading is judged by. */
   const chatGptAnsweredAt = new Map<string, number>()
   const chatGptRefusedAt = new Map<string, number>()
-  /** Per seat, the 429 that began the bench it is on, and that bench's end: one arriving meanwhile only extends it. */
-  const chatGptLimited = new Map<string, { readonly at: number; readonly until: number }>()
+  /** Per seat, the 429 that began its latest bench. */
+  const chatGptBenchedAt = new Map<string, number>()
+  /**
+   * Per seat, the refusal a reading must have begun after to prove a refused
+   * turn: the last one, but for a 429 that only repeats the bench it is on.
+   */
+  const chatGptDecisiveRefusalAt = new Map<string, number>()
 
   // Usage windows are fetched off the request path and served from the last
   // result, so /providers never waits on chatgpt.com; /v1/usage/quota/all
@@ -14596,10 +14601,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const diagnosis = chatGptRefusalDiagnosis(refusal)
     const refusedAt = Date.now()
     chatGptRefusedAt.set(refusal.seat, refusedAt)
-    if (refusal.kind === "rate_limited") {
-      const bench = chatGptLimited.get(refusal.seat)
-      chatGptLimited.set(refusal.seat, bench && refusal.whileBenched && bench.until > refusedAt
-        ? { at: bench.at, until: Math.max(bench.until, refusal.until) } : { at: refusedAt, until: refusal.until })
+    if (!refusal.repeatsBench) {
+      chatGptDecisiveRefusalAt.set(refusal.seat, refusedAt)
+      if (refusal.kind === "rate_limited") chatGptBenchedAt.set(refusal.seat, refusedAt)
     }
     // `spent` means quota, as it does for Claude; a refused credential is an
     // auth problem and is published as an event only.
@@ -14857,7 +14861,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // A turn that finds a seat spent benches it for a cause unknown; a
     // reading begun since says whether that was its plan. One begun in the
     // same millisecond counts: it left after the refusal had been decided.
-    const readSinceRefusal = (seat: string) => (usageEvidence.get(seat)?.fetchedAt ?? -1) >= (chatGptRefusedAt.get(seat) ?? 0)
+    const readSinceRefusal = (seat: string) => (usageEvidence.get(seat)?.fetchedAt ?? -1) >= (chatGptDecisiveRefusalAt.get(seat) ?? 0)
     const benches = chatGptExhaustion.snapshot().filter(mark => mark.reason !== "quota_spent")
     const entries = [...(chatGptUsage?.entries ?? []).filter(entry => !pushed.has(entry.id)), ...[...pushed].flatMap(seat => pushedChatGptUsage.get(seat) ?? [])]
     /** The proof as it stands, or as it would once the `awaited` seats, and the model list, are read and bear the refusal out. */
@@ -14904,7 +14908,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const listAwaited = !chatGptCatalog.isCurrent() && listRead !== undefined
     const inTime = reads.length === unread.size && reads.every(read => {
       const at = pushedUsageReads.startOf(read)
-      return at !== undefined && at >= (chatGptRefusedAt.get(read.key) ?? 0) && !input.newerSeatEvidence(read.key, at)
+      return at !== undefined && at >= (chatGptDecisiveRefusalAt.get(read.key) ?? 0) && !input.newerSeatEvidence(read.key, at)
     })
     const readings = Promise.all([pushedUsageReads.readAll(reads), listAwaited ? listRead : undefined])
     return inTime && (unread.size > 0 || listAwaited) && prove(unread, listAwaited) ? { readings } : {}
@@ -15035,8 +15039,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const seat = account.accountUserId
       const pool = { error: null, pool: { path: "injected-access", accounts: [account] } }
       return !seat || !wanted(seat) ? [] : [{ key: seat, digest: chatGptRefusalPoolKey(pool) ?? "",
-        limitedAt: chatGptLimited.get(seat)?.at, heldOff: () => codexUsageHeldOff(account), run: async () => {
-        const { entries: [entry] } = await getCodexUsage({ loadPool: () => pool, windowsOnly: true, takenSince: chatGptRefusedAt.get(seat) })
+        limitedAt: chatGptBenchedAt.get(seat), heldOff: () => codexUsageHeldOff(account), run: async () => {
+        const { entries: [entry] } = await getCodexUsage({ loadPool: () => pool, windowsOnly: true, takenSince: chatGptDecisiveRefusalAt.get(seat) })
         if (entry) pushedChatGptUsage.set(seat, entry)
         return enough(seat, codexUsageReadings(pool).get(seat))
       } }]

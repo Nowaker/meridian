@@ -3775,38 +3775,105 @@ describe("a refused GPT turn on pushed seats", () => {
       expect(upstreamCalls).toHaveLength(1)
     })
 
-    it("is not read again for a further 429 while the first one's bench stands, but for one after it", async () => {
+    /** The usage headers a real 429 states; `credits` is the seat's balance. */
+    const stating = (used: number, resetInS: number, credits = "0") => new Response(JSON.stringify({ detail: "usage limit" }), { status: 429, headers: {
+      "content-type": "application/json", ...codexWindows([{ minutes: 10080, used, resetInS }]),
+      "x-codex-credits-has-credits": credits === "0" ? "False" : "True", "x-codex-credits-unlimited": "False", "x-codex-credits-balance": credits } })
+    /**
+     * Two turns under way to the seat, the first of them refused by `opening`, which has the seat read once more.
+     * A benched seat is sent nothing, so only such a request can be answered while the bench stands.
+     */
+    const underWay = async (opening: () => Response, reads = 100, weekInS = 7200) => {
       const app = await readBefore(30_000)
-      // A benched seat is sent nothing: the further 429 answers a request that was under way.
+      seats = [{ used: 20, reads, weekInS }]
       const answers = [Promise.withResolvers<Response>(), Promise.withResolvers<Response>()]
       respond = (_call, index) => answers[index]!.promise
       const [first, second] = [turn(app), turn(app)]
       await until(() => upstreamCalls.length === 2)
-      answers[0]!.resolve(limited())
+      answers[0]!.resolve(opening())
       await first
       await settled()
       expect(usageReads()).toEqual([0, 0])
-      ahead += 1_000
-      answers[1]!.resolve(limited())
-      await second
-      const seen = waits()
+      return { app, later: async (response: Response) => { ahead += 1_000; answers[1]!.resolve(response); await second } }
+    }
+    /** What the next turn proves, which neither waits nor has anything read. */
+    const next = async (app: App) => {
+      const seen = waits(), before = usageReads()
       try {
-        expect((await turn(app)).reason).toBeNull()
+        const { reason } = await turn(app)
         await settled()
         expect(seen.begun).toEqual([])
-        expect(usageReads()).toEqual([0, 0])
+        expect(usageReads()).toEqual(before)
+        return reason
       } finally {
         seen.restore()
       }
-      // Past the bench a question reads it as usual, and the next 429 stands for itself.
-      ahead += 11 * 60_000
-      await question(app)
-      ahead += 5_000
+    }
+
+    it.each<[string, () => Response]>([
+      ["that states nothing", limited],
+      ["whose headers say spent, as a real one's do", () => stating(100, 7200)],
+    ])("is proven by the reading begun since the 429 that benched it, whatever further 429 arrives meanwhile: one %s", async (_name, answer) => {
+      const { app, later } = await underWay(answer)
+      await later(answer())
+      expect(await next(app)).toBe("quota_exhausted")
+      expect(usageReads()).toEqual([0, 0])
+      expect(upstreamCalls).toHaveLength(2)
+    })
+
+    it.each<[string, number, number]>([
+      ["room", 40, 7200],
+      ["a spent window that has reset already", 100, -60],
+    ])("is not proven when the reading since shows %s", async (_name, reads, weekInS) => {
+      const { app, later } = await underWay(limited, reads, weekInS)
+      await later(limited())
+      expect(await next(app)).toBeNull()
+    })
+
+    it.each<[string, () => Response]>([
+      ["room", () => stating(40, 7200)],
+      ["other credits", () => stating(100, 7200, "500")],
+    ])("is not proven when a further 429 itself states %s", async (_name, answer) => {
+      const { app, later } = await underWay(() => stating(100, 7200))
+      await later(answer())
+      expect(await next(app)).toBeNull()
+    })
+
+    it.each<[string, () => Response]>([
+      ["the login", () => refused()],
+      ["permission", () => new Response(JSON.stringify({ detail: "Forbidden" }), { status: 403, headers: { "content-type": "application/json" } })],
+      ["the model", () => Response.json({ detail: `The '${model}' model is not supported when using Codex with a ChatGPT account.` }, { status: 400 })],
+      ["the turn, by a stream that fails", () => new Response(`event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { id: "r1", status: "failed", error: { code: "server_error", message: "no" } } })}\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } })],
+    ])("is not proven once a refusal of another kind arrives during the bench: of %s", async (_name, answer) => {
+      const { app, later } = await underWay(() => stating(100, 7200))
+      expect(await next(app)).toBe("quota_exhausted")
+      await later(answer())
+      // The same access pushed again: what was refused of it is no longer on record there.
+      await pushSeats(app, [pushedSeat(0)])
+      expect(await next(app)).toBeNull()
+      expect(usageReads()).toEqual([0, 0])
+    })
+
+    it.each([[100, "quota_exhausted"], [40, null]] as const)("starts anew with a 429 after the bench: only the reading begun since that one counts, saying %d%%", async (reads, reason) => {
+      const { app, later } = await underWay(() => stating(100, 60))
+      await later(stating(100, 60))
+      expect(await next(app)).toBe("quota_exhausted")
+      ahead += 70_000
+      seats = [{ used: 20, reads }]
       respond = limited
       await turn(app)
       expect(upstreamCalls).toHaveLength(3)
-      expect((await turn(app)).reason).toBe("quota_exhausted")
-      expect(usageReads()).toEqual([0, 0, 0, 0])
+      expect((await turn(app)).reason).toBe(reason)
+      expect(usageReads()).toEqual([0, 0, 0])
+    })
+
+    it("stays without room to a question while its reading is older than its last 429, that of a standing bench too", async () => {
+      const { app, later } = await underWay(() => stating(100, 5), 40)
+      await later(stating(100, 5))
+      ahead += 10_000
+      const answer = await (await app.fetch(new Request(`http://localhost/profiles/route-availability?provider=chatgpt&model=${model}&variant=low`))).json()
+      expect(answer).toMatchObject({ available: false, reason: "refused_since_reading" })
     })
 
     it("is read once more for a refused turn only, never for a question about room", async () => {
