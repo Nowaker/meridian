@@ -745,8 +745,16 @@ function parseSessionRow(key: string, entry: string): StoredSession {
   return Object.freeze(value)
 }
 
+/**
+ * Values frozen together with everything inside them. Asking the engine
+ * instead costs a walk of the whole array: JavaScriptCore's Object.isFrozen
+ * looks at every element, about 0.3 ms for a 2,000-message conversation's
+ * hashes, and every lookup of that conversation asked again.
+ */
+const deeplyFrozen = new WeakSet<object>()
+
 function freezeStoreValue(value: unknown): void {
-  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return
+  if (value === null || typeof value !== "object" || deeplyFrozen.has(value)) return
   // History has hundreds of thousands of small block-hash arrays. Iterate
   // arrays directly instead of allocating another array for every row.
   if (Array.isArray(value)) {
@@ -755,6 +763,7 @@ function freezeStoreValue(value: unknown): void {
     for (const child of Object.values(value)) freezeStoreValue(child)
   }
   Object.freeze(value)
+  deeplyFrozen.add(value)
 }
 
 function freezeSessionForRead(session: StoredSession): StoredSession {
