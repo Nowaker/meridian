@@ -163,12 +163,23 @@ describe("exact Claude Opus return availability", () => {
       expect(answered(input)).toEqual({ ...unavailable, reason })
     })
 
-    it("needs a clean reading at most 30 seconds old when it has not answered", () => {
-      const idle = { answeredAt: undefined, readingFailed: false }
-
-      expect(answered({ ...idle, reading: { ...reading, fetchedAt: NOW - 30_000 } }).observed_at).toBe(NOW - 30_000)
-      expect(answered({ ...idle, reading: { ...reading, fetchedAt: NOW - 30_001 } })).toEqual({ ...unavailable, reason: "usage_stale" })
-      expect(answered({ answeredAt: undefined, reading: { ...reading, fetchedAt: NOW - 1_000 } })).toEqual({ ...unavailable, reason: "usage_read_failed" })
+    it.each([[30_000, 60_000], [180_000, 210_000]])("uses a %i ms cache for Claude proof through %i ms without extending ChatGPT", (ttl, maxAge) => {
+      const key = "MERIDIAN_USAGE_CACHE_TTL_MS"
+      const previous = process.env[key]
+      process.env[key] = String(ttl)
+      try {
+        const readingAt = NOW - maxAge
+        const idle = { answeredAt: undefined, readingFailed: false, reading: { ...reading, fetchedAt: readingAt } }
+        expect(answered(idle).observed_at).toBe(readingAt)
+        expect(answered({ ...idle, reading: { ...reading, fetchedAt: readingAt - 1 } })).toEqual({ ...unavailable, reason: "usage_stale" })
+        expect(answered({ ...idle, refusedAt: readingAt })).toEqual({ ...unavailable, reason: "refused_since_reading" })
+        expect(answered({ ...idle, readingFailed: true })).toEqual({ ...unavailable, reason: "usage_read_failed" })
+        expect(routeAvailability(request, [{ ...live, fetchedAt: NOW - 30_000 }], NOW).available).toBe(true)
+        expect(routeAvailability(request, [{ ...live, fetchedAt: NOW - 30_001 }], NOW).available).toBe(false)
+      } finally {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      }
     })
 
     it("reports the newer of a clean reading and an answer", () => {
