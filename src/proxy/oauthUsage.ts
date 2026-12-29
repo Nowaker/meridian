@@ -31,7 +31,7 @@ import { isCredentialsReadOnly } from "./credentialsMode"
 import { parseRetryAfterMs } from "./retryAfter"
 import { noteClaudeTokenRejected } from "./claudeRenewalCustody"
 import { createPlatformCredentialStore, refreshOAuthToken, type CredentialStore } from "./tokenRefresh"
-import { followedUsageSnapshot } from "./followUsage"
+import { acquireFollowUsageFallback, followedUsageAuthority, followedUsageSnapshot, isIndependentFollowUsageEnabled } from "./followUsage"
 import { bundledClaudeCodeVersion } from "./models"
 import { parseResetGrantMetadata, type OAuthBankedResetGrant, type OAuthBankedResets } from "./oauthResetGrants"
 import { classifyConnectionError } from "./upstreamReachability"
@@ -290,6 +290,7 @@ interface InflightUsageFetch {
 const cacheByProfile = new Map<string, OAuthUsageSnapshot>()
 /** Confirmed resets of profiles that had no reading to correct. */
 const unreadResetByProfile = new Map<string, ResetAssumed>()
+const relayedUsage = new WeakSet<OAuthUsageSnapshot>()
 const inflightByProfile = new Map<string, InflightUsageFetch>()
 const rateLimitedUntilByProfile = new Map<string, number>()
 const rateLimitBackoffByProfile = new Map<string, number>()
@@ -562,6 +563,12 @@ async function callAnthropic(
 
 type UsageCallResult = Awaited<ReturnType<typeof callAnthropic>>
 
+class FollowedUsageRead extends Error {
+  constructor(readonly snapshot: OAuthUsageSnapshot | null) {
+    super("Independent usage source owns this read")
+  }
+}
+
 /**
  * Count a 429 into its token's run; once the run is long enough and the
  * profile's window allows it, refresh and retry once with the new token.
@@ -571,21 +578,26 @@ type UsageCallResult = Awaited<ReturnType<typeof callAnthropic>>
  */
 async function retryAfterRateLimitRun(
   limited: UsageCallResult,
-  ctx: { store: CredentialStore; refresh: RefreshFn; cacheKey: string; token: string; fetchImpl: FetchLike; owner: InflightUsageFetch },
+  ctx: { store: CredentialStore; refresh: RefreshFn; cacheKey: string; token: string; readUsage: (token: string) => Promise<UsageCallResult>; owner: InflightUsageFetch },
 ): Promise<{ result: UsageCallResult; token: string }> {
   const runLength = countRateLimited(ctx.cacheKey, ctx.token)
   if (!claimRateLimitRefresh(ctx.cacheKey, runLength)) return { result: limited, token: ctx.token }
   claudeLog("oauth_usage.refresh_on_429", { profile: ctx.cacheKey, runLength })
   const { token: newToken } = await refreshAndRead(ctx.store, ctx.refresh, ctx.cacheKey, "rate_limited")
   if (!newToken || inflightByProfile.get(ctx.cacheKey) !== ctx.owner) return { result: limited, token: ctx.token }
-  const retried = await callAnthropic(newToken, ctx.fetchImpl)
+  const retried = await ctx.readUsage(newToken)
   if (inflightByProfile.get(ctx.cacheKey) !== ctx.owner) return { result: retried, token: newToken }
   if ("__status" in retried && retried.__status === 429) countRateLimited(ctx.cacheKey, newToken)
   else rateLimitRunByProfile.delete(ctx.cacheKey)
   return { result: retried, token: newToken }
 }
 
-export interface FetchOAuthUsageOpts {
+interface FollowedUsageIdentity {
+  followedProfileId?: string
+  locallyOwned?: boolean
+}
+
+export interface FetchOAuthUsageOpts extends FollowedUsageIdentity {
   ttlMs?: number
   /** Max age of a last-good snapshot served on fetch failure (default 15 min). */
   staleMaxMs?: number
@@ -737,6 +749,7 @@ function assumeResetUsage(profileId: string | null | undefined, grantId: string,
   const last = keys.flatMap(key => cacheByProfile.get(key) ?? []).sort((a, b) => b.fetchedAt - a.fetchedAt)[0]
   const at = Date.now()
   const assumed = last ? readingAfterReset(last, rateLimitStore.getAll(profileId ?? "default"), grantId, outcome, at) : null
+  if (assumed && last && relayedUsage.has(last)) relayedUsage.add(assumed)
   invalidateResetUsage(profileId)
   for (const key of keys) {
     if (assumed) cacheByProfile.set(key, assumed)
@@ -960,6 +973,8 @@ export async function fetchOAuthUsageResult(opts?: FetchOAuthUsageOpts): Promise
   // If the caller injected real test deps, run the real impl. This keeps
   // oauth-usage unit tests isolated from any test-set _testOverride.
   const cacheKey = opts?.profileId ?? DEFAULT_KEY
+  const followed = independentUsageResult(opts?.profileId, opts)
+  if (followed) return followed
   if (_testOverride && !opts?.fetchImpl && !opts?.store) {
     const snapshot = await _testOverride(opts)
     if (snapshot) {
@@ -971,7 +986,16 @@ export async function fetchOAuthUsageResult(opts?: FetchOAuthUsageOpts): Promise
     recordFailure(cacheKey, error)
     return withProvenance(cacheKey, { snapshot: null, error })
   }
-  return withProvenance(cacheKey, await fetchOAuthUsageImpl(opts))
+  const result = await fetchOAuthUsageImpl(opts)
+  return independentUsageResult(opts?.profileId, opts) ?? withProvenance(cacheKey, result)
+}
+
+function independentUsageResult(profileId?: string | null, identity?: FollowedUsageIdentity): OAuthUsageResult | undefined {
+  if (!isIndependentFollowUsageEnabled()) return undefined
+  const authority = followedUsageAuthority(identity?.followedProfileId ?? profileId ?? "default", identity)
+  if (authority.kind !== "followed" && authority.kind !== "covered") return undefined
+  const snapshot = authority.kind === "followed" ? authority.snapshot : null
+  return { snapshot, error: null, lastGood: snapshot, failure: null }
 }
 
 function nonNegativeFiniteMs(value: number | undefined, fallback: number): number {
@@ -983,6 +1007,8 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
   const cacheKey = opts?.profileId ?? DEFAULT_KEY
   const fetchImpl = opts?.fetchImpl ?? globalThis.fetch
   const staleMaxMs = nonNegativeFiniteMs(opts?.staleMaxMs, STALE_MAX_MS_DEFAULT)
+  const followed = independentUsageResult(opts?.profileId, opts)
+  if (followed) return followed
 
   const requestStartedAt = Date.now()
   let entry: InflightUsageFetch | undefined
@@ -1031,11 +1057,13 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
   // so a 429 this instance collected earlier must not suppress them.
   // A forced read wants this account's figures now (a limit just hit, a new
   // login), not a copy that may be minutes old.
-  const followed = opts?.force ? undefined : followedUsageSnapshot(opts?.profileId ?? "default")
-  if (followed && followed.fetchedAt >= (unreadResetByProfile.get(cacheKey)?.at ?? 0)) {
+  const legacyFollowed = opts?.force || isIndependentFollowUsageEnabled() ? undefined : followedUsageSnapshot(opts?.profileId ?? "default")
+  if (legacyFollowed && legacyFollowed.fetchedAt >= (unreadResetByProfile.get(cacheKey)?.at ?? 0)) {
+    const followed = legacyFollowed
     const local = cacheByProfile.get(cacheKey)
     if (local && local.fetchedAt > followed.fetchedAt) return { snapshot: local, error: null }
     const isNewReading = !followed.stale && (!local || followed.fetchedAt > local.fetchedAt)
+    relayedUsage.add(followed)
     storeReading(cacheKey, followed)
     if (isNewReading) {
       // Followed `fetchedAt` is stamped when the leader finishes building its
@@ -1061,9 +1089,28 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
   const refresh = opts?.refreshImpl ?? refreshOAuthToken
 
   async function fetchAndCacheUsage(current: InflightUsageFetch): Promise<RawUsageResult> {
+    let releaseFallback: (() => void) | undefined
+    const checkAuthority = () => {
+      const followed = independentUsageResult(opts?.profileId, opts)
+      if (followed) throw new FollowedUsageRead(followed.snapshot)
+      if (!isIndependentFollowUsageEnabled()) return
+      const sourceId = opts?.followedProfileId ?? opts?.profileId ?? "default"
+      if (followedUsageAuthority(sourceId, opts).kind !== "fallback") return
+      releaseFallback ??= acquireFollowUsageFallback(sourceId, opts)
+      if (!releaseFallback) {
+        const last = cacheByProfile.get(cacheKey)
+        throw new FollowedUsageRead(last && Date.now() - last.fetchedAt < staleMaxMs ? { ...last, stale: true } : null)
+      }
+    }
+    const readUsage = (token: string) => {
+      checkAuthority()
+      return callAnthropic(token, fetchImpl)
+    }
     try {
+      checkAuthority()
       const credential = await tokenForCall(store, refresh, cacheKey)
       if (inflightByProfile.get(cacheKey) !== current) return retrySuperseded()
+      checkAuthority()
       if (credential.token === null) {
         const reason = credential.error === "no_token" ? "no_token" : "credential_read_unknown"
         claudeLog(`oauth_usage.${reason}`, { profile: cacheKey })
@@ -1072,8 +1119,9 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
 
       let token = credential.token
       current.requestStartedAt = Date.now()
-      let result = await callAnthropic(token, fetchImpl)
+      let result = await readUsage(token)
       if (inflightByProfile.get(cacheKey) !== current) return retrySuperseded()
+      checkAuthority()
       if ("__status" in result && result.__status === 401) {
         claudeLog("oauth_usage.token_refresh_attempt", { profile: cacheKey })
         noteClaudeTokenRejected(store, token)
@@ -1082,17 +1130,19 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
         if (renewed.token === null) return staleOr("refresh_failed", renewed.error)
         token = renewed.token
         current.requestStartedAt = Date.now()
-        result = await callAnthropic(token, fetchImpl)
+        result = await readUsage(token)
       }
       if (inflightByProfile.get(cacheKey) !== current) return retrySuperseded()
+      checkAuthority()
       if ("__status" in result && result.__status === 429) {
-        const retry = await retryAfterRateLimitRun(result, { store, refresh, cacheKey, token, fetchImpl, owner: current })
+        const retry = await retryAfterRateLimitRun(result, { store, refresh, cacheKey, token, readUsage, owner: current })
         result = retry.result
         token = retry.token
       } else {
         rateLimitRunByProfile.delete(cacheKey)
       }
       if (inflightByProfile.get(cacheKey) !== current) return retrySuperseded()
+      checkAuthority()
       if ("__status" in result) {
         if (result.__status === 429) {
           const floorMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, rateLimitBackoffMs)
@@ -1134,10 +1184,12 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       notifyFreshObservers(cacheKey, current.observers, snapshot, Math.min(current.requestStartedAt, snapshot.fetchedAt))
       return { snapshot, error: null }
     } catch (err) {
+      if (err instanceof FollowedUsageRead) return { snapshot: err.snapshot, error: null }
       claudeLog("oauth_usage.fetch_failed", { profile: cacheKey, error: err instanceof Error ? err.message : String(err) })
       const reason = err instanceof OAuthUsageConnectionError ? "provider_unreachable" : "upstream_error"
       return staleOr(reason, reason)
     } finally {
+      releaseFallback?.()
       if (inflightByProfile.get(cacheKey) === current) inflightByProfile.delete(cacheKey)
     }
   }
@@ -1161,25 +1213,37 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
  * a stale snapshot is deliberately still returned, because "what we last read"
  * is exactly the evidence being reasoned about there.
  */
-export function peekOAuthUsage(profileId?: string | null): OAuthUsageSnapshot | undefined {
+export function peekOAuthUsage(profileId?: string | null, identity?: FollowedUsageIdentity): OAuthUsageSnapshot | undefined {
+  const followed = independentUsageResult(profileId, identity)
+  if (followed) return followed.snapshot ?? undefined
   return cacheByProfile.get(profileId ?? DEFAULT_KEY)
 }
 
 /** What the last reads of a profile left, in the shape a read answers with. Never fetches. */
-export function storedOAuthUsageResult(profileId: string): OAuthUsageResult {
+export function storedOAuthUsageResult(profileId: string, identity?: FollowedUsageIdentity): OAuthUsageResult {
+  const followed = independentUsageResult(profileId, identity)
+  if (followed) return followed
   const snapshot = cacheByProfile.get(profileId) ?? null
   return withProvenance(profileId, { snapshot, error: snapshot ? null : failureByProfile.get(profileId)?.reason ?? "no_token" })
 }
 
+export function storedLocalOAuthUsageResult(profileId: string): OAuthUsageResult {
+  const snapshot = cacheByProfile.get(profileId)
+  if (snapshot && relayedUsage.has(snapshot)) return { snapshot: null, lastGood: null, failure: null, error: null }
+  return withProvenance(profileId, { snapshot: snapshot ?? null, error: snapshot ? null : failureByProfile.get(profileId)?.reason ?? "no_token" })
+}
+
 const usageTokenDigests = new WeakMap<OAuthUsageSnapshot, string>()
 
-export function peekSuccessfulOAuthUsage(profileId: string, tokenDigest?: string): OAuthUsageSnapshot | undefined {
-  return failureByProfile.has(profileId) ? undefined : peekLastGoodOAuthUsage(profileId, tokenDigest)
+export function peekSuccessfulOAuthUsage(profileId: string, tokenDigest?: string, identity?: FollowedUsageIdentity): OAuthUsageSnapshot | undefined {
+  const followed = tokenDigest === undefined ? independentUsageResult(profileId, identity) : undefined
+  if (followed) return followed.snapshot?.stale ? undefined : followed.snapshot ?? undefined
+  return failureByProfile.has(profileId) ? undefined : peekLastGoodOAuthUsage(profileId, tokenDigest, identity)
 }
 
 /** The last good reading, even when a later read failed; with a digest, only one read with that token. */
-export function peekLastGoodOAuthUsage(profileId: string, tokenDigest?: string): OAuthUsageSnapshot | undefined {
-  const snapshot = peekOAuthUsage(profileId)
+export function peekLastGoodOAuthUsage(profileId: string, tokenDigest?: string, identity?: FollowedUsageIdentity): OAuthUsageSnapshot | undefined {
+  const snapshot = tokenDigest === undefined ? peekOAuthUsage(profileId, identity) : cacheByProfile.get(profileId)
   return !snapshot || snapshot.stale ||
     (tokenDigest !== undefined && usageTokenDigests.get(snapshot) !== tokenDigest) ? undefined : snapshot
 }

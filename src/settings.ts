@@ -180,6 +180,8 @@ export interface MeridianSettings {
    * neither is set, the address the sign-in was started from is used.
    */
   publicUrl?: string
+  /** Usage-only peer origin; MERIDIAN_FOLLOW_USAGE_FROM wins. Null turns it off. */
+  followUsageFrom?: string | null
   /**
    * Sentry-protocol DSN (GlitchTip, Sentry) that Meridian's own uncaught
    * exceptions and unhandled rejections are reported to. Unset means off.
@@ -356,11 +358,32 @@ export function loadSettings(): MeridianSettings {
   }
 }
 
+/** Undefined indicates invalid input; null is an explicit off switch. */
+export function parseFollowUsageFrom(value: unknown): string | null | undefined {
+  if (value === null) return null
+  if (typeof value !== "string" || !/^https?:\/\/[^/?#@\\\s]+\/?$/i.test(value)) return undefined
+  try {
+    return new URL(value).origin
+  } catch {
+    return undefined
+  }
+}
+
+export function resolveFollowUsageFrom(settings: MeridianSettings): string | null {
+  const env = process.env.MERIDIAN_FOLLOW_USAGE_FROM ?? process.env.CLAUDE_PROXY_FOLLOW_USAGE_FROM
+  return parseFollowUsageFrom(env === undefined ? settings.followUsageFrom : env) ?? null
+}
+
 /** Write settings to disk. Merges with existing settings (doesn't clobber unknown keys). */
 export function saveSettings(patch: Partial<MeridianSettings>): MeridianSettings {
   const file = settingsFile()
   const current = loadSettings()
   const merged = { ...current, ...patch }
+  if (patch.followUsageFrom !== undefined) {
+    const origin = parseFollowUsageFrom(patch.followUsageFrom)
+    if (origin === undefined) throw new TypeError("followUsageFrom must be an HTTP(S) origin or null")
+    merged.followUsageFrom = origin
+  }
   mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, JSON.stringify(merged, null, 2) + "\n", { encoding: "utf-8", mode: 0o600 })
   return merged
