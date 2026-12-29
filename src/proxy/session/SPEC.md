@@ -154,6 +154,34 @@ its early stop when the turn ends, if the streamed and captured calls are
 exactly the expected ones; otherwise it is evicted. Still open: a text reply
 in that place, which cannot be told from the session's own.
 
+## A session moved from another Meridian
+
+A resume sends Claude Code's stored transcript byte for byte, also from a copy
+in another config directory and another working directory (the working
+directory change is appended at the end), so the account's prompt cache reads
+the whole history; a replay writes it again. When a proxy names the Meridian a
+conversation ran on last (`x-meridian-session-from`) and this Meridian holds
+nothing of it, `pullMovedSession` (server.ts) fetches its bundle
+(`sessionTransfer.ts`): the transcript, the mapping without local paths, and
+the account by profile id and identity. It is checked before anything is
+written: the same client session, an account served here under the same
+identity and usable now, and a request that continues the stored history
+(`verifyLineage`). That account then leads the request's candidates, and its
+attempt writes the transcript through a temporary file where its Claude Code
+reads it (`claudeProjectDirName`, Claude Code's own naming), never over a
+transcript of this Meridian's own the bundle does not extend, and publishes
+the mapping with the transcript's lifecycle record (`attachPinnedTranscript`).
+The ordinary lookup then resumes it. Every refusal, a slow or failing peer
+included, replays as before; the request line names it with `pull=`.
+
+The exporting side (`exportSessionBundle`) refuses while a turn of the session
+runs there, when its mapping changed while the transcript was read, and when
+the transcript ends mid-line, so a bundle is never half a turn.
+
+Not covered yet: a conversation returning to a Meridian that still holds a
+route or mapping of it replays, since installing there must also move the
+route's mapping generation.
+
 ## Packed chat identity
 
 The trusted internal Chat Completions hop in unkeyed, packed-history mode

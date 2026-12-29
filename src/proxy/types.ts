@@ -1,6 +1,7 @@
 import type { AntigravityPlugin } from "./backends/antigravityPlugins"
 import type { Server } from "node:http"
 import type { ProfileConfig } from "./profiles"
+import type { SessionBundleSource } from "./sessionTransfer"
 
 export interface AntigravityOptions {
   executable?: string
@@ -67,6 +68,12 @@ export interface ProxyConfig {
    * budget per instance.
    */
   maxConcurrent?: number
+  /**
+   * Where a session that moved here from another Meridian is pulled from
+   * (`x-meridian-session-from`, proxy/sessionTransfer.ts). Without one a moved
+   * session replays as before.
+   */
+  sessionBundleSource?: SessionBundleSource
 }
 
 /** Read backend selection at instance creation, rather than module import. */

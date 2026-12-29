@@ -120,6 +120,12 @@ export interface MeridianSettings {
    * `balanced`. MERIDIAN_SESSION_PLACEMENT wins over both.
    */
   sessionPlacement?: boolean
+  /**
+   * Whether a session that moved here from another Meridian is pulled from it
+   * and resumed instead of replayed (proxy/sessionTransfer.ts). Unset is on;
+   * MERIDIAN_SESSION_PULL wins.
+   */
+  sessionPull?: boolean
   /** How each provider's accounts share the work (proxy/routingStrategy.ts). Unset is `automatic`. */
   routingStrategy?: RoutingStrategies
   /**
