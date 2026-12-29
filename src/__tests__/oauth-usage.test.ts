@@ -9,10 +9,44 @@
  */
 
 import { describe, expect, test, beforeEach, afterEach, setSystemTime, spyOn } from "bun:test"
-import { clearOAuthUsageForProfile, fetchOAuthUsage, fetchOAuthUsageResult, OAUTH_USAGE_UPSTREAM_TIMEOUT_MS, oauthUserAgent, peekOAuthUsage, resetOAuthUsageCache, toUsageEntry, type OAuthUsageSnapshot } from "../proxy/oauthUsage"
+import { clearOAuthUsageForProfile, fetchOAuthUsage, fetchOAuthUsageResult, OAUTH_USAGE_UPSTREAM_TIMEOUT_MS, oauthUserAgent, peekOAuthUsage, peekSuccessfulOAuthUsage, resetOAuthUsageCache, storedLocalOAuthUsageResult, toUsageEntry, type OAuthUsageSnapshot } from "../proxy/oauthUsage"
 import { canClearQuotaMarkFromUsage } from "../proxy/routing"
-import { resetFollowedUsage, setFollowedUsageForTesting } from "../proxy/followUsage"
+import { configureFollowUsage, pollFollowedUsage, resetFollowedUsage, setFollowedUsageForTesting } from "../proxy/followUsage"
 import { startFollowPolling, stopFollowPolling } from "../proxy/followActive"
+
+describe("independent followed OAuth usage", () => {
+  afterEach(() => {
+    resetFollowedUsage()
+    resetOAuthUsageCache()
+  })
+
+  test("covers forced and normal alias reads without replacing owner evidence or refreshing stale readings", async () => {
+    const store = makeStore("token")
+    const fetchImpl = spyOn({ read: async () => Response.json({ five_hour: { utilization: 7 } }) }, "read")
+    const opts = { profileId: "injected:account", followedProfileId: "account", locallyOwned: false, store, fetchImpl }
+    const own = await fetchOAuthUsage(opts)
+    const fetchedAt = Date.now() - 1_000
+    configureFollowUsage({ source: "https://peer.example", ownOrigin: "https://self.example", instanceId: "self" })
+    const peer = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ instanceId: "peer", profiles: [
+      { id: "account", windows: [{ type: "five_hour", utilization: 80 }], fetchedAt, stale: true },
+    ] }))
+    try {
+      await pollFollowedUsage()
+      const result = await fetchOAuthUsage(opts)
+      expect(result).toMatchObject({ fetchedAt, stale: true, windows: [{ utilization: 80 }] })
+      expect(await fetchOAuthUsage({ ...opts, force: true })).toEqual(result)
+      expect(peekOAuthUsage(opts.profileId, opts)).toEqual(result ?? undefined)
+      expect(peekSuccessfulOAuthUsage(opts.profileId, undefined, opts)).toBeUndefined()
+      expect(storedLocalOAuthUsageResult(opts.profileId).snapshot).toEqual(own)
+      expect(await fetchOAuthUsage({ ...opts, profileId: "unknown", followedProfileId: "unknown", force: true })).toBeNull()
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      expect(await fetchOAuthUsage({ ...opts, profileId: "owned", followedProfileId: "owned", locallyOwned: true })).not.toBeNull()
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+    } finally {
+      peer.mockRestore()
+    }
+  })
+})
 import { bundledClaudeCodeVersion } from "../proxy/models"
 import type { CredentialStore } from "../proxy/tokenRefresh"
 import { authLifecycleFor } from "../proxy/authLifecycle"
