@@ -40,18 +40,37 @@ describe("credits rate card", () => {
     expect(codexCreditRate("gpt-6-luna-2026-09-01", NOW)).toMatchObject({ ok: true, rate: { input: 2.5, cachedInput: 0.25, output: 12.5 } })
   })
 
-  it("agrees with the USD API price / $0.04 on every row whose USD price is known, but for the expired GPT-5.6 Sol promotion", () => {
-    expect(rateCardDisagreements().map(row => row.slug)).toEqual(["gpt-5.6-sol", "gpt-daybreak-blue-latest"])
+  it("agrees with the USD API price / $0.04 on every row whose USD price is known", () => {
+    expect(rateCardDisagreements()).toEqual([])
     expect(CODEX_CREDIT_RATE_CARD.find(row => row.slug === "gpt-6.1-sol")).toMatchObject({ input: 50, cachedInput: 2.5, output: 250 })
   })
 
-  it("marks GPT-5.6 Sol's promotional rate approximate, and has no rate for it once the promotion ends", () => {
+  it.each([
+    ["gpt-6.3-astra", 200, 10, 1000], ["gpt-6.2-astra", 200, 10, 1000], ["gpt-6-astra", 250, 25, 1250],
+    ["gpt-6.2-sol", 50, 2.5, 250], ["gpt-6.1-sol", 50, 2.5, 250], ["gpt-6-sol", 50, 5, 250],
+    ["gpt-6.1-terra", 25, 1.25, 125], ["gpt-6-luna", 2.5, 0.25, 12.5],
+    ["gpt-5.6-sol", 125, 12.5, 750], ["gpt-5.6-terra", 50, 5, 300], ["gpt-5.6-luna", 5, 0.5, 30],
+    ["gpt-5.3-codex", 43.75, 4.375, 350], ["gpt-5.2", 43.75, 4.375, 350],
+    ["gpt-daybreak-blue-latest", 125, 12.5, 750], ["gpt-daybreak-red-latest", 312.5, 31.25, 1875],
+    ["gpt-6-astra-law", 250, 25, 1250],
+  ])("has %s at the rate card read on 2026-12-29, as a firm rate", (slug, input, cachedInput, output) => {
+    expect(codexCreditRate(slug, Date.parse("2026-12-29T12:00:00Z"))).toEqual({
+      ok: true, rate: { input, cachedInput, output }, source: "rate_card", approximate: null,
+    })
+  })
+
+  it("has no rate for GPT-6 Astra Law once its promotion may have ended", () => {
+    expect(codexCreditRate("gpt-6-astra-law", Date.parse("2027-01-01T00:00:00Z"))).toEqual({ ok: false, reason: "rate_expired" })
+  })
+
+  it("keeps GPT-5.6 Sol's promotional rate, marked approximate, for turns before the promotion ended", () => {
     const promo = codexCreditRate("gpt-5.6-sol", NOW)
     expect(promo).toMatchObject({ ok: true, rate: { input: 100, cachedInput: 10, output: 500 } })
     expect(promo.ok && promo.approximate).toContain("promotional")
     expect(codexCreditRate("gpt-5.6-sol", Date.parse("2026-11-21T23:59:00Z")).ok).toBe(true)
-    expect(codexCreditRate("gpt-5.6-sol", Date.parse("2026-11-22T00:00:00Z"))).toEqual({ ok: false, reason: "rate_expired" })
-    expect(codexCreditRate("gpt-daybreak-blue-latest", Date.parse("2026-12-01T00:00:00Z"))).toEqual({ ok: false, reason: "rate_expired" })
+    for (const slug of ["gpt-5.6-sol", "gpt-daybreak-blue-latest"]) {
+      expect(codexCreditRate(slug, Date.parse("2026-11-22T00:00:00Z"))).toMatchObject({ ok: true, rate: { input: 125 }, approximate: null })
+    }
   })
 
   it("falls back to the USD API price / $0.04 for an unlisted model, marked approximate", () => {

@@ -72,12 +72,17 @@ export const REQUIRED_OPENAI_MODELS: readonly string[] = [
   "gpt-daybreak-red-latest",
 ]
 
+const RETIRED_GPT_5 = "gone from models.dev and OpenAI's pricing page, deprecated 2026-12-11 in LiteLLM, seen 2026-12-29"
+
 /**
- * Models every catalog has dropped, with why. Each keeps the price the
- * committed table has until a catalog lists it again, so that it does not
+ * Models the catalogs have dropped or are dropping, with why. While no catalog
+ * lists one, it keeps the price the committed table has, so that it does not
  * block every later update; any other model that disappears still does.
  */
 export const DELISTED_OPENAI_MODELS: Readonly<Record<string, string>> = {
+  "gpt-5": RETIRED_GPT_5,
+  "gpt-5-mini": RETIRED_GPT_5,
+  "gpt-5-nano": RETIRED_GPT_5,
   "gpt-5.3-codex-spark": "gone from models.dev and LiteLLM and not on OpenAI's pricing page, seen 2026-12-29",
 }
 

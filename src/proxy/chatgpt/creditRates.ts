@@ -2,22 +2,26 @@
  * What a ChatGPT turn costs in Codex credits, and how fast this instance is
  * burning them.
  *
- * Source: OpenAI Help Center, "ChatGPT Rate Card (Business, Enterprise/Edu
- * credit-based pricing)", section "ChatGPT Work and Codex", Standard mode
- * https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing
- * read 2026-09-30. Plus and Pro credits use the same table: the personal-plan
- * credits article (https://help.openai.com/en/articles/12642688) points to it
- * for Codex rates and has no table of its own.
+ * Source: OpenAI Help Center, "ChatGPT rate card for Plus, Pro, and Business",
+ * section "Standard credit rates", https://help.openai.com/en/articles/12642688,
+ * every row compared 2026-12-29. The Enterprise and Edu card has the same rates
+ * (https://help.openai.com/en/articles/11481834) and is the only one of the two
+ * to list GPT-5.5 Rosalind Research. Neither lists GPT-5.5 any more: its row is
+ * as read on 2026-09-30.
  *
- * What the page does not settle, and how it is handled:
- * - GPT-5.6 Sol's rate is promotional "at least through Nov 21, 2026", and no
- *   regular rate is published. After that date the model has no rate, so no
- *   estimate is shown. Daybreak Blue "uses the GPT-5.6 Sol rates" and follows.
- * - The promotion "applies to eligible usage paid for with purchased
- *   credits"; whether granted credits get it is not stated, so an estimate
+ * What the pages do not settle, and how it is handled:
+ * - GPT-5.6 Sol was promotional "at least through Nov 21, 2026". The promotion
+ *   "has ended", on a day not stated, so the regular rate counts from Nov 22;
+ *   "earlier usage follows the rates in effect at the time". Daybreak Blue
+ *   "uses the GPT-5.6 Sol rates" and follows.
+ * - That promotion applied "to eligible usage paid for with purchased
+ *   credits"; whether granted credits got it is not stated, so an estimate
  *   priced on it is marked approximate.
- * - Fast mode is billed at 2x and Ultrafast at 6x. A turn's telemetry does
- *   not say which mode served it, so Standard is assumed.
+ * - GPT-6 Astra Law is promotional "at least through December 31, 2026", with no
+ *   regular rate published. After that date it has no rate.
+ * - Fast mode is generally billed at 2x and Ultrafast at 6x, or 3x with
+ *   purchased credits on GPT-6.2 Astra and Sol through February 28, 2027. A
+ *   turn's telemetry does not say which mode served it, so Standard is assumed.
  * - The rates have no long-context tier, unlike the USD API prices.
  *
  * Most rows equal the USD API price divided by $0.04 per credit. That is used
@@ -50,16 +54,21 @@ export interface CreditRateRow extends CreditRate {
 }
 
 const SOL_PROMO_UNTIL = Date.parse("2026-11-22T00:00:00Z")
+const SOL_RATE: CreditRate = { input: 125, cachedInput: 12.5, output: 750 }
 const SOL_PROMO_NOTE = "GPT-5.6 Sol promotional rate; the rate card applies it to purchased credits and does not say whether granted credits get it"
 
 export const CODEX_CREDIT_RATE_CARD: readonly CreditRateRow[] = [
+  { name: "GPT-6.3 Astra", slug: "gpt-6.3-astra", input: 200, cachedInput: 10, output: 1000 },
+  { name: "GPT-6.2 Astra", slug: "gpt-6.2-astra", input: 200, cachedInput: 10, output: 1000 },
+  { name: "GPT-6.2 Sol", slug: "gpt-6.2-sol", input: 50, cachedInput: 2.5, output: 250 },
+  { name: "GPT-6.1 Terra", slug: "gpt-6.1-terra", input: 25, cachedInput: 1.25, output: 125 },
   { name: "GPT-6 Astra", slug: "gpt-6-astra", input: 250, cachedInput: 25, output: 1250 },
   { name: "GPT-6.1 Sol", slug: "gpt-6.1-sol", slugInferred: true, input: 50, cachedInput: 2.5, output: 250 },
   { name: "GPT-6 Sol", slug: "gpt-6-sol", input: 50, cachedInput: 5, output: 250 },
   { name: "GPT-6 Luna", slug: "gpt-6-luna", input: 2.5, cachedInput: 0.25, output: 12.5 },
   {
     name: "GPT-5.6 Sol", slug: "gpt-5.6-sol", input: 100, cachedInput: 10, output: 500,
-    validUntil: SOL_PROMO_UNTIL, afterValidUntil: null, approximate: SOL_PROMO_NOTE,
+    validUntil: SOL_PROMO_UNTIL, afterValidUntil: SOL_RATE, approximate: SOL_PROMO_NOTE,
   },
   { name: "GPT-5.6 Terra", slug: "gpt-5.6-terra", input: 50, cachedInput: 5, output: 300 },
   { name: "GPT-5.6 Luna", slug: "gpt-5.6-luna", input: 5, cachedInput: 0.5, output: 30 },
@@ -67,7 +76,7 @@ export const CODEX_CREDIT_RATE_CARD: readonly CreditRateRow[] = [
   { name: "GPT-5.5", slug: "gpt-5.5", input: 125, cachedInput: 12.5, output: 750 },
   {
     name: "Daybreak Blue (GPT-5.6 Sol)", slug: "gpt-daybreak-blue-latest", input: 100, cachedInput: 10, output: 500,
-    validUntil: SOL_PROMO_UNTIL, afterValidUntil: null, approximate: SOL_PROMO_NOTE,
+    validUntil: SOL_PROMO_UNTIL, afterValidUntil: SOL_RATE, approximate: SOL_PROMO_NOTE,
   },
   { name: "Daybreak Red", slug: "gpt-daybreak-red-latest", slugInferred: true, input: 312.5, cachedInput: 31.25, output: 1875 },
   { name: "GPT-5.3-Codex", slug: "gpt-5.3-codex", input: 43.75, cachedInput: 4.375, output: 350 },
@@ -75,7 +84,10 @@ export const CODEX_CREDIT_RATE_CARD: readonly CreditRateRow[] = [
   // Image generation is not a Responses turn on this gateway, so no slug.
   { name: "GPT-Image-2 (image)", slug: null, input: 200, cachedInput: 50, output: 750 },
   { name: "GPT-Image-2 (text)", slug: null, input: 125, cachedInput: 31.25, output: 250 },
-  { name: "GPT-6 Astra Law", slug: "gpt-6-astra-law", slugInferred: true, input: 312.5, cachedInput: 31.25, output: 1562.5 },
+  {
+    name: "GPT-6 Astra Law", slug: "gpt-6-astra-law", slugInferred: true, input: 250, cachedInput: 25, output: 1250,
+    validUntil: Date.parse("2027-01-01T00:00:00Z"), afterValidUntil: null,
+  },
 ]
 
 /** USD per credit implied by the rate card: most rows are the API price / this. */
@@ -116,16 +128,17 @@ export function codexCreditRate(model: string, at: number): CreditRateLookup {
   return { ok: false, reason: "unknown_model" }
 }
 
-/** Rows whose rate differs from the USD API price / $0.04, where that price is known. */
+/** Rows whose latest rate differs from the USD API price / $0.04, where that price is known. */
 export function rateCardDisagreements(): Array<{ slug: string; card: CreditRate; usd: CreditRate }> {
   const out: Array<{ slug: string; card: CreditRate; usd: CreditRate }> = []
   for (const row of CODEX_CREDIT_RATE_CARD) {
     const usd = row.slug ? OPENAI_MODEL_PRICING[row.slug] : undefined
     if (!row.slug || !usd) continue
+    const card = row.afterValidUntil ?? row
     const implied = { input: usd.inputPerMTok / USD_PER_CREDIT, cachedInput: usd.cacheReadPerMTok / USD_PER_CREDIT, output: usd.outputPerMTok / USD_PER_CREDIT }
     const same = (a: number, b: number) => Math.abs(a - b) < 1e-9 * Math.max(1, a)
-    if (!same(row.input, implied.input) || !same(row.cachedInput, implied.cachedInput) || !same(row.output, implied.output)) {
-      out.push({ slug: row.slug, card: { input: row.input, cachedInput: row.cachedInput, output: row.output }, usd: implied })
+    if (!same(card.input, implied.input) || !same(card.cachedInput, implied.cachedInput) || !same(card.output, implied.output)) {
+      out.push({ slug: row.slug, card: { input: card.input, cachedInput: card.cachedInput, output: card.output }, usd: implied })
     }
   }
   return out

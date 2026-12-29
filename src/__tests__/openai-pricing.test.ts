@@ -356,6 +356,18 @@ describe("buildOpenAiPricing", () => {
     })
   })
 
+  it.each(["gpt-5", "gpt-5-mini", "gpt-5-nano"])("lets an update through whether or not a catalog still lists %s", id => {
+    const committed = OPENAI_MODEL_PRICING[id]!
+    const listed = catalog(committed.inputPerMTok, committed.cacheReadPerMTok, committed.outputPerMTok)
+    const update = (litellm: Record<string, CatalogRates>) => buildOpenAiPricing({ ...base, litellm, previous: { [id]: committed } })
+    for (const [litellm, source] of [[{ ...base.litellm, [id]: listed }, "litellm"], [base.litellm, "last known"]] as const) {
+      const build = update(litellm)
+      expect(build.errors).toEqual([])
+      expect(build.table[id]).toEqual(committed)
+      expect(build.sources[id]).toBe(source)
+    }
+  })
+
   it("fails when the catalog disagrees with an official cache-write rate", () => {
     const build = buildOpenAiPricing({ ...base, official: { "gpt-6-sol": { ...official["gpt-6-sol"], cacheWrite: 3 } } })
     expect(build.errors).toEqual(["gpt-6-sol: catalog and official rates disagree on cacheWrite (2.5 vs 3)"])
