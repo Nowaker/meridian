@@ -12,14 +12,20 @@ import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
 import { installMcpToolsMock } from "./mcpToolsMock"
 import { assistantMessage, resolveMockSdkSessionId } from "./helpers"
+import { createPriorityAttestation } from "../../plugin/priority-attestation"
 
 type Query = { resume?: string; configDir?: string; cwd?: string }
 let queries: Query[] = []
+/** When set, the next query fails before it answers. */
+let failNext = false
 installSdkMock(() => ({
   query: (params: any) => {
     queries.push({ resume: params.options?.resume, configDir: params.options?.env?.CLAUDE_CONFIG_DIR, cwd: params.options?.cwd })
     const sessionId = resolveMockSdkSessionId(params.options, "test-session")
+    const fail = failNext
+    failNext = false
     return (async function* () {
+      if (fail) throw new Error("Claude Code process exited with code 1")
       yield { ...assistantMessage([{ type: "text", text: "ok" }]), session_id: sessionId } as any
     })()
   },
@@ -41,7 +47,9 @@ const {
 const { rememberOrganization } = await import("../proxy/organizationName")
 const { Hono } = await import("hono")
 const { httpSessionBundleSource, sessionTransferRoute, SessionPullRefusal } = await import("../proxy/sessionTransferRoute")
-const { readSessionTransferSecrets, sessionTransferSecretMatches, SESSION_TRANSFER_SECRET_HEADER } = await import("../proxy/sessionTransferSecret")
+const { bearerSecret, readSessionTransferSecrets, sessionTransferSecretMatches } = await import("../proxy/sessionTransferSecret")
+const { CacheKeepaliveScheduler } = await import("../proxy/cacheKeepalive")
+const bearer = (secret: string) => ({ authorization: `Bearer ${secret}` })
 type SessionBundle = import("../proxy/sessionTransfer").SessionBundle
 type SessionBundleSource = import("../proxy/sessionTransfer").SessionBundleSource
 type StoredSession = import("../proxy/sessionStore").StoredSession
@@ -53,6 +61,7 @@ const CLAUDE_SESSION = "0b0c5b8e-3d4f-4c1a-9e2b-7f6a5d4c3b2a"
 const REPLY_UUID = "5c0ffee0-1234-4abc-8def-0123456789ab"
 const TRANSCRIPT = '{"type":"user","message":{"role":"user","content":"first"}}\n{"type":"assistant","message":{"role":"assistant","content":"one"}}\n'
 const ACCOUNT = "11111111-1111-4111-8111-111111111111"
+const ACCOUNT_1 = "55555555-5555-4555-8555-555555555555"
 const ORGANIZATION = "33333333-3333-4333-8333-333333333333"
 
 let root: string
@@ -79,7 +88,8 @@ function peerSources(sessions: Record<string, StoredSession>, overrides: Partial
     accounts: ["acct1", "acct2"],
     mappingKey: (profileId: string, sessionId: string) => `${profileId}:${sessionId}`,
     lookup: (key: string) => sessions[key] ? { session: sessions[key]!, generation: "g1" } : undefined,
-    identityOf: (id: string) => id === "acct2" ? { accountUuid: ACCOUNT, organizationUuid: ORGANIZATION } : undefined,
+    identityOf: (id: string) => id === "acct2" ? { accountUuid: ACCOUNT, organizationUuid: ORGANIZATION }
+      : id === "acct1" ? { accountUuid: ACCOUNT_1, organizationUuid: ORGANIZATION } : undefined,
     answering: () => false,
     ...overrides,
   }
@@ -233,10 +243,23 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     resetActiveProfile()
     saveSettings({ routing: "active+priority", profileOrder: ["acct1", "acct2"], sessionPlacement: false, sessionPull: undefined })
     rememberOrganization("acct2", { name: null, accountUuid: ACCOUNT, organizationUuid: ORGANIZATION, email: null })
+    rememberOrganization("acct1", { name: null, accountUuid: ACCOUNT_1, organizationUuid: ORGANIZATION, email: null })
+    failNext = false
+    process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY = TURN_KEY.toString("base64url")
     logSpy?.mockRestore()
     logSpy = spyOn(console, "error")
   })
-  afterEach(() => logSpy?.mockRestore())
+  afterEach(() => {
+    logSpy?.mockRestore()
+    if (savedAttestationKey === undefined) delete process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY
+    else process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY = savedAttestationKey
+  })
+  const savedAttestationKey = process.env.MERIDIAN_OPENCODE_ATTESTATION_KEY
+  const TURN_KEY = Buffer.alloc(32, 0x71)
+  const signed = (message: string, issuedAt: number): Record<string, string> => ({
+    "x-opencode-agent-name": "build", "x-opencode-agent-mode": "primary",
+    "x-meridian-opencode-turn": createPriorityAttestation({ generation: "oc1", sessionId: "ses_moved", agentId: "build", humanMessageId: message, issuedAt }, TURN_KEY)!,
+  })
 
   const configDir = (id: string) => join(root, `config-${id}`)
   const start = () => createProxyServer({
@@ -251,14 +274,16 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     const exported = exportSessionBundle(sessionId, peerSources(sessions, overrides))
     return exported.ok ? encodeSessionBundle(exported.bundle) : undefined
   }
-  const send = async (app: { fetch: (r: Request) => Response | Promise<Response> }, messages: Message[], headers: Record<string, string> = {}) => {
-    const response = await app.fetch(new Request("http://localhost/v1/messages", {
+  const post = (app: { fetch: (r: Request) => Response | Promise<Response> }, messages: Message[], headers: Record<string, string> = {}) =>
+    app.fetch(new Request("http://localhost/v1/messages", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-opencode-session": "ses_moved", ...headers },
       body: JSON.stringify({ model: "claude-sonnet-4-5", max_tokens: 64, messages }),
     }))
-    expect(response.status).toBe(200)
-    await response.json()
+  const send = async (app: { fetch: (r: Request) => Response | Promise<Response> }, messages: Message[], headers: Record<string, string> = {}) => {
+    const response = await post(app, messages, headers)
+    const body = await response.json() as { error?: { message?: string } }
+    expect({ status: response.status, error: body.error?.message }).toEqual({ status: 200, error: undefined })
     return queries.at(-1)!
   }
   const requestLine = (): string | undefined => logSpy.mock.calls.map((call: unknown[]) => String(call[0]))
@@ -290,14 +315,72 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     expect(pullField()).toBeUndefined()
   })
 
-  it("asks nobody for a session this Meridian holds a mapping of", async () => {
+  it("asks nobody for a session whose own copy here the request continues cleanly", async () => {
     source = fromPeer({ "acct2:ses_moved": peerSession() })
     const app = start()
     await send(app, [user("first")])
     await send(app, turn, { [SESSION_FROM_HEADER]: PEER })
 
     expect(asked).toEqual([])
-    expect(pullField()).toBe("replay:local-mapping")
+    expect(pullField()).toBe("replay:local-current")
+  })
+
+  // The way back: the conversation ran here on acct1, moved, took a turn on
+  // the other Meridian (`elsewhere`), and returns. This copy lacks that turn.
+  const back = [user("first"), assistant("ok"), user("second"), assistant("elsewhere"), user("third")]
+  const peerAfterMove = () => fromPeer({ "acct1:ses_moved": peerSession([user("first"), assistant("ok"), user("second")]) })
+
+  it("replaces its own older copy with the pulled one when the conversation comes back", async () => {
+    const app = start()
+    await send(app, [user("first")])
+    source = peerAfterMove()
+
+    const query = await send(app, back, { [SESSION_FROM_HEADER]: PEER })
+
+    expect(asked).toHaveLength(1)
+    expect(query.configDir).toBe(configDir("acct1"))
+    expect(requestLine()).toContain(`lineage=continuation session=${CLAUDE_SESSION.slice(0, 8)} pull=resumed`)
+    expect(requestLine()).not.toContain("replay=")
+  })
+
+  it("keeps the route with the replaced copy, so the turn after needs no new proof", async () => {
+    const app = start()
+    await send(app, [user("first")], signed("m1", 1_000))
+    source = peerAfterMove()
+    await send(app, back, { ...signed("m2", 2_000), [SESSION_FROM_HEADER]: PEER })
+    expect(pullField()).toBe("resumed")
+
+    const next = await send(app, [...back, assistant("ok"), user("fourth")], signed("m3", 3_000))
+
+    expect(next.resume).toBeDefined()
+    expect(requestLine()).toContain("lineage=continuation")
+  })
+
+  it("leaves the conversation as usable as before when the turn fails after the install", async () => {
+    const app = start()
+    await send(app, [user("first")], signed("m1", 1_000))
+    source = peerAfterMove()
+    failNext = true
+    const failed = await post(app, back, { ...signed("m2", 2_000), [SESSION_FROM_HEADER]: PEER })
+    await failed.text()
+    expect(failed.status).not.toBe(200)
+    expect(pullField()).toBe("resumed")
+
+    // The next attempt of that message, without the header, is served as it
+    // would have been without the pull.
+    await send(app, back, signed("m3", 3_000))
+    expect(requestLine()).not.toContain("pull=")
+  })
+
+  it("does not take a copy from another account than the one this conversation lives on here", async () => {
+    const app = start()
+    await send(app, [user("first")])
+    source = fromPeer({ "acct2:ses_moved": peerSession([user("first"), assistant("ok"), user("second")]) })
+
+    const query = await send(app, back, { [SESSION_FROM_HEADER]: PEER })
+
+    expect(pullField()).toBe("replay:account-not-home")
+    expect(query.resume).toBeUndefined()
   })
 
   it("asks nobody when the pull is switched off", async () => {
@@ -380,31 +463,46 @@ describe("the route a Meridian serves bundles on, and the source that asks it", 
   const answer = async (response: Response) => ({ status: response.status, body: await response.text() })
 
   it("serves the bundle with the secret, and says the session lives elsewhere now", async () => {
-    const response = await ask("ses_moved", { [SESSION_TRANSFER_SECRET_HEADER]: SECRET })
+    const response = await ask("ses_moved", bearer(SECRET))
 
     expect(response.status).toBe(200)
     expect(decodeSessionBundle(Buffer.from(await response.arrayBuffer()))?.transcript.toString("utf8")).toBe(TRANSCRIPT)
     expect(served).toEqual(["ses_moved"])
   })
 
-  it("answers a wrong or missing secret exactly as it answers an unknown session", async () => {
-    const unknown = await answer(await ask("ses_other", { [SESSION_TRANSFER_SECRET_HEADER]: SECRET }))
-    expect(await answer(await ask("ses_moved", { [SESSION_TRANSFER_SECRET_HEADER]: "W".repeat(43) }))).toEqual(unknown)
-    expect(await answer(await ask("ses_moved"))).toEqual(unknown)
-    expect(unknown.status).toBe(404)
+  it("answers every request without the right secret the same 401, whether the session exists or not", async () => {
+    const refused = await answer(await ask("ses_moved"))
+    expect(refused.status).toBe(401)
+    for (const [sessionId, headers] of [
+      ["ses_other", {}], ["ses_moved", bearer("W".repeat(43))], ["ses_other", bearer("W".repeat(43))],
+      ["ses_moved", { authorization: SECRET }], ["ses_moved", { "x-meridian-session-transfer-secret": SECRET }],
+    ] as const) {
+      expect(await answer(await ask(sessionId, headers))).toEqual(refused)
+    }
     expect(served).toEqual([])
+  })
+
+  it("tells only a caller with the secret that a session is not here", async () => {
+    expect((await ask("ses_other", bearer(SECRET))).status).toBe(404)
+  })
+
+  it("reads the secret only from a bearer token of its own form", () => {
+    expect(bearerSecret(`Bearer ${SECRET}`)).toBe(SECRET)
+    for (const value of [undefined, SECRET, `bearer ${SECRET}`, `Bearer ${SECRET} `, `Bearer ${SECRET}x`, "Bearer short"]) {
+      expect(bearerSecret(value)).toBeUndefined()
+    }
   })
 
   it("refuses a browser, whatever it sends", async () => {
     const browsers: Record<string, string>[] = [{ origin: "https://evil.example" }, { cookie: "a=b" }, { "sec-fetch-site": "cross-site" }]
     for (const header of browsers) {
-      expect((await ask("ses_moved", { [SESSION_TRANSFER_SECRET_HEADER]: SECRET, ...header })).status).toBe(403)
+      expect((await ask("ses_moved", { ...bearer(SECRET), ...header })).status).toBe(403)
     }
   })
 
   it("refuses a session whose turn runs there", async () => {
     answering = true
-    expect((await ask("ses_moved", { [SESSION_TRANSFER_SECRET_HEADER]: SECRET })).status).toBe(409)
+    expect((await ask("ses_moved", bearer(SECRET))).status).toBe(409)
   })
 
   it("takes the previous secret only until its time is up", () => {
@@ -457,5 +555,32 @@ describe("the route a Meridian serves bundles on, and the source that asks it", 
     expect(await refusal(source({ fetch: redirecting })(PEER, "ses_moved", AbortSignal.timeout(5_000)))).toBe("peer-failed")
     answering = true
     expect(await source()(PEER, "ses_moved", AbortSignal.timeout(5_000))).toBeUndefined()
+    expect(await source({ secret: () => "W".repeat(43) })(PEER, "ses_moved", AbortSignal.timeout(5_000))).toBeUndefined()
+  })
+
+  it("keeps the session's cache warm here again once it comes back, after serving its bundle stopped that", () => {
+    let now = 0
+    const beats: string[] = []
+    const scheduler = new CacheKeepaliveScheduler<string>({
+      now: () => now, currentSessionId: () => "sdk", retryMs: 30_000,
+      beat: (_recipe, sessionId) => { beats.push(sessionId); return Promise.resolve("reached" as const) },
+    })
+    const turn = () => {
+      scheduler.noteTurnStart("opencode:ses_moved", now)
+      scheduler.noteTurnEnd("opencode:ses_moved", { recipe: "r", startedAt: now, tier: "1h" })
+    }
+    turn()
+    // What serving its bundle does (server.ts, sessionTransferRoute's `served`).
+    for (const key of scheduler.keysForSession("ses_moved")) scheduler.forget(key)
+    now += 56 * 60_000
+    scheduler.tick()
+    expect(beats).toEqual([])
+
+    // Its next turn here tracks it again by itself.
+    turn()
+    now += 56 * 60_000
+    scheduler.tick()
+    expect(beats).toEqual(["sdk"])
+    scheduler.stop()
   })
 })

@@ -246,12 +246,13 @@ export function checkSessionBundle(bundle: SessionBundle, request: {
   return { ok: true }
 }
 
-function sessionStateOf(mapping: BundledMapping): SessionState {
+/** A mapping as the lineage check reads it: a bundle's, or one this Meridian stores. */
+export function sessionStateOf(mapping: BundledMapping | StoredSession): SessionState {
   return {
     claudeSessionId: mapping.claudeSessionId,
     lastAccess: Date.now(),
     messageCount: mapping.messageCount,
-    lineageHash: mapping.lineageHash,
+    lineageHash: mapping.lineageHash ?? "",
     resumeContextHash: mapping.resumeContextHash,
     instructionSections: mapping.instructionSections,
     messageHashes: mapping.messageHashes,

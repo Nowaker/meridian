@@ -311,7 +311,7 @@ import { describePlacement, identifyPlacement, OUTLOOK_VALID_MS, SESSION_OUTLOOK
 import { SPEND_HISTORY_MS, type AdmissionWindow, type Outlook } from "./sessionAdmission"
 import {
   SESSION_FROM_HEADER, SESSION_PULL_TIMEOUT_MS, checkSessionBundle, decodeSessionBundle, isClientSessionId,
-  removeTranscriptFile, transcriptPath, writeTranscriptFile, type SessionBundle,
+  removeTranscriptFile, sessionStateOf, transcriptPath, writeTranscriptFile, type SessionBundle,
 } from "./sessionTransfer"
 import { httpSessionBundleSource, SESSION_TRANSFER_CAPABILITY, SESSION_TRANSFER_PATH, SessionPullRefusal, sessionTransferRoute } from "./sessionTransferRoute"
 import { readSessionTransferSecrets } from "./sessionTransferSecret"
@@ -404,6 +404,7 @@ import {
   independentRequestCause,
   auxiliaryLineage,
   hasForeignSteps,
+  verifyLineage,
   formatDivergence,
   type LineageResult,
   type TokenUsageIteration,
@@ -473,6 +474,7 @@ import {
   readSessionStoreSnapshot,
   readSessionStoreGenerationSnapshot,
   sessionStoreWritesSettled,
+  type StoredSession,
   type StoredSessionGeneration,
   DEFAULT_PROFILE_COPY_GRACE_MS,
   listExpiredConversations,
@@ -627,7 +629,12 @@ interface RequestMeta {
    * pulled bundle until the attempt on its account installs it, and what came
    * of the move, for the request log line (`pull=`).
    */
-  sessionPull?: { bundle?: SessionBundle; outcome: string }
+  sessionPull?: {
+    bundle?: SessionBundle
+    outcome: string
+    /** The generation of this Meridian's own older mapping the bundle replaces, if it holds one. */
+    replaces?: StoredSessionGeneration
+  }
   /** Verified before queueing so attestation freshness cannot expire while waiting. */
   routingTurnIdentity?: {
     readonly kind: "human"
@@ -1411,13 +1418,29 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (input.adapterName !== "opencode" || !isClientSessionId(sessionId)) return replay("no-session")
     if (input.sideCall) return replay("side-call")
     if (input.rootSessionId !== undefined && input.rootSessionId !== sessionId) return replay("subagent")
-    // Only a conversation this Meridian holds nothing of: no route and no
-    // mapping on any account. The request holds the session's turn lease, so
-    // no other turn of it runs here.
+    // This Meridian's own copy, when it holds one: the mapping on one account,
+    // the one its route names at the generation the route recorded. The
+    // request holds the session's turn lease, so no other turn of it runs
+    // here and both stay as read until the attempt installs.
     const route = lookupPriorityAssignmentResult(`${input.adapterName}:${sessionId}`)
-    if (route.status !== "missing" || route.attempt !== undefined) return replay("local-route")
+    if (route.status === "error" || route.attempt !== undefined) return replay("local-route")
+    let local: { profileId: string; key: string; session: StoredSession; generation: StoredSessionGeneration } | undefined
     for (const id of input.accounts) {
-      if (lookupSharedSessionResult(mappingKeyOn(id, sessionId)).status !== "missing") return replay("local-mapping")
+      const key = mappingKeyOn(id, sessionId)
+      const found = lookupSharedSessionResult(key)
+      if (found.status === "error") return replay("local-mapping")
+      if (found.status !== "found") continue
+      if (local !== undefined || !found.generation) return replay("local-mapping")
+      local = { profileId: id, key, session: found.session, generation: found.generation }
+    }
+    if (route.status === "found" && (local === undefined || route.assignment.mappingKey !== local.key
+      || route.assignment.mappingGeneration !== local.generation)) return replay("local-route")
+    if (local !== undefined) {
+      // A copy the conversation continues cleanly never left: nothing to pull.
+      const lineage = verifyLineage(sessionStateOf(local.session), input.messages)
+      if ((lineage.type === "continuation" || lineage.type === "compaction") && !hasForeignSteps(lineage, input.messages, false)) {
+        return replay("local-current")
+      }
     }
     let answer: Uint8Array | undefined
     try {
@@ -1437,7 +1460,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     })
     if (!checked.ok) return replay(checked.reason)
     if (!input.usable(bundle.account.profileId)) return replay("account-unavailable")
-    input.requestMeta.sessionPull = { bundle, outcome: "pulled" }
+    if (local !== undefined && bundle.account.profileId !== local.profileId) return replay("account-not-home")
+    if (local !== undefined && bundle.mapping.messageCount < local.session.messageCount) return replay("local-newer")
+    input.requestMeta.sessionPull = { bundle, outcome: "pulled", ...(local !== undefined ? { replaces: local.generation } : {}) }
     claudeLog("session.pull", { outcome: "pulled", profileId: bundle.account.profileId, ms: Date.now() - started })
     return bundle.account.profileId
   }
@@ -5192,35 +5217,50 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
        * like a mapping that predates those records. Returns `resumed`, or the
        * reason the request replays instead.
        */
-      const installPulledSession = async (bundle: SessionBundle, key: string, locator: TranscriptLocator): Promise<string> => {
+      const installPulledSession = async (
+        bundle: SessionBundle,
+        key: string,
+        locator: TranscriptLocator,
+        replaces: StoredSessionGeneration | undefined,
+        messages: Array<{ role: string; content: any }>,
+        cwd: string | undefined,
+      ): Promise<string> => {
         const existing = lookupSharedSessionResult(key)
-        if (existing.status !== "missing" || !existing.generation) return "replay:local-mapping"
+        if (existing.status === "error" || !existing.generation) return "replay:local-mapping"
+        // Exactly the copy the pull was checked against, or none.
+        if (replaces === undefined ? existing.status !== "missing" : existing.status !== "found" || existing.generation !== replaces) {
+          return "replay:local-changed"
+        }
         const path = transcriptPath(locator)
         if (!path) return "replay:path"
         const written = writeTranscriptFile(path, bundle.transcript)
         if (written === "local-newer" || written === "unwritable") return `replay:${written}`
         const mapping = bundle.mapping
+        const replaced = existing.status === "found" && existing.session.claudeSessionId !== mapping.claudeSessionId
+          ? existing.session.currentTranscript
+          : undefined
         let stored: StoredSessionGeneration | false = false
         try {
+          // Published like a turn of this attempt: under a durable route its
+          // route follows the mapping, and a failed turn rolls both back.
           stored = await inDurableOrder(() => attachPinnedTranscript(locator, () => {
             assertDurableWritesAllowed()
-            return storeSharedSession(
+            return storeSession(
               key,
+              messages.slice(0, mapping.messageCount),
               mapping.claudeSessionId,
-              mapping.messageCount,
-              mapping.lineageHash,
-              mapping.messageHashes,
+              cwd,
               mapping.sdkMessageUuids,
               undefined,
-              mapping.messageBlockHashes,
               mapping.passthroughToolCallAssistantUuid ?? null,
               mapping.passthroughToolCallIds ?? null,
               locator,
-              undefined,
+              replaced,
               existing.generation,
-              null,
-              mapping.resumeContextHash ?? null,
-              mapping.instructionSections ?? null,
+              options.priorityPublication,
+              true,
+              mapping.resumeContextHash,
+              mapping.instructionSections,
               assertDurableWritesAllowed,
             )
           }, admissionLifecycleOptions))
@@ -7559,7 +7599,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           requestMeta.sessionPull = { bundle: pulled, outcome: "replay:other-account" }
         } else if (pulled && durableMappingKey && durableMappingKey === profileSessionId && !isIndependentSession
           && agentSessionId === pulled.sessionId) {
-          const outcome = await installPulledSession(pulled, durableMappingKey, transcriptLocator(pulled.mapping.claudeSessionId))
+          const outcome = await installPulledSession(pulled, durableMappingKey, transcriptLocator(pulled.mapping.claudeSessionId),
+            requestMeta.sessionPull?.replaces, lineageMessages, profileScopedCwd)
           requestMeta.sessionPull = { outcome }
           claudeLog("session.pull_install", { outcome })
         }

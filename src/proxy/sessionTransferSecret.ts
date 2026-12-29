@@ -10,14 +10,16 @@
  * so a change needs no restart: `<previous> <until>`. The file is read on
  * every use. A file that is not a regular file of this user, or that group or
  * others may read, is refused: its value may already be known to someone else.
- * Secrets are compared in constant time and never logged.
+ * Secrets are compared in constant time and never logged. They travel as
+ * `Authorization: Bearer <secret>`, the header the access log of the Caddy in
+ * front of each Meridian writes as REDACTED by itself: a header of Meridian's
+ * own name would be logged in clear.
  */
 import { createHash, timingSafeEqual } from "node:crypto"
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs"
 import { configPath } from "../configDir"
 
 export const SESSION_TRANSFER_SECRET_FILE = "session-transfer.secret"
-export const SESSION_TRANSFER_SECRET_HEADER = "x-meridian-session-transfer-secret"
 const SECRET = /^[A-Za-z0-9_-]{43}$/
 const MAX_FILE_BYTES = 256
 
@@ -56,6 +58,12 @@ export function readSessionTransferSecrets(path = configPath(SESSION_TRANSFER_SE
 }
 
 const digest = (value: string) => createHash("sha256").update(value).digest()
+
+/** The secret an `Authorization` header carries, or undefined when it carries none in that form. */
+export function bearerSecret(authorization: string | undefined): string | undefined {
+  const match = authorization === undefined ? null : /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization)
+  return match?.[1]
+}
 
 /** Whether `presented` is the current secret, or the previous one while it is still accepted. */
 export function sessionTransferSecretMatches(presented: string | undefined, secrets: SessionTransferSecrets | undefined, now = Date.now()): boolean {

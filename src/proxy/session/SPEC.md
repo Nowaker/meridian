@@ -161,7 +161,9 @@ in another config directory and another working directory (the working
 directory change is appended at the end), so the account's prompt cache reads
 the whole history; a replay writes it again. When a proxy names the Meridian a
 conversation ran on last (`x-meridian-session-from`) and this Meridian holds
-nothing of it, `pullMovedSession` (server.ts) fetches its bundle
+nothing of it, or one older copy (one mapping, the one its route names) that
+the request no longer continues cleanly, `pullMovedSession` (server.ts)
+fetches its bundle
 (`sessionTransfer.ts`): the transcript, the mapping without local paths, and
 the account by profile id and identity. It is checked before anything is
 written: the same client session, an account served here under the same
@@ -172,8 +174,14 @@ attempt writes the transcript through a temporary file where its Claude Code
 reads it (`claudeProjectDirName`, Claude Code's own naming), never over a
 transcript of this Meridian's own the bundle does not extend, and publishes
 the mapping with the transcript's lifecycle record (`attachPinnedTranscript`).
-The ordinary lookup then resumes it. Every refusal, a slow or failing peer
-included, replays as before; the request line names it with `pull=`.
+The ordinary lookup then resumes it. An older copy of its own is replaced
+only by a bundle of the same account and not of fewer messages, and only if
+it is still the generation the pull was checked against. The mapping is
+published through `storeSession` with the attempt's priority publication, so
+under a durable route the route follows the mapping, and a turn that fails
+afterwards rolls both back like any of its publications. Every refusal, a
+slow or failing peer included, replays as before; the request line names it
+with `pull=`.
 
 The exporting side (`exportSessionBundle`) refuses while a turn of the session
 runs there, when its mapping changed while the transcript was read, and when
@@ -183,10 +191,6 @@ disk, so neither side encodes or parses the transcript on the event loop.
 The route and the HTTP source are `sessionTransferRoute.ts`, the fleet secret
 `sessionTransferSecret.ts`; serving a bundle stops that session's cache
 keepalive here.
-
-Not covered yet: a conversation returning to a Meridian that still holds a
-route or mapping of it replays, since installing there must also move the
-route's mapping generation.
 
 ## Packed chat identity
 
