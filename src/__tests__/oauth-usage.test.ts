@@ -20,6 +20,56 @@ describe("independent followed OAuth usage", () => {
     resetOAuthUsageCache()
   })
 
+  test("retains an aliased followed reading only within the stale window during a peer outage", async () => {
+    const fetchedAt = Date.now()
+    setSystemTime(fetchedAt)
+    const bench = spyOn({ notify: () => {} }, "notify")
+    const local = countingFetch(() => Response.json({ five_hour: { utilization: 7 } }))
+    const opts = { profileId: "injected:account", followedProfileId: "account", locallyOwned: false, store: makeStore("token"), fetchImpl: local.fetchImpl }
+    configureFollowUsage({ source: "https://peer.example", ownOrigin: "https://self.example", instanceId: "self", onFreshSnapshot: bench })
+    const peer = spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ instanceId: "peer", profiles: [
+      { id: "account", windows: [{ type: "five_hour", utilization: 80 }], fetchedAt },
+    ] })).mockResolvedValue(new Response(null, { status: 503 }))
+    try {
+      await pollFollowedUsage()
+      const followed = peekSuccessfulOAuthUsage(opts.profileId, undefined, opts)
+      if (!followed) throw new Error("Expected the initial peer reading to be fresh")
+      expect(followed).toMatchObject({ fetchedAt, windows: [{ utilization: 80 }] })
+      expect(bench).toHaveBeenCalledTimes(1)
+      bench.mockClear()
+
+      setSystemTime(fetchedAt + 10 * 60_000)
+      await pollFollowedUsage()
+      const atOutage = peekOAuthUsage(opts.profileId, opts)
+      expect(peekSuccessfulOAuthUsage(opts.profileId, undefined, opts)).toBeUndefined()
+
+      const beforeExpiry = fetchedAt + 15 * 60_000 - 1
+      setSystemTime(beforeExpiry)
+      const beforeLimit = peekOAuthUsage(opts.profileId, opts)
+      expect(peekSuccessfulOAuthUsage(opts.profileId, undefined, opts)).toBeUndefined()
+      expect(bench).not.toHaveBeenCalled()
+      expect(local.getCalls()).toBe(0)
+
+      setSystemTime(beforeExpiry + 2)
+      expect(peekOAuthUsage(opts.profileId, opts)).toBeUndefined()
+
+      // Check replacement while the retained peer reading would still be usable.
+      setSystemTime(beforeExpiry)
+      const own = await fetchOAuthUsage({ ...opts, force: true })
+      expect(own).toMatchObject({ fetchedAt: beforeExpiry, windows: [{ utilization: 0.07 }] })
+      expect(peekOAuthUsage(opts.profileId, opts)).toEqual(own ?? undefined)
+      expect(peekSuccessfulOAuthUsage(opts.profileId, undefined, opts)).toEqual(own ?? undefined)
+      expect(local.getCalls()).toBe(1)
+      expect(bench).not.toHaveBeenCalled()
+
+      const retained = { ...followed, stale: true }
+      expect({ atOutage, beforeLimit }).toEqual({ atOutage: retained, beforeLimit: retained })
+    } finally {
+      peer.mockRestore()
+      setSystemTime()
+    }
+  })
+
   test("covers forced and normal alias reads without replacing owner evidence or refreshing stale readings", async () => {
     const store = makeStore("token")
     const fetchImpl = spyOn({ read: async () => Response.json({ five_hour: { utilization: 7 } }) }, "read")

@@ -978,7 +978,10 @@ export async function fetchOAuthUsageResult(opts?: FetchOAuthUsageOpts): Promise
     return withProvenance(cacheKey, { snapshot: null, error })
   }
   const result = await fetchOAuthUsageImpl(opts)
-  return independentUsageResult(opts?.profileId, opts) ?? withProvenance(cacheKey, result)
+  const followedFallback = retainedFollowedUsage(opts?.profileId, opts, opts?.staleMaxMs)
+  return independentUsageResult(opts?.profileId, opts) ?? (followedFallback
+    ? { snapshot: followedFallback, lastGood: followedFallback, error: null, failure: null }
+    : withProvenance(cacheKey, result))
 }
 
 function independentUsageResult(profileId?: string | null, identity?: FollowedUsageIdentity): OAuthUsageResult | undefined {
@@ -991,6 +994,17 @@ function independentUsageResult(profileId?: string | null, identity?: FollowedUs
 
 function nonNegativeFiniteMs(value: number | undefined, fallback: number): number {
   return value !== undefined && Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+function retainedFollowedUsage(profileId?: string | null, identity?: FollowedUsageIdentity, staleMaxMs?: number): OAuthUsageSnapshot | undefined {
+  if (!isIndependentFollowUsageEnabled()) return undefined
+  const authority = followedUsageAuthority(identity?.followedProfileId ?? profileId ?? "default", identity)
+  if (authority.kind !== "fallback" || !authority.snapshot) return undefined
+  const snapshot = authority.snapshot
+  const age = Date.now() - snapshot.fetchedAt
+  if (age < 0 || age >= nonNegativeFiniteMs(staleMaxMs, STALE_MAX_MS_DEFAULT)) return undefined
+  const local = cacheByProfile.get(profileId ?? DEFAULT_KEY)
+  return local && local.fetchedAt >= snapshot.fetchedAt ? undefined : { ...snapshot, stale: true }
 }
 
 async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsageResult> {
@@ -1207,13 +1221,15 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
 export function peekOAuthUsage(profileId?: string | null, identity?: FollowedUsageIdentity): OAuthUsageSnapshot | undefined {
   const followed = independentUsageResult(profileId, identity)
   if (followed) return followed.snapshot ?? undefined
-  return cacheByProfile.get(profileId ?? DEFAULT_KEY)
+  return retainedFollowedUsage(profileId, identity) ?? cacheByProfile.get(profileId ?? DEFAULT_KEY)
 }
 
 /** What the last reads of a profile left, in the shape a read answers with. Never fetches. */
 export function storedOAuthUsageResult(profileId: string, identity?: FollowedUsageIdentity): OAuthUsageResult {
   const followed = independentUsageResult(profileId, identity)
   if (followed) return followed
+  const retained = retainedFollowedUsage(profileId, identity)
+  if (retained) return { snapshot: retained, lastGood: retained, error: null, failure: null }
   const snapshot = cacheByProfile.get(profileId) ?? null
   return withProvenance(profileId, { snapshot, error: snapshot ? null : failureByProfile.get(profileId)?.reason ?? "no_token" })
 }

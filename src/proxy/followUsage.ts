@@ -136,7 +136,7 @@ type FollowedUsageAuthority =
   | { kind: "followed"; snapshot: OAuthUsageSnapshot }
   | { kind: "covered" }
   | { kind: "local" }
-  | { kind: "fallback" }
+  | { kind: "fallback"; snapshot?: OAuthUsageSnapshot }
 
 export function followedUsageAuthority(profileId: string, { locallyOwned = true } = {}): FollowedUsageAuthority {
   const source = independent
@@ -146,8 +146,8 @@ export function followedUsageAuthority(profileId: string, { locallyOwned = true 
   }
   if (locallyOwned && source.covered && !source.covered.has(profileId)) return { kind: "local" }
   const now = Date.now()
-  if (now - source.availableAt >= FOLLOW_USAGE_MAX_AGE_MS) return { kind: "fallback" }
   const snapshot = source.snapshots.get(profileId)
+  if (now - source.availableAt >= FOLLOW_USAGE_MAX_AGE_MS) return { kind: "fallback", snapshot }
   if (!snapshot) return { kind: "covered" }
   return {
     kind: "followed",
