@@ -31,6 +31,8 @@ UI uses `DESIGN.md`, color tokens from `themeCss` in `src/telemetry/profileBar.t
 
 `npm test` typechecks first (a `pretest` hook) and then runs the full suite with process-global mocks isolated; bare all-files `bun test` does neither. Targeted `bun test <file>` is useful while developing, but it does **not** typecheck — a test that references an unimported symbol passes there and throws at runtime, which is how one shipped. `npm run typecheck` checks types on their own; `npm run build` bundles and checks Node entrypoints.
 
+`npm test` intentionally excludes `*bookkeeping-*`, `session-cache-clear-completion`, `session-deletion-close`, `session-lifecycle-gc-budgets`, `store-lock-acquisition`, and `store-mutation-baseline`: they exercise upstream’s optional bookkeeping backend or legacy JSON storage, neither of which this fork uses for `sessions.db` (see `c1104e55`).
+
 Choose focused checks during iteration and fix failures caused by the change. For code changes, the final local gates are `npm test`, typecheck and build. Documentation/instruction-only changes need content, link and diff validation, not model calls or an application rebuild. Required CI still applies before merge.
 
 Cover meaningful extracted behavior with direct pure-function tests or HTTP integration tests through the mocked SDK; tests live in `src/__tests__/`. Every accepted product behavior change and release requires affected-flow live E2E using the actual implicated model, SDK, client and platform. Use `E2E.md`; mocks, another platform/model, or an unexplained green rerun cannot establish that the reported problem is fixed. Preserve missing evidence explicitly and continue any independent work.
