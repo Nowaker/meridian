@@ -151,9 +151,9 @@ describe("the list", () => {
   })
 
   it("starts no question for a model it could not save", async () => {
+    const models = create()
     mkdirSync(FILE)
     try {
-      const models = create()
       models.notice([NEW])
       models.notice([NEW])
       await models.idle()
@@ -161,6 +161,9 @@ describe("the list", () => {
     } finally {
       rmSync(FILE, { recursive: true, force: true })
     }
+    models.notice([NEW])
+    await models.idle()
+    expect(asked).toEqual([NEW])
   })
 
   it("asks nothing more once closed", async () => {

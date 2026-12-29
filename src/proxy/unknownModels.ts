@@ -58,6 +58,12 @@ const VERSION_WAIT_MS = 2_000
 
 const store = createJsonStore<z.infer<typeof storedModels>>("unknown-models.json", raw => storedModels.safeParse(raw).data, () => ({ models: {} }))
 
+function writeModels(models: Record<string, StoredModel>): boolean {
+  if (store.write({ models })) return true
+  store.forget()
+  return false
+}
+
 /** For tests, which replace the file. */
 export function forgetUnknownModelsForTests(): void {
   store.forget()
@@ -150,14 +156,20 @@ export function createUnknownModels({ knowledge, now = Date.now, later = unrefTi
         failed(id, version)
         continue
       }
-      retries.delete(id)
       const models = entries()
       const model = models[id]
-      if (!model) continue
+      if (!model) {
+        retries.delete(id)
+        continue
+      }
       // A withheld model the executable has learned is an ordinary one again.
       const lifted = answer.known && model.decision === "withhold"
       if (lifted) claudeLog("unknown_models.withhold_ended", { model: id, version: answer.version })
-      store.write({ models: { ...models, [id]: lifted ? { firstSeenAt: model.firstSeenAt, answer, decision: null } : { ...model, answer } } })
+      if (!writeModels({ ...models, [id]: lifted ? { firstSeenAt: model.firstSeenAt, answer, decision: null } : { ...model, answer } })) {
+        failed(id, version)
+        continue
+      }
+      retries.delete(id)
       claudeLog("unknown_models.answered", { model: id, ...answer })
     }
     cancelRetry?.()
@@ -200,7 +212,7 @@ export function createUnknownModels({ knowledge, now = Date.now, later = unrefTi
       if (Object.keys(current).length + fresh.size > MAX_MODELS) return
       for (const id of fresh) current[id] = { firstSeenAt: now(), answer: null, decision: null }
       // Unsaved, it would look new again on the next answer and start a question for each.
-      if (!store.write({ models: current })) return
+      if (!writeModels(current)) return
       claudeLog("unknown_models.seen", { models: [...fresh] })
       ask()
     },
@@ -230,7 +242,7 @@ export function createUnknownModels({ knowledge, now = Date.now, later = unrefTi
       if (!current) return "not_listed"
       if (decision === "withhold" && current.answer?.known) return "known_to_sdk"
       const decided: StoredModel = { ...current, decision, decidedAt: now() }
-      if (!store.write({ models: { ...models, [id]: decided } })) return "not_saved"
+      if (!writeModels({ ...models, [id]: decided })) return "not_saved"
       claudeLog("unknown_models.decided", { model: id, decision })
       return view(id, decided, currentVersion)
     },
