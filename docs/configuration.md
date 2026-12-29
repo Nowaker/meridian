@@ -1355,8 +1355,9 @@ a single turn.
 
 A proxy in front of several Meridians that moves a conversation from one to
 another names the one it ran on last in `x-meridian-session-from`. When this
-Meridian holds nothing of that conversation (no route and no mapping on any
-account) and routes with `active+priority` or `priority`, it fetches the
+Meridian holds nothing of that conversation, or holds an older copy the
+request no longer continues cleanly (the conversation went on elsewhere and
+came back), and routes with `active+priority` or `priority`, it fetches the
 conversation's bundle from there within 2 seconds: Claude Code's transcript,
 the session mapping and the account it ran on, by profile id and identity,
 never a login. If the request continues that history and this Meridian serves
@@ -1364,7 +1365,10 @@ the same account under the same identity (the account or organization UUID
 known on both sides and equal, none differing), the transcript is installed
 for that account and the turn resumes there, so the prompt cache of that
 account reads the whole history instead of the conversation being written
-again. Anything else replays as before.
+again. An older copy of its own is replaced only by a bundle of the account
+the conversation lives on here, and together with that conversation's route,
+in the turn's own publication: a turn that fails afterwards puts both back.
+Anything else replays as before.
 
 The bundle is served on `GET /session-transfer/<session id>`, and asked for
 only over HTTPS, only from an origin in `sessionPullPeers` (or
@@ -1375,8 +1379,11 @@ two the one it replaced and until when that is still accepted,
 `<previous> <until, ms since the epoch>`. Meridian reads it on every use and
 never writes it; a file others may read is refused. It is its own secret,
 never `token-routes.secret`: it lets its holder read conversations, not
-logins. The route trusts no caller address, refuses browser requests, and
-answers a wrong or missing secret as it answers an unknown session (404). It
+logins. It travels as `Authorization: Bearer <secret>`, which Caddy's access
+log writes as `REDACTED` by itself. The route trusts no caller address,
+refuses browser requests, and answers every request without the right
+secret the same 401, whether the session exists or not; only a caller with
+the secret learns that a session is not there (404). It
 serves one session per request, two at once, the transcript at most 16 MiB;
 it refuses a session whose turn runs there (409). A Meridian that served a
 session's bundle stops keeping that session's cache warm. While this
@@ -1392,13 +1399,15 @@ The request line says what happened with `pull=`:
 | `replay:off` | `sessionPull` is false, or `MERIDIAN_SESSION_PULL=0` |
 | `replay:peer-unknown`, `replay:no-secret` | The header names no HTTPS origin on this Meridian's peer list, or this Meridian holds no secret |
 | `replay:no-session`, `replay:side-call`, `replay:subagent` | Not a conversation's own turn with a valid session id |
-| `replay:local-route`, `replay:local-mapping` | This Meridian already holds the conversation |
+| `replay:local-current` | This Meridian's own copy is one the request continues cleanly: nothing to pull |
+| `replay:local-route`, `replay:local-mapping` | This Meridian's own copy is not one mapping on one account, the one its route names |
+| `replay:account-not-home` | The bundle is of another account than the one the conversation lives on here |
 | `replay:peer-slow`, `replay:peer-failed`, `replay:peer-refused` | The other Meridian took longer than 2 seconds, failed, or does not hold the conversation (or is answering a turn of it) |
 | `replay:bundle-invalid`, `replay:too-large` | Its answer was not a bundle, or larger than one may be |
 | `replay:session-mismatch`, `replay:lineage` | The bundle is of another session, or this request does not continue its history |
 | `replay:account-missing`, `replay:account-unproven`, `replay:account-unavailable` | This Meridian does not serve that account, cannot prove it is the same login (no UUID known on both sides, or one differs), or cannot use it now |
 | `replay:other-account` | The turn ran on another account after the bundle's account refused it |
-| `replay:path`, `replay:local-newer`, `replay:unwritable`, `replay:store` | The transcript could not be put where Claude Code reads it, this Meridian has a transcript of its own the bundle lacks, or the mapping could not be published |
+| `replay:path`, `replay:local-newer`, `replay:local-changed`, `replay:unwritable`, `replay:store` | The transcript could not be put where Claude Code reads it, this Meridian holds more of the conversation than the bundle, its own copy changed meanwhile, or the mapping could not be published |
 
 ### Stopping a turn
 

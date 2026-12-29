@@ -5,15 +5,16 @@
  *
  * The route reaches other machines through the tailnet's direct Meridian
  * names, so nothing about the caller's address is trusted: every request must
- * carry the fleet's session transfer secret (sessionTransferSecret.ts).
- * Without it, an unknown and an existing session get the same answer.
- * Browser requests are refused outright.
+ * carry the fleet's session transfer secret (sessionTransferSecret.ts) as
+ * `Authorization: Bearer`. Without it every request gets the same 401,
+ * whether the session exists or not; only a caller with the secret learns
+ * that one does not (404). Browser requests are refused outright.
  */
 import type { Context } from "hono"
 import { promisify } from "node:util"
 import { gzip } from "node:zlib"
 import { encodeSessionBundle, exportSessionBundle, isClientSessionId, SESSION_BUNDLE_MAX_BYTES, type ExportSources, type SessionBundleSource } from "./sessionTransfer"
-import { SESSION_TRANSFER_SECRET_HEADER, sessionTransferSecretMatches, type SessionTransferSecrets } from "./sessionTransferSecret"
+import { bearerSecret, sessionTransferSecretMatches, type SessionTransferSecrets } from "./sessionTransferSecret"
 
 export const SESSION_TRANSFER_PATH = "/session-transfer"
 /** In `GET /settings/api/routing` while this Meridian serves and pulls moved sessions. */
@@ -39,15 +40,16 @@ export function sessionTransferRoute(deps: {
     if (headers.has("origin") || headers.has("cookie") || headers.has("sec-fetch-site")) {
       return c.json({ code: "browser_refused" }, 403, { "Cache-Control": "no-store" })
     }
+    const unauthorized = () => c.json({ code: "unauthorized" }, 401, { "Cache-Control": "no-store", "WWW-Authenticate": "Bearer" })
     const notFound = () => c.json({ code: "not_found" }, 404, { "Cache-Control": "no-store" })
     let secrets: SessionTransferSecrets | undefined
     try {
       secrets = deps.secrets()
     } catch (error) {
       deps.log("session.transfer_secret_unusable", { error: error instanceof Error ? error.message : String(error) })
-      return notFound()
+      return unauthorized()
     }
-    if (!sessionTransferSecretMatches(c.req.header(SESSION_TRANSFER_SECRET_HEADER), secrets)) return notFound()
+    if (!sessionTransferSecretMatches(bearerSecret(c.req.header("authorization")), secrets)) return unauthorized()
     const sessionId = c.req.param("sessionId")
     if (!deps.enabled() || !isClientSessionId(sessionId)) return notFound()
     if (running >= MAX_CONCURRENT_EXPORTS) return c.json({ code: "busy" }, 503, { "Cache-Control": "no-store" })
@@ -113,11 +115,11 @@ export function httpSessionBundleSource(deps: {
     try { secret = deps.secret() } catch { secret = undefined }
     if (!secret) throw new SessionPullRefusal("no-secret")
     const response = await (deps.fetch ?? fetch)(`${origin}${SESSION_TRANSFER_PATH}/${sessionId}`, {
-      headers: { [SESSION_TRANSFER_SECRET_HEADER]: secret, "Accept-Encoding": "gzip" },
+      headers: { Authorization: `Bearer ${secret}`, "Accept-Encoding": "gzip" },
       redirect: "manual",
       signal,
     })
-    if ([404, 409, 413, 503].includes(response.status)) {
+    if ([401, 404, 409, 413, 503].includes(response.status)) {
       await response.body?.cancel()
       return undefined
     }
