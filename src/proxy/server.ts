@@ -20256,15 +20256,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           spent: spentProfiles.get(p.id) ?? null,
         }
       }
+      const pushed = isIndependentFollowUsageEnabled() &&
+        followedUsageAuthority(p.id, { locallyOwned: false }).kind === "fallback"
+        ? await claudeAllowanceAccess(resolved) : undefined
+      const usage = pushed && !pushed.store
+        ? storedOAuthUsageResult(pushed.profileId, pushed)
+        : await fetchOAuthUsageResult({
+          profileId: p.id,
+          claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR,
+          ...pushed,
+          onFreshSnapshot: (snapshot, observedAt) => reconcileQuotaUsage(p.id, snapshot, observedAt),
+        })
       return {
         id: p.id,
         isActive: p.id === activeId,
         type,
-        ...toUsageEntry(newerUsage(await fetchOAuthUsageResult({
-          profileId: p.id,
-          claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR,
-          onFreshSnapshot: (snapshot, observedAt) => reconcileQuotaUsage(p.id, snapshot, observedAt),
-        }), resolved.id)),
+        ...toUsageEntry(newerUsage(usage, resolved.id)),
         // Separate from `windows` on purpose: those are what we last READ, this
         // is what the API is doing right now. An account can be refusing while
         // its last read still says 67%, so one must never overwrite the other.
