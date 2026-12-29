@@ -6,6 +6,7 @@ import { join } from "node:path"
 import {
   captureProcessIncarnation,
   captureProcessIncarnationAsync,
+  deadDarwinProcessIncarnations,
   evaluateProcessIncarnation,
   parseLinuxProcStatStartId,
   parseProcessIncarnation,
@@ -33,6 +34,48 @@ const linuxOwner: ProcessIncarnation = {
 }
 
 const localBoot: LocalBootIdentity = { hostId, bootId }
+
+it("batches distinct Darwin PIDs, fails closed on ambiguous rows, and probes again after a wait", async () => {
+  const host = captureCurrentProcessIncarnation()
+  const startId = "Mon Jan  5 03:04:05 2026"
+  const owner: ProcessIncarnation = { ...host, pid: 101, startId, startIdKind: "darwin-ps-lstart" }
+  const old = { ...owner, startId: "Mon Jan  5 03:04:04 2026" }
+  const duplicate = { ...old }
+  const missing = { ...owner, pid: 102 }
+  const unknown = { ...owner, pid: 103 }
+  const live = { ...owner, pid: 104 }
+  const oldBoot = { ...owner, bootId: otherBootId }
+  const foreignHost = { ...old, hostId: otherHostId }
+  const owners = [owner, old, duplicate, missing, unknown, live, oldBoot, foreignHost]
+  const presence = spyOn(process, "kill").mockImplementation(pid => {
+    if (pid === missing.pid) throw Object.assign(new Error("gone"), { code: "ESRCH" })
+    if (pid === unknown.pid) throw Object.assign(new Error("denied"), { code: "EPERM" })
+    return true
+  })
+  const ps = spyOn(childProcess, "spawnSync")
+  const respond = (stdout: string, status = 0) => ps.mockReturnValue({ status, stdout, stderr: "", signal: null, pid: 123, output: [null, stdout, ""] })
+  try {
+    await onPlatform("darwin", async () => {
+      respond(` 104 ${startId}    \n 101 ${startId}\n`)
+      expect([...deadDarwinProcessIncarnations(owners)]).toEqual([oldBoot, missing, old, duplicate])
+      expect(ps).toHaveBeenCalledTimes(1)
+      expect(ps.mock.calls[0]?.slice(0, 2)).toEqual(["/bin/ps", ["-p", "101,103,104", "-o", "pid=,lstart="]])
+      await Promise.resolve()
+      respond(` 101 Mon Jan  5 03:04:06 2026\n`)
+      expect(deadDarwinProcessIncarnations(owners).has(owner)).toBe(true)
+      expect(ps).toHaveBeenCalledTimes(2)
+      for (const output of [`101 ${startId}\n101 ${startId}\n`, `105 ${startId}\n101 ${startId}\n`, `101 ${startId}\n104 malformed\n`]) {
+        respond(output)
+        expect([...deadDarwinProcessIncarnations(owners)]).toEqual([oldBoot, missing])
+      }
+      respond(`101 ${startId}\n`, 1)
+      expect([...deadDarwinProcessIncarnations(owners)]).toEqual([oldBoot, missing])
+    })
+  } finally {
+    ps.mockRestore()
+    presence.mockRestore()
+  }
+})
 
 describe("process incarnation protocol", () => {
   it("strictly parses complete versioned identities", () => {

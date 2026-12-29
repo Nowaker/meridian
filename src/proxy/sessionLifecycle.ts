@@ -74,6 +74,7 @@ import {
 } from "./session/liveLockTokens"
 import {
   captureProcessIncarnation,
+  deadDarwinProcessIncarnations,
   parseProcessIncarnation,
   predatesBoot,
   processIncarnationIsDead,
@@ -743,9 +744,7 @@ async function reconcileUnderLock(
     const preparedCutoff = now - nonNegativeOption(options.preparedGraceMs, DEFAULT_PREPARED_GRACE_MS, "preparedGraceMs")
     let changed = false
     const unarmedLeaseTtlMs = nonNegativeOption(options.unarmedLeaseTtlMs, DEFAULT_UNARMED_LEASE_TTL_MS, "unarmedLeaseTtlMs")
-    for (const resource of Object.values(sidecar.resources)) {
-      if (pruneDeadActiveLeases(resource, now, unarmedLeaseTtlMs)) changed = true
-    }
+    if (pruneDeadResourceLeases(Object.values(sidecar.resources), now, unarmedLeaseTtlMs)) changed = true
     let pending = pendingResourceCount(sidecar)
     const retirementLimit = passiveRetirementLimit(
       option(options.maxPending, DEFAULT_MAX_PENDING, "maxPending"),
@@ -1046,10 +1045,7 @@ async function claimDeletions(
     const finalPins = refreshedPins ? indexPins(refreshedPins) : pins
     const now = nowMs(options)
     const unarmedLeaseTtlMs = nonNegativeOption(options.unarmedLeaseTtlMs, DEFAULT_UNARMED_LEASE_TTL_MS, "unarmedLeaseTtlMs")
-    let leasesChanged = false
-    for (const resource of Object.values(sidecar.resources)) {
-      if (pruneDeadActiveLeases(resource, now, unarmedLeaseTtlMs)) leasesChanged = true
-    }
+    const leasesChanged = pruneDeadResourceLeases(Object.values(sidecar.resources), now, unarmedLeaseTtlMs)
     const candidates = Object.values(sidecar.resources)
       .filter((resource) => resourceIsDue(resource, finalPins, now))
       .sort((left, right) => left.updatedAt - right.updatedAt || left.key.localeCompare(right.key))
@@ -2510,17 +2506,44 @@ function releasePublicationLease(resource: TranscriptResource): boolean {
   return changed
 }
 
-function pruneDeadActiveLeases(resource: TranscriptResource, now: number, unarmedLeaseTtlMs: number): boolean {
+function leaseDeathProbe(resources: readonly TranscriptResource[], now: number, ttl: number) {
+  if (process.platform !== "darwin") return processIncarnationIsDead
+  const owners: ProcessIncarnation[] = []
+  for (const resource of resources) {
+    for (const lease of Object.values(resource.activeLeases ?? {})) {
+      const owner = leaseProbeOwner(lease, now, ttl)
+      if (owner) owners.push(owner)
+    }
+  }
+  const dead = deadDarwinProcessIncarnations(owners)
+  return (owner: ProcessIncarnation) => dead.has(owner)
+}
+
+function leaseProbeOwner(lease: NonNullable<TranscriptResource["activeLeases"]>[string], now: number, ttl: number) {
+  if (lease.executor) return lease.executorRecoverable === false ? undefined : lease.executor
+  return now - lease.createdAt > ttl ? undefined : lease.owner
+}
+
+function pruneDeadResourceLeases(resources: readonly TranscriptResource[], now: number, ttl: number): boolean {
+  const isDead = leaseDeathProbe(resources, now, ttl)
+  let changed = false
+  for (const resource of resources) {
+    if (pruneDeadActiveLeases(resource, now, ttl, isDead)) changed = true
+  }
+  return changed
+}
+
+function pruneDeadActiveLeases(
+  resource: TranscriptResource, now: number, unarmedLeaseTtlMs: number,
+  isDead = processIncarnationIsDead,
+): boolean {
   if (!resource.activeLeases) return false
   let changed = false
   for (const [token, lease] of Object.entries(resource.activeLeases)) {
     // An executor whose death cannot prove its descendants gone (win32) is
     // still provably gone, with them, once the host has rebooted.
-    const executorDead = lease.executor
-      ? lease.executorRecoverable === false
-        ? processIncarnationPredatesBoot(lease.executor)
-        : processIncarnationIsDead(lease.executor)
-      : false
+    const rebooted = lease.executor && lease.executorRecoverable === false
+      && processIncarnationPredatesBoot(lease.executor)
     // An unarmed lease cannot have started a physical writer: production opens
     // the SDK gate only after attachActiveTranscriptExecutor commits. The TTL is
     // sized by the turn watchdog, so one that outlives it with its owner still
@@ -2528,8 +2551,8 @@ function pruneDeadActiveLeases(resource: TranscriptResource, now: number, unarme
     // fencing the conversation until restart. Age is checked first because an
     // owner probe can spawn a process.
     const unarmedLeaseExpired = !lease.executor && now - lease.createdAt > unarmedLeaseTtlMs
-    const unarmedOwnerDead = !lease.executor && !unarmedLeaseExpired && processIncarnationIsDead(lease.owner)
-    if (!executorDead && !unarmedOwnerDead && !unarmedLeaseExpired) continue
+    const owner = leaseProbeOwner(lease, now, unarmedLeaseTtlMs)
+    if (!rebooted && !unarmedLeaseExpired && !(owner && isDead(owner))) continue
     delete resource.activeLeases[token]
     changed = true
   }
