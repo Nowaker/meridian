@@ -243,8 +243,9 @@ export function createExternalCredentialSource(options: ExternalSourceOptions = 
     },
 
     usagePool: () => usagePool(read(false)),
-    refusalPool(model) {
-      const snapshot = read(true, true)
+    refusalPool(model, keptOut) {
+      const whole = read(true, true)
+      const snapshot = { ...whole, accounts: whole.accounts.filter(account => !keptOut.has(account.accountUserId)) }
       const at = now()
       if (snapshot.accounts.some(account => account.expiresAt === null || unavailable(account, model, at, true) !== null)) return
       return usagePool(snapshot)

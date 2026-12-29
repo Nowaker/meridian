@@ -45,7 +45,7 @@ import { currentStageClock, noteUpstreamFirstToken, noteUpstreamTotal, timeUpstr
 import { errorEnvelope, recoveryFor, type RecoveryReason, type RefusalRecovery } from "../refusal"
 import { parseRetryAfterMs, retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
 import { annotateRefusal, annotateRefusalText, annotateResponsesStream } from "../chatgpt/refusalBody"
-import { chatGptNoRoutableResponse, chatGptRefusalBinding, chatGptRefusalPoolKey, type ChatGptRefusalInput, type ChatGptRouteRefusalReason } from "../chatgpt/routeRefusal"
+import { chatGptNoRoutableResponse, chatGptRefusalBinding, chatGptRefusalPoolKey, type ChatGptRefusalInput, type ChatGptRouteRefusalProof } from "../chatgpt/routeRefusal"
 import { loanerTierResponse, stripLoanerTierRefusalHeader, type LoanerTier } from "../loanerTiers"
 import { boundRecovery, poolRecovery, type NoRoutableProfile, type NoRoutableReason } from "../profileHealth"
 import { decidedByNote, refusalOrigin, type RefusalOrigin } from "../refusalOrigin"
@@ -196,7 +196,7 @@ export interface ChatGptBackendOptions<Ctx> {
    * a backend nobody configured does not spend money.
    */
   creditsPolicy?: (seat: string) => ChatGptCreditsPolicy
-  routeRefusalProof?: (input: ChatGptRefusalInput, context: Ctx) => { readonly reason: ChatGptRouteRefusalReason; readonly resetAt: number | null } | undefined
+  routeRefusalProof?: (input: ChatGptRefusalInput, context: Ctx) => ChatGptRouteRefusalProof | undefined
   /** True only when current evidence shows the seat's plan does not offer `model`; unknown is false. */
   planLacksModel?: (seat: string, model: string) => boolean
   /** The profile id a seat is known by, for the seats a refusal names. */
@@ -581,7 +581,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
       const refusalBinding = !loanerAllows && request.route === "/v1/responses" && route.kind === "pool" && !route.warm && options.routeRefusalProof
         ? chatGptRefusalBinding(inbound.headers, parsed) : undefined
-      const refusalPoolKey = refusalBinding && chatGptRefusalPoolKey(source.refusalPool?.(refusalBinding.model))
+      const refusalPoolKey = refusalBinding && route.kind === "pool"
+        ? chatGptRefusalPoolKey(source.refusalPool?.(refusalBinding.model, route.excluded)) : undefined
 
       // Serialized once: every seat is offered exactly the same bytes.
       const outbound = JSON.stringify(adapted.body)
@@ -971,7 +972,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       if (fallback) return fallback
 
       const message = source.describeUnavailable(reasons)
-      if (refusalBinding && refusalPoolKey && route.kind === "pool" &&
+      if (refusalBinding && route.kind === "pool" &&
           dispatched.size === 0 && queue.length === 0 && sittingOut.length === 0 && !inbound.signal.aborted) {
         const proof = options.routeRefusalProof?.({
           binding: refusalBinding, poolKey: refusalPoolKey, excluded: route.excluded, listed: new Set(listed), reserveHeld, uncertainty,

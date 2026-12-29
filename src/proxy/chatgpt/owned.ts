@@ -349,11 +349,11 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
     isServing: () => readOnly || holdsLease(),
 
     usagePool: () => usagePool(reader.readAccounts()),
-    refusalPool() {
+    refusalPool(_model, keptOut) {
       if (!readOnly && !holdsLease()) return
       const at = now()
       try {
-        const accounts = reader.readAccounts()
+        const accounts = reader.readAccounts().filter(account => !keptOut.has(account.accountUserId))
         if (accounts.some(account => !account.accessToken || account.exchangeStartedAt !== null || refusalOf(account) ||
             account.expiresAt === null || account.expiresAt - at <= ACCESS_TOKEN_BUFFER_MS)) return
         return usagePool(accounts)

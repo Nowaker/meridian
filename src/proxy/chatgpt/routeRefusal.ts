@@ -14,7 +14,14 @@ export const CHATGPT_MANAGED_PROTECTION_REASONS: ReadonlySet<string> = new Set([
   "spent", "usage-reserve", "weekly-reserve", "loaner-gate",
 ])
 
-export type ChatGptRouteRefusalReason = "quota_exhausted" | "reserve_held"
+/**
+ * What a refused turn is proven to have met: no capacity, with when the
+ * soonest seat opens, or the supervisor keeping every seat out, which says
+ * nothing about capacity.
+ */
+export type ChatGptRouteRefusalProof =
+  | { readonly reason: "quota_exhausted" | "reserve_held"; readonly resetAt: number | null }
+  | { readonly reason: "managed_pool_blocked" }
 
 export function chatGptRefusalPoolKey(result: CodexPoolResult | undefined): string | undefined {
   if (!result?.pool || result.error) return
@@ -32,15 +39,17 @@ export function chatGptRefusalBinding(headers: Headers, body: Record<string, unk
   return { requestId, model, variant: reasoning.effort }
 }
 
+/** When a spent seat serves again: once the last of its spent windows renews. */
 function chatGptPlanExhaustedUntil(entry: CodexUsageEntry, now: number): number | null {
   const resets = entry.windows.flatMap(window => window.utilization === 1 && window.resetsAt !== null &&
     window.resetsAt > now && (window.limitWindowSeconds ?? 0) > 0 ? [window.resetsAt] : [])
-  return resets.length > 0 ? Math.min(...resets) : null
+  return resets.length > 0 ? Math.max(...resets) : null
 }
 
 export interface ChatGptRefusalInput {
   readonly binding: NonNullable<ReturnType<typeof chatGptRefusalBinding>>
-  readonly poolKey: string
+  /** The credentials of the seats the turn could reach; absent when they could not prove capacity. */
+  readonly poolKey?: string
   readonly excluded: ReadonlySet<string>
   readonly listed: ReadonlySet<string>
   readonly reserveHeld: ReadonlyMap<string, UsageReserveState>
@@ -48,62 +57,74 @@ export interface ChatGptRefusalInput {
   readonly newerSeatEvidence: (seat: string, observedAt: number) => boolean
 }
 
+/**
+ * Why no seat of the pool had capacity for the turn. Each seat is proven by
+ * itself. No ordinary request reaches one the supervisor keeps out, so the
+ * fresh typed reason it stated is enough; every other seat needs its own fresh
+ * reading. A pool whose seats are out for different reasons is `reserve_held`
+ * when any of them only keeps capacity back: the route could open before every
+ * plan resets.
+ */
 export function proveChatGptRouteRefusal(input: ChatGptRefusalInput, fleet: {
   readonly seats: readonly string[]
   readonly entries: readonly CodexUsageEntry[]
   readonly usageEvidence: ReadonlyMap<string, CodexAccountUsage>
   readonly managed?: ManagedExclusionEvidence
   readonly now: number
-  readonly currentExclusions: ReadonlySet<string>
   readonly profile: (seat: string) => string | undefined
   readonly blocked: (seat: string) => boolean
   readonly currentReserve: (seat: string) => UsageReserveState | null
   readonly creditsPolicy: (seat: string) => ChatGptCreditsPolicy
+  /** Whether the catalog is known to list the exact route for any plan at all. */
+  readonly routeListed: boolean
   readonly routeOffered: (plan: string) => boolean
-}): { readonly reason: ChatGptRouteRefusalReason; readonly resetAt: number | null } | undefined {
-  const { now, managed, seats } = fleet
-  if (seats.length === 0 || input.uncertainty.size > 0 || input.excluded.size !== fleet.currentExclusions.size ||
-      [...input.excluded].some(seat => !fleet.currentExclusions.has(seat))) return
-  const allManaged = input.excluded.size > 0
-  if (allManaged && (!managed || !capacityObservationIsFresh(managed.observedAt, now) ||
-      seats.some(seat => !input.excluded.has(seat)))) return
+}): ChatGptRouteRefusalProof | undefined {
+  const { now, seats } = fleet
+  if (seats.length === 0 || input.uncertainty.size > 0) return
+  const managed = fleet.managed && capacityObservationIsFresh(fleet.managed.observedAt, now) ? fleet.managed : undefined
   const entries = new Map(fleet.entries.map(entry => [entry.id, entry]))
-  // Each seat is proven on its own evidence. A fleet whose seats are out for
-  // different proven reasons attests `reserve_held` when any of them only
-  // keeps capacity back: the route could open before every plan resets.
-  let reason: ChatGptRouteRefusalReason | undefined
-  const resets: number[] = []
-  for (const seat of seats) {
-    if (!input.listed.has(seat)) return
+  const freshReading = (seat: string) => {
     const entry = entries.get(seat)
     const evidence = fleet.usageEvidence.get(seat)
     if (!entry?.plan || entry.fetchedAt === null || entry.stale || entry.error !== null || entry.failure !== null ||
         evidence?.identityConfirmed !== true || evidence.planType === null || evidence.fetchedAt !== entry.fetchedAt ||
         !capacityObservationIsFresh(entry.fetchedAt, now) || fleet.blocked(seat) ||
         input.newerSeatEvidence(seat, entry.fetchedAt)) return
+    return { entry, evidence, offered: fleet.routeOffered(entry.plan.slug) }
+  }
+  let reason: "quota_exhausted" | "reserve_held" | undefined
+  const resets: number[] = []
+  const prove = (proven: "quota_exhausted" | "reserve_held", opensAt: number | null) => {
+    if (reason !== "reserve_held") reason = proven
+    if (opensAt !== null) resets.push(opensAt)
+  }
+  for (const seat of seats) {
+    const reading = freshReading(seat)
+    if (input.excluded.has(seat)) {
+      const stated = managed?.reasons.get(fleet.profile(seat) ?? "")
+      if (!stated) return
+      // Only a seat out because it is spent comes back with its plan.
+      if (stated === "spent") prove("quota_exhausted", reading?.offered ? chatGptPlanExhaustedUntil(reading.entry, now) : null)
+      else prove("reserve_held", null)
+      continue
+    }
+    if (!input.listed.has(seat) || !reading || !fleet.routeListed) return
     // A seat whose plan does not offer this route could not serve it on any
-    // quota, whatever routing says about it.
-    if (!fleet.routeOffered(entry.plan.slug)) continue
+    // quota.
+    if (!reading.offered) continue
 
-    const profile = fleet.profile(seat)
-    const managedReason = allManaged && profile ? managed?.reasons.get(profile) : undefined
-    if (allManaged && !managedReason) return
-    const reserve = fleet.currentReserve(seat)
-    const localReserve = input.reserveHeld.has(seat)
-    if (localReserve && !reserve) return
-    const protectedCapacity = managedReason ? managedReason !== "spent" : localReserve
-    if (reason !== "reserve_held") reason = protectedCapacity ? "reserve_held" : "quota_exhausted"
-
+    const { entry, evidence } = reading
     const reset = chatGptPlanExhaustedUntil(entry, now)
-    if (protectedCapacity) {
-      if (reset !== null || entry.windows.length === 0 || entry.windows.some(window => window.utilization === null ||
+    if (input.reserveHeld.has(seat)) {
+      const reserve = fleet.currentReserve(seat)
+      if (!reserve || reset !== null || entry.windows.length === 0 || entry.windows.some(window => window.utilization === null ||
           (window.limitWindowSeconds ?? 0) <= 0 || window.resetsAt === null || window.resetsAt <= now)) return
-      if (localReserve && reserve?.opensAt != null && reserve.opensAt > now) resets.push(reserve.opensAt)
+      prove("reserve_held", reserve.opensAt !== null && reserve.opensAt > now ? reserve.opensAt : null)
       continue
     }
     if (fleet.creditsPolicy(seat) !== "never" && !evidence.creditsProvenEmpty) return
     if (reset === null) return
-    resets.push(reset)
+    prove("quota_exhausted", reset)
   }
   return reason ? { reason, resetAt: resets.length > 0 ? Math.min(...resets) : null } : undefined
 }
@@ -115,7 +136,8 @@ export const NO_ROUTABLE_CHATGPT_PREFIX = "No routable ChatGPT account: "
  * `no_routable_account` error a Claude pool gives, which a client parks on
  * and resumes once a seat frees. With `attested`, the pre-dispatch proof for
  * the exact request is added (`route_refusal` and its marker header), which
- * is what lets a client move the turn to another provider instead.
+ * is what lets a client move the turn to another provider instead. A proof
+ * without a reset leaves the rest of the answer as it is unattested.
  */
 export function chatGptNoRoutableResponse(input: {
   readonly requestId: string
@@ -128,12 +150,13 @@ export function chatGptNoRoutableResponse(input: {
   readonly retryAfter?: string | null
   readonly attested?: {
     readonly binding: NonNullable<ReturnType<typeof chatGptRefusalBinding>>
-    readonly proof: { readonly reason: ChatGptRouteRefusalReason; readonly resetAt: number | null }
+    readonly proof: ChatGptRouteRefusalProof
   }
 }): Response {
   const { attested, profiles } = input
-  const resetAtMs = attested ? attested.proof.resetAt : earliestOpening(profiles)
-  const pool = attested ? recoveryFor("no_capacity", attested.proof.resetAt) : poolRecovery(profiles)
+  const capacity = attested && "resetAt" in attested.proof ? attested.proof : undefined
+  const resetAtMs = capacity ? capacity.resetAt : earliestOpening(profiles)
+  const pool = capacity ? recoveryFor("no_capacity", capacity.resetAt) : poolRecovery(profiles)
   const statedWaitMs = parseRetryAfterMs(input.retryAfter, input.now)
   const recovery = pool.retry_at === null && statedWaitMs !== null ? recoveryFor(pool.reason, input.now + statedWaitMs) : pool
   return Response.json({ error: {

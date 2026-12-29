@@ -132,6 +132,8 @@ export interface ChatGptModelCatalog {
   /** The offered models with the catalog's metadata; the static stand-ins carry none. */
   entries(): CatalogModel[]
   view(): ChatGptModelCatalogView
+  /** True when the fresh catalog lists `model` with `effort` and names its plans, whichever they are. */
+  routeListed(model: string, effort: string): boolean
   routeOffered(model: string, effort: string, plan: string): boolean
   routeValidUntil(model: string, effort: string, plan: string): number | undefined
   /** True only when the fresh catalog lists `model` without the seat's plan; anything unknown is false. */
@@ -244,6 +246,7 @@ export function createChatGptModelCatalog(options: ChatGptModelCatalogOptions): 
   return {
     entries,
     models: () => entries().map(model => model.slug),
+    routeListed: (model, effort) => current()?.models.some(entry => entry.slug === model && entry.plans !== null && entry.efforts?.includes(effort)) ?? false,
     routeOffered: (model, effort, plan) => routeValidUntil(model, effort, plan) !== undefined,
     routeValidUntil,
     seatLacksModel(seat, model) {

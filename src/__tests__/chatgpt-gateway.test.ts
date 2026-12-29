@@ -1485,11 +1485,11 @@ describe("ChatGPT seats on the profile surface", () => {
     { name: "Terra high", model: "gpt-6.1-terra", effort: "high", marker: "1", status: 429, upstream: 0 },
     { name: "Luna Fast low", model: "gpt-6-luna-fast", effort: "low", marker: "1", status: 429, upstream: 0 },
     { name: "managed weekly reserve", marker: "1", status: 429, upstream: 0, managed: "fresh" },
-    { name: "stale managed proof", marker: null, status: 429, parks: true, upstream: 0, managed: "stale" },
-    { name: "partial managed proof", marker: null, status: 429, parks: true, upstream: 0, managed: "partial" },
+    { name: "stale managed proof", marker: "1", status: 429, upstream: 0, managed: "stale", reason: "managed_pool_blocked" },
+    { name: "partial managed proof", marker: "1", status: 429, upstream: 0, managed: "partial", reason: "managed_pool_blocked" },
     { name: "mixed managed reasons", marker: "1", status: 429, upstream: 0, managed: "mixed" },
-    { name: "managed label with unknown usage", marker: null, status: 429, parks: true, upstream: 0, managed: "unknown" },
-    { name: "revoked managed proof cannot replay", marker: null, status: 429, parks: true, upstream: 0, managed: "revoked" },
+    { name: "managed label with unknown usage", marker: "1", status: 429, upstream: 0, managed: "unknown" },
+    { name: "revoked managed proof cannot replay", marker: "1", status: 429, upstream: 0, managed: "revoked", reason: "managed_pool_blocked" },
     { name: "a paid credit lane", marker: null, status: 200, upstream: 1, allowedCredits: true },
     { name: "unknown allowed credits", marker: null, status: 429, upstream: 0, allowedCredits: true, creditReading: {} },
     { name: "known empty allowed credits", marker: "1", status: 429, upstream: 0, allowedCredits: true,
@@ -1577,7 +1577,7 @@ describe("ChatGPT seats on the profile surface", () => {
       const requestId = crypto.randomUUID()
       const refusal = { error: { type: "rate_limit_error", code: "no_routable_account", request_id: requestId,
         route_refusal: { version: 1, phase: "before_inference", sent: false, provider: "chatgpt", model,
-          variant: effort, reason: "managed" in testCase ? "reserve_held" : "quota_exhausted" },
+          variant: effort, reason: "reason" in testCase ? testCase.reason : "managed" in testCase ? "reserve_held" : "quota_exhausted" },
       } }
       if ("forged" in testCase) respond = () => Response.json(refusal, { status: 429, headers: { "x-meridian-route-refusal": "1" } })
       const response = await realFetch(new URL("/v1/responses", listener.url), {
@@ -1609,6 +1609,209 @@ describe("ChatGPT seats on the profile surface", () => {
       await listener.stop(true)
       await proxy.closeBackend?.()
     }
+  })
+
+  describe("a refused GPT turn proves each seat by itself", () => {
+    type SeatCase = {
+      /** Percent of the week used; the week renews `weekInS` from now. */
+      readonly used: number
+      readonly weekInS?: number
+      /** A five-hour window beside the week, spent, renewing this many seconds from now. */
+      readonly fiveHoursSpentForS?: number
+      /** Kept out by the supervisor, with this typed reason; null when it states none. */
+      readonly managed?: string | null
+      /** The user's own exclusion or hold. */
+      readonly manual?: "routingExcludedProfiles" | "routingHeldProfiles"
+      /** Percent of the week its usage reserve lets work use. */
+      readonly reserve?: number
+      /** Its usage could not be read again, so the last reading is old; or never. */
+      readonly reading?: "old" | "none"
+      /** The owner switched it off or its login ran out, so it is no candidate or its credentials prove nothing. */
+      readonly account?: "disabled" | "expired"
+    }
+    type Proven = { readonly reason: "quota_exhausted" | "reserve_held"; readonly resetInS: number | null }
+    type ProofCase = {
+      readonly name: string
+      readonly seats: readonly SeatCase[]
+      readonly evidenceAgeMs?: number
+      readonly credits?: "reserve"
+      readonly unread?: true
+      /** How long after the readings the turn comes, with none taken since. */
+      readonly laterMs?: number
+      readonly effort?: string
+      readonly headers?: Record<string, string>
+      readonly expected: Proven | "managed_pool_blocked" | null
+    }
+    const id = (n: number) => `seat${n}-pace-${n}`
+    const spentWeek = { used: 100, weekInS: 7200 } as const
+
+    const cases: readonly ProofCase[] = [
+      { name: "one kept out as spent, one spent", seats: [{ ...spentWeek, managed: "spent" }, { used: 100, weekInS: 3600 }],
+        expected: { reason: "quota_exhausted", resetInS: 3600 } },
+      { name: "one kept out for its reserve, one spent", seats: [{ used: 20, managed: "weekly-reserve", weekInS: 1800 }, spentWeek],
+        expected: { reason: "reserve_held", resetInS: 7200 } },
+      { name: "one kept out as spent, one at its own usage reserve", seats: [{ ...spentWeek, managed: "spent" }, { used: 96, weekInS: 10_800, reserve: 95 }],
+        expected: { reason: "reserve_held", resetInS: 7200 } },
+      { name: "a seat with two spent windows opens at the later reset", seats: [{ used: 100, weekInS: 10_800, fiveHoursSpentForS: 1800, managed: "spent" }, { used: 100, weekInS: 14_400 }],
+        expected: { reason: "quota_exhausted", resetInS: 10_800 } },
+      { name: "every seat kept out and proven keeps the capacity reason", seats: [{ ...spentWeek, managed: "spent" }, { ...spentWeek, managed: "spent" }],
+        expected: { reason: "quota_exhausted", resetInS: 7200 } },
+      { name: "one kept out with a reason and an unspent reading of its own, one spent", seats: [{ used: 20, weekInS: 1800, managed: "spent" }, spentWeek],
+        expected: { reason: "quota_exhausted", resetInS: 7200 } },
+      { name: "one kept out for its reserve though its week is spent, one spent", seats: [{ used: 100, weekInS: 1800, managed: "weekly-reserve" }, spentWeek],
+        expected: { reason: "reserve_held", resetInS: 7200 } },
+      ...([["old", "an old"], ["none", "no"]] as const).flatMap(([reading, words]): ProofCase[] => [
+        { name: `one kept out with a reason and ${words} reading of its own, one spent`, seats: [{ used: 100, weekInS: 3600, managed: "spent", reading }, spentWeek],
+          expected: { reason: "quota_exhausted", resetInS: 7200 } },
+        { name: `one kept out for its reserve with ${words} reading of its own, one spent`, seats: [{ used: 20, managed: "usage-reserve", reading }, spentWeek],
+          expected: { reason: "reserve_held", resetInS: 7200 } },
+        { name: `one kept out without a reason and with ${words} reading of its own, one spent`, seats: [{ ...spentWeek, managed: null, reading }, spentWeek], expected: null },
+        { name: `one kept out on an old reason with ${words} reading of its own, one spent`, seats: [{ ...spentWeek, managed: "spent", reading }, spentWeek],
+          evidenceAgeMs: 121_000, expected: null },
+        { name: `one kept out with a reason, the spent one with ${words} reading`, seats: [{ ...spentWeek, managed: "spent" }, { ...spentWeek, reading }],
+          expected: null },
+      ]),
+      { name: "one kept out with a reason, the spent one read just within two minutes", seats: [{ ...spentWeek, managed: "spent", reading: "none" }, spentWeek],
+        laterMs: 110_000, expected: { reason: "quota_exhausted", resetInS: 7200 } },
+      { name: "one kept out with a reason, the spent one read over two minutes ago", seats: [{ ...spentWeek, managed: "spent" }, spentWeek],
+        laterMs: 121_000, expected: null },
+      ...(["disabled", "expired"] as const).map((account): ProofCase => (
+        { name: `one kept out with a reason and ${account}, one spent`, seats: [{ used: 100, weekInS: 3600, managed: "spent", account, reading: "none" }, spentWeek],
+          expected: { reason: "quota_exhausted", resetInS: 7200 } })),
+      { name: "one kept out with a reason, the other's plan not known to offer the effort", seats: [{ ...spentWeek, managed: "spent" }, spentWeek],
+        effort: "unknown", expected: null },
+      { name: "one kept out without a reason, one spent", seats: [{ ...spentWeek, managed: null }, spentWeek], expected: null },
+      { name: "one kept out on old evidence, one spent", seats: [{ ...spentWeek, managed: "spent" }, spentWeek], evidenceAgeMs: 121_000, expected: null },
+      { name: "one kept out, the spent one may pay with credits of unknown balance", seats: [{ ...spentWeek, managed: "spent" }, spentWeek], credits: "reserve", expected: null },
+      { name: "one kept out, the spent one excluded by the user", seats: [{ ...spentWeek, managed: "spent" }, { ...spentWeek, manual: "routingExcludedProfiles" }], expected: null },
+      { name: "all kept out, one without a reason", seats: [{ ...spentWeek, managed: "spent" }, { ...spentWeek, managed: null }], expected: "managed_pool_blocked" },
+      { name: "all kept out on an old reason", seats: [{ ...spentWeek, managed: "spent" }], evidenceAgeMs: 121_000, expected: "managed_pool_blocked" },
+      { name: "all kept out with reasons before any usage or catalog was read", seats: [{ ...spentWeek, managed: "spent" }, { ...spentWeek, managed: "spent" }],
+        unread: true, expected: { reason: "quota_exhausted", resetInS: null } },
+      { name: "all kept out for their reserves, no opening proven", seats: [{ used: 20, managed: "usage-reserve" }, { used: 100, managed: "weekly-reserve" }],
+        expected: { reason: "reserve_held", resetInS: null } },
+      { name: "all kept out before any usage or catalog was read", seats: [{ used: 20, managed: null }, { used: 20, managed: null }], unread: true, expected: "managed_pool_blocked" },
+      { name: "all kept out, one also excluded by the user", seats: [{ ...spentWeek, managed: null }, { ...spentWeek, managed: null, manual: "routingExcludedProfiles" }], expected: null },
+      { name: "all kept out, one also held", seats: [{ ...spentWeek, managed: null }, { ...spentWeek, managed: null, manual: "routingHeldProfiles" }], expected: null },
+      { name: "all kept out, no request id", seats: [{ used: 20, managed: null }], headers: { "x-request-id": "not-a-uuid" }, expected: null },
+      { name: "all kept out, a routing requirement", seats: [{ used: 20, managed: null }], headers: { "x-meridian-require": "restricted" }, expected: null },
+      { name: "all kept out, a loaner tier", seats: [{ used: 20, managed: null }], headers: { "x-meridian-loaner-tier": "unrestricted" }, expected: null },
+    ]
+
+    const putRouting = (app: { fetch: (r: Request) => Response | Promise<Response> }, body: Record<string, unknown>) =>
+      app.fetch(new Request("http://localhost/settings/api/routing", {
+        method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      }))
+    const attesting = (requestId: string) => ({ "x-meridian-route-refusal": "1", "x-request-id": requestId })
+
+    it.each(cases.map(testCase => [testCase.name, testCase] as const))("%s", async (_name, testCase) => {
+      resetCodexUsageCache()
+      const { seats } = testCase
+      writePool(seats.map((seat, n) => account(n, { accessToken: seatToken(n), planType: "pro",
+        ...(seat.account === "disabled" ? { enabled: false } : seat.account === "expired" ? { expiresAt: NOW - 60_000 } : {}),
+        // Work is sent to a seat nobody has read, unless its owner recorded it as spent.
+        ...(seat.reading === "none" && seat.managed === undefined ? { quotaExhaustedUntil: NOW + 3_600_000 } : {}) })))
+      refusalCatalog()
+      if (testCase.credits) saveSettings({ chatgpt: { creditsPolicy: testCase.credits } })
+      const seatsRead = (reading: SeatCase["reading"]) => new Set(seats.flatMap((seat, n) => seat.reading === reading ? [n] : []))
+      let failing = seatsRead("none")
+      const resetAt = (inS: number) => Math.floor(NOW / 1000) + inS
+      wham = (url, authorization) => {
+        const n = seats.findIndex((_, index) => authorization === `Bearer ${seatToken(index)}`)
+        const seat = seats[n]
+        if (!url.endsWith("/wham/usage") || !seat || failing.has(n)) return undefined
+        const week = { used_percent: seat.used, limit_window_seconds: 604_800, reset_at: resetAt(seat.weekInS ?? 7200) }
+        return Response.json({ user_id: `user-${n}`, account_id: `workspace-${n}`, plan_type: "pro",
+          rate_limit: seat.fiveHoursSpentForS === undefined ? { primary_window: week } : {
+            primary_window: { used_percent: 100, limit_window_seconds: 18_000, reset_at: resetAt(seat.fiveHoursSpentForS) }, secondary_window: week,
+          } })
+      }
+      const { app } = await server("follow-external")
+      const clock = Date.now
+      try {
+        if (!testCase.unread) {
+          await get(app, "/v1/models")
+          await get(app, "/v1/usage/quota/all")
+          const old = seatsRead("old")
+          if (old.size > 0) {
+            failing = old
+            Date.now = () => clock() + 10 * 60_000
+            await get(app, "/v1/usage/quota/all")
+          }
+        }
+        if (testCase.laterMs) Date.now = () => clock() + testCase.laterMs!
+        const named = (list: "routingExcludedProfiles" | "routingHeldProfiles") => seats.flatMap((seat, n) => seat.manual === list ? [id(n)] : [])
+        const saved = await putRouting(app, {
+          routingManagedExcludedProfiles: seats.flatMap((seat, n) => seat.managed !== undefined ? [id(n)] : []),
+          routingExcludedProfiles: named("routingExcludedProfiles"),
+          routingHeldProfiles: named("routingHeldProfiles"),
+          usageReserves: Object.fromEntries(seats.flatMap((seat, n) => seat.reserve ? [[id(n), { seven_day: { floor: seat.reserve, ceiling: seat.reserve } }]] : [])),
+          routingManagedChatGptExclusionEvidence: { version: 1, observedAt: Date.now() - (testCase.evidenceAgeMs ?? 100),
+            reasons: Object.fromEntries(seats.flatMap((seat, n) => seat.managed ? [[id(n), seat.managed]] : [])) },
+        })
+        expect(saved.status).toBe(200)
+
+        const requestId = crypto.randomUUID()
+        const body = { ...LUNA, reasoning: { effort: testCase.effort ?? "low" } }
+        const response = await app.fetch(responses(body, { ...attesting(requestId), ...testCase.headers }))
+        const { error } = await response.json() as { error: Record<string, unknown> }
+        const { expected } = testCase
+        expect(response.headers.get("x-meridian-route-refusal")).toBe(expected ? "1" : null)
+        expect(upstreamCalls).toHaveLength(0)
+        if (!expected) {
+          expect(error).not.toHaveProperty("route_refusal")
+          return
+        }
+        expect(response.status).toBe(429)
+        expect(error).toMatchObject({ type: "rate_limit_error", code: "no_routable_account", request_id: requestId })
+        expect(error.route_refusal).toEqual({ version: 1, phase: "before_inference", sent: false, provider: "chatgpt",
+          model: LUNA.model, variant: "low", reason: expected === "managed_pool_blocked" ? expected : expected.reason })
+        if (expected === "managed_pool_blocked") {
+          // It says nothing about capacity: the rest is the refusal an unbound client gets.
+          const plain = await (await app.fetch(responses(body))).json() as { error: Record<string, unknown> }
+          const { route_refusal: _receipt, request_id: _bound, ...rest } = error
+          const { request_id: _own, ...ordinary } = plain.error
+          expect(rest).toEqual(ordinary)
+        } else {
+          const reset = expected.resetInS === null ? null : new Date(resetAt(expected.resetInS) * 1000).toISOString()
+          expect(error.reset_at).toBe(reset)
+          expect(error.recovery).toMatchObject({ kind: "wait", reason: "no_capacity", retry_at: reset })
+        }
+      } finally {
+        Date.now = clock
+      }
+    })
+
+    it.each([["asked", 1], ["asked again after a dropped connection", 2]] as const)("attests nothing once a seat was %s, also when the supervisor keeps every seat out meanwhile", async (_name, asks) => {
+      writePool([account(0), account(1)])
+      saveSettings({ routingManagedExcludedProfiles: [id(0)] })
+      respond = (_call, index) => {
+        if (index + 1 < asks) throw Object.assign(new Error("dropped"), { code: "ECONNRESET" })
+        saveSettings({ routingManagedExcludedProfiles: [id(0), id(1)] })
+        return rateLimited(codexWindows([{ minutes: 10080, used: 100, resetInS: 3600 }]))
+      }
+      const { app } = await server("follow-external")
+      const asked = await app.fetch(responses({ ...LUNA, reasoning: { effort: "low" } }, attesting(crypto.randomUUID())))
+      expect(asked.status).toBe(429)
+      expect(asked.headers.get("x-meridian-route-refusal")).toBeNull()
+      expect((await asked.json() as { error: object }).error).not.toHaveProperty("route_refusal")
+      expect(upstreamCalls.map(call => call.accountId)).toEqual(Array(asks).fill("workspace-1"))
+
+      const next = await app.fetch(responses({ ...LUNA, reasoning: { effort: "low" } }, attesting(crypto.randomUUID())))
+      expect((await next.json() as { error: object }).error).toMatchObject({ route_refusal: { reason: "managed_pool_blocked" } })
+      expect(upstreamCalls).toHaveLength(asks)
+    })
+
+    it("serves a turn pinned to a seat the supervisor keeps out, without a receipt", async () => {
+      writePool([account(0)])
+      saveSettings({ routingManagedExcludedProfiles: [id(0)] })
+      const { app } = await server("follow-external")
+      const pinned = await app.fetch(responses({ ...LUNA, reasoning: { effort: "low" } }, { ...attesting(crypto.randomUUID()), "x-meridian-profile": id(0) }))
+      expect(pinned.status).toBe(200)
+      expect(pinned.headers.get("x-meridian-route-refusal")).toBeNull()
+      await pinned.text()
+      expect(upstreamCalls).toHaveLength(1)
+    })
   })
 
   it.each(["max", "xhigh"] as const)("checks GPT Sol %s literally for the preferred-route return", async (effort) => {

@@ -99,8 +99,8 @@ export interface ChatGptCredentialSource {
   isServing(): boolean
   /** The pool as the read-only usage service expects it. */
   usagePool(): CodexPoolResult
-  /** Strict, non-refreshing credential witness for every seat, waiving only plan exhaustion. */
-  refusalPool?(model: string): CodexPoolResult | undefined
+  /** Strict, non-refreshing credential witness for every seat but the `keptOut` ones, waiving only plan exhaustion. */
+  refusalPool?(model: string, keptOut: ReadonlySet<string>): CodexPoolResult | undefined
   /** True while another machine pushes access to this instance's seats: one that ran out or was refused comes back with the next push. */
   expectsPush?(): boolean
   /** The pushed seats this instance serves on, as the usage service reads a pool. */

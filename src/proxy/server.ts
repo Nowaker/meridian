@@ -14821,29 +14821,45 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     seatNeeds: chatGptSeatNeeds,
     refusalOrigin: decidedBy,
     routeRefusalProof: (input, c) => {
-      if (chatGptBodyOverrides.has(c) || !chatGptSource.isServing() || !chatGptProfiles || !chatGptCatalog || !chatGptUsage) return
+      if (chatGptBodyOverrides.has(c) || !chatGptSource.isServing() || !chatGptProfiles) return
       const features = getChatGptFeatures()
       const admitted = chatGptLedger.open(c, features).features
       if (features.fallbackModel || admitted.fallbackModel || features.maxBudgetUsd > 0 || admitted.maxBudgetUsd > 0) return
       const currentRoute = chatGptProfiles.route(undefined, "work")
-      if (currentRoute.kind !== "pool") return
+      if (currentRoute.kind !== "pool" || currentRoute.excluded.size !== input.excluded.size ||
+          [...currentRoute.excluded].some(seat => !input.excluded.has(seat))) return
       const manual = new Set([...userRoutingExcludedProfileIds(), ...configuredRoutingHeldProfileIds()])
       const profiles = chatGptProfiles.profiles()
-      if (profiles.some(profile => [profile.id, profile.seat, ...profile.aliases].some(id => manual.has(id)))) return
+      const namedIn = (list: ReadonlySet<string>) => (profile: ChatGptProfile) =>
+        [profile.id, profile.seat, ...profile.aliases].some(id => list.has(id))
+      if (profiles.some(namedIn(manual))) return
+      // A pool the supervisor keeps out whole is refused by its policy, which
+      // is known also where no reading proves capacity.
+      const managed = namedIn(new Set(managedRoutingExcludedProfileIds()))
+      const blocked = profiles.length > 0 && profiles.every(profile => input.excluded.has(profile.seat) && managed(profile))
+        ? { reason: "managed_pool_blocked" } as const : undefined
+      if (!chatGptCatalog) return blocked
       const bySeat = new Map(profiles.map(profile => [profile.seat, profile.id]))
       const uncertain = new Set(chatGptExhaustion.snapshot().filter(mark => mark.reason !== "quota_spent").map(mark => mark.id))
-      const pool = chatGptSource.refusalPool?.(input.binding.model)
-      if (!pool?.pool || chatGptRefusalPoolKey(pool) !== input.poolKey) return
-      const seats = pool.pool.accounts.flatMap(account => account.accountUserId ? [account.accountUserId] : [])
-      if (seats.length !== pool.pool.accounts.length || seats.length !== bySeat.size || new Set(seats).size !== seats.length ||
-          seats.some(seat => !bySeat.has(seat))) return
-      const usageEvidence = currentCodexUsageEvidence(pool)
+      const seats = [...bySeat.keys()]
+      // A kept-out seat's own reading only dates when it opens.
+      const usageEvidence = new Map([...currentCodexUsageEvidence(chatGptSource.usagePool())].filter(([seat]) => input.excluded.has(seat)))
+      // The seats the turn could reach must be exactly those whose credentials
+      // are witnessed. One kept out needs no credentials to stay out.
+      const reachable = new Set(seats.filter(seat => !input.excluded.has(seat)))
+      if (reachable.size > 0) {
+        const pool = chatGptSource.refusalPool?.(input.binding.model, input.excluded)
+        if (!pool?.pool || chatGptRefusalPoolKey(pool) !== input.poolKey) return
+        const witnessed = pool.pool.accounts.map(account => account.accountUserId)
+        if (witnessed.length !== reachable.size || new Set(witnessed).size !== witnessed.length ||
+            witnessed.some(seat => !seat || !reachable.has(seat))) return
+        for (const [seat, usage] of currentCodexUsageEvidence(pool)) usageEvidence.set(seat, usage)
+      }
       const now = Date.now()
       const reserves = usageReserves()
       return proveChatGptRouteRefusal(input, {
         managed: managedChatGptEvidencePolicy === chatGptEvidencePolicy() ? managedChatGptExclusionEvidence : undefined,
-        now, seats, entries: chatGptUsage.entries, usageEvidence,
-        currentExclusions: currentRoute.excluded,
+        now, seats, entries: chatGptUsage?.entries ?? [], usageEvidence,
         profile: seat => bySeat.get(seat),
         blocked: seat => uncertain.has(seat) || chatGptProfiles.loginState(seat) !== "authenticated",
         currentReserve: seat => {
@@ -14853,8 +14869,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           return reserve && usage ? usageReserveHold(seatWindows({ usage: { ...usage, stale: false } }).windows, reserve, now) : null
         },
         creditsPolicy: seat => effectiveCreditsPolicy(features, seat).policy,
+        routeListed: chatGptCatalog.routeListed(input.binding.model, input.binding.variant),
         routeOffered: plan => chatGptCatalog.routeOffered(input.binding.model, input.binding.variant, plan),
-      })
+      }) ?? blocked
     },
     reasoningSummary: () => forcedReasoningSummary(getChatGptFeatures()),
     // A Fallback Model answered with another model, whose cache the next turn does not read.
