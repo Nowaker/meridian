@@ -1,0 +1,25 @@
+# What the secret scan of every commit on our computers (dotfiles,
+# docs/agents/commit-secret-scan.md) lets through here on top of its own rules.
+[[allowlists]]
+description = "settings that name a model or an address, not a key"
+targetRules = ["dreamhost-service-credentials"]
+regexTarget = "match"
+regexes = ['''^ANTHROPIC_(DEFAULT_[A-Z]+_MODEL|BASE_URL)\b''']
+
+[[allowlists]]
+description = "session, route and cache keys of tests"
+targetRules = ["generic-api-key"]
+paths = ['''^src/__tests__/(openai-responses|priority-session-store|proxy-responses-endpoint)\.test\.ts$''']
+
+[[allowlists]]
+description = "made-up tokens that tests expect to be hidden or refused"
+targetRules = ["generic-api-key", "jwt", "gitlab-pat", "openai-api-key-custom"]
+paths = ['''^src/__tests__/(debug-capture|debug-capture-chatgpt|loaner-tier-cross-repo-qa)\.test\.ts$''']
+
+[[allowlists]]
+description = "made-up keys that end-to-end scripts and tests start a client with"
+targetRules = ["dreamhost-service-credentials"]
+paths = [
+  '''^scripts/e2e-[a-z0-9-]+\.(mjs|py)$''',
+  '''^src/__tests__/antigravity-gaps\.test\.ts$''',
+]
