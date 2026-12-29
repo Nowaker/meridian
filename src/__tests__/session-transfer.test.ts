@@ -49,6 +49,7 @@ const { Hono } = await import("hono")
 const { httpSessionBundleSource, sessionTransferRoute, SessionPullRefusal } = await import("../proxy/sessionTransferRoute")
 const { bearerSecret, readSessionTransferSecrets, sessionTransferSecretMatches } = await import("../proxy/sessionTransferSecret")
 const { CacheKeepaliveScheduler } = await import("../proxy/cacheKeepalive")
+const { configPath } = await import("../configDir")
 const bearer = (secret: string) => ({ authorization: `Bearer ${secret}` })
 type SessionBundle = import("../proxy/sessionTransfer").SessionBundle
 type SessionBundleSource = import("../proxy/sessionTransfer").SessionBundleSource
@@ -372,6 +373,32 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     expect(requestLine()).not.toContain("pull=")
   })
 
+  const routingApi = (app: { fetch: (r: Request) => Response | Promise<Response> }, method: string, body?: unknown) => app.fetch(new Request("http://localhost/settings/api/routing", {
+    method, headers: { "Content-Type": "application/json", origin: "http://localhost", "sec-fetch-site": "same-origin" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }))
+
+  it("keeps its peer list as HTTPS origins only, and says it can pull only with that list and the secret", async () => {
+    const app = start()
+    const capable = async () => ((await (await routingApi(app, "GET")).json()) as { capabilities: string[] }).capabilities.includes("session-transcript-pull-v1")
+    for (const bad of [["http://meridian.test"], ["https://meridian.test/path"], ["https://u:p@meridian.test"], "https://meridian.test", Array(17).fill("https://a.test")]) {
+      expect((await routingApi(app, "PUT", { sessionPullPeers: bad })).status).toBe(400)
+    }
+    expect((await routingApi(app, "PUT", { sessionPullPeers: ["https://meridian-dev.mini.ts.nowaker.net/", "https://meridian-dev.mini.ts.nowaker.net"] })).status).toBe(200)
+    expect(((await (await routingApi(app, "GET")).json()) as { sessionPullPeers: string[] }).sessionPullPeers).toEqual(["https://meridian-dev.mini.ts.nowaker.net"])
+    expect(await capable()).toBe(false)
+
+    const secretFile = configPath("session-transfer.secret")
+    writeFileSync(secretFile, `${"S".repeat(43)}\n`, { mode: 0o600 })
+    try {
+      expect(await capable()).toBe(true)
+      expect((await routingApi(app, "PUT", { sessionPullPeers: null })).status).toBe(200)
+      expect(await capable()).toBe(false)
+    } finally {
+      rmSync(secretFile, { force: true })
+    }
+  })
+
   it("does not take a copy from another account than the one this conversation lives on here", async () => {
     const app = start()
     await send(app, [user("first")])
@@ -531,7 +558,7 @@ describe("the route a Meridian serves bundles on, and the source that asks it", 
   const viaPeer = (target: () => string) => ((url: string, init: RequestInit) =>
     fetch(url.replace(PEER, target()), init)) as unknown as typeof fetch
   const source = (overrides: Partial<Parameters<typeof httpSessionBundleSource>[0]> = {}) => httpSessionBundleSource({
-    peers: () => [PEER], secret: () => SECRET, fetch: viaPeer(() => `http://127.0.0.1:${server.port}`), ...overrides,
+    peers: () => [PEER], secrets: () => ({ current: SECRET }), fetch: viaPeer(() => `http://127.0.0.1:${server.port}`), ...overrides,
   })
   const refusal = (promise: Promise<unknown>) => promise.then(() => "answered", (error: unknown) => error instanceof SessionPullRefusal ? error.reason : String(error))
 
@@ -546,7 +573,7 @@ describe("the route a Meridian serves bundles on, and the source that asks it", 
     expect(await refusal(source({ fetch: counting })("https://evil.example", "ses_moved", AbortSignal.timeout(5_000)))).toBe("peer-unknown")
     expect(await refusal(source({ fetch: counting, peers: () => ["http://peer.test"] })("http://peer.test", "ses_moved", AbortSignal.timeout(5_000)))).toBe("peer-unknown")
     expect(await refusal(source({ fetch: counting })(`${PEER}/path`, "ses_moved", AbortSignal.timeout(5_000)))).toBe("peer-unknown")
-    expect(await refusal(source({ fetch: counting, secret: () => undefined })(PEER, "ses_moved", AbortSignal.timeout(5_000)))).toBe("no-secret")
+    expect(await refusal(source({ fetch: counting, secrets: () => undefined })(PEER, "ses_moved", AbortSignal.timeout(5_000)))).toBe("no-secret")
     expect(asked).toBe(0)
   })
 
@@ -555,7 +582,15 @@ describe("the route a Meridian serves bundles on, and the source that asks it", 
     expect(await refusal(source({ fetch: redirecting })(PEER, "ses_moved", AbortSignal.timeout(5_000)))).toBe("peer-failed")
     answering = true
     expect(await source()(PEER, "ses_moved", AbortSignal.timeout(5_000))).toBeUndefined()
-    expect(await source({ secret: () => "W".repeat(43) })(PEER, "ses_moved", AbortSignal.timeout(5_000))).toBeUndefined()
+    expect(await source({ secrets: () => ({ current: "W".repeat(43) }) })(PEER, "ses_moved", AbortSignal.timeout(5_000))).toBeUndefined()
+  })
+
+  it("asks once more with the previous secret while a changed one has not reached the peer", async () => {
+    // This side moved on to NEW; the peer still holds only SECRET as its current one.
+    const NEW = "N".repeat(43)
+    const rotated = (until: number) => source({ secrets: () => ({ current: NEW, previous: { secret: SECRET, until } }), now: () => 1_000 })
+    expect(decodeSessionBundle((await rotated(2_000)(PEER, "ses_moved", AbortSignal.timeout(5_000)))!)?.sessionId).toBe("ses_moved")
+    expect(await rotated(1_000)(PEER, "ses_moved", AbortSignal.timeout(5_000))).toBeUndefined()
   })
 
   it("keeps the session's cache warm here again once it comes back, after serving its bundle stopped that", () => {

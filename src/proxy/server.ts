@@ -316,7 +316,7 @@ import {
   SESSION_FROM_HEADER, SESSION_PULL_TIMEOUT_MS, checkSessionBundle, decodeSessionBundle, isClientSessionId,
   removeTranscriptFile, sessionStateOf, transcriptPath, writeTranscriptFile, type SessionBundle,
 } from "./sessionTransfer"
-import { httpSessionBundleSource, SESSION_TRANSFER_CAPABILITY, SESSION_TRANSFER_PATH, SessionPullRefusal, sessionTransferRoute } from "./sessionTransferRoute"
+import { httpSessionBundleSource, peerOrigin, SESSION_TRANSFER_CAPABILITY, SESSION_TRANSFER_PATH, SessionPullRefusal, sessionTransferRoute } from "./sessionTransferRoute"
 import { readSessionTransferSecrets } from "./sessionTransferSecret"
 import { organizationNames, organizationNeedsRefresh, organizationRecordCurrent, organizationLookupEnabled, refreshOrganizationNameSoon, refreshOrganizationNow, type OrganizationRecord } from "./organizationName"
 import { findDuplicateProfiles, type IdentifiedProfile } from "./duplicateProfiles"
@@ -1388,7 +1388,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
   const sessionBundleSource = finalConfig.sessionBundleSource ?? httpSessionBundleSource({
     peers: sessionPullPeers,
-    secret: () => readSessionTransferSecrets()?.current,
+    secrets: () => readSessionTransferSecrets(),
   })
 
   /**
@@ -15808,6 +15808,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       usageReserves: usageReserves(),
       followUsageFrom: getEffectiveFollowUsageFrom(),
       sessionPlacement: placementSetting(),
+      sessionPullPeers: [...sessionPullPeers()],
       routingStrategy: strategyStatuses(),
       renewalWaitMinutes: renewalWaitMinutes(),
       routingAccountLimits: getSetting("routingAccountLimits") ?? null,
@@ -15842,6 +15843,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         profileOrder: Boolean(process.env.MERIDIAN_PROFILE_ORDER),
         sessionPlacement: env("SESSION_PLACEMENT") !== undefined,
         followUsageFrom: env("FOLLOW_USAGE_FROM") !== undefined,
+        sessionPullPeers: env("SESSION_PULL_PEERS") !== undefined,
         renewalWaitMinutes: parseRenewalWaitMinutes(envIntValue("RENEWAL_WAIT_MINUTES")) !== undefined,
       },
       // The variable behind each override, for the page to name beside the
@@ -15871,6 +15873,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       cvpManagedExcludedProfiles?: unknown
       cybersecPreservationDefault?: unknown
       sessionPlacement?: unknown
+      sessionPullPeers?: unknown
       renewalWaitMinutes?: unknown
       routingStrategy?: unknown
       routingAccountLimits?: unknown
@@ -15978,6 +15981,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       updates.sessionPlacement = body.sessionPlacement ?? undefined
       const { claude: _replaced, ...others } = getSetting("routingStrategy") ?? {}
       updates.routingStrategy = others
+    }
+    if (body.sessionPullPeers !== undefined) {
+      // The Meridians a moved session may be pulled from (sessionTransferRoute.ts).
+      const peers = body.sessionPullPeers === null ? [] : Array.isArray(body.sessionPullPeers) && body.sessionPullPeers.length <= 16
+        ? body.sessionPullPeers.map(peer => typeof peer === "string" ? peerOrigin(peer) : undefined)
+        : undefined
+      if (!peers || peers.some(peer => peer === undefined)) {
+        return c.json({ error: "sessionPullPeers must be null or at most 16 HTTPS origins" }, 400)
+      }
+      updates.sessionPullPeers = peers.length > 0 ? [...new Set(peers as string[])] : undefined
     }
     if (body.routingStrategy !== undefined) {
       const strategies = body.routingStrategy === null ? {} : parseRoutingStrategies(body.routingStrategy)

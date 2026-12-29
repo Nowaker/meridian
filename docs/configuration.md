@@ -1372,11 +1372,15 @@ Anything else replays as before.
 
 The bundle is served on `GET /session-transfer/<session id>`, and asked for
 only over HTTPS, only from an origin in `sessionPullPeers` (or
-`MERIDIAN_SESSION_PULL_PEERS`), and without following a redirect. Both sides
+`MERIDIAN_SESSION_PULL_PEERS`), and without following a redirect.
+`PUT /settings/api/routing` takes `sessionPullPeers` as at most 16 HTTPS
+origins, or `null` to clear it; `GET` reports it. Both sides
 need the fleet's secret in `session-transfer.secret` in the config directory,
 mode `0600`: line one the secret (43 base64url characters), an optional line
 two the one it replaced and until when that is still accepted,
-`<previous> <until, ms since the epoch>`. Meridian reads it on every use and
+`<previous> <until, ms since the epoch>`. A Meridian whose secret changed
+asks a peer that refuses it once more with the previous one, until then, so
+the change can reach every machine in its own time. Meridian reads it on every use and
 never writes it; a file others may read is refused. It is its own secret,
 never `token-routes.secret`: it lets its holder read conversations, not
 logins. It travels as `Authorization: Bearer <secret>`, which Caddy's access
