@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fetchOAuthUsage, fetchOAuthUsageResult, peekOAuthUsage, resetOAuthUsageCache } from "../proxy/oauthUsage"
+import { pollFollowedUsage, resetFollowedUsage, stopFollowUsagePolling } from "../proxy/followUsage"
 import { installSdkMock } from "./sdkMock"
 import { createOwnedCredentialStore } from "./modelsMock"
 import { installLoggerMock } from "./loggerMock"
@@ -4416,6 +4417,101 @@ describe("external quota reset recovery (#1632)", () => {
       else delete process.env[key]
     }
   })
+
+  it.each(["native", "pushed"] as const)("routes back to a quota-benched %s account only after its peer shows fresh post-refusal headroom", async access => {
+    const start = Date.now()
+    const resetsAt = start + 3 * 86_400_000
+    let fetchedAt: number | undefined
+    let stale = false
+    const peer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      const { pathname, search } = new URL(request.url)
+      if (pathname + search !== "/v1/usage/quota/all?cached=1") {
+        return new Response(null, { status: 404 })
+      }
+      return Response.json({ instanceId: "synthetic-quota-peer", profiles: [{
+        id: "work", fetchedAt: fetchedAt ?? null, stale,
+        windows: fetchedAt === undefined ? [] : [{ type: "seven_day", utilization: 0, resetsAt }],
+      }] })
+    } })
+    const root = mkdtempSync(join(tmpdir(), "meridian-peer-bench-"))
+    const savedRoot = process.env.MERIDIAN_CONFIG_DIR
+    const savedSource = process.env.MERIDIAN_FOLLOW_USAGE_FROM
+    const savedGate = process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE
+    process.env.MERIDIAN_CONFIG_DIR = root
+    process.env.MERIDIAN_FOLLOW_USAGE_FROM = peer.url.origin
+    if (access === "pushed") delete process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE
+    const workDir = join(root, "prof-work")
+    const personalDir = join(root, "prof-personal")
+    const clock = spyOn(Date, "now").mockReturnValue(start)
+    let instance: Awaited<ReturnType<typeof startProxyServer>> | undefined
+    try {
+      instance = await startProxyServer({ backend: "claude", host: "127.0.0.1", port: 0, silent: true, defaultProfile: "work",
+        profiles: [{ id: "work", claudeConfigDir: workDir }, { id: "personal", claudeConfigDir: personalDir }],
+      })
+      stopFollowUsagePolling()
+      const address = instance.server.address()
+      if (!address || typeof address === "string") throw new Error("Meridian did not bind a TCP listener")
+      const base = `http://127.0.0.1:${address.port}`
+      if (access === "pushed") {
+        const response = await fetch(`${base}/profiles/injected-tokens`, {
+          method: "POST", headers: { "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
+          body: JSON.stringify({ version: 1, generatedAt: new Date(start).toISOString(), source: "synthetic-master", chatgpt: [], claude: [
+            { id: "work", accessToken: "synthetic-pushed", expiresAt: start + 3_600_000 },
+          ] }),
+        })
+        expect(response.status).toBe(200)
+        expect(await response.json()).toMatchObject({ accepted: { claude: ["work"] } })
+        const list = await fetch(`${base}/profiles/list`)
+        expect(await list.json()).toMatchObject({ profiles: expect.arrayContaining([
+          expect.objectContaining({ id: "work", credentialSource: "injected" }),
+        ]) })
+      }
+      const ask = async (session: string) => {
+        const response = await fetch(`${base}/v1/messages`, {
+          method: "POST", headers: { "content-type": "application/json", "x-opencode-session": session },
+          body: JSON.stringify({ model: "sonnet", stream: false, messages: [{ role: "user", content: "hello" }] }),
+        })
+        expect(response.status, await response.text()).toBe(200)
+      }
+
+      rateLimitStore.record("work", { status: "rejected", rateLimitType: "seven_day", utilization: 1, resetsAt }, start)
+      failingDirs.add(access === "pushed" ? join(root, "injected-claude") : workDir)
+      await ask(`conv-peer-bench-refusal-${access}`)
+      const refusedDir = capturedEnvs[0]
+      if (!refusedDir) throw new Error("The preferred account did not reach the SDK")
+      if (access === "pushed") expect(refusedDir).toStartWith(join(root, "injected-claude") + "/")
+      else expect(refusedDir).toBe(workDir)
+      expect(capturedEnvs.at(-1)).toBe(personalDir)
+      failingDirs.clear()
+
+      clock.mockReturnValue(start + 60_000)
+      for (const reading of [
+        { fetchedAt: start - 1_000, stale: false, expected: personalDir },
+        { fetchedAt: start + 1_000, stale: false, expected: personalDir },
+        { fetchedAt: start + 30_000, stale: true, expected: personalDir },
+        { fetchedAt: start + 60_000, stale: false, expected: refusedDir },
+      ]) {
+        fetchedAt = reading.fetchedAt
+        stale = reading.stale
+        await pollFollowedUsage()
+        capturedEnvs = []
+        await ask(`conv-peer-bench-${access}-${reading.fetchedAt}`)
+        expect(capturedEnvs).toEqual([reading.expected])
+      }
+    } finally {
+      await instance?.close()
+      await peer.stop(true)
+      resetFollowedUsage()
+      clock.mockRestore()
+      if (savedRoot === undefined) delete process.env.MERIDIAN_CONFIG_DIR
+      else process.env.MERIDIAN_CONFIG_DIR = savedRoot
+      if (savedSource === undefined) delete process.env.MERIDIAN_FOLLOW_USAGE_FROM
+      else process.env.MERIDIAN_FOLLOW_USAGE_FROM = savedSource
+      if (savedGate === undefined) delete process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE
+      else process.env.MERIDIAN_TEST_DISABLE_SDK_PROCESS_GATE = savedGate
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 20_000)
 
   it("lifts a weekly bench with unchanged resetsAt on GET /v1/usage/quota even after SpentStore expired (19h gap)", async () => {
     const start = Date.now()
