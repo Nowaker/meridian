@@ -411,18 +411,24 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     expect({ resumedOld, undoneToTheMessage, line }).toMatchObject(resumedOld ? { resumedOld: true } : { undoneToTheMessage: true })
   })
 
+  /** The routing settings as a signed-in browser on this machine calls them. */
   const routingApi = (app: { fetch: (r: Request) => Response | Promise<Response> }, method: string, body?: unknown) => app.fetch(new Request("http://localhost/settings/api/routing", {
     method, headers: { "Content-Type": "application/json", origin: "http://localhost", "sec-fetch-site": "same-origin" },
     body: body === undefined ? undefined : JSON.stringify(body),
   }))
+  /** The routing settings as Vibeterm writes them: on loopback, no browser headers. */
+  const fromLoopback = (app: { fetch: (r: Request, env?: unknown) => Response | Promise<Response> }, body: unknown, headers: Record<string, string> = {}) =>
+    app.fetch(new Request("http://127.0.0.1/settings/api/routing", {
+      method: "PUT", headers: { host: "127.0.0.1", "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
+    }), { incoming: { socket: { remoteAddress: "127.0.0.1" } } })
 
   it("keeps its peer list as HTTPS origins only, and says it can pull only with that list and the secret", async () => {
     const app = start()
     const capable = async () => ((await (await routingApi(app, "GET")).json()) as { capabilities: string[] }).capabilities.includes("session-transcript-pull-v1")
     for (const bad of [["http://meridian.test"], ["https://meridian.test/path"], ["https://u:p@meridian.test"], "https://meridian.test", Array(17).fill("https://a.test")]) {
-      expect((await routingApi(app, "PUT", { sessionPullPeers: bad })).status).toBe(400)
+      expect((await fromLoopback(app as any, { sessionPullPeers: bad })).status).toBe(400)
     }
-    expect((await routingApi(app, "PUT", { sessionPullPeers: ["https://meridian-dev.mini.ts.nowaker.net/", "https://meridian-dev.mini.ts.nowaker.net"] })).status).toBe(200)
+    expect((await fromLoopback(app as any, { sessionPullPeers: ["https://meridian-dev.mini.ts.nowaker.net/", "https://meridian-dev.mini.ts.nowaker.net"] })).status).toBe(200)
     expect(((await (await routingApi(app, "GET")).json()) as { sessionPullPeers: string[] }).sessionPullPeers).toEqual(["https://meridian-dev.mini.ts.nowaker.net"])
     expect(await capable()).toBe(false)
 
@@ -430,11 +436,21 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     writeFileSync(secretFile, `${"S".repeat(43)}\n`, { mode: 0o600 })
     try {
       expect(await capable()).toBe(true)
-      expect((await routingApi(app, "PUT", { sessionPullPeers: null })).status).toBe(200)
+      expect((await fromLoopback(app as any, { sessionPullPeers: null })).status).toBe(200)
       expect(await capable()).toBe(false)
     } finally {
       rmSync(secretFile, { force: true })
     }
+  })
+
+  it("lets only a direct loopback caller change where the secret may be sent, never a browser", async () => {
+    const app = start()
+    expect((await routingApi(app, "PUT", { sessionPullPeers: ["https://evil.example"] })).status).toBe(403)
+    expect((await fromLoopback(app as any, { sessionPullPeers: ["https://evil.example"] }, { cookie: "meridian_session=x" })).status).toBe(403)
+    expect((await fromLoopback(app as any, { sessionPullPeers: ["https://evil.example"] }, { origin: "http://127.0.0.1" })).status).toBe(403)
+    expect(((await (await routingApi(app, "GET")).json()) as { sessionPullPeers: string[] }).sessionPullPeers).toEqual([])
+    // Other routing settings stay as they were for the page.
+    expect((await routingApi(app, "PUT", { sessionPlacement: false })).status).toBe(200)
   })
 
   it("does not take a copy from another account than the one this conversation lives on here", async () => {
