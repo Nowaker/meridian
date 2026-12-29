@@ -45,20 +45,30 @@ describe("exact ChatGPT work-route availability", () => {
 })
 
 describe("a ChatGPT seat's evidence", () => {
-  const usage = { fetchedAt: NOW - 20_000, identityConfirmed: true, windows, planType: "pro", email: null, resetCredits: null, credits: null }
+  const usage = { fetchedAt: NOW - 4 * 60_000, identityConfirmed: true, windows, planType: "pro", email: null, resetCredits: null, credits: null }
   const judge = (input: Partial<Parameters<typeof chatGptRouteEvidence>[0]>) => chatGptRouteEvidence({
-    now: NOW, reading: { usage, failed: false }, ...input })
+    now: NOW, reading: { usage, failed: false }, stated: undefined, answeredAt: NOW - 5_000, refusedAt: undefined, ...input })
 
-  it("stands on a clean reading of the last 30 seconds", () => {
-    expect(judge({})).toEqual({ fetchedAt: usage.fetchedAt, windows })
+  it("stands on an answer of the last 30 seconds over a reading up to five minutes old, even past a failed read", () => {
+    expect(judge({})).toEqual({ fetchedAt: NOW - 5_000, windows })
+    expect(judge({ reading: { usage, failed: true } })).toEqual({ fetchedAt: NOW - 5_000, windows })
+  })
+
+  it("takes the windows a later response stated over the reading's", () => {
+    const later = { ...windows[1]!, utilization: 0.9 }
+
+    expect(judge({ stated: { at: NOW - 6_000, windows: [later] } })).toEqual({ fetchedAt: NOW - 5_000, windows: [windows[0]!, later] })
+    expect(judge({ stated: { at: usage.fetchedAt - 1, windows: [later] } })).toEqual({ fetchedAt: NOW - 5_000, windows })
   })
 
   it.each<[RouteUnavailableReason, Parameters<typeof judge>[0]]>([
     ["usage_unread", { reading: undefined }],
     ["usage_read_failed", { reading: { usage: null, failed: true } }],
-    ["usage_read_failed", { reading: { usage: { ...usage, fetchedAt: NOW - 1_000 }, failed: true } }],
+    ["usage_read_failed", { reading: { usage: { ...usage, fetchedAt: NOW - 1_000 }, failed: true }, answeredAt: undefined }],
     ["usage_unconfirmed", { reading: { usage: { ...usage, identityConfirmed: false }, failed: false } }],
-    ["usage_stale", { reading: { usage: { ...usage, fetchedAt: NOW - 30_001 }, failed: false } }],
+    ["usage_stale", { answeredAt: NOW - 30_001 }],
+    ["usage_stale", { reading: { usage: { ...usage, fetchedAt: NOW - 5 * 60_000 - 1 }, failed: false } }],
+    ["refused_since_reading", { refusedAt: usage.fetchedAt + 1 }],
   ])("is %s without that", (reason, input) => {
     expect(judge(input)).toBe(reason)
   })

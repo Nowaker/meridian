@@ -3383,6 +3383,22 @@ describe("route availability on pushed ChatGPT seats alone", () => {
     expect(await ask(app)).toMatchObject({ available: true })
   }, 10_000)
 
+  it("counts a seat that has just answered on a reading up to five minutes old, until it refuses", async () => {
+    const app = await pushedServer(1)
+    await until(app, answer => answer.available)
+    usageOf = () => new Response("{}", { status: 503 })
+    respond = () => completed("pong", codexWindows([{ minutes: 10080, used: 60, resetInS: 86_400 }]))
+    at(4 * 60_000)
+    expect(await ask(app)).toMatchObject({ available: false })
+    await turn(app)
+    expect(await ask(app)).toMatchObject({ available: true, routable_allotment: 0.4, observed_at: expect.any(Number) })
+    at(4 * 60_000 + 31_000)
+    expect(await ask(app)).toMatchObject({ available: false })
+    respond = () => new Response(JSON.stringify({ error: { type: "usage_limit_reached", message: "spent" } }), { status: 429, headers: { "content-type": "application/json" } })
+    await turn(app)
+    expect(await ask(app)).toMatchObject({ available: false })
+  }, 10_000)
+
   it("says why not until its reading is in and once it has lapsed, and nothing beside a yes", async () => {
     const app = await pushedServer(1)
     const no = { version: 1, provider: "chatgpt", model, variant: "low", available: false, routable_allotment: 0, observed_at: null }

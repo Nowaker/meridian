@@ -5,6 +5,7 @@ import type { RateLimitEntry } from "./rateLimitStore"
 import { newestClaudeWindows } from "./usageReserve"
 import type { LoanerTier } from "./loanerTiers"
 import type { CodexUsageReading } from "./codex/service"
+import type { CodexUsageWindow } from "./codex/types"
 
 const MAX_USAGE_AGE_MS = 30_000
 const ANSWERED_USAGE_MAX_AGE_MS = 5 * 60_000
@@ -99,14 +100,22 @@ export function chatGptRouteEvidence(input: {
   readonly now: number
   /** What reading the seat with its current credential gave; undefined when never read. */
   readonly reading: CodexUsageReading | undefined
+  /** The windows the seat's latest response stated. */
+  readonly stated: { readonly windows: readonly CodexUsageWindow[]; readonly at: number } | undefined
+  /** When the seat last answered a turn on its plan. */
+  readonly answeredAt: number | undefined
+  readonly refusedAt: number | undefined
 }): RouteUsage | RouteUnavailableReason {
-  const { now, reading } = input
+  const { now, reading, stated, answeredAt, refusedAt } = input
   if (!reading) return "usage_unread"
   const { usage, failed: readingFailed } = reading
   if (!usage) return "usage_read_failed"
   if (usage.identityConfirmed !== true) return "usage_unconfirmed"
-  const fetchedAt = roomObservedAt({ now, readAt: usage.fetchedAt, readingFailed, answeredAt: undefined, refusedAt: undefined })
-  return typeof fetchedAt === "string" ? fetchedAt : { fetchedAt, windows: usage.windows }
+  const fetchedAt = roomObservedAt({ now, readAt: usage.fetchedAt, readingFailed, answeredAt, refusedAt })
+  if (typeof fetchedAt === "string") return fetchedAt
+  const newer = (stated && stated.at > usage.fetchedAt ? stated.windows : []).filter(({ utilization, resetsAt }) => utilization !== null && resetsAt !== null)
+  const windows = usage.windows.map(window => newer.find(({ limitWindowSeconds }) => limitWindowSeconds === window.limitWindowSeconds) ?? window)
+  return { fetchedAt, windows }
 }
 
 const CLAUDE_WIRE_ID = /^claude-(?:opus|fable|mythos|sonnet|haiku)-\d+(?:-\d+)*$/

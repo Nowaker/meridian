@@ -39,7 +39,7 @@ import { capacityObservationIsFresh, CYBERSEC_PRESERVATION_HEADER, parseManagedE
 import { CHATGPT_MANAGED_PROTECTION_REASONS, chatGptRefusalPoolKey, proveChatGptRouteRefusal } from './chatgpt/routeRefusal'
 import { createCodexClientVersion } from './chatgpt/clientVersion'
 import { CHATGPT_WARM_MODELS, chatGptRefusalDiagnosis, chatGptWarmBody, createChatGptProfileSurface } from './chatgpt/profileSurface'
-import { chatGptNameProblem, findChatGptProfile, seatWindows, type ChatGptProfile } from './chatgpt/profiles'
+import { chatGptNameProblem, findChatGptProfile, observedUsageWindows, seatWindows, type ChatGptProfile } from './chatgpt/profiles'
 import type { ChatGptSeatView } from './chatgpt/source'
 import { applyChatGptRemoval, applyChatGptRename } from './chatgpt/seatOps'
 import { chatGptResetLedgerPath, chatGptStorePath } from './chatgpt/paths'
@@ -14378,6 +14378,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const chatGptLedger = new ChatGptTurnLedger<Context>()
   const chatGptBodyOverrides = new WeakMap<Context, string>()
   const chatGptExhaustion = new ProfileExhaustion()
+  /** Per seat, its last turn answered on the plan and its last refusal: what a usage reading is judged by. */
+  const chatGptAnsweredAt = new Map<string, number>()
+  const chatGptRefusedAt = new Map<string, number>()
 
   // Usage windows are fetched off the request path and served from the last
   // result, so /providers never waits on chatgpt.com; /v1/usage/quota/all
@@ -14588,6 +14591,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (refusal.kind === "requires_reauth") chatGptSource?.accessRefused?.(refusal.seat, refusal.startedAt)
     const profileId = chatGptProfiles?.profileIdFor(refusal.seat) ?? refusal.seat
     const diagnosis = chatGptRefusalDiagnosis(refusal)
+    chatGptRefusedAt.set(refusal.seat, Date.now())
     // `spent` means quota, as it does for Claude; a refused credential is an
     // auth problem and is published as an event only.
     if (refusal.kind === "rate_limited") spentProfiles.record(profileId, diagnosis, `ChatGPT ${refusal.status}: ${diagnosis.rationale}`)
@@ -14731,6 +14735,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (usage && pricedModel) warnUnpricedChatGptModel(pricedModel)
     const profileId = event.seat ? chatGptProfiles?.profileIdFor(event.seat) ?? event.seat : undefined
     const tokens = usage ? chatGptTokenFields(usage) : undefined
+    if (tokens && event.seat && !event.error && !event.servedOnCredits) chatGptAnsweredAt.set(event.seat, Date.now())
     if (tokens && profileId !== undefined && !decoration.error) {
       const at = Date.now()
       chatGptOutlook.served({
@@ -15109,7 +15114,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const plan = reading?.usage?.planType ?? seat.planType
       const catalogUntil = plan ? chatGptCatalog.routeValidUntil(model, variant, plan) : undefined
       if (plan && catalogUntil === undefined && chatGptCatalog.isCurrent()) return "model_not_offered"
-      const usage = chatGptRouteEvidence({ now: at, reading })
+      const observed = chatGptBackend.observedLimits().get(seat.id)
+      const usage = chatGptRouteEvidence({ now: at, reading, stated: observed && { windows: observedUsageWindows(observed), at: observed.at },
+        answeredAt: chatGptAnsweredAt.get(seat.id), refusedAt: chatGptRefusedAt.get(seat.id) })
       if (typeof usage === "string" || !routeAvailability({ provider, model, variant }, [usage], at).available) return usage
       if (catalogUntil === undefined) return "models_unread"
       return projection ? { ...usage, validUntil: Math.min(projection.validUntil, catalogUntil, seat.expiresAt ?? 0) } : usage
