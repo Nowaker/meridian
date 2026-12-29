@@ -690,9 +690,9 @@ export function hasForeignSteps(
 }
 
 /** The ids of a message's tool calls. */
-function replyCallIds(content: unknown): unknown[] {
+function replyCallIds(content: unknown): string[] {
   return Array.isArray(content)
-    ? content.filter(block => block?.type === "tool_use").map(block => block.id)
+    ? content.flatMap(block => block?.type === "tool_use" && typeof block.id === "string" ? [block.id] : [])
     : []
 }
 
