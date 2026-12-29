@@ -251,7 +251,7 @@ describe("the setting", () => {
   it("is on by default and brings back the active pointer when off", async () => {
     const app = start()
     expect(await routing(app)).toMatchObject({ sessionPlacement: true, routingAccountLimits: null })
-    expect((await routing(app)).capabilities).toEqual(expect.arrayContaining(["session-placement-v1", "account-limits-v1"]))
+    expect((await routing(app)).capabilities).toEqual(expect.arrayContaining(["session-placement-v1", "account-limits-v1", "follow-usage-outage-v1"]))
     expect(await turn(app, "s")).toBe("loaner")
     await put(app, { sessionPlacement: false })
     expect((await activate(app, "own2")).runningSessionsStay).toBeUndefined()
