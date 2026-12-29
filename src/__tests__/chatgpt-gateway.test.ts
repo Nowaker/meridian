@@ -3736,31 +3736,146 @@ describe("a refused GPT turn on pushed seats", () => {
     }
   })
 
-  it("does not settle a 429 by a reading begun before it, nor wait for that", async () => {
-    const app = await instance([{ used: 20, reads: 100 }])
-    const held = heldReads()
-    await (await app.fetch(new Request(`http://localhost/profiles/route-availability?provider=chatgpt&model=${model}&variant=low`))).text()
-    await until(() => held.open.size === 1)
-    ahead += 1_000
-    respond = limited
-    await turn(app)
-    const seen = waits()
-    try {
-      // Still running, and of no use to this turn.
-      expect((await turn(app)).reason).toBeNull()
-      held.letGo()
+  describe("whose access was read shortly before its 429", () => {
+    const question = async (app: App) => {
+      await (await app.fetch(new Request(`http://localhost/profiles/route-availability?provider=chatgpt&model=${model}&variant=low`))).text()
       await settled()
-      expect((await turn(app)).reason).toBeNull()
-      expect(seen.begun).toEqual([])
-      expect(usageReads()).toEqual([0])
-    } finally {
-      seen.restore()
     }
-    globalThis.fetch = mockFetch as typeof fetch
-    ahead += 120_000
-    expect((await turn(app)).reason).toBe("quota_exhausted")
-    expect(usageReads()).toEqual([0, 0])
-    expect(upstreamCalls).toHaveLength(1)
+    /** A turn that asks for no proof, so nothing is read for it. */
+    const unbound = async (app: App) => { await (await app.fetch(responses({ ...LUNA, model }))).text() }
+    /** One seat a question about room has had read, `agoMs` before the next turn; that turn meets a 429. */
+    const readBefore = async (agoMs: number) => {
+      const app = await instance([{ used: 20, reads: 100 }])
+      await question(app)
+      expect(usageReads()).toEqual([0])
+      ahead += agoMs
+      respond = limited
+      return app
+    }
+
+    it.each([30_000, 5_000])("is read once more, and proven on the second try: %d ms before", async agoMs => {
+      const app = await readBefore(agoMs)
+      expect(await turn(app)).toMatchObject({ status: 429, reason: null })
+      expect(await turn(app)).toEqual(proven("quota_exhausted", 7200))
+      expect(usageReads()).toEqual([0, 0])
+      expect(upstreamCalls).toHaveLength(1)
+    })
+
+    it("is read once more for ten turns refused at once", async () => {
+      const app = await readBefore(30_000)
+      const held = heldReads()
+      await turn(app)
+      const ten = Array.from({ length: 10 }, () => turn(app))
+      await until(() => held.open.size > 0)
+      await settled()
+      expect(usageReads()).toEqual([0, 0])
+      held.letGo()
+      expect((await Promise.all(ten)).map(({ reason }) => reason)).toEqual(Array(10).fill("quota_exhausted"))
+      expect(usageReads()).toEqual([0, 0])
+      expect(upstreamCalls).toHaveLength(1)
+    })
+
+    it("is not read again for a further 429 while the first one's bench stands, but for one after it", async () => {
+      const app = await readBefore(30_000)
+      // A benched seat is sent nothing: the further 429 answers a request that was under way.
+      const answers = [Promise.withResolvers<Response>(), Promise.withResolvers<Response>()]
+      respond = (_call, index) => answers[index]!.promise
+      const [first, second] = [turn(app), turn(app)]
+      await until(() => upstreamCalls.length === 2)
+      answers[0]!.resolve(limited())
+      await first
+      await settled()
+      expect(usageReads()).toEqual([0, 0])
+      ahead += 1_000
+      answers[1]!.resolve(limited())
+      await second
+      const seen = waits()
+      try {
+        expect((await turn(app)).reason).toBeNull()
+        await settled()
+        expect(seen.begun).toEqual([])
+        expect(usageReads()).toEqual([0, 0])
+      } finally {
+        seen.restore()
+      }
+      // Past the bench a question reads it as usual, and the next 429 stands for itself.
+      ahead += 11 * 60_000
+      await question(app)
+      ahead += 5_000
+      respond = limited
+      await turn(app)
+      expect(upstreamCalls).toHaveLength(3)
+      expect((await turn(app)).reason).toBe("quota_exhausted")
+      expect(usageReads()).toEqual([0, 0, 0, 0])
+    })
+
+    it("is read once more for a refused turn only, never for a question about room", async () => {
+      const app = await readBefore(30_000)
+      await unbound(app)
+      for (let asked = 0; asked < 3; asked++) { await question(app); ahead += 1_000 }
+      expect(usageReads()).toEqual([0])
+      expect((await turn(app)).reason).toBe("quota_exhausted")
+      expect(usageReads()).toEqual([0, 0])
+    })
+
+    it("is left alone while the usage service holds it off after a 429 of its own", async () => {
+      const app = await instance([{ used: 20, reads: 100 }])
+      const answers = wham
+      wham = url => url.endsWith("/wham/usage") ? limited() : undefined
+      await question(app)
+      wham = answers
+      ahead += 1_000
+      respond = limited
+      const seen = waits()
+      try {
+        await turn(app)
+        expect((await turn(app)).reason).toBeNull()
+        await settled()
+        expect(seen.begun).toEqual([])
+        expect(usageReads()).toEqual([0])
+      } finally {
+        seen.restore()
+      }
+      // Its cooldown is over; the two minutes are not.
+      ahead += 60_000
+      expect((await turn(app)).reason).toBe("quota_exhausted")
+      expect(usageReads()).toEqual([0, 0])
+    })
+
+    it("is read at once on access pushed since, and that is its only reading", async () => {
+      const app = await readBefore(30_000)
+      await unbound(app)
+      await pushSeats(app, [pushedSeat(0, 1)])
+      for (let tries = 0; tries < 3; tries++) { expect((await turn(app)).reason).toBe("quota_exhausted"); ahead += 1_000 }
+      expect(whamCalls.map(call => call.authorization)).toEqual([`Bearer ${pushedAccess(0)}`, `Bearer ${pushedAccess(0, 1)}`])
+    })
+
+    it.each<[string, number | "held off", string | null]>([
+      ["and is proven by that", 100, "quota_exhausted"],
+      ["though the running one said it was spent, not by this one", 40, null],
+      ["unless the running one ends in a cooldown", "held off", null],
+    ])("is read once more after a reading that was running before it, %s", async (_name, later, reason) => {
+      const app = await instance([{ used: 20, reads: 100 }])
+      const held = heldReads(), answers = wham
+      if (later === "held off") wham = url => url.endsWith("/wham/usage") ? limited() : undefined
+      await question(app)
+      wham = answers
+      if (later !== "held off") seats = [{ used: 20, reads: later }]
+      ahead += 1_000
+      respond = limited
+      await turn(app)
+      const again = turn(app)
+      await settled()
+      expect(usageReads()).toEqual([0])
+      held.letGo()
+      if (later !== "held off") {
+        await until(() => usageReads().length === 2)
+        held.letGo()
+      }
+      expect((await again).reason).toBe(reason)
+      expect(usageReads()).toEqual(later === "held off" ? [0] : [0, 0])
+      expect(upstreamCalls).toHaveLength(1)
+    })
   })
 
   it.each([["alone", []], ["beside a pushed one", [spent]]] as const)("takes a 429 of a seat of the instance's own for its plan once polling says so, and asks for no reading of it: %s", async (_name, pushed) => {

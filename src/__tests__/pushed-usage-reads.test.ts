@@ -125,6 +125,86 @@ describe("reading the usage of accounts on pushed access", () => {
       expect(reads.startOf(read("e"))).toBe(NOW + 500)
     })
 
+    describe("and an access read before its account's 429", () => {
+      const LIMITED = NOW + 30_000
+      const limited = <T extends { key: string }>(read: T, more: { limitedAt?: number; heldOff?: () => boolean } = {}) => ({ ...read, limitedAt: LIMITED, ...more })
+      const readBefore = async () => {
+        const all = held()
+        void all.reads.readAll([all.read("a")])
+        await all.answer("a")
+        setSystemTime(new Date(LIMITED + 10))
+        return all
+      }
+
+      it("is read once more, which counts for the two minutes after it", async () => {
+        const { order, reads, read, answer } = await readBefore()
+        const a = limited(read("a"))
+        expect(reads.startOf(a)).toBe(LIMITED + 10)
+        const turns = [reads.readAll([a]), reads.readAll([a])]
+        expect(order).toHaveLength(2)
+        await answer("a")
+        expect(await isSettled(Promise.all(turns))).toBe(true)
+        setSystemTime(new Date(LIMITED + 120_009))
+        expect(reads.startOf(a)).toBeUndefined()
+        void reads.readAll([a])
+        reads.start("chatgpt", [a])
+        expect(order).toHaveLength(2)
+        setSystemTime(new Date(LIMITED + 120_010))
+        reads.start("chatgpt", [a])
+        expect(order).toHaveLength(3)
+      })
+
+      it("is not read for a round", async () => {
+        const { order, reads, read } = await readBefore()
+        reads.start("chatgpt", [limited(read("a"))])
+        expect(order).toHaveLength(1)
+      })
+
+      it("is not read while the endpoint holds it off, and keeps its reading for when that ends", async () => {
+        const { order, reads, read } = await readBefore()
+        let off = true
+        const a = limited(read("a"), { heldOff: () => off })
+        expect(reads.startOf(a)).toBeUndefined()
+        expect(await isSettled(reads.readAll([a]))).toBe(true)
+        expect(order).toHaveLength(1)
+        off = false
+        expect(reads.startOf(a)).toBe(LIMITED + 10)
+        void reads.readAll([a])
+        expect(order).toHaveLength(2)
+      })
+
+      it.each(["reads", "is held off", "is replaced"] as const)("waits for a running reading to end, then %s", async then => {
+        const { order, reads, read, answer } = held()
+        reads.start("chatgpt", [read("a")])
+        setSystemTime(new Date(LIMITED + 10))
+        let off = false
+        const a = limited(read("a"), { heldOff: () => off })
+        expect(reads.startOf(a)).toBe(Number.POSITIVE_INFINITY)
+        const turns = [reads.readAll([a]), reads.readAll([a])]
+        expect(reads.startOf(a)).toBe(Number.POSITIVE_INFINITY)
+        expect(order).toEqual(["a:bearer"])
+        if (then === "is held off") off = true
+        if (then === "is replaced") {
+          const first = [...order]
+          void reads.readAll([{ ...read("b", "newer"), key: "a" }])
+          expect(order).toEqual([...first, "b:newer"])
+        }
+        await answer("a")
+        if (then === "reads") {
+          expect(order).toEqual(["a:bearer", "a:bearer"])
+          // A turn that comes only now shares it too.
+          expect(reads.startOf(a)).toBe(LIMITED + 10)
+          turns.push(reads.readAll([a]))
+          expect(await isSettled(Promise.any(turns))).toBe(false)
+          await answer("a")
+        }
+        expect(await isSettled(Promise.all(turns))).toBe(true)
+        expect(order.filter(entry => entry === "a:bearer")).toHaveLength(then === "reads" ? 2 : 1)
+        off = false
+        expect(reads.startOf(a)).toBe(then === "reads" ? undefined : LIMITED + 10)
+      })
+    })
+
     it("waits no longer than its work, and goes on after a failure of it", async () => {
       const never = new AbortController().signal
       await settledWithin(Promise.reject(new Error("unread")), 60_000, never)

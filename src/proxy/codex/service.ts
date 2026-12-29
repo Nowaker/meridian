@@ -114,6 +114,8 @@ export interface CodexUsageDeps {
   now?: number
   /** Read the plan windows and credits alone, not what only a card shows (banked resets, workspace name). */
   windowsOnly?: boolean
+  /** A cached reading begun before this is no answer. */
+  takenSince?: number
 }
 
 export interface CodexUsageReading {
@@ -144,6 +146,11 @@ export function codexUsageReadings({ pool, error }: CodexPoolResult): ReadonlyMa
 /** A successful usage observation still bound to the credential currently in the pool. */
 export function currentCodexUsageEvidence(pool: CodexPoolResult): ReadonlyMap<string, CodexAccountUsage> {
   return new Map([...codexUsageReadings(pool)].flatMap(([seat, { usage, failed }]) => usage && !failed ? [[seat, usage] as const] : []))
+}
+
+/** Whether a read of this account would be turned away here, because its last one was refused. */
+export function codexUsageHeldOff(account: CodexPoolAccount): boolean {
+  return Date.now() < (heldOffUntil.get(cacheKey(account))?.until ?? 0)
 }
 
 export async function getCodexUsage(deps: CodexUsageDeps = {}): Promise<CodexUsageResponse> {
@@ -179,13 +186,13 @@ function workspaceNameOf(account: CodexPoolAccount): string | null {
 async function resolveAccount(
   account: CodexPoolAccount,
   now: number,
-  deps: Pick<CodexUsageDeps, "fetchImpl" | "windowsOnly">,
+  deps: Pick<CodexUsageDeps, "fetchImpl" | "windowsOnly" | "takenSince">,
 ): Promise<CodexUsageEntry> {
   const claims = decodeCodexToken(account.accessToken)
   const key = cacheKey(account)
   const cached = lastGood.get(key)
 
-  if (cached && now - cached.fetchedAt < SUCCESS_TTL_MS) {
+  if (cached && now - cached.fetchedAt < SUCCESS_TTL_MS && cached.fetchedAt >= (deps.takenSince ?? 0)) {
     return toEntry(account, claims, cached.usage, false, null, null)
   }
 

@@ -118,6 +118,8 @@ export interface ChatGptSeatRefusal {
   rateLimit: ChatGptRateLimit | null
   /** When the refused attempt started, so a refusal of a token since renewed can be told apart. */
   startedAt: number
+  /** The seat was benched already when it refused. */
+  whileBenched: boolean
 }
 
 export interface ChatGptHooks {
@@ -890,7 +892,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           }
 
           const refusal: ChatGptSeatRefusal = {
-            requestId, seat, kind: failureKind, status: upstream.status,
+            requestId, seat, kind: failureKind, status: upstream.status, whileBenched: exhaustion.isExhausted(seat),
             until: bench(seat, failureKind, rateLimit), rateLimit, startedAt: authAttemptStartedAt,
           }
           refusals.push(refusal)

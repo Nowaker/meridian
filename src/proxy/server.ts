@@ -46,7 +46,7 @@ import { chatGptResetLedgerPath, chatGptStorePath } from './chatgpt/paths'
 import { createResetRedeemer, resetCreditKey, type ResetRedeemResult } from './chatgpt/resetRedeem'
 import { createResetScheduler, type ResetEvent } from './chatgpt/resetScheduler'
 import { codexBindingWindow } from './codex/windows'
-import { codexUsageReadings, currentCodexUsageEvidence, forgetCodexUsage, getCodexUsage, type CodexUsageReading } from './codex/service'
+import { codexUsageHeldOff, codexUsageReadings, currentCodexUsageEvidence, forgetCodexUsage, getCodexUsage, type CodexUsageReading } from './codex/service'
 import type { CodexUsageEntry, CodexUsageResponse } from './codex/types'
 import type { CodexAccountUsage } from './codex/usage'
 import { createUpstreamRegistry, isImageEndpoint, UnknownProviderError, type UpstreamEndpoint } from './upstream/backend'
@@ -14382,6 +14382,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** Per seat, its last turn answered on the plan and its last refusal: what a usage reading is judged by. */
   const chatGptAnsweredAt = new Map<string, number>()
   const chatGptRefusedAt = new Map<string, number>()
+  /** Per seat, the 429 that began the bench it is on, and that bench's end: one arriving meanwhile only extends it. */
+  const chatGptLimited = new Map<string, { readonly at: number; readonly until: number }>()
 
   // Usage windows are fetched off the request path and served from the last
   // result, so /providers never waits on chatgpt.com; /v1/usage/quota/all
@@ -14592,7 +14594,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (refusal.kind === "requires_reauth") chatGptSource?.accessRefused?.(refusal.seat, refusal.startedAt)
     const profileId = chatGptProfiles?.profileIdFor(refusal.seat) ?? refusal.seat
     const diagnosis = chatGptRefusalDiagnosis(refusal)
-    chatGptRefusedAt.set(refusal.seat, Date.now())
+    const refusedAt = Date.now()
+    chatGptRefusedAt.set(refusal.seat, refusedAt)
+    if (refusal.kind === "rate_limited") {
+      const bench = chatGptLimited.get(refusal.seat)
+      chatGptLimited.set(refusal.seat, bench && refusal.whileBenched && bench.until > refusedAt
+        ? { at: bench.at, until: Math.max(bench.until, refusal.until) } : { at: refusedAt, until: refusal.until })
+    }
     // `spent` means quota, as it does for Claude; a refused credential is an
     // auth problem and is published as an event only.
     if (refusal.kind === "rate_limited") spentProfiles.record(profileId, diagnosis, `ChatGPT ${refusal.status}: ${diagnosis.rationale}`)
@@ -15026,8 +15034,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     (chatGptSource?.pushedUsagePool?.().pool?.accounts ?? []).flatMap(account => {
       const seat = account.accountUserId
       const pool = { error: null, pool: { path: "injected-access", accounts: [account] } }
-      return !seat || !wanted(seat) ? [] : [{ key: seat, digest: chatGptRefusalPoolKey(pool) ?? "", run: async () => {
-        const { entries: [entry] } = await getCodexUsage({ loadPool: () => pool, windowsOnly: true })
+      return !seat || !wanted(seat) ? [] : [{ key: seat, digest: chatGptRefusalPoolKey(pool) ?? "",
+        limitedAt: chatGptLimited.get(seat)?.at, heldOff: () => codexUsageHeldOff(account), run: async () => {
+        const { entries: [entry] } = await getCodexUsage({ loadPool: () => pool, windowsOnly: true, takenSince: chatGptRefusedAt.get(seat) })
         if (entry) pushedChatGptUsage.set(seat, entry)
         return enough(seat, codexUsageReadings(pool).get(seat))
       } }]

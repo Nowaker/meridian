@@ -169,6 +169,18 @@ describe("codex usage service", () => {
     expect(entry!.windows.length).toBeGreaterThan(0)
   })
 
+  test("asks again within its cache time when the cached reading is older than wanted", async () => {
+    const account = poolAccount(1)
+    const { impl, calls } = stubFetch(serveAll([account]))
+    const read = (now: number, takenSince?: number) =>
+      getCodexUsage({ settings: {}, loadPool: pool([account]), fetchImpl: impl, now, windowsOnly: true, takenSince })
+    await read(NOW)
+    expect((await read(NOW + 5_000, NOW)).entries[0]!.fetchedAt).toBe(NOW)
+    expect(calls).toHaveLength(1)
+    expect((await read(NOW + 5_000, NOW + 1)).entries[0]!.fetchedAt).toBe(NOW + 5_000)
+    expect(calls).toHaveLength(2)
+  })
+
   test("is on for an untouched install and renders the account", async () => {
     const account = poolAccount(1)
     const { impl } = stubFetch(serveAll([account]))
