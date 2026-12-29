@@ -537,6 +537,8 @@ A mapping pins its conversation's transcripts until it is removed, and nothing r
 
 ## SQLite reconcile and batched deletion
 
+On macOS, a lifecycle writer-lease scan reads the records first, then checks distinct foreign PIDs in groups of up to 128. Answers are shared only within that uninterrupted synchronous scan under the lifecycle lock, never across a wait or another read. Each record is compared with its own stored host, boot and start ID; a same-second match remains indeterminate. Only `ESRCH` proves absence, not a missing row or failed `ps` command. SDK gate capture and deletion process-group checks are unchanged.
+
 This fork keeps the lifecycle journal in `sessions.db` and never installs upstream's optional SQLite bookkeeping backend: `sessionDeletionRuntime` refuses every deleting member, `deleteBatchWithSdkChild` included. The fork batches in `runGc` instead:
 
 - The existing claim cap (eight at a time), pin and writer-lease checks, shutdown allowance, and run deadline are unchanged. Each claim wave groups SDK deletions by exact config root; roots run independently. The project directory is still passed per transcript, including the supported dir-less retry. Singletons and custom deleters keep their individual paths. No sweep waits to collect more work.

@@ -583,6 +583,61 @@ export function processIncarnationIsDead(owner: ProcessIncarnation): boolean {
   return probeProcessIncarnation(owner) === "dead"
 }
 
+/** Snapshot for one synchronous Darwin scan; never retain across a wait. */
+export function deadDarwinProcessIncarnations(owners: readonly ProcessIncarnation[]): ReadonlySet<ProcessIncarnation> {
+  const dead = new Set<ProcessIncarnation>()
+  if (owners.length === 0) return dead
+  const boot = getLocalBootIdentity()
+  if (!boot) return dead
+  const pending = new Map<number, ProcessIncarnation[]>()
+  for (const owner of new Set(owners)) {
+    const parsed = parseProcessIncarnation(owner)
+    if (!parsed || parsed.hostId !== boot.hostId) continue
+    if (parsed.bootId !== boot.bootId || parsed.pid === process.pid) {
+      if (processIncarnationIsDead(owner)) dead.add(owner)
+      continue
+    }
+    const records = pending.get(parsed.pid)
+    if (records) records.push(owner)
+    else pending.set(parsed.pid, [owner])
+  }
+  const pids = [...pending.keys()]
+  const batchSize = 128
+  for (let offset = 0; offset < pids.length; offset += batchSize) {
+    const batch = pids.slice(offset, offset + batchSize)
+    const present = batch.filter(pid => {
+      if (pidPresence(pid) !== "missing") return true
+      for (const owner of pending.get(pid) ?? []) dead.add(owner)
+      return false
+    })
+    if (present.length === 0) continue
+    const starts = darwinBatchStarts(present)
+    for (const pid of present) {
+      const start = darwinStartFrom(starts.get(pid), pid)
+      for (const owner of pending.get(pid) ?? []) {
+        if (evaluateProcessIncarnation(owner, boot, start) === "dead") dead.add(owner)
+      }
+    }
+  }
+  return dead
+}
+
+function darwinBatchStarts(pids: readonly number[]): ReadonlyMap<number, string> {
+  const expected = new Set(pids)
+  const starts = new Map<number, string>()
+  const output = runDarwin("/bin/ps", ["-p", pids.join(","), "-o", "pid=,lstart="])
+  if (output === undefined) return starts
+  for (const line of output.trimEnd().split("\n")) {
+    const row = /^\s*([1-9][0-9]*)[ \t]+(.+)$/.exec(line.trimEnd())
+    if (!row) return new Map()
+    const pid = Number(row[1])
+    const start = row[2]
+    if (!start || !expected.has(pid) || starts.has(pid) || !DARWIN_START_PATTERN.test(start)) return new Map()
+    starts.set(pid, start)
+  }
+  return starts
+}
+
 /**
  * Whether `owner` ran on this host during an earlier boot. A reboot ends every
  * process, descendants included, so this holds even where a dead process
