@@ -57,6 +57,8 @@ Contract*, *Cancellation Contract*; public routes and headers are in
 
 ## Decisions
 
+- **A Claude client stop is not an upstream failure.** A request signal or response-body cancellation records one `499 request_cancelled` without an upstream failure event or unclassified refusal. When the SDK throws, the proxy identifies a client stop before joining the child and releasing its transcript lease. A disconnect during that cleanup cannot turn a failure already observed into a client stop. A failure to clean up or fence the transcript still takes its own error path.
+
 - **A model's limits have one source, and the next model works before Meridian knows it.** On 2026-12-21 every OpenCode compaction on Opus 5.6 failed, because something on the way took an id it did not know for a 200k model. Meridian had the same habit in its own code, id by id. `claudeModels.ts` is now the only place that says what a Claude model can do, and no other module names a model version to decide something (`next-claude-model.test.ts` runs an invented next release of every family through each decision and fails on a version named elsewhere). For the model a tier really runs on (`servedClaudeModel`: the request's pin, the profile's or shell's, else the canonical one) the context window is, in this order:
   1. `max_input_tokens` in the account's own model list (`listedAccountModel`). Only the list already in memory counts: no request fetches one or waits for one. An expired list, or one whose later read failed, still answers; signing the profile in again forgets it.
   2. The model's entry in `CLAUDE_MODELS`, found by name and not by spelling (`claudeModelId.ts`: snapshot dates, `[1m]`, provider prefixes and effort suffixes are the same model).

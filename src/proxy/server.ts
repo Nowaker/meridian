@@ -215,6 +215,7 @@ import { buildRuntime } from "./buildRuntime"
 import { checkPluginsNow, getLatestVersion, isUpdateCheckEnabled, startUpdateCheck, stopUpdateCheck } from "./updateCheck"
 import { getPluginUpdates, trackPlugins } from "./pluginUpdateCheck"
 import { createAuthStatusOwner } from "./authStatusOwnership"
+import { AuthStatusProcessFailure } from "./authStatusProcess"
 import { mapModelToClaudeModel, claudeModelFamily, type ClaudeModelFamily, resolveClaudeExecutableAsync, readClaudeVersion, resolveSdkModelDefaults, servedClaudeModel, explicitModelPin, CANONICAL_SONNET_MODEL, isClosedControllerError, getClaudeAuthStatusAsync, recheckClaudeAuthStatus, getAuthCacheInfo, expireAuthStatusCache, invalidateClaudeAuthStatus, noteClaudeAuthRejected, getResolvedClaudeExecutableInfo, hasExtendedContext, stripExtendedContext, recordExtendedContextUnavailable, recordExtendedContextRateLimited, isExtendedContextKnownUnavailable, subscriptionIncludesExtendedContext } from "./models"
 import { livenessReport, readinessReport, renderProbe } from "./probes"
 import { UpstreamReachability, DEFAULT_OVERRIDE_TTL_MS, MAX_OVERRIDE_TTL_MS, answeredOverHttp, unreachableDetail, withReachability } from "./upstreamReachability"
@@ -1161,6 +1162,14 @@ type PriorityDispatchOptions = {
     readonly forceFreshReplay?: boolean
   }
 }
+
+class ClaudeRequestStopped extends Error {
+  constructor(readonly byClient: boolean, message: string, options?: ErrorOptions) {
+    super(message, options)
+  }
+}
+
+const CLAUDE_REQUEST_CANCELLED = { status: 499, type: "request_cancelled", message: "The request was cancelled", reason: "cancelled" } as const
 
 function classifyBookkeepingFailure(error: unknown, message: string, model?: string): ClassifiedError & { code?: string } {
   if (error instanceof LoanerTierUnavailable) return { status: 503, type: "overloaded_error", code: LOANER_TIER_UNAVAILABLE_CODE, message: error.message, reason: "loaner_tier" }
@@ -2205,6 +2214,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return new Response(JSON.stringify(payload), { status: internalRes.status, headers })
   }
 
+  const claudeRequestAborts = new WeakMap<AbortSignal, RequestAbortLink>()
+
   async function* runSdkQueryAttempt(
     params: Parameters<typeof query>[0],
     signal: AbortSignal,
@@ -2463,6 +2474,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         yield message
       }
     } catch (error) {
+      const abort = claudeRequestAborts.get(signal)?.abortSnapshot()
+      if (abort?.aborted && (isClientStop(abort.cause) || mode.startsWith("non_stream")) &&
+        (error === signal.reason || (sdkQuery && !(error instanceof UpstreamIdleError) && !(error instanceof SessionLifecycleError) && !(error instanceof BookkeepingCommitUncertainError)))) {
+        const byClient = isClientStop(abort.cause)
+        throw new ClaudeRequestStopped(byClient, byClient ? CLAUDE_REQUEST_CANCELLED.message : (error instanceof Error ? error.message : String(error)), { cause: error })
+      }
       if (sdkQuery && managedAccess && custody.managedAccess?.store && error instanceof Error && isExpiredTokenError(error.message)) {
         noteClaudeTokenRejected(custody.managedAccess.store, managedAccess.accessToken)
       }
@@ -5001,6 +5018,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // spans queue retries and profile-failover re-entries; create one only
     // when no outer link exists (direct in-process callers).
     const requestAbort = options.requestAbortLink ?? linkRequestAbort(requestSignal)
+    claudeRequestAborts.set(requestAbort.controller.signal, requestAbort)
+    const claudeAbortError = (message: string): Error => {
+      const abort = requestAbort.abortSnapshot()
+      return abort.aborted ? new ClaudeRequestStopped(isClientStop(abort.cause), message) : new Error(message)
+    }
     // Only a link made here is this handler's to detach. An adopted one is the
     // whole request's: a priority dispatch returns from this handler while its
     // attempts are still running, and each attempt returns before the next, so
@@ -5014,9 +5036,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // Hoist adapter detection before try so it's available in the catch block for telemetry
       const adapter = requestMeta.admissionAdapter ?? detectAdapter(c)
       const assertDurableWritesAllowed = (): void => {
-        if (durableWritesRevoked) throw new Error("Proxy shutdown revoked this request's durable writes")
+        if (durableWritesRevoked) throw claudeAbortError("Proxy shutdown revoked this request's durable writes")
         if (requestAbort.controller.signal.aborted) {
-          throw new Error("Request cancellation revoked this request's durable writes")
+          throw claudeAbortError("Request cancellation revoked this request's durable writes")
         }
       }
       // Becomes true immediately before an SDK resume can mutate its source
@@ -7084,9 +7106,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           if (returnedSessionId) {
             unexpectedManagedForkTarget = transcriptLocator(returnedSessionId)
           }
-          throw new Error(
-            `Resumed SDK session returned ${returnedSessionId || "no session ID"}; expected ${resumeSessionId}`,
-          )
+          const message = `Resumed SDK session returned ${returnedSessionId || "no session ID"}; expected ${resumeSessionId}`
+          throw returnedSessionId ? new Error(message) : claudeAbortError(message)
         }
         if (!managedForkTarget || managedForkSuperseded) return
         // The supported fresh-session path does not require the SDK to echo an
@@ -7102,9 +7123,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               ...(managedForkTarget.projectDir ? { projectDir: managedForkTarget.projectDir } : {}),
             }
           }
-          throw new Error(
-            `Managed SDK fork returned ${returnedSessionId || "no session ID"}; expected ${managedForkTarget.sessionId}`,
-          )
+          const message = `Managed SDK fork returned ${returnedSessionId || "no session ID"}; expected ${managedForkTarget.sessionId}`
+          throw returnedSessionId ? new Error(message) : claudeAbortError(message)
         }
       }
 
@@ -9267,6 +9287,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   // #592: the attempt's subprocess is gone — release any deny
                   // still held for it so retries don't inherit dead holds.
                   releaseHeldDenies("non_stream_attempt_error")
+                  if (error instanceof ClaudeRequestStopped && error.byClient) throw error
 
                   if (error instanceof InjectedClaudeAccessRefused || error instanceof ClaudeSdkOAuthRefusal) {
                     if (await retryInjectedRefusal(error, "non_stream", didYieldContent)) continue
@@ -9862,6 +9883,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               }
               claudeLog("passthrough.noncanonical_session_evicted", { mode: "non_stream", reason: "drain_error" })
             }
+            if (error instanceof ClaudeRequestStopped && error.byClient) throw error
             const stderrOutput = stderrLines.join("\n").trim()
             if (stderrOutput && error instanceof Error && !error.message.includes(stderrOutput)) {
               error.message = `${error.message}\nSubprocess stderr: ${stderrOutput}`
@@ -10364,7 +10386,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     if (mappingStored && !(await invalidateNonStreamMapping())) {
                       throw new Error("Shared session mapping changed after canceled non-stream publication")
                     }
-                    throw new Error("Request canceled after non-stream publication")
+                    throw claudeAbortError("Request canceled after non-stream publication")
                   }
                   if (!mappingStored && !publicationDeferred) {
                     // Another writer advanced the conversation this resumed
@@ -10923,11 +10945,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 closeStream()
                 return
               }
-              observeStreamFailure(() => claudeLog("stream.handler_failed", { model, error: safeMessage }))
-              observeStreamFailure(() => diagnosticLog.error(
-                `${requestMeta.requestId} stream_handler_failed ${safeMessage}`, requestMeta.requestId,
-              ))
-              const classified = classifyBookkeepingFailure(error, safeMessage, model)
+              const clientStopped = error instanceof ClaudeRequestStopped && error.byClient
+              if (!clientStopped) {
+                observeStreamFailure(() => claudeLog("stream.handler_failed", { model, error: safeMessage }))
+                observeStreamFailure(() => diagnosticLog.error(
+                  `${requestMeta.requestId} stream_handler_failed ${safeMessage}`, requestMeta.requestId,
+                ))
+              }
+              const classified = clientStopped ? CLAUDE_REQUEST_CANCELLED : classifyBookkeepingFailure(error, safeMessage, model)
               const retryAfter = retryAfterSeconds({ status: classified.status, errorMessage: safeMessage,
                 resetAtMs: observedResetAtMs(profile.id, Date.now()) })
               const totalMs = Date.now() - requestStartAt
@@ -11051,6 +11076,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     }
                     return
                   } catch (error) {
+                    if (error instanceof ClaudeRequestStopped && error.byClient) throw error
                     const errMsg = error instanceof Error ? error.message : String(error)
 
                 if (error instanceof InjectedClaudeAccessRefused || error instanceof ClaudeSdkOAuthRefusal) {
@@ -12026,7 +12052,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     ) {
                       throw new Error("Shared session mapping changed after canceled stream publication")
                     }
-                    throw new Error("Request canceled after stream publication")
+                    throw claudeAbortError("Request canceled after stream publication")
                   }
                   if (!mappingStored && !publicationDeferred) {
                     // Another writer advanced the conversation this resumed
@@ -12394,7 +12420,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     ) {
                       throw new Error("Shared session mapping changed after canceled silent-recovery publication")
                     }
-                    throw new Error("Request canceled after silent-recovery publication")
+                    throw claudeAbortError("Request canceled after silent-recovery publication")
                   }
                   if (!recoveryMappingStored) {
                     // Recovery tool calls are withheld until their exact fork is
@@ -12504,7 +12530,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 const selfAborted =
                   !durableWritesRevoked &&
                   requestAbort.abortSnapshot().cause === "passthrough_single_step"
-                throw new Error(
+                throw claudeAbortError(
                   selfAborted
                     ? "Request aborted before final stream envelope"
                     : "Request canceled before final stream envelope",
@@ -12791,7 +12817,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   reason: failedResumedTurn ? "noncanonical_resume" : "request_abort",
                 })
               }
-              if (isClosedControllerError(error)) {
+              if (isClosedControllerError(error) && !isClientStop(requestAbort.abortSnapshot().cause)) {
                 streamClosed = true
                 claudeLog("stream.client_closed", {
                   source: "stream_catch",
@@ -12822,8 +12848,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 return
               }
 
-              recordSdkOAuthRefusal(profile.id, error)
-              const stderrOutput = stderrLines.join("\n").trim()
+              const clientStopped = (error instanceof ClaudeRequestStopped && error.byClient) ||
+                (isClientStop(requestAbort.abortSnapshot().cause) && error === requestAbort.controller.signal.reason)
+              if (!clientStopped) recordSdkOAuthRefusal(profile.id, error)
+              const stderrOutput = clientStopped ? "" : stderrLines.join("\n").trim()
               const isFencedCleanupError = error !== null && typeof error === "object" && fencedCleanupErrors.has(error)
               if (stderrOutput && !isFencedCleanupError && error instanceof Error && !error.message.includes(stderrOutput)) {
                 error.message = `${error.message}\nSubprocess stderr: ${stderrOutput}`
@@ -12841,7 +12869,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 ...(stderrOutput ? { stderr: stderrOutput } : {})
               }
               let streamErr: { status: number; type: string; message: string; code?: string; reason?: RecoveryReason }
-              if (error instanceof UpstreamIdleError) {
+              if (clientStopped) {
+                streamErr = CLAUDE_REQUEST_CANCELLED
+              } else if (error instanceof UpstreamIdleError) {
                 // Stop advertising retries when this request reaches the ceiling.
                 // Subsequent identical requests also fail before opening SSE.
                 const verdict = idleStalls.record(
@@ -13203,7 +13233,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     ) {
                       throw new Error("Shared session mapping changed after canceled recovery publication")
                     }
-                    throw new Error("Request canceled after recovery publication")
+                    throw claudeAbortError("Request canceled after recovery publication")
                   }
                   if (!mappingStored) {
                     // Recovered tool calls remain incomplete on the wire unless
@@ -13491,7 +13521,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 return
               }
 
-              const unparseableJsonErr = unparseableToolJsonRejectionError({
+              const unparseableJsonErr = clientStopped ? undefined : unparseableToolJsonRejectionError({
                 reason: sdkTerm.reason,
                 passthrough,
                 attemptedMaxTurns: lastAttemptMaxTurns,
@@ -13513,7 +13543,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // so a bare termination line leaves the operator unable to tell
               // an error over rendered text from one that delivered nothing.
               // Reconstructing it from telemetry's null TTFB is archaeology.
-              diagnosticLog.error(
+              if (!clientStopped) diagnosticLog.error(
                 `${requestMeta.requestId} ${formatSdkTermination(sdkTerm, {
                   model,
                   requestSource,
@@ -13665,7 +13695,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     sdkTermination: sdkTerm.reason,
                     recovery: streamRecovery,
                   })
-                } else {
+                } else if (!clientStopped) {
                   claudeLog("upstream.failed", streamFailureFields)
                   claudeLog("proxy.anthropic.error", { error: errMsg, classified: streamErr.type })
                 }
@@ -13736,23 +13766,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       } catch (error) {
         if (error instanceof LoanerTierUnavailable) return loanerTierResponse(false)
         const errMsg = error instanceof Error ? error.message : String(error)
-        if (!requestAbort.controller.signal.aborted) recordSdkOAuthRefusal(resolvedProfileId, error)
-        claudeLog("error.unhandled", {
+        const cancelled = error instanceof ClaudeRequestStopped || (requestAbort.controller.signal.aborted &&
+          (error === requestAbort.controller.signal.reason || (error instanceof AuthStatusProcessFailure && error.reason === "cancelled")))
+        if (!cancelled) recordSdkOAuthRefusal(resolvedProfileId, error)
+        if (!cancelled) claudeLog("error.unhandled", {
           durationMs: Date.now() - requestStartAt,
           error: errMsg
         })
 
         // Detect specific error types and return helpful messages
-        const classified = requestAbort.controller.signal.aborted
-          ? { status: 499, type: "request_cancelled", message: "The request was cancelled", reason: "cancelled" as const }
+        const classified = cancelled
+          ? CLAUDE_REQUEST_CANCELLED
           : error instanceof IdleStallCeilingError
             ? { ...error.verdict, reason: error.verdict.terminal ? "repeated_stall" as const : "upstream_timeout" as const }
             : error instanceof UnparseableToolJsonError
               ? { ...error.classified, reason: "upstream_error" as const }
               : classifyBookkeepingFailure(error, errMsg)
-
-        if (resolvedProfileId && !requestAbort.controller.signal.aborted) {
-        }
 
         // Non-streaming failures still own their headers here, so the hint goes
         // out as a real `Retry-After` (#901). `resolvedProfileId` is undefined
@@ -13764,7 +13793,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           resetAtMs: observedResetAtMs(resolvedProfileId, Date.now()),
         })
 
-        claudeLog("proxy.error", { error: errMsg, classified: classified.type })
+        if (!cancelled) claudeLog("proxy.error", { error: errMsg, classified: classified.type })
 
         const refusal = classified.type === "rate_limit_error"
           ? recordProfileRefusal({
@@ -13780,7 +13809,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // model/isResume/etc. may not be assigned yet if the error fired early —
         // so include only the request-source header (resolved before any work).
         const sdkTerm = extractSdkTermination(errMsg)
-        diagnosticLog.error(
+        if (!cancelled) diagnosticLog.error(
           `${requestMeta.requestId} ${formatSdkTermination(sdkTerm, {
             requestSource: c.req.header("x-meridian-source")?.slice(0, 64) || undefined,
             abort: requestAbort.abortSnapshot(),
