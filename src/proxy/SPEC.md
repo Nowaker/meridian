@@ -180,8 +180,13 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   per-request family pin also sets `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`
   for recognized versioned Claude IDs. Native refusal fallback can otherwise
   change the model after initial alias resolution. Bare aliases keep their
-  inherited behavior. Refusals and same-model refusal retries are unchanged;
-  an independently configured SDK `fallbackModel` remains outside this switch.
+  inherited behavior: Claude Code 2.1.354 answers a refusal of `opus` from an
+  older model (`claude-opus-4-8` for Opus 5.5), and the client is not told.
+  None reaches Meridian today: of 245,009 Claude requests on mini from
+  2026-12-22 to 2026-12-28, none named a bare alias. A client that starts
+  sending them needs the same switch for aliases. Refusals and same-model
+  refusal retries are unchanged; an independently configured SDK
+  `fallbackModel` remains outside this switch.
 - **Per-model 1M override.** `[1m]` stays the default for Opus and Fable;
   `MERIDIAN_OPUS_MODEL=opus` / `MERIDIAN_FABLE_MODEL=fable` opt a tier out
   (Mythos follows Fable). Values are normalized; an unrecognized value warns
