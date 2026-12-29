@@ -11,7 +11,7 @@
  * (package.json).
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -40,16 +40,19 @@ const slowSessions = new Set<string>()
 let api: ReturnType<typeof Bun.serve>
 let terminator: ReturnType<typeof Bun.serve>
 let peerOrigin = ""
+/** The Meridian behind the peer's direct name: A, or C for the packaged-CLI pair. */
+let peerPort = () => A.port
 
 const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
 
 type Meridian = { name: string; port: number; config: string; log: () => string; stop: () => void }
 const meridians: Meridian[] = []
 
-async function startMeridian(name: string, accounts: readonly string[], order: readonly string[], env: Record<string, string> = {}): Promise<Meridian> {
+async function startMeridian(name: string, accounts: readonly string[], order: readonly string[], env: Record<string, string> = {}, settings?: object): Promise<Meridian> {
   const base = join(root, name)
   const config = join(base, "config")
   for (const dir of [config, join(base, "sessions"), join(base, "home")]) mkdirSync(dir, { recursive: true })
+  if (settings) writeFileSync(join(config, "settings.json"), JSON.stringify(settings))
   const child = Bun.spawn([process.execPath, FIXTURE], {
     env: {
       PATH: process.env.PATH ?? "", TMPDIR: tmpdir(), HOME: join(base, "home"),
@@ -119,9 +122,9 @@ beforeAll(async () => {
       const url = new URL(request.url)
       if ([...slowSessions].some(id => url.pathname.endsWith(`/${id}`))) await Bun.sleep(3_000)
       const headers = new Headers(request.headers)
-      headers.set("host", `127.0.0.1:${A.port}`)
+      headers.set("host", `127.0.0.1:${peerPort()}`)
       // Passed through as Caddy does: the body's bytes as they are, still compressed.
-      return fetch(`http://127.0.0.1:${A.port}${url.pathname}${url.search}`, { method: request.method, headers, redirect: "manual", decompress: false } as RequestInit)
+      return fetch(`http://127.0.0.1:${peerPort()}${url.pathname}${url.search}`, { method: request.method, headers, redirect: "manual", decompress: false } as RequestInit)
     },
   })
   peerOrigin = `https://localhost:${terminator.port}`
@@ -245,4 +248,48 @@ describe("a conversation moved between two real Meridians", () => {
     const moved = await turn(B, "ses_s6", [...first, one.reply, user("S6 second")], { [SESSION_FROM_HEADER]: peerOrigin })
     expect(pullOf(moved.line)).toBe("replay:account-missing")
   })
+})
+
+describe("the system prompt a moved conversation started with", () => {
+  // Claude Code 2.1.354 resumes with the system prompt its transcript recorded
+  // (its prompt snapshot), so the bytes after a move are the first turn's
+  // either way. What the transfer must carry is the record of which note the
+  // session has, for Meridian's own view of it (query.ts, gitStatusNote).
+  const systemOf = (sent: Sent | undefined) => JSON.stringify(JSON.parse(sent!.body).system)
+  const CURRENT_NOTE = "taken when this SDK session started"
+  /** The session store's files, write-ahead log included, as text. */
+  const storeOf = (meridian: string) => {
+    const dir = join(root, meridian, "sessions")
+    return readdirSync(dir).filter(name => name.startsWith("sessions.db")).map(name => readFileSync(join(dir, name)).toString("latin1")).join("")
+  }
+
+  it("stays byte for byte after the move for a session with the current gitStatus note", async () => {
+    const first = [user("S7 first question")]
+    const one = await turn(A, "ses_s7", first)
+    expect(systemOf(one.upstream)).toContain(CURRENT_NOTE)
+    const moved = await turn(B, "ses_s7", [...first, one.reply, user("S7 second")], { [SESSION_FROM_HEADER]: peerOrigin })
+    expect(pullOf(moved.line)).toBe("resumed")
+    expect(systemOf(moved.upstream)).toBe(systemOf(one.upstream))
+    expect(storeOf("B")).toContain('"gitStatusNote":"taken-at-start"')
+  })
+
+  it("stays byte for byte after the move for a session the packaged CLI started without the note", async () => {
+    // Each resolves its packaged Claude Code (2.1.354), which runs without Git instructions.
+    const packaged = { claudeExecutable: "bundled" }
+    const C = await startMeridian("C", ["acct2", "acct1"], ["acct2", "acct1"], { MERIDIAN_CLAUDE_PATH: "" }, packaged)
+    const D = await startMeridian("D", ["acct1", "acct2"], ["acct1", "acct2"], { MERIDIAN_CLAUDE_PATH: "", NODE_EXTRA_CA_CERTS: join(root, "ca.pem") }, packaged)
+    peerPort = () => C.port
+    try {
+      const first = [user("S8 first question")]
+      const one = await turn(C, "ses_s8", first)
+      expect(one.upstream!.body).toContain("cc_version=2.1.354")
+      expect(systemOf(one.upstream)).not.toContain("gitStatus")
+      const moved = await turn(D, "ses_s8", [...first, one.reply, user("S8 second")], { [SESSION_FROM_HEADER]: peerOrigin })
+      expect(pullOf(moved.line)).toBe("resumed")
+      expect(systemOf(moved.upstream)).toBe(systemOf(one.upstream))
+      expect(storeOf("D")).toContain('"gitStatusNote":"none"')
+    } finally {
+      peerPort = () => A.port
+    }
+  }, 60_000)
 })

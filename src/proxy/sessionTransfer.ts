@@ -19,6 +19,7 @@ import { z } from "zod"
 import type { SessionState } from "./session/lineage"
 import { verifyLineage } from "./session/lineage"
 import type { StoredSession, TranscriptLocator } from "./sessionStore"
+import { isGitStatusNote, isToolNoticeState, type GitStatusNote, type ToolNoticeState } from "./session/instructionSections"
 
 /**
  * Fetches a client session's bundle from the Meridian at `origin`: its bytes
@@ -69,6 +70,11 @@ const headerSchema = z.object({
     lineageHash: digest,
     resumeContextHash: z.string().min(1).max(256).optional(),
     instructionSections: z.object({ seen: z.record(z.string().max(128), z.string().max(128)) }).strict().optional(),
+    // The resume state beside the sections (instructionSections.ts). Absent means
+    // what it means in the store: no notice yet, and the legacy gitStatus note.
+    toolNotice: z.custom<ToolNoticeState>(isToolNoticeState).optional(),
+    gitStatusNote: z.custom<GitStatusNote>(isGitStatusNote).optional(),
+    lastReplyReasked: z.literal(true).optional(),
     messageHashes: z.array(digest).max(MAX_MESSAGES).optional(),
     messageBlockHashes: z.array(z.array(digest).max(10_000)).max(MAX_MESSAGES).optional(),
     sdkMessageUuids: z.array(uuid.nullable()).max(MAX_MESSAGES + 1).optional(),
@@ -206,6 +212,9 @@ function bundledMapping(session: StoredSession): BundledMapping {
     lineageHash: session.lineageHash!,
     ...(session.resumeContextHash ? { resumeContextHash: session.resumeContextHash } : {}),
     ...(session.instructionSections ? { instructionSections: session.instructionSections } : {}),
+    ...(session.toolNotice ? { toolNotice: session.toolNotice } : {}),
+    ...(session.gitStatusNote ? { gitStatusNote: session.gitStatusNote } : {}),
+    ...(session.lastReplyReasked ? { lastReplyReasked: true as const } : {}),
     ...(session.messageHashes ? { messageHashes: session.messageHashes } : {}),
     ...(session.messageBlockHashes ? { messageBlockHashes: session.messageBlockHashes } : {}),
     ...(session.sdkMessageUuids ? { sdkMessageUuids: session.sdkMessageUuids } : {}),
@@ -214,7 +223,27 @@ function bundledMapping(session: StoredSession): BundledMapping {
   }
 }
 
-export type InstallRefusal = "session-mismatch" | "account-missing" | "account-unproven" | "lineage"
+/**
+ * The mapping fields a bundle leaves out, and why. Every other StoredSession
+ * field travels; the check below and session-transfer.test.ts fail when a new
+ * field is in neither.
+ */
+export const MAPPING_FIELDS_LEFT_OUT = {
+  revision: "this store's counter; the install starts its own",
+  generationId: "this store's publication token; the install mints one",
+  clientLineageHash: "the install hashes the request's own messages",
+  contextUsage: "the client's usage, which its next turn reports again",
+  previousClaudeSessionId: "a session id of the other machine's",
+  currentTranscript: "a path on the other machine; the install names its own",
+  previousTranscript: "a path on the other machine",
+} as const satisfies Partial<Record<keyof StoredSession, string>>
+
+type Unaccounted = Exclude<keyof StoredSession, keyof BundledMapping | keyof typeof MAPPING_FIELDS_LEFT_OUT>
+// Fails to compile when StoredSession gains a field the bundle neither carries nor leaves out above.
+const everyMappingFieldAccountedFor: [Unaccounted] extends [never] ? true : Unaccounted = true
+void everyMappingFieldAccountedFor
+
+export type InstallRefusal = "session-mismatch" | "account-missing" | "account-unproven" | "lineage" | "reasked"
 
 /**
  * Whether this Meridian may resume the bundle for this request: the same
@@ -231,6 +260,11 @@ export function checkSessionBundle(bundle: SessionBundle, request: {
   readonly messages: Array<{ role: string; content: any }>
 }): { ok: true } | { ok: false; reason: InstallRefusal } {
   if (bundle.sessionId !== request.sessionId) return { ok: false, reason: "session-mismatch" }
+  // The client asked for the session's last reply again. Installed under a new
+  // id the note would go (sessionStore.ts keeps it only for the same session),
+  // and the model would go on from a reply the client no longer shows. Here
+  // the conversation would replay anyway (replay=reasked-reply).
+  if (bundle.mapping.lastReplyReasked) return { ok: false, reason: "reasked" }
   const local = request.identityOf(bundle.account.profileId)
   if (local === null) return { ok: false, reason: "account-missing" }
   let matched = false

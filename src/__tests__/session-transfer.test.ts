@@ -158,6 +158,19 @@ describe("a bundle from the wire", () => {
     expect(decodeSessionBundle(Buffer.from("not a bundle"))).toBeUndefined()
   })
 
+  it("carries the resume state beside the sections, and takes it only in its own shape", () => {
+    const state = { toolNotice: { toolSearch: true, names: ["mcp__oc__read"] }, gitStatusNote: "none" as const }
+    const exported = exportSessionBundle("ses_moved", peerSources({ "acct2:ses_moved": { ...peerSession(), ...state } }))
+    if (!exported.ok) throw new Error(exported.reason)
+    expect(exported.bundle.mapping).toMatchObject(state)
+    expect(decodeSessionBundle(encodeSessionBundle(exported.bundle))?.mapping).toMatchObject(state)
+    // Absent means what it means in the store: no notice yet, and the legacy note.
+    expect(Object.keys(bundle().mapping)).not.toContain("gitStatusNote")
+    for (const wrong of [{ gitStatusNote: "other" }, { toolNotice: { toolSearch: "yes", names: [] } }, { lastReplyReasked: false }]) {
+      expect(decodeSessionBundle(withHeader(h => ({ ...h, mapping: { ...h.mapping, ...wrong } })))).toBeUndefined()
+    }
+  })
+
   it("refuses a session id that could name a path, a transcript over the limit, and a cut-off transcript", () => {
     expect(decodeSessionBundle(withHeader(h => ({ ...h, sessionId: "../x" })))).toBeUndefined()
     expect(decodeSessionBundle(withHeader(h => ({ ...h, transcriptBytes: transfer.SESSION_BUNDLE_MAX_BYTES + 1 })))).toBeUndefined()
@@ -226,6 +239,7 @@ describe("checking a bundle against the request", () => {
     ["an account name with no identity on the sending side", () => bundle({ profileId: "acct2" }), () => request(), "account-unproven"],
     ["an account name with no identity here", () => bundle(), () => request({ identityOf: () => ({}) }), "account-unproven"],
     ["a history the stored one does not begin", () => bundle(), () => request({ messages: [user("other"), assistant("one"), user("second")] as any }), "lineage"],
+    ["a session whose last reply the client asked for again", () => ({ ...bundle(), mapping: { ...bundle().mapping, lastReplyReasked: true as const } }), () => request(), "reasked"],
   ] as const)("refuses %s", (_name, candidate, req, reason) => {
     expect(checkSessionBundle(candidate(), req())).toEqual({ ok: false, reason })
   })
@@ -670,5 +684,25 @@ describe("the route a Meridian serves bundles on, and the source that asks it", 
     scheduler.tick()
     expect(beats).toEqual(["sdk"])
     scheduler.stop()
+  })
+})
+
+describe("what a bundle carries of a session's mapping", () => {
+  it("names every field of StoredSession, either carried or left out on purpose", () => {
+    // The interface as written: a field added there and not here fails this test (and tsc).
+    const source = readFileSync(join(import.meta.dir, "../proxy/sessionStore.ts"), "utf8")
+    const body = /export interface StoredSession \{([\s\S]*?)\n\}/.exec(source)?.[1] ?? ""
+    const fields = [...body.matchAll(/^  ([A-Za-z]+)\??:/gm)].map(match => match[1]!)
+    expect(fields.length).toBeGreaterThan(15)
+    const exported = exportSessionBundle("ses_moved", peerSources({ "acct2:ses_moved": {
+      // Every optional field set, so each one the bundle carries shows.
+      ...peerSession(), instructionSections: { seen: {} }, toolNotice: { toolSearch: true, names: ["x"] }, gitStatusNote: "none", lastReplyReasked: true,
+      resumeContextHash: "a".repeat(64), passthroughToolCallAssistantUuid: "55555555-5555-4555-8555-555555555555", passthroughToolCallIds: ["t1"],
+    } as any }))
+    if (!exported.ok) throw new Error(exported.reason)
+    const carried = new Set(Object.keys(exported.bundle.mapping))
+    const leftOut = new Set(Object.keys(transfer.MAPPING_FIELDS_LEFT_OUT))
+    expect(fields.filter(field => !carried.has(field) && !leftOut.has(field))).toEqual([])
+    expect([...leftOut].filter(field => carried.has(field))).toEqual([])
   })
 })

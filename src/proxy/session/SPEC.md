@@ -187,6 +187,25 @@ afterwards rolls both back like any of its publications. Every refusal, a
 slow or failing peer included, replays as before; the request line names it
 with `pull=`.
 
+The mapping travels with the session's resume state beside the
+instruction-section digests: its tool notice and the gitStatus note it
+started with (`instructionSections.ts`, `query.ts`), each checked by its own
+validator, an invalid one making the bundle invalid. Absent means what it
+means in the store: no notice yet, and the legacy note. Claude Code 2.1.354
+resumes with the system prompt its transcript recorded, so the request after
+a move sends the first turn's system prompt either way; the record keeps
+Meridian's own view of the session right, for the next notice and for a CLI
+without that snapshot. A session whose last reply the client asked for again
+is refused (`replay:reasked`): installed under a new id its note would go,
+and the conversation would replay here anyway. `MAPPING_FIELDS_LEFT_OUT`
+names the fields that stay behind; a new StoredSession field in neither
+fails to compile and fails session-transfer.test.ts.
+
+A Meridian from before these fields (1110fa35) takes exactly the fields it
+knows: it refuses a bundle that carries any of them as `bundle-invalid` and
+replays, one rewrite of that conversation's cache. A bundle from it, without
+them, reads as no notice and the legacy note, as its store would.
+
 The exporting side (`exportSessionBundle`) refuses while a turn of the session
 runs there, when its mapping changed while the transcript was read, and when
 the transcript ends mid-line, so a bundle is never half a turn. On the wire

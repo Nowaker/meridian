@@ -182,7 +182,7 @@ import { describeLocalBootIdentity } from "./session/processIncarnation"
 import { openCodePrimaryAgentContextHash, requiresOpenCodeAgentReplay } from "./adapters/opencodeAgentContext"
 import { openCodeInstructionSections } from "./adapters/opencodeInstructionSections"
 import { PendingSystemPromptResets, requestsSystemPromptReset, SYSTEM_PROMPT_RESET_HEADER } from "./systemPromptReset"
-import { hasInstructionSectionChange, instructionSectionState, planInstructionSections, planToolNotice, renderInstructionSectionReminder, renderToolNoticeReminder, type InstructionSectionState, type ToolNoticeState } from "./session/instructionSections"
+import { hasInstructionSectionChange, instructionSectionState, joinedResumeState, planInstructionSections, planToolNotice, renderInstructionSectionReminder, renderToolNoticeReminder, type InstructionSectionState, type ToolNoticeState } from "./session/instructionSections"
 import { getOpenCodeSourceFeatureOverrides } from "./adapters/opencodeSourceFeatures"
 import { detectServerTools, serverToolErrorMessage } from "./tools"
 import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
@@ -5314,7 +5314,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               options.priorityPublication,
               true,
               mapping.resumeContextHash,
-              mapping.instructionSections,
+              // The sections with the tool notice and gitStatus note: a resume
+              // must render the system prompt the session started with.
+              joinedResumeState(mapping),
               assertDurableWritesAllowed,
             )
           }, admissionLifecycleOptions))

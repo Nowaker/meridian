@@ -1416,6 +1416,7 @@ The request line says what happened with `pull=`:
 | `replay:peer-slow`, `replay:peer-failed`, `replay:peer-refused` | The other Meridian took longer than 2 seconds, failed, or does not hold the conversation (or is answering a turn of it) |
 | `replay:bundle-invalid`, `replay:too-large` | Its answer was not a bundle, or larger than one may be |
 | `replay:session-mismatch`, `replay:lineage` | The bundle is of another session, or this request does not continue its history |
+| `replay:reasked` | The client had asked for the session's last reply again (an undo, then the same prompt), so the conversation replays here as it would have there (`replay=reasked-reply`) |
 | `replay:account-missing`, `replay:account-unproven`, `replay:account-unavailable` | This Meridian does not serve that account, cannot prove it is the same login (no UUID known on both sides, or one differs), or cannot use it now |
 | `replay:other-account` | The turn ran on another account after the bundle's account refused it |
 | `replay:local-newer`, `replay:local-changed` | This Meridian holds more of the conversation than the bundle, or its own copy changed meanwhile |
