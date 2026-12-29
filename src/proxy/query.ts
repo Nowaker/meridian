@@ -612,11 +612,6 @@ export const SCRATCHPAD_COUNTER_INSTRUCTION =
   `or in the client's \`$TMPDIR\`.\n` +
   `</meridian-note>`
 
-/**
- * Compact listing of deferred MCP tool names for passthrough turns when
- * `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` suppresses the CLI's native
- * `deferred_tools_delta` attachment (#1368).
- */
 function catalogCoversDeferredTools(systemContext: string, mcp: NonNullable<QueryContext["passthroughMcp"]>): boolean {
   const tags = systemContext.match(/<\/?deferred_tools\b/g)
   if (tags?.length !== 2) return false
@@ -642,6 +637,10 @@ function catalogCoversDeferredTools(systemContext: string, mcp: NonNullable<Quer
   })
 }
 
+/**
+ * Lists deferred MCP tools when the CLI's native `deferred_tools_delta` attachment is suppressed (#1368).
+ * With a complete client catalog, the short form gives only the prefix and ToolSearch selector.
+ */
 export function buildDeferredToolsNote(deferredToolNames: readonly string[], catalogPrefix?: string): string {
   if (deferredToolNames.length === 0) return ""
   if (catalogPrefix) return `\n<meridian-note>\nPrefix deferred tool names in the client catalog with "${catalogPrefix}" and call native ToolSearch with "select:<prefixed-name>" to load the schema before invoking a tool.\n</meridian-note>`
