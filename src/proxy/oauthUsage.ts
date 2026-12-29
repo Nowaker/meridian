@@ -26,7 +26,7 @@
 import { createHash } from "node:crypto"
 import { z } from "zod"
 import { claudeLog } from "../logger"
-import { envIntValue } from "../env"
+import { oauthUsageCacheTtlMs } from "./usageCacheConfig"
 import { isCredentialsReadOnly } from "./credentialsMode"
 import { parseRetryAfterMs } from "./retryAfter"
 import { noteClaudeTokenRejected } from "./claudeRenewalCustody"
@@ -245,15 +245,6 @@ export function toUsageEntry(result: OAuthUsageResult): UsageEntryFields {
   }
 }
 
-// The cache lifetime unforced reads use; `MERIDIAN_USAGE_CACHE_TTL_MS` can
-// raise it, never lower it. While anything polls `/v1/usage/quota/all`
-// steadily, every read past the TTL reaches Anthropic, so the TTL sets the
-// upstream rate per profile. Anthropic answers 429 to a token read about every
-// 30–60 s for a few minutes, so a setup with many polling clients can raise it.
-const CACHE_TTL_MS_DEFAULT = 30_000
-// A longer cache would keep showing figures for a login that has since expired
-// or been revoked.
-const CACHE_TTL_MS_MAX = 5 * 60_000
 // A transiently failing fetch serves the last-good snapshot instead of
 // blanking the consumer ("no usage data yet" flapping) — but only within
 // this bound, so genuinely dead credentials still surface as missing data.
@@ -1003,7 +994,7 @@ function nonNegativeFiniteMs(value: number | undefined, fallback: number): numbe
 }
 
 async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsageResult> {
-  const ttl = opts?.ttlMs ?? Math.min(CACHE_TTL_MS_MAX, Math.max(CACHE_TTL_MS_DEFAULT, envIntValue("USAGE_CACHE_TTL_MS") ?? 0))
+  const ttl = opts?.ttlMs ?? oauthUsageCacheTtlMs()
   const cacheKey = opts?.profileId ?? DEFAULT_KEY
   const fetchImpl = opts?.fetchImpl ?? globalThis.fetch
   const staleMaxMs = nonNegativeFiniteMs(opts?.staleMaxMs, STALE_MAX_MS_DEFAULT)
