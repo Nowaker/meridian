@@ -262,7 +262,7 @@ function touchSession(state: SessionState): SessionState {
   return state
 }
 
-function stateFromSharedSession(
+export function stateFromSharedSession(
   shared: NonNullable<ReturnType<typeof lookupSharedSession>>,
 ): SessionState {
   return {
@@ -281,6 +281,7 @@ function stateFromSharedSession(
     contextUsage: shared.contextUsage,
     currentTranscript: shared.currentTranscript,
     previousTranscript: shared.previousTranscript,
+    lastReplyReasked: shared.lastReplyReasked,
   }
 }
 

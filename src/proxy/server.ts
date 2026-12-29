@@ -253,7 +253,7 @@ import {
 } from "./auth"
 import { setCookie, deleteCookie } from "hono/cookie"
 import { detectAdapter } from "./adapters/detect"
-import { rootSessionIdOf } from "./adapter"
+import { rootSessionIdOf, type AgentAdapter } from "./adapter"
 import { buildQueryOptions, isCliThinkingDisplay, promptCachingDisabled, passthroughThinking, resolveQueryConfigDir, singleTurnCapLiftRaisesBudget, type QueryContext } from "./query"
 import { resolveTranscriptRetention } from "./transcriptRetention"
 import { conversationRetentionSettings, measureTranscripts, type TranscriptMeasurement } from "./conversationRetention"
@@ -408,6 +408,8 @@ import {
   auxiliaryLineage,
   hasForeignSteps,
   verifyLineage,
+  asksForLastReply,
+  holdsLastReply,
   formatDivergence,
   type LineageResult,
   type TokenUsageIteration,
@@ -431,6 +433,7 @@ import {
   warnHeaderlessToolLoopOnce,
   markSessionInterrupted,
   takeInterruptedTurn,
+  stateFromSharedSession,
   type PrioritySessionPublication,
 } from "./session/cache"
 import {
@@ -467,6 +470,7 @@ import {
   lookupSessionRecovery,
   lookupSharedSession,
   lookupSharedSessionResult,
+  markLastReplyReasked,
   lookupPriorityAssignmentResult,
   lookupPriorityRecoveryState,
   storeSharedSession,
@@ -1353,6 +1357,31 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** A conversation's copy on an account is kept under the client's key scoped to that account. */
   const mappingKeyOn = (profileId: string, sessionId: string): string =>
     profileId !== "default" ? `${profileId}:${sessionId}` : sessionId
+  /**
+   * The conversation's mappings, on every account, that were published for
+   * exactly these messages and not yet noted: sending them again asks for
+   * their last reply again (an undo, then the same prompt).
+   */
+  const reaskedMappings = (sessionId: string, adapter: AgentAdapter, messages: Array<{ role: string; content: any }>) => {
+    const profiles = getEffectiveProfiles(finalConfig.profiles).map(profile => profile.id)
+    let lineage: Array<{ role: string; content: any }> | undefined
+    // Accounts that hold the same history get the same answer; on a re-ask
+    // the comparison reads the whole history, so it runs once for them all.
+    const answers = new Map<string, boolean>()
+    return (profiles.length > 0 ? profiles : ["default"]).flatMap(profileId => {
+      const key = mappingKeyOn(profileId, sessionId)
+      const found = lookupSharedSessionResult(key)
+      if (found.status !== "found" || found.session.lastReplyReasked) return []
+      const { session } = found
+      const history = `${session.messageCount}:${session.lineageHash ?? ""}:${session.clientLineageHash ?? ""}`
+      let asks = answers.get(history)
+      if (asks === undefined) {
+        lineage ??= adapter.canonicalizeMessagesForLineage?.(messages) ?? messages
+        answers.set(history, asks = asksForLastReply(stateFromSharedSession(session), lineage))
+      }
+      return asks ? [{ key, claudeSessionId: session.claudeSessionId }] : []
+    })
+  }
 
   /**
    * An account's identity as `/profiles/list` shows it: its own organization
@@ -8160,14 +8189,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // advanced by interleaved calls and results resumes as before.
         const foreignSteps = isResume && requestMeta.auxiliaryRequest !== true && !advancesDurableCheckpoint
           && hasForeignSteps(lineageResult, lineageMessages, passthrough && !carriesSynthesizedSessionKey)
+        // The session ends with a reply the client asked for again, and what the
+        // client holds there now is not known to be that one. The answer given
+        // since may have broken off, so only its history says what it holds.
+        const reaskedReply = Boolean(cachedSession?.lastReplyReasked && isResume && requestMeta.auxiliaryRequest !== true
+          && !holdsLastReply(cachedSession, lineageMessages[resumeFrom!]))
         const executionReplay = executionHistory.changed || Boolean(cachedSession && !cachedSession.lineageHash)
-          || agentContextReplay || systemPromptReset || foreignSteps
+          || agentContextReplay || systemPromptReset || reaskedReply || foreignSteps
         const executionReplayToolSessionId = executionReplay && isResume ? resumeSessionId : undefined
         const executionReplayReason = !executionReplay ? undefined
           : executionHistory.changed ? "transformed_history"
             : agentContextReplay ? "changed_or_unproved_primary_agent"
               : systemPromptReset ? "system_prompt_reset"
-                : foreignSteps ? "foreign_steps" : "unproved_sdk_prefix"
+                : reaskedReply ? "reasked_reply"
+                  : foreignSteps ? "foreign_steps" : "unproved_sdk_prefix"
         if (executionReplay) {
           claudeLog("session.execution_replay", { reason: executionReplayReason })
           isResume = false
@@ -14563,6 +14598,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             })), { status: 529, headers: { "Content-Type": "application/json", ...TRANSIENT_RETRY_AFTER_HEADERS } }))
           }
           throw error
+        }
+      }
+
+      // A client that asks for the last reply again (an undo, then the same
+      // prompt) may hold another reply there from now on. Noted before this turn
+      // runs, and in the store, so that the next turn does not take the old reply
+      // for the new one, after a failure or a restart either.
+      if (agentSessionId && !auxiliaryRequest && Array.isArray(body?.messages)) {
+        try {
+          const reasked = reaskedMappings(agentSessionId, adapter, body.messages)
+          if (reasked.length > 0) await admitSessionStoreWrite(() => markLastReplyReasked(reasked), sessionGcOptions)
+        } catch (error) {
+          // This turn does not depend on it; only one after a failure would.
+          claudeLog("session.reask_mark_failed", { requestId, error: error instanceof Error ? error.message : String(error) })
         }
       }
 

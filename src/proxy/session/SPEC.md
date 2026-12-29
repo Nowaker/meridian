@@ -313,6 +313,37 @@ outcomes are main's, with the eviction in place of the marking.
 A prompt-cache keepalive stops tracking the session at the client abort, as
 before; a later turn that writes the one-hour tier tracks it again.
 
+## A reply asked for again
+
+A client that undoes a reply and sends the same prompt again gets a fresh
+replay (`replayed-request`), and the mapping keeps the session that ends with the
+old reply until the new one is published. If the new one breaks off, the next
+request holds the same prefix, so it would verify as a continuation, with the
+partial answer taken for the old reply by its position, and the model would go on
+from a reply the client no longer shows. *Steps the session never produced*
+cannot see this: the partial stands where the session's own reply stands.
+
+- Before it runs, the turn that asks again notes `lastReplyReasked` on the
+  conversation's mapping, on every account that has one. It holds the turn lease
+  and leaves the generation alone, so no turn or signed route loses its mapping
+  to the note. A failed write is logged (`session.reask_mark_failed`) and the turn
+  goes on.
+- `asksForLastReply` recognizes the request, also when the client regrouped its
+  user messages. It compares the whole history only when the message count or the
+  last content block is the stored one's, so an ordinary turn hashes one message.
+- A continuation or compaction of a noted session replays in full
+  (`replay=reasked-reply`), unless the client shows the very tool call the
+  session ends with: tool ids identify a reply, its position does not
+  (`holdsLastReply`). An undo forks before that reply and needs no check; a side
+  call is left as it is.
+- The note outlives a failed turn, a stopped one and a restart. It goes with the
+  record at the next publication or eviction.
+
+A request without a session key, a mapping from before `generationId`, and a
+re-ask whose last message the client also gave another reminder are not noted.
+An older Meridian reading the store ignores the field, so there a conversation
+goes on from the old reply when a re-asked one breaks off, as it always did.
+
 ## Lost publications
 
 A keyed turn publishes its mapping only against the generation it read at the
