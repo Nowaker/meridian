@@ -36,8 +36,12 @@ const { setSessionStoreDir, lookupSharedSession } = await import("../proxy/sessi
 const { computeLineageHash, computeMessageHashes, computeMessageBlockHashes } = await import("../proxy/session/lineage")
 const transfer = await import("../proxy/sessionTransfer")
 const {
-  SESSION_FROM_HEADER, checkSessionBundle, claudeProjectDirName, exportSessionBundle, parseSessionBundle, transcriptPath, writeTranscriptFile,
+  SESSION_FROM_HEADER, checkSessionBundle, claudeProjectDirName, decodeSessionBundle, encodeSessionBundle, exportSessionBundle, transcriptPath, writeTranscriptFile,
 } = transfer
+const { rememberOrganization } = await import("../proxy/organizationName")
+const { Hono } = await import("hono")
+const { httpSessionBundleSource, sessionTransferRoute, SessionPullRefusal } = await import("../proxy/sessionTransferRoute")
+const { readSessionTransferSecrets, sessionTransferSecretMatches, SESSION_TRANSFER_SECRET_HEADER } = await import("../proxy/sessionTransferSecret")
 type SessionBundle = import("../proxy/sessionTransfer").SessionBundle
 type SessionBundleSource = import("../proxy/sessionTransfer").SessionBundleSource
 type StoredSession = import("../proxy/sessionStore").StoredSession
@@ -48,6 +52,8 @@ const assistant = (text: string): Message => ({ role: "assistant", content: [{ t
 const CLAUDE_SESSION = "0b0c5b8e-3d4f-4c1a-9e2b-7f6a5d4c3b2a"
 const REPLY_UUID = "5c0ffee0-1234-4abc-8def-0123456789ab"
 const TRANSCRIPT = '{"type":"user","message":{"role":"user","content":"first"}}\n{"type":"assistant","message":{"role":"assistant","content":"one"}}\n'
+const ACCOUNT = "11111111-1111-4111-8111-111111111111"
+const ORGANIZATION = "33333333-3333-4333-8333-333333333333"
 
 let root: string
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), "meridian-transfer-")) })
@@ -73,7 +79,7 @@ function peerSources(sessions: Record<string, StoredSession>, overrides: Partial
     accounts: ["acct1", "acct2"],
     mappingKey: (profileId: string, sessionId: string) => `${profileId}:${sessionId}`,
     lookup: (key: string) => sessions[key] ? { session: sessions[key]!, generation: "g1" } : undefined,
-    identityOf: () => undefined,
+    identityOf: (id: string) => id === "acct2" ? { accountUuid: ACCOUNT, organizationUuid: ORGANIZATION } : undefined,
     answering: () => false,
     ...overrides,
   }
@@ -97,7 +103,7 @@ describe("where Claude Code keeps a transcript", () => {
 describe("writing a pulled transcript", () => {
   it("creates it through a temporary file, readable only by this user", () => {
     const path = join(root, "projects", "p", `${CLAUDE_SESSION}.jsonl`)
-    expect(writeTranscriptFile(path, TRANSCRIPT)).toBe("created")
+    expect(writeTranscriptFile(path, Buffer.from(TRANSCRIPT))).toBe("created")
     expect(readFileSync(path, "utf8")).toBe(TRANSCRIPT)
     expect(statSync(path).mode & 0o777).toBe(0o600)
     expect(readdirSync(dirname(path))).toEqual([`${CLAUDE_SESSION}.jsonl`])
@@ -106,9 +112,9 @@ describe("writing a pulled transcript", () => {
   it("replaces a file only with a transcript that extends it, never one of this Meridian's own it lacks", () => {
     const path = join(root, `${CLAUDE_SESSION}.jsonl`)
     writeFileSync(path, TRANSCRIPT)
-    expect(writeTranscriptFile(path, TRANSCRIPT)).toBe("unchanged")
-    expect(writeTranscriptFile(path, `${TRANSCRIPT}{"later":1}\n`)).toBe("extended")
-    expect(writeTranscriptFile(path, TRANSCRIPT)).toBe("local-newer")
+    expect(writeTranscriptFile(path, Buffer.from(TRANSCRIPT))).toBe("unchanged")
+    expect(writeTranscriptFile(path, Buffer.from(`${TRANSCRIPT}{"later":1}\n`))).toBe("extended")
+    expect(writeTranscriptFile(path, Buffer.from(TRANSCRIPT))).toBe("local-newer")
     expect(readFileSync(path, "utf8")).toBe(`${TRANSCRIPT}{"later":1}\n`)
   })
 })
@@ -120,16 +126,30 @@ describe("a bundle from the wire", () => {
     return exported.bundle
   }
 
-  it("takes exactly the bundle's fields", () => {
-    expect(parseSessionBundle(JSON.parse(JSON.stringify(bundle())))).toEqual(bundle())
-    expect(parseSessionBundle({ ...bundle(), token: "sk-ant" })).toBeUndefined()
-    expect(parseSessionBundle({ ...bundle(), account: { ...bundle().account, accessToken: "x" } })).toBeUndefined()
-    expect(parseSessionBundle({ ...bundle(), mapping: { ...bundle().mapping, currentTranscript: {} } })).toBeUndefined()
+  /** The encoded bundle with its header line changed. */
+  const withHeader = (change: (header: Record<string, any>) => Record<string, any>, transcript = Buffer.from(TRANSCRIPT)): Buffer => {
+    const encoded = encodeSessionBundle(bundle())
+    const header = JSON.parse(encoded.subarray(0, encoded.indexOf(0x0a)).toString("utf8"))
+    return Buffer.concat([Buffer.from(`${JSON.stringify(change(header))}\n`), transcript])
+  }
+
+  it("carries the transcript's bytes as they are, after one line of everything else", () => {
+    const encoded = encodeSessionBundle(bundle())
+    expect(encoded.subarray(encoded.indexOf(0x0a) + 1).toString("utf8")).toBe(TRANSCRIPT)
+    expect(decodeSessionBundle(encoded)).toEqual(bundle())
   })
 
-  it("refuses a session id that could name a path, and a transcript over the limit", () => {
-    expect(parseSessionBundle({ ...bundle(), sessionId: "../x" })).toBeUndefined()
-    expect(parseSessionBundle({ ...bundle(), transcript: "x".repeat(transfer.SESSION_BUNDLE_MAX_BYTES + 1) })).toBeUndefined()
+  it("takes exactly the bundle's fields", () => {
+    expect(decodeSessionBundle(withHeader(h => ({ ...h, token: "sk-ant" })))).toBeUndefined()
+    expect(decodeSessionBundle(withHeader(h => ({ ...h, account: { ...h.account, accessToken: "x" } })))).toBeUndefined()
+    expect(decodeSessionBundle(withHeader(h => ({ ...h, mapping: { ...h.mapping, currentTranscript: {} } })))).toBeUndefined()
+    expect(decodeSessionBundle(Buffer.from("not a bundle"))).toBeUndefined()
+  })
+
+  it("refuses a session id that could name a path, a transcript over the limit, and a cut-off transcript", () => {
+    expect(decodeSessionBundle(withHeader(h => ({ ...h, sessionId: "../x" })))).toBeUndefined()
+    expect(decodeSessionBundle(withHeader(h => ({ ...h, transcriptBytes: transfer.SESSION_BUNDLE_MAX_BYTES + 1 })))).toBeUndefined()
+    expect(decodeSessionBundle(withHeader(h => h, Buffer.from(TRANSCRIPT.slice(0, 20))))).toBeUndefined()
   })
 })
 
@@ -138,8 +158,8 @@ describe("reading a session's bundle where it ran last", () => {
     const older = { ...peerSession(), lastUsedAt: 1 }
     const exported = exportSessionBundle("ses_moved", peerSources({ "acct1:ses_moved": older, "acct2:ses_moved": peerSession() }))
 
-    expect(exported.ok && exported.bundle.account).toEqual({ profileId: "acct2" })
-    expect(exported.ok && exported.bundle.transcript).toBe(TRANSCRIPT)
+    expect(exported.ok && exported.bundle.account).toEqual({ profileId: "acct2", accountUuid: ACCOUNT, organizationUuid: ORGANIZATION })
+    expect(exported.ok && exported.bundle.transcript.toString("utf8")).toBe(TRANSCRIPT)
     expect(exported.ok && Object.keys(exported.bundle.mapping)).not.toContain("currentTranscript")
   })
 
@@ -169,14 +189,14 @@ describe("reading a session's bundle where it ran last", () => {
 })
 
 describe("checking a bundle against the request", () => {
-  const bundle = (account: SessionBundle["account"] = { profileId: "acct2" }): SessionBundle => {
+  const bundle = (account: SessionBundle["account"] = { profileId: "acct2", accountUuid: ACCOUNT }): SessionBundle => {
     const exported = exportSessionBundle("ses_moved", peerSources({ "acct2:ses_moved": peerSession() }))
     if (!exported.ok) throw new Error(exported.reason)
     return { ...exported.bundle, account }
   }
   const request = (overrides: Partial<Parameters<typeof checkSessionBundle>[1]> = {}) => ({
     sessionId: "ses_moved",
-    identityOf: (id: string) => id === "acct2" ? { accountUuid: "11111111-1111-4111-8111-111111111111" } : null,
+    identityOf: (id: string) => id === "acct2" ? { accountUuid: ACCOUNT, organizationUuid: ORGANIZATION } : null,
     messages: [user("first"), assistant("one"), user("second")] as any,
     ...overrides,
   })
@@ -185,13 +205,17 @@ describe("checking a bundle against the request", () => {
     expect(checkSessionBundle(bundle(), request())).toEqual({ ok: true })
   })
 
+  // Functions: the bundle needs the test's folder, which exists only once a test runs.
   it.each([
-    ["another client session", bundle(), request({ sessionId: "ses_other" }), "session-mismatch"],
-    ["an account not served here", bundle({ profileId: "acct9" }), request(), "account-missing"],
-    ["the same account name under another identity", bundle({ profileId: "acct2", accountUuid: "22222222-2222-4222-8222-222222222222" }), request(), "account-differs"],
-    ["a history the stored one does not begin", bundle(), request({ messages: [user("other"), assistant("one"), user("second")] as any }), "lineage"],
+    ["another client session", () => bundle(), () => request({ sessionId: "ses_other" }), "session-mismatch"],
+    ["an account not served here", () => bundle({ profileId: "acct9", accountUuid: ACCOUNT }), () => request(), "account-missing"],
+    ["the same account name under another identity", () => bundle({ profileId: "acct2", accountUuid: "22222222-2222-4222-8222-222222222222" }), () => request(), "account-unproven"],
+    ["the same account but another organization", () => bundle({ profileId: "acct2", accountUuid: ACCOUNT, organizationUuid: "44444444-4444-4444-8444-444444444444" }), () => request(), "account-unproven"],
+    ["an account name with no identity on the sending side", () => bundle({ profileId: "acct2" }), () => request(), "account-unproven"],
+    ["an account name with no identity here", () => bundle(), () => request({ identityOf: () => ({}) }), "account-unproven"],
+    ["a history the stored one does not begin", () => bundle(), () => request({ messages: [user("other"), assistant("one"), user("second")] as any }), "lineage"],
   ] as const)("refuses %s", (_name, candidate, req, reason) => {
-    expect(checkSessionBundle(candidate, req)).toEqual({ ok: false, reason })
+    expect(checkSessionBundle(candidate(), req())).toEqual({ ok: false, reason })
   })
 })
 
@@ -208,6 +232,7 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     await clearSessionCache()
     resetActiveProfile()
     saveSettings({ routing: "active+priority", profileOrder: ["acct1", "acct2"], sessionPlacement: false, sessionPull: undefined })
+    rememberOrganization("acct2", { name: null, accountUuid: ACCOUNT, organizationUuid: ORGANIZATION, email: null })
     logSpy?.mockRestore()
     logSpy = spyOn(console, "error")
   })
@@ -222,9 +247,9 @@ describe("a request for a session that moved here (opencode, active+priority)", 
       return source(origin, sessionId, signal)
     },
   }).app
-  const fromPeer = (sessions: Record<string, StoredSession>): SessionBundleSource => async (_origin, sessionId) => {
-    const exported = exportSessionBundle(sessionId, peerSources(sessions))
-    return exported.ok ? JSON.parse(JSON.stringify(exported.bundle)) : undefined
+  const fromPeer = (sessions: Record<string, StoredSession>, overrides: Partial<Parameters<typeof exportSessionBundle>[1]> = {}): SessionBundleSource => async (_origin, sessionId) => {
+    const exported = exportSessionBundle(sessionId, peerSources(sessions, overrides))
+    return exported.ok ? encodeSessionBundle(exported.bundle) : undefined
   }
   const send = async (app: { fetch: (r: Request) => Response | Promise<Response> }, messages: Message[], headers: Record<string, string> = {}) => {
     const response = await app.fetch(new Request("http://localhost/v1/messages", {
@@ -287,9 +312,10 @@ describe("a request for a session that moved here (opencode, active+priority)", 
 
   it.each([
     ["the peer holds no such session", () => fromPeer({}), "replay:peer-refused"],
-    ["the account is not served here", () => async () => ({ ...JSON.parse(JSON.stringify((exportSessionBundle("ses_moved", peerSources({ "acct2:ses_moved": peerSession() })) as any).bundle)), account: { profileId: "acct9" } }), "replay:account-missing"],
+    ["the account is not served here", () => async () => encodeSessionBundle({ ...(exportSessionBundle("ses_moved", peerSources({ "acct2:ses_moved": peerSession() })) as any).bundle, account: { profileId: "acct9", accountUuid: ACCOUNT } }), "replay:account-missing"],
+    ["the account's identity is another", () => fromPeer({ "acct2:ses_moved": peerSession() }, { identityOf: () => ({ accountUuid: "22222222-2222-4222-8222-222222222222" }) }), "replay:account-unproven"],
     ["the stored history is not this conversation's", () => fromPeer({ "acct2:ses_moved": peerSession([user("other")]) }), "replay:lineage"],
-    ["the answer is not a bundle", () => async () => ({ transcript: "x" }), "replay:bundle-invalid"],
+    ["the answer is not a bundle", () => async () => Buffer.from('{"transcript":"x"}\n'), "replay:bundle-invalid"],
     ["the peer fails", () => async () => { throw new Error("connection refused") }, "replay:peer-failed"],
   ] as const)("replays as before when %s", async (_name, make, outcome) => {
     source = make() as SessionBundleSource
@@ -324,5 +350,112 @@ describe("a request for a session that moved here (opencode, active+priority)", 
     expect(pullField()).toBe("replay:local-newer")
     expect(readFileSync(target, "utf8")).toBe('{"own":"newer"}\n')
     expect(existsSync(target)).toBe(true)
+  })
+})
+
+describe("the route a Meridian serves bundles on, and the source that asks it", () => {
+  const SECRET = "S".repeat(43)
+  const OLD = "O".repeat(43)
+  let served: string[]
+  let answering: boolean
+  let server: ReturnType<typeof Bun.serve>
+
+  beforeEach(() => {
+    served = []
+    answering = false
+    const app = new Hono()
+    app.get("/session-transfer/:sessionId", sessionTransferRoute({
+      enabled: () => true,
+      secrets: () => ({ current: SECRET, previous: { secret: OLD, until: Date.now() + 60_000 } }),
+      sources: () => peerSources({ "acct2:ses_moved": peerSession() }, { answering: () => answering }),
+      log: () => {},
+      served: sessionId => { served.push(sessionId) },
+    }))
+    server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch })
+  })
+  afterEach(() => server.stop(true))
+
+  const ask = (sessionId: string, headers: Record<string, string> = {}) =>
+    fetch(`http://127.0.0.1:${server.port}/session-transfer/${sessionId}`, { headers })
+  const answer = async (response: Response) => ({ status: response.status, body: await response.text() })
+
+  it("serves the bundle with the secret, and says the session lives elsewhere now", async () => {
+    const response = await ask("ses_moved", { [SESSION_TRANSFER_SECRET_HEADER]: SECRET })
+
+    expect(response.status).toBe(200)
+    expect(decodeSessionBundle(Buffer.from(await response.arrayBuffer()))?.transcript.toString("utf8")).toBe(TRANSCRIPT)
+    expect(served).toEqual(["ses_moved"])
+  })
+
+  it("answers a wrong or missing secret exactly as it answers an unknown session", async () => {
+    const unknown = await answer(await ask("ses_other", { [SESSION_TRANSFER_SECRET_HEADER]: SECRET }))
+    expect(await answer(await ask("ses_moved", { [SESSION_TRANSFER_SECRET_HEADER]: "W".repeat(43) }))).toEqual(unknown)
+    expect(await answer(await ask("ses_moved"))).toEqual(unknown)
+    expect(unknown.status).toBe(404)
+    expect(served).toEqual([])
+  })
+
+  it("refuses a browser, whatever it sends", async () => {
+    const browsers: Record<string, string>[] = [{ origin: "https://evil.example" }, { cookie: "a=b" }, { "sec-fetch-site": "cross-site" }]
+    for (const header of browsers) {
+      expect((await ask("ses_moved", { [SESSION_TRANSFER_SECRET_HEADER]: SECRET, ...header })).status).toBe(403)
+    }
+  })
+
+  it("refuses a session whose turn runs there", async () => {
+    answering = true
+    expect((await ask("ses_moved", { [SESSION_TRANSFER_SECRET_HEADER]: SECRET })).status).toBe(409)
+  })
+
+  it("takes the previous secret only until its time is up", () => {
+    const secrets = { current: SECRET, previous: { secret: OLD, until: 1_000 } }
+    expect(sessionTransferSecretMatches(OLD, secrets, 999)).toBe(true)
+    expect(sessionTransferSecretMatches(OLD, secrets, 1_000)).toBe(false)
+    expect(sessionTransferSecretMatches(SECRET, secrets, 5_000)).toBe(true)
+    expect(sessionTransferSecretMatches(undefined, secrets)).toBe(false)
+    expect(sessionTransferSecretMatches(SECRET, undefined)).toBe(false)
+  })
+
+  it("reads the secret file only when no one else may read it, and only in its own format", () => {
+    const file = join(root, "session-transfer.secret")
+    expect(readSessionTransferSecrets(file)).toBeUndefined()
+    writeFileSync(file, `${SECRET}\n${OLD} 1234\n`, { mode: 0o600 })
+    expect(readSessionTransferSecrets(file)).toEqual({ current: SECRET, previous: { secret: OLD, until: 1234 } })
+    writeFileSync(file, `${SECRET}\n`, { mode: 0o644 })
+    require("node:fs").chmodSync(file, 0o644)
+    expect(() => readSessionTransferSecrets(file)).toThrow()
+    require("node:fs").chmodSync(file, 0o600)
+    writeFileSync(file, "short\n")
+    expect(() => readSessionTransferSecrets(file)).toThrow()
+  })
+
+  const PEER = "https://peer.test"
+  const viaPeer = (target: () => string) => ((url: string, init: RequestInit) =>
+    fetch(url.replace(PEER, target()), init)) as unknown as typeof fetch
+  const source = (overrides: Partial<Parameters<typeof httpSessionBundleSource>[0]> = {}) => httpSessionBundleSource({
+    peers: () => [PEER], secret: () => SECRET, fetch: viaPeer(() => `http://127.0.0.1:${server.port}`), ...overrides,
+  })
+  const refusal = (promise: Promise<unknown>) => promise.then(() => "answered", (error: unknown) => error instanceof SessionPullRefusal ? error.reason : String(error))
+
+  it("fetches a bundle from a peer on its list", async () => {
+    const bytes = await source()(PEER, "ses_moved", AbortSignal.timeout(5_000))
+    expect(decodeSessionBundle(bytes!)?.sessionId).toBe("ses_moved")
+  })
+
+  it("never asks, and never sends the secret to, an origin that is not on its list or not HTTPS", async () => {
+    let asked = 0
+    const counting = (() => { asked++; return Promise.resolve(new Response("", { status: 404 })) }) as unknown as typeof fetch
+    expect(await refusal(source({ fetch: counting })("https://evil.example", "ses_moved", AbortSignal.timeout(5_000)))).toBe("peer-unknown")
+    expect(await refusal(source({ fetch: counting, peers: () => ["http://peer.test"] })("http://peer.test", "ses_moved", AbortSignal.timeout(5_000)))).toBe("peer-unknown")
+    expect(await refusal(source({ fetch: counting })(`${PEER}/path`, "ses_moved", AbortSignal.timeout(5_000)))).toBe("peer-unknown")
+    expect(await refusal(source({ fetch: counting, secret: () => undefined })(PEER, "ses_moved", AbortSignal.timeout(5_000)))).toBe("no-secret")
+    expect(asked).toBe(0)
+  })
+
+  it("follows no redirect, and reads a refusal as no bundle", async () => {
+    const redirecting = (() => Promise.resolve(new Response("", { status: 302, headers: { location: "https://evil.example/" } }))) as unknown as typeof fetch
+    expect(await refusal(source({ fetch: redirecting })(PEER, "ses_moved", AbortSignal.timeout(5_000)))).toBe("peer-failed")
+    answering = true
+    expect(await source()(PEER, "ses_moved", AbortSignal.timeout(5_000))).toBeUndefined()
   })
 })
