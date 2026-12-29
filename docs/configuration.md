@@ -53,7 +53,8 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 | `MERIDIAN_ROUTING` | — | `active` | Session-to-profile routing: `active` (all traffic to the active profile), `sticky` ([sticky session routing](profiles.md#sticky-session-routing)), or `priority` ([priority failover](profiles.md#priority-failover-routing)) |
 | `MERIDIAN_PROFILE_ORDER` | — | *(config order)* | Priority-mode pool order, comma-separated, highest priority first (e.g. `work,personal`). Also editable at `/settings`. |
 | `MERIDIAN_SESSION_PLACEMENT` | `CLAUDE_PROXY_SESSION_PLACEMENT` | unset | `active+priority` routing: `1` makes every session keep an account of its own, `0` makes every session follow the active profile, whatever `routingStrategy` says, see [a home account per session](profiles.md#a-home-account-per-session). Overrides `sessionPlacement` in the settings JSON. |
-| `MERIDIAN_SESSION_PULL` | | on | `0` turns off resuming a session that moved here from another Meridian, see [a session that moved from another Meridian](#a-session-that-moved-from-another-meridian). Overrides `sessionPull` in the settings JSON. |
+| `MERIDIAN_SESSION_PULL` | | on | `0` turns off resuming a session that moved here from another Meridian, and serving this Meridian's sessions to others, see [a session that moved from another Meridian](#a-session-that-moved-from-another-meridian). Overrides `sessionPull` in the settings JSON. |
+| `MERIDIAN_SESSION_PULL_PEERS` | | unset | Comma-separated HTTPS origins of the Meridians a moved session may be pulled from. Overrides `sessionPullPeers` in the settings JSON. |
 | `MERIDIAN_RENEWAL_WAIT_MINUTES` | `CLAUDE_PROXY_RENEWAL_WAIT_MINUTES` | `10` | The longest a session waits for its own account's five hours to renew instead of moving, in minutes from 0 (never) to 20, see [a home account per session](profiles.md#a-home-account-per-session). |
 | `MERIDIAN_PRIORITY_FAILBACK` | — | `new-conversation` | Priority failback policy: `new-conversation` (current behavior) or `next-user-turn`. Environment value overrides `priorityFailback` in the settings JSON. Applies only to priority routing and the turn metadata signed by the OpenCode plugin and the Pi extension; other adapters retain `new-conversation` behavior. |
 | `MERIDIAN_CLAUDE_EXTRA_USAGE` | — | `reserve` | Pool routing: when an account drawing paid Extra Usage may take work. `reserve` only once no account has plan allowance left, `never` stop routing to it once it is seen drawing Extra Usage (`429` when no other account can take the work; not a spend cap, since the first paid turn and retain-only work still run there), `immediately` in normal order. Overrides `claudeExtraUsage` in the settings JSON. See [priority failover](profiles.md#priority-failover-routing). |
@@ -1358,22 +1359,43 @@ account) and routes with `active+priority` or `priority`, it fetches the
 conversation's bundle from there within 2 seconds: Claude Code's transcript,
 the session mapping and the account it ran on, by profile id and identity,
 never a login. If the request continues that history and this Meridian serves
-the same account, the transcript is installed for that account and the turn
-resumes there, so the prompt cache of that account reads the whole history
-instead of the conversation being written again. Anything else replays as
-before. The request line says what happened with `pull=`:
+the same account under the same identity (the account or organization UUID
+known on both sides and equal, none differing), the transcript is installed
+for that account and the turn resumes there, so the prompt cache of that
+account reads the whole history instead of the conversation being written
+again. Anything else replays as before.
+
+The bundle is served on `GET /session-transfer/<session id>`, and asked for
+only over HTTPS, only from an origin in `sessionPullPeers` (or
+`MERIDIAN_SESSION_PULL_PEERS`), and without following a redirect. Both sides
+need the fleet's secret in `session-transfer.secret` in the config directory,
+mode `0600`: line one the secret (43 base64url characters), an optional line
+two the one it replaced and until when that is still accepted,
+`<previous> <until, ms since the epoch>`. Meridian reads it on every use and
+never writes it; a file others may read is refused. It is its own secret,
+never `token-routes.secret`: it lets its holder read conversations, not
+logins. The route trusts no caller address, refuses browser requests, and
+answers a wrong or missing secret as it answers an unknown session (404). It
+serves one session per request, two at once, the transcript at most 16 MiB;
+it refuses a session whose turn runs there (409). A Meridian that served a
+session's bundle stops keeping that session's cache warm. While this
+Meridian holds the secret and a peer list and the pull is on,
+`GET /settings/api/routing` lists `session-transcript-pull-v1`; a proxy moves
+a warm session between two Meridians only when both list it.
+
+The request line says what happened with `pull=`:
 
 | `pull=` | Meaning |
 |---|---|
 | `resumed` | The bundle was installed and the turn resumed it |
 | `replay:off` | `sessionPull` is false, or `MERIDIAN_SESSION_PULL=0` |
-| `replay:no-source` | This Meridian has no way to reach the other one |
+| `replay:peer-unknown`, `replay:no-secret` | The header names no HTTPS origin on this Meridian's peer list, or this Meridian holds no secret |
 | `replay:no-session`, `replay:side-call`, `replay:subagent` | Not a conversation's own turn with a valid session id |
 | `replay:local-route`, `replay:local-mapping` | This Meridian already holds the conversation |
 | `replay:peer-slow`, `replay:peer-failed`, `replay:peer-refused` | The other Meridian took longer than 2 seconds, failed, or does not hold the conversation (or is answering a turn of it) |
-| `replay:bundle-invalid` | Its answer was not a bundle |
+| `replay:bundle-invalid`, `replay:too-large` | Its answer was not a bundle, or larger than one may be |
 | `replay:session-mismatch`, `replay:lineage` | The bundle is of another session, or this request does not continue its history |
-| `replay:account-missing`, `replay:account-differs`, `replay:account-unavailable` | This Meridian does not serve that account, serves another account under its name, or cannot use it now |
+| `replay:account-missing`, `replay:account-unproven`, `replay:account-unavailable` | This Meridian does not serve that account, cannot prove it is the same login (no UUID known on both sides, or one differs), or cannot use it now |
 | `replay:other-account` | The turn ran on another account after the bundle's account refused it |
 | `replay:path`, `replay:local-newer`, `replay:unwritable`, `replay:store` | The transcript could not be put where Claude Code reads it, this Meridian has a transcript of its own the bundle lacks, or the mapping could not be published |
 

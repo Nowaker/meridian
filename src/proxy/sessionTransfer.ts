@@ -21,11 +21,11 @@ import { verifyLineage } from "./session/lineage"
 import type { StoredSession, TranscriptLocator } from "./sessionStore"
 
 /**
- * Fetches a client session's bundle from the Meridian at `origin`: the parsed
- * answer, undefined when that Meridian refused or holds no such session, and
- * an error when it could not be asked in time.
+ * Fetches a client session's bundle from the Meridian at `origin`: its bytes
+ * as sent (`encodeSessionBundle`), undefined when that Meridian refused or
+ * holds no such session, and an error when it could not be asked in time.
  */
-export type SessionBundleSource = (origin: string, sessionId: string, signal: AbortSignal) => Promise<unknown>
+export type SessionBundleSource = (origin: string, sessionId: string, signal: AbortSignal) => Promise<Uint8Array | undefined>
 
 /** How long a request waits for a moved session's bundle before it replays. */
 export const SESSION_PULL_TIMEOUT_MS = 2_000
@@ -50,7 +50,10 @@ const uuid = z.string().regex(UUID)
 const digest = z.string().min(1).max(128)
 const MAX_MESSAGES = 100_000
 
-const bundleSchema = z.object({
+/** The largest header line a bundle may have: the mapping's hashes of a very long conversation. */
+const MAX_HEADER_BYTES = 8 * 1024 * 1024
+
+const headerSchema = z.object({
   version: z.literal(SESSION_BUNDLE_VERSION),
   sessionId: z.string().regex(CLIENT_SESSION_ID),
   account: z.object({
@@ -72,18 +75,38 @@ const bundleSchema = z.object({
     passthroughToolCallAssistantUuid: uuid.optional(),
     passthroughToolCallIds: z.array(z.string().min(1).max(256)).max(1_000).optional(),
   }).strict(),
-  transcript: z.string().max(SESSION_BUNDLE_MAX_BYTES),
+  transcriptBytes: z.number().int().min(1).max(SESSION_BUNDLE_MAX_BYTES),
 }).strict()
 
-export type SessionBundle = z.infer<typeof bundleSchema>
+type BundleHeader = z.infer<typeof headerSchema>
+export type SessionBundle = Omit<BundleHeader, "transcriptBytes"> & { transcript: Buffer }
 export type BundledMapping = SessionBundle["mapping"]
 
+/**
+ * The bundle as sent: one line of JSON with everything but the transcript,
+ * then the transcript's bytes as they are on disk. Neither side encodes or
+ * parses the transcript, which for a long conversation would hold Meridian's
+ * event loop for longer than a request may wait.
+ */
+export function encodeSessionBundle(bundle: SessionBundle): Buffer {
+  const { transcript, ...rest } = bundle
+  const header: BundleHeader = { ...rest, transcriptBytes: transcript.byteLength }
+  return Buffer.concat([Buffer.from(`${JSON.stringify(header)}\n`), transcript])
+}
+
 /** A bundle from the wire, or undefined when it is not exactly one. */
-export function parseSessionBundle(raw: unknown): SessionBundle | undefined {
-  const parsed = bundleSchema.safeParse(raw)
+export function decodeSessionBundle(raw: Uint8Array): SessionBundle | undefined {
+  const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+  const end = bytes.indexOf(0x0a)
+  if (end < 0 || end > MAX_HEADER_BYTES) return undefined
+  let header: unknown
+  try { header = JSON.parse(bytes.subarray(0, end).toString("utf8")) } catch { return undefined }
+  const parsed = headerSchema.safeParse(header)
   if (!parsed.success) return undefined
-  if (Buffer.byteLength(parsed.data.transcript, "utf8") > SESSION_BUNDLE_MAX_BYTES) return undefined
-  return parsed.data
+  const transcript = bytes.subarray(end + 1)
+  if (transcript.byteLength !== parsed.data.transcriptBytes) return undefined
+  const { transcriptBytes: _length, ...rest } = parsed.data
+  return { ...rest, transcript }
 }
 
 /**
@@ -145,16 +168,15 @@ export function exportSessionBundle(sessionId: string, sources: ExportSources): 
   const path = locator && locator.sessionId === session.claudeSessionId ? transcriptPath(locator) : undefined
   if (!path) return { ok: false, reason: "no-transcript" }
   const maxBytes = sources.maxBytes ?? SESSION_BUNDLE_MAX_BYTES
-  let transcript: string
+  let transcript: Buffer
   try {
     if (statSync(path).size > maxBytes) return { ok: false, reason: "too-large" }
-    const bytes = readFileSync(path)
-    if (bytes.byteLength > maxBytes) return { ok: false, reason: "too-large" }
-    transcript = bytes.toString("utf8")
+    transcript = readFileSync(path)
   } catch {
     return { ok: false, reason: "no-transcript" }
   }
-  if (!transcript.endsWith("\n")) return { ok: false, reason: "unsettled" }
+  if (transcript.byteLength > maxBytes) return { ok: false, reason: "too-large" }
+  if (transcript.byteLength === 0 || transcript[transcript.byteLength - 1] !== 0x0a) return { ok: false, reason: "unsettled" }
   if (sources.answering(sessionId) || sources.lookup(newest.key)?.generation !== newest.generation) {
     return { ok: false, reason: "busy" }
   }
@@ -192,13 +214,15 @@ function bundledMapping(session: StoredSession): BundledMapping {
   }
 }
 
-export type InstallRefusal = "session-mismatch" | "account-missing" | "account-differs" | "lineage"
+export type InstallRefusal = "session-mismatch" | "account-missing" | "account-unproven" | "lineage"
 
 /**
  * Whether this Meridian may resume the bundle for this request: the same
  * client session, an account it serves under the same identity, and a
  * history whose stored part the request continues. Checked before anything
- * is written.
+ * is written. The identity is proven when at least one of account and
+ * organization is known on both sides and equal, and none differs: a name
+ * alone proves nothing, since two Meridians may give one name to two logins.
  */
 export function checkSessionBundle(bundle: SessionBundle, request: {
   readonly sessionId: string
@@ -209,11 +233,14 @@ export function checkSessionBundle(bundle: SessionBundle, request: {
   if (bundle.sessionId !== request.sessionId) return { ok: false, reason: "session-mismatch" }
   const local = request.identityOf(bundle.account.profileId)
   if (local === null) return { ok: false, reason: "account-missing" }
+  let matched = false
   for (const field of ["accountUuid", "organizationUuid"] as const) {
     const theirs = bundle.account[field]?.toLowerCase()
     const ours = local[field]?.toLowerCase()
-    if (theirs && ours && theirs !== ours) return { ok: false, reason: "account-differs" }
+    if (theirs && ours && theirs !== ours) return { ok: false, reason: "account-unproven" }
+    if (theirs && ours) matched = true
   }
+  if (!matched) return { ok: false, reason: "account-unproven" }
   const lineage = verifyLineage(sessionStateOf(bundle.mapping), request.messages, { compactionSurvival: false })
   if (lineage.type !== "continuation") return { ok: false, reason: "lineage" }
   return { ok: true }
@@ -244,12 +271,12 @@ export type TranscriptWrite = "created" | "extended" | "unchanged" | "local-newe
  * A file already there is replaced only when the new transcript extends it; a
  * transcript of this Meridian's own that the bundle does not contain stays.
  */
-export function writeTranscriptFile(path: string, transcript: string): TranscriptWrite {
-  let existing: string | undefined
-  try { existing = readFileSync(path, "utf8") } catch { existing = undefined }
+export function writeTranscriptFile(path: string, transcript: Buffer): TranscriptWrite {
+  let existing: Buffer | undefined
+  try { existing = readFileSync(path) } catch { existing = undefined }
   if (existing !== undefined) {
-    if (existing === transcript) return "unchanged"
-    if (!transcript.startsWith(existing)) return "local-newer"
+    if (existing.equals(transcript)) return "unchanged"
+    if (existing.byteLength > transcript.byteLength || !transcript.subarray(0, existing.byteLength).equals(existing)) return "local-newer"
   }
   const temporary = join(dirname(path), `.${randomBytes(8).toString("hex")}.transfer.tmp`)
   try {

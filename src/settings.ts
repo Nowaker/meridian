@@ -126,6 +126,13 @@ export interface MeridianSettings {
    * MERIDIAN_SESSION_PULL wins.
    */
   sessionPull?: boolean
+  /**
+   * The Meridians a moved session may be pulled from, as HTTPS origins
+   * (`https://meridian-dev.mini.ts.nowaker.net`). Nothing else is asked, and
+   * an address a request names is used only when it is on this list.
+   * MERIDIAN_SESSION_PULL_PEERS (comma-separated) wins.
+   */
+  sessionPullPeers?: string[]
   /** How each provider's accounts share the work (proxy/routingStrategy.ts). Unset is `automatic`. */
   routingStrategy?: RoutingStrategies
   /**

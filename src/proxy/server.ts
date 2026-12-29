@@ -310,9 +310,11 @@ import { parseRenewalWaitMinutes, RENEWAL_WAIT_CAPABILITY, RENEWAL_WAIT_DEFAULT_
 import { describePlacement, identifyPlacement, OUTLOOK_VALID_MS, SESSION_OUTLOOK_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
 import { SPEND_HISTORY_MS, type AdmissionWindow, type Outlook } from "./sessionAdmission"
 import {
-  SESSION_FROM_HEADER, SESSION_PULL_TIMEOUT_MS, checkSessionBundle, isClientSessionId, parseSessionBundle,
+  SESSION_FROM_HEADER, SESSION_PULL_TIMEOUT_MS, checkSessionBundle, decodeSessionBundle, isClientSessionId,
   removeTranscriptFile, transcriptPath, writeTranscriptFile, type SessionBundle,
 } from "./sessionTransfer"
+import { httpSessionBundleSource, SESSION_TRANSFER_CAPABILITY, SESSION_TRANSFER_PATH, SessionPullRefusal, sessionTransferRoute } from "./sessionTransferRoute"
+import { readSessionTransferSecrets } from "./sessionTransferSecret"
 import { organizationNames, organizationNeedsRefresh, organizationRecordCurrent, organizationLookupEnabled, refreshOrganizationNameSoon, refreshOrganizationNow, type OrganizationRecord } from "./organizationName"
 import { findDuplicateProfiles, type IdentifiedProfile } from "./duplicateProfiles"
 import { ProfileFactsRefresh } from "./profileFactsRefresh"
@@ -1341,11 +1343,42 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const mappingKeyOn = (profileId: string, sessionId: string): string =>
     profileId !== "default" ? `${profileId}:${sessionId}` : sessionId
 
+  /**
+   * An account's identity as `/profiles/list` shows it: its own organization
+   * record, else the profile catalog's, which is all an account pushed from
+   * another machine has.
+   */
+  const accountIdentityOf = (profileId: string): { accountUuid?: string; organizationUuid?: string } => {
+    const own = organizationNames()[profileId]
+    const cached = cachedProfileCatalog().claude.find(entry => entry.id === profileId)
+    const facts = displayClaudeFacts({ accountUuid: own?.accountUuid ?? undefined, organizationUuid: own?.organizationUuid ?? undefined }, cached)
+    return { accountUuid: facts.accountUuid ?? undefined, organizationUuid: facts.organizationUuid ?? undefined }
+  }
+
   const sessionPullOn = (): boolean => {
     const switched = env("SESSION_PULL")
     if (switched !== undefined) return switched !== "0" && switched.toLowerCase() !== "false"
     return loadSettings().sessionPull !== false
   }
+  /** The Meridians a moved session may be pulled from, as HTTPS origins. */
+  const sessionPullPeers = (): readonly string[] => {
+    const listed = env("SESSION_PULL_PEERS")
+    if (listed !== undefined) return listed.split(",").map(peer => peer.trim()).filter(Boolean)
+    return loadSettings().sessionPullPeers ?? []
+  }
+  /**
+   * Whether this Meridian both serves and pulls moved sessions now: switched
+   * on, holding the fleet's secret and a list of peers. A proxy moves a warm
+   * session between two Meridians only when both say so.
+   */
+  const sessionTransferReady = (): boolean => {
+    if (!sessionPullOn() || sessionPullPeers().length === 0) return false
+    try { return readSessionTransferSecrets() !== undefined } catch { return false }
+  }
+  const sessionBundleSource = finalConfig.sessionBundleSource ?? httpSessionBundleSource({
+    peers: sessionPullPeers,
+    secret: () => readSessionTransferSecrets()?.current,
+  })
 
   /**
    * A conversation that moved here from the Meridian `x-meridian-session-from`
@@ -1375,8 +1408,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const sessionId = input.sessionId
     if (!sessionPullOn()) return replay("off")
-    const source = finalConfig.sessionBundleSource
-    if (!source) return replay("no-source")
     if (input.adapterName !== "opencode" || !isClientSessionId(sessionId)) return replay("no-session")
     if (input.sideCall) return replay("side-call")
     if (input.rootSessionId !== undefined && input.rootSessionId !== sessionId) return replay("subagent")
@@ -1388,22 +1419,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     for (const id of input.accounts) {
       if (lookupSharedSessionResult(mappingKeyOn(id, sessionId)).status !== "missing") return replay("local-mapping")
     }
-    let answer: unknown
+    let answer: Uint8Array | undefined
     try {
-      answer = await source(input.from, sessionId, AbortSignal.timeout(SESSION_PULL_TIMEOUT_MS))
+      answer = await sessionBundleSource(input.from, sessionId, AbortSignal.timeout(SESSION_PULL_TIMEOUT_MS))
     } catch (error) {
+      if (error instanceof SessionPullRefusal) return replay(error.reason)
       const name = error instanceof Error ? error.name : ""
       return replay(name === "TimeoutError" || name === "AbortError" ? "peer-slow" : "peer-failed")
     }
     if (answer === undefined) return replay("peer-refused")
-    const bundle = parseSessionBundle(answer)
+    const bundle = decodeSessionBundle(answer)
     if (!bundle) return replay("bundle-invalid")
-    const records = organizationNames()
     const checked = checkSessionBundle(bundle, {
       sessionId,
-      identityOf: id => input.accounts.includes(id)
-        ? { accountUuid: records[id]?.accountUuid ?? undefined, organizationUuid: records[id]?.organizationUuid ?? undefined }
-        : null,
+      identityOf: id => input.accounts.includes(id) ? accountIdentityOf(id) : null,
       messages: input.messages,
     })
     if (!checked.ok) return replay(checked.reason)
@@ -15655,7 +15684,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ROUTING_STRATEGY_CAPABILITY, RENEWAL_WAIT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, "pushed-access-resets-v1", ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ROUTING_STRATEGY_CAPABILITY, RENEWAL_WAIT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, "pushed-access-resets-v1", ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : []), ...(sessionTransferReady() ? [SESSION_TRANSFER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -16864,6 +16893,28 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   })
   app.get("/profiles/access-tokens", tokenRoutes.export)
   app.post("/profiles/injected-tokens", tokenRoutes.replace)
+
+  // A conversation's bundle for the Meridian it moved to (sessionTransferRoute.ts).
+  app.get(`${SESSION_TRANSFER_PATH}/:sessionId`, sessionTransferRoute({
+    enabled: sessionPullOn,
+    secrets: () => readSessionTransferSecrets(),
+    log: claudeLog,
+    // The conversation lives on elsewhere now: this Meridian stops keeping its cache warm.
+    served: sessionId => { for (const key of cacheKeepalive.keysForSession(sessionId)) cacheKeepalive.forget(key) },
+    sources: () => {
+      const profileIds = getEffectiveProfiles(finalConfig.profiles).map(profile => profile.id)
+      return {
+        accounts: profileIds.length > 0 ? profileIds : ["default"],
+        mappingKey: mappingKeyOn,
+        lookup: key => {
+          const found = lookupSharedSessionResult(key)
+          return found.status === "found" && found.generation ? { session: found.session, generation: found.generation } : undefined
+        },
+        identityOf: accountIdentityOf,
+        answering: sessionId => processSessionTurns.isActive(`session:${sessionId}`),
+      }
+    },
+  }))
 
   const claudeProfileStore = (resolved: ResolvedProfile) => resolved.type === "claude-max"
     ? createPlatformCredentialStore(resolved.env.CLAUDE_CONFIG_DIR ? { claudeConfigDir: resolved.env.CLAUDE_CONFIG_DIR } : undefined)

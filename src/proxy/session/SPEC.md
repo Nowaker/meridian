@@ -165,8 +165,9 @@ nothing of it, `pullMovedSession` (server.ts) fetches its bundle
 (`sessionTransfer.ts`): the transcript, the mapping without local paths, and
 the account by profile id and identity. It is checked before anything is
 written: the same client session, an account served here under the same
-identity and usable now, and a request that continues the stored history
-(`verifyLineage`). That account then leads the request's candidates, and its
+identity (an account or organization UUID known on both sides and equal, none
+differing; a profile name alone proves nothing) and usable now, and a request
+that continues the stored history (`verifyLineage`). That account then leads the request's candidates, and its
 attempt writes the transcript through a temporary file where its Claude Code
 reads it (`claudeProjectDirName`, Claude Code's own naming), never over a
 transcript of this Meridian's own the bundle does not extend, and publishes
@@ -176,7 +177,12 @@ included, replays as before; the request line names it with `pull=`.
 
 The exporting side (`exportSessionBundle`) refuses while a turn of the session
 runs there, when its mapping changed while the transcript was read, and when
-the transcript ends mid-line, so a bundle is never half a turn.
+the transcript ends mid-line, so a bundle is never half a turn. On the wire
+the bundle is one JSON line followed by the transcript's bytes as they are on
+disk, so neither side encodes or parses the transcript on the event loop.
+The route and the HTTP source are `sessionTransferRoute.ts`, the fleet secret
+`sessionTransferSecret.ts`; serving a bundle stops that session's cache
+keepalive here.
 
 Not covered yet: a conversation returning to a Meridian that still holds a
 route or mapping of it replays, since installing there must also move the
