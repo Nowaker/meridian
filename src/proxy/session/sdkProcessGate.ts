@@ -17,7 +17,7 @@ import {
   captureProcessIncarnationAsync,
   type ProcessIncarnation,
 } from "./processIncarnation"
-import { posixGateScript, sendPosixGateAccessToken, spawnPosixGateWrapper } from "./sdkPosixGate"
+import { armPosixGate, posixGateScript, sendPosixGateAccessToken, spawnPosixGateWrapper } from "./sdkPosixGate"
 
 export interface SdkProcessGate {
   readonly executor: ProcessIncarnation
@@ -177,6 +177,7 @@ export async function createSdkProcessGate(
   const cancelPath = join(root, `${token}.cancel`)
   const child = spawnGateWrapper(gatePath, cancelPath)
   const recoverableAfterCrash = process.platform !== "win32"
+  const readiness = recoverableAfterCrash ? armPosixGate(child) : undefined
   const killOwned = (signal: NodeJS.Signals): void => {
     if (process.platform === "win32") {
       try {
@@ -187,6 +188,7 @@ export async function createSdkProcessGate(
       }
       return
     }
+    readiness?.cancel()
     if (child.exitCode === null) child.kill(signal)
   }
   child.stderr?.on("data", (chunk: Buffer | string) => {
@@ -245,7 +247,9 @@ export async function createSdkProcessGate(
       // wrapper waiting.
       const publish = () => publishGate(gatePath, gateContents(options, privateOAuthAccessToken !== undefined))
       publication = (privateOAuthAccessToken === undefined ? publish()
-        : sendPosixGateAccessToken(child, privateOAuthAccessToken).then(publish)).catch((error: unknown) => {
+        : sendPosixGateAccessToken(child, privateOAuthAccessToken).then(publish)).then(() => {
+        readiness?.signalReady()
+      }).catch((error: unknown) => {
         if (privateOAuthAccessToken === undefined) console.error("[sdkProcessGate] gate publication failed:", error)
         else console.error("[sdkProcessGate] managed credential gate publication failed")
         killOwned("SIGKILL")
@@ -258,6 +262,7 @@ export async function createSdkProcessGate(
       recoverableAfterCrash,
       spawnClaudeCodeProcess,
       async closeAndJoin(timeoutMs = 7_000): Promise<boolean> {
+        readiness?.cancel()
         const deadline = performance.now() + Math.max(0, timeoutMs)
         const remaining = (): number => Math.max(0, deadline - performance.now())
         // Exit status alone does not join the captured pipes. Only the exact

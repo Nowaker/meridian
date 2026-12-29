@@ -451,6 +451,8 @@ nothing; only an OS crash or power loss can, and that ends their writers too.
 Each fsync used to cost ~250 ms of journal wait on a loaded Linux host, about
 two a second for the lifecycle lock alone.
 
+On POSIX, the SDK wrapper blocks on descriptor 4 rather than polling for the gate file. Meridian sends `go` only after attaching the exact writer incarnation, delivering any private token on descriptor 3, and atomically renaming the complete gate file. The wrapper closes descriptor 4 before sourcing the file and execs the CLI in the same PID. EOF without the marker (including when Meridian dies) or an invalid marker exits 75 without running the file. Meridian closes the pending pipe without a marker after 60 seconds, on cancellation or teardown, and never signals a gate whose deadline has passed even if publication completes later. Cleanup still joins both the child and publication. Windows retains its existing file-based wrapper.
+
 A power loss can leave the lifecycle lock linked to an inode whose data never
 reached the disk, so its owner cannot be parsed. A live holder never leaves
 one: it writes the candidate completely before linking it. Stale recovery

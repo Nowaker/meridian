@@ -23,32 +23,48 @@ export function posixGateScript(options: SpawnOptions, hasPrivateAccessToken: bo
   ].filter((line): line is string => line !== undefined).join("\n")
 }
 
-/**
- * The wrapper waits up to 60 s for its gate file, then exits 75. It looks
- * every 10 ms for the first half second, where a gate normally appears, and
- * every 100 ms after that, so a full wait costs 645 wake-ups rather than
- * 6,000. The wait is counted in hundredths of a second.
- */
 export function spawnPosixGateWrapper(gatePath: string): ChildProcess {
   const wrapper = String.raw`
-gate=$1
-waited=0
-while [ ! -r "$gate" ]; do
-  [ "$waited" -ge 6000 ] && exit 75
-  if [ "$waited" -lt 50 ]; then
-    sleep 0.01
-    waited=$((waited + 1))
-  else
-    sleep 0.1
-    waited=$((waited + 10))
-  fi
-done
-. "$gate"
+IFS= read -r ready <&4 && [ "$ready" = go ] || exit 75
+exec 4<&-
+[ -r "$1" ] || exit 75
+. "$1"
 exit $?
 `
   return spawn("/bin/sh", ["-c", wrapper, "meridian-sdk-gate", gatePath], {
-    stdio: ["pipe", "pipe", "pipe", "pipe"], windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"], windowsHide: true,
   })
+}
+
+export function armPosixGate(child: ChildProcess) {
+  const pipe = child.stdio[4]
+  if (!(pipe instanceof Writable)) throw new Error("SDK gate readiness pipe is unavailable")
+  const timeoutMs = 60_000
+  const deadline = performance.now() + timeoutMs
+  let pending = true
+  const cancel = (): void => {
+    pending = false
+    clearTimeout(timer)
+    pipe.destroy()
+  }
+  const timer = setTimeout(cancel, timeoutMs)
+  timer.unref?.()
+  child.on("error", cancel)
+  child.once("exit", cancel)
+  pipe.on("error", cancel)
+  return {
+    cancel,
+    signalReady(): void {
+      if (!pending) return
+      if (performance.now() >= deadline) {
+        cancel()
+        return
+      }
+      pending = false
+      clearTimeout(timer)
+      pipe.end("go\n")
+    },
+  }
 }
 
 export async function sendPosixGateAccessToken(child: ChildProcess, token: string): Promise<void> {
