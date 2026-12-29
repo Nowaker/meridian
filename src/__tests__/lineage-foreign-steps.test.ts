@@ -200,17 +200,17 @@ describe("a conversation returning to Claude over HTTP (opencode adapter)", () =
     })
   }
 
-  it("does not publish a streamed turn whose calls reached the client only after the stream, with nothing pending", async () => {
+  it("publishes a streamed turn whose calls reached the client only after the stream with those calls pending", async () => {
     // Calls captured but never streamed are sent to the client at the end of
-    // the stream. Without an early stop the session holds none pending, so
-    // its mapping must go, as for any tool turn without one.
+    // the stream. The session holds exactly those pending, so the next turn
+    // resumes at the call instead of replaying.
     const key = `captured-only-${crypto.randomUUID()}`
     scripts = [forwardedToolTurn("s1", "read", { path: "s1" })]
     const response = await request(key, [user("HEAD_MARKER start")], { stream: true, tools: [READ_TOOL] })
 
     expect(response.status).toBe(200)
     expect(await response.text()).toContain('"tool_use"')
-    expect(lookupSharedSession(key)).toBeUndefined()
+    expect(lookupSharedSession(key)?.passthroughToolCallIds).toEqual(["s1"])
   })
 
   it("resumes the turn after a foreign-steps replay", async () => {

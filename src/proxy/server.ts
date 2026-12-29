@@ -11962,6 +11962,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               // A live PTY E2E proved assistant/deny iterator messages may be
               // yielded before their durable transcript records are committed, so a tool turn
               // also requires both a valid assistant checkpoint and SDK result.
+              // The in-stream check reads only the streamed calls, so a turn
+              // with a call that reaches the client only after the stream (a
+              // turn with no stream events, or a call captured but never
+              // streamed) never completed its early stop. Once the turn has
+              // ended, the calls the client is shown are the streamed and the
+              // captured ones: when those are exactly the expected calls, the
+              // checkpoint holds them, as for a streamed tool turn. A turn
+              // whose calls were all streamed keeps the in-stream rule.
+              if (
+                earlyStopEnabled && !earlyStopFired && sawCanonicalResult &&
+                capturedToolUses.some(tu => !streamedToolUseIds.has(tu.id)) &&
+                trackerCoversStreamedCalls(earlyStop, new Set([...streamedToolUseIds, ...capturedToolUses.map(tu => tu.id)])) &&
+                shouldEarlyStop(earlyStop)
+              ) {
+                freezeEarlyStopCheckpoint()
+              }
               if (currentSessionId && !isIndependentSession && !sawDuplicateToolUse) {
                 // Calls captured but never streamed reach the client after the
                 // stream (unseenToolUses), so they make a tool turn as well.
