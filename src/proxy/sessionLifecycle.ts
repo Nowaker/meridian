@@ -100,11 +100,6 @@ const DEFAULT_UNARMED_LEASE_TTL_MS = 11 * 60_000
 const DEFAULT_RETRY_BASE_MS = 5_000
 const DEFAULT_RETRY_MAX_MS = 60 * 60_000
 const DEFAULT_DELETE_TIMEOUT_MS = 30_000
-// Deletions started together. Each one costs three lifecycle transactions
-// (claim, executor handshake, verdict); under request load the lifecycle lock
-// is saturated and every transaction waits in its FIFO, so one deletion at a
-// time fell below the rate resumes create superseded forks. A batch shares one
-// claim and one verdict transaction and runs its children side by side.
 const DELETION_BATCH_SIZE = 8
 // How long a deletion child waits for its gate beyond its own budget. The
 // parent opens the gate only after its executor handshake commits, and that
@@ -916,7 +911,7 @@ async function releaseFencedMappings<B extends { isConversationActive: (conversa
  * SDK API, after retrying deferred lease releases that would otherwise fence them.
  *
  * Claims are taken in batches of DELETION_BATCH_SIZE: one transaction claims a
- * batch, its children run side by side, and one transaction records their
+ * batch, each config root uses one SDK child, and one transaction records their
  * verdicts. The run deadline only stops the next claim. A deletion already
  * claimed gets its whole budget, because truncating it to the run's remainder
  * doomed the last claim of nearly every sweep on a loaded host: its child gave
@@ -959,13 +954,23 @@ export async function runGc(
 
     // Shutdown may begin while the batch runs: each settled deletion re-reads
     // the allowance, and the whole batch counts toward the lowered one.
-    const outcomes = await Promise.all(batch.map(async (candidate) => {
-      const outcome = await deleteClaimed(candidate, deletionTimeout, options)
+    const groups = new Map<string, TranscriptResource[]>()
+    for (const candidate of batch) {
+      const key = options.deleter ? candidate.key : candidate.locator.configDir
+      const group = groups.get(key)
+      if (group) group.push(candidate)
+      else groups.set(key, [candidate])
+    }
+    const outcomes = (await Promise.all([...groups.values()].map(async ([first, ...rest]) => {
+      if (!first) return []
+      const verdicts = rest.length
+        ? await deleteClaimedBatch([first, ...rest], deletionTimeout, options)
+        : [{ candidate: first, outcome: await deleteClaimed(first, deletionTimeout, options) }]
       lowerLimit(countedBefore)
-      return outcome
-    }))
+      return verdicts
+    }))).flat()
     const verdicts: DeletionVerdict[] = []
-    for (const [index, outcome] of outcomes.entries()) {
+    for (const { candidate, outcome } of outcomes) {
       if (outcome === "still-running") {
         // The SDK has no deletion fencing token. Keep the resource permanently
         // deleting until an operator proves the old deleter is gone; retrying
@@ -974,7 +979,7 @@ export async function runGc(
         deletionStillRunning = true
         continue
       }
-      verdicts.push({ candidate: batch[index]!, outcome })
+      verdicts.push({ candidate, outcome })
     }
     await finishDeletions(verdicts, options)
     for (const { outcome } of verdicts) {
@@ -1013,12 +1018,12 @@ async function deleteClaimed(
         candidate.deletionToken!,
         timeoutMs,
         (executor, processGroupId) => attachDeletionExecutor(
-          candidate.key,
-          candidate.deletionToken!,
-          executor,
-          processGroupId,
+          [candidate],
+          { executor, processGroupId },
           options,
-        ),
+        ).then((armed) => {
+          if (!armed.length) throw new SessionLifecycleError(`deletion lease for ${candidate.key} was lost before executor handshake`)
+        }),
         options,
       )
     }
@@ -1079,22 +1084,24 @@ function resourceIsDue(resource: TranscriptResource, pins: PinIndex, now: number
 }
 
 async function attachDeletionExecutor(
-  key: string,
-  deletionToken: string,
-  executor: ProcessIncarnation,
-  processGroupId: number,
+  candidates: readonly TranscriptResource[],
+  fence: { readonly executor: ProcessIncarnation; readonly processGroupId: number },
   options: SessionLifecycleOptions,
-): Promise<void> {
-  await withSidecarLock(options, async (paths) => {
+): Promise<TranscriptResource[]> {
+  return withSidecarLock(options, async (paths) => {
     const sidecar = await readSidecar(paths)
-    const resource = sidecar.resources[key]
-    if (!resource || resource.state !== "deleting" || resource.deletionToken !== deletionToken) {
-      throw new SessionLifecycleError(`deletion lease for ${key} was lost before executor handshake`)
+    const armed: TranscriptResource[] = []
+    for (const candidate of candidates) {
+      const resource = sidecar.resources[candidate.key]
+      if (resource?.state !== "deleting" || !candidate.deletionToken
+        || resource.deletionToken !== candidate.deletionToken || resource.generation !== candidate.generation) continue
+      resource.deletionExecutor = fence.executor
+      resource.deletionProcessGroupId = fence.processGroupId
+      resource.updatedAt = nowMs(options)
+      armed.push(candidate)
     }
-    resource.deletionExecutor = executor
-    resource.deletionProcessGroupId = processGroupId
-    resource.updatedAt = nowMs(options)
-    await writeSidecar(paths, sidecar)
+    if (armed.length) await writeSidecar(paths, sidecar)
+    return armed
   })
 }
 
@@ -1110,7 +1117,8 @@ async function finishDeletions(
     const lost: string[] = []
     for (const { candidate, outcome } of verdicts) {
       const resource = sidecar.resources[candidate.key]
-      if (!resource || resource.state !== "deleting" || resource.deletionToken !== candidate.deletionToken) {
+      if (!resource || resource.state !== "deleting" || resource.deletionToken !== candidate.deletionToken
+        || resource.generation !== candidate.generation) {
         lost.push(candidate.key)
         continue
       }
@@ -1275,14 +1283,29 @@ async function deleteWithSdkChild(
   attachExecutor: (executor: ProcessIncarnation, processGroupId: number) => Promise<void>,
   options: SessionLifecycleOptions,
 ): Promise<void> {
-  const sdkUrl = options.sdkModuleUrl ?? import.meta.resolve("@anthropic-ai/claude-agent-sdk")
-  const gateDirectory = join(getStoreDir(options), "deletion-gates")
-  await mkdir(gateDirectory, { recursive: true, mode: 0o700 })
-  const gatePath = join(gateDirectory, `${deletionToken}.go`)
-  await unlink(gatePath).catch((error) => {
-    if (!hasCode(error, "ENOENT")) throw error
-  })
-  const script = `
+  const status = await runGatedDeletionChild({
+    configDir: locator.configDir,
+    gateToken: deletionToken,
+    script: `${DELETION_CHILD_SCRIPT}
+const verdict = await deleteTranscript(process.env.MERIDIAN_GC_SESSION_ID,
+  process.env.MERIDIAN_GC_PROJECT_DIR, process.env.MERIDIAN_GC_ABSENT_PHRASE);
+if (verdict === "not-found") process.exit(${SESSION_GC_NOT_FOUND_EXIT_CODE});
+`,
+    env: {
+      MERIDIAN_GC_SESSION_ID: locator.sessionId,
+      MERIDIAN_GC_ABSENT_PHRASE: sessionAbsentPhrase(locator.sessionId),
+      MERIDIAN_GC_PROJECT_DIR: locator.projectDir ?? "",
+    },
+    attachExecutor,
+  }, timeoutMs, options)
+  if (status === SESSION_GC_NOT_FOUND_EXIT_CODE) {
+    throw new TranscriptAlreadyAbsentError(
+      `session deletion child reported transcript ${locator.sessionId} already absent`,
+    )
+  }
+}
+
+const DELETION_CHILD_SCRIPT = `
 const { existsSync } = await import("node:fs");
 const { setTimeout: wait } = await import("node:timers/promises");
 const gateDeadline = Date.now() + Number(process.env.MERIDIAN_GC_GATE_TIMEOUT_MS);
@@ -1291,41 +1314,130 @@ while (!existsSync(process.env.MERIDIAN_GC_GATE_PATH)) {
   await wait(10);
 }
 const sdk = await import(process.env.MERIDIAN_GC_SDK_URL);
-const sessionId = process.env.MERIDIAN_GC_SESSION_ID;
-const options = process.env.MERIDIAN_GC_PROJECT_DIR
-  ? { dir: process.env.MERIDIAN_GC_PROJECT_DIR }
-  : undefined;
 // Only the SDK's session-specific verdict means "already absent". A generic
 // "not found" can be the SDK or the child itself failing to load, and must stay
 // a retryable failure rather than tombstone a transcript still on disk.
-const absent = (message) => message.includes(process.env.MERIDIAN_GC_ABSENT_PHRASE);
-try {
-  await sdk.deleteSession(sessionId, options);
-} catch (error) {
-  const message = error instanceof Error ? error.message : String(error);
-  if (!message.includes("not found")) throw error;
-  if (options) {
-    try {
-      await sdk.deleteSession(sessionId);
-      process.exit(0); // The dir-less retry deleted it: a deletion, not an absence.
-    } catch (fallbackError) {
-      const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
-      if (!absent(fallbackMessage)) throw fallbackError;
-      process.exit(${SESSION_GC_NOT_FOUND_EXIT_CODE});
+const messageOf = (error) => error instanceof Error ? error.message : String(error);
+async function deleteTranscript(sessionId, projectDir, absentPhrase) {
+  try {
+    await sdk.deleteSession(sessionId, projectDir ? { dir: projectDir } : undefined);
+  } catch (error) {
+    const message = messageOf(error);
+    if (!message.includes("not found")) throw error;
+    if (projectDir) {
+      try {
+        await sdk.deleteSession(sessionId);
+        return "deleted";
+      } catch (fallbackError) {
+        if (!messageOf(fallbackError).includes(absentPhrase)) throw fallbackError;
+        return "not-found";
+      }
     }
+    if (!message.includes(absentPhrase)) throw error;
+    return "not-found";
   }
-  if (!absent(message)) throw error;
-  process.exit(${SESSION_GC_NOT_FOUND_EXIT_CODE});
+  return "deleted";
 }
 `
-  const child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", script], {
+
+async function deleteClaimedBatch(
+  candidates: readonly [TranscriptResource, ...TranscriptResource[]],
+  timeoutMs: number,
+  options: SessionLifecycleOptions,
+): Promise<Array<{ candidate: TranscriptResource; outcome: DeletionOutcome }>> {
+  const gateToken = randomUUID()
+  const prefix = `${gateToken}:`
+  const expected = new Set(candidates.map(candidate => candidate.deletionToken))
+  const verdicts = new Map<string, DeletionVerdict["outcome"]>()
+  let partial: string | undefined = ""
+  const collect = (chunk: string): void => {
+    const lines = chunk.split("\n")
+    const tail = lines.pop() ?? ""
+    for (const fragment of lines) {
+      const line = partial === undefined ? "" : partial + fragment
+      partial = ""
+      if (line.length > 8_192 || !line.startsWith(prefix)) continue
+      let frame: unknown
+      try { frame = JSON.parse(line.slice(prefix.length)) }
+      catch (error) {
+        if (error instanceof SyntaxError) continue
+        throw error
+      }
+      if (!isRecord(frame) || typeof frame.token !== "string"
+        || !expected.has(frame.token) || verdicts.has(frame.token)) continue
+      if (frame.status === "deleted" || frame.status === "not-found") verdicts.set(frame.token, frame.status)
+      else if (frame.status === "failed" && typeof frame.error === "string") {
+        verdicts.set(frame.token, { failure: new Error(frame.error) })
+      }
+    }
+    partial = partial !== undefined && partial.length + tail.length <= 8_192 ? partial + tail : undefined
+  }
+  let failure: unknown = new SessionLifecycleError("session deletion child returned no verdict for this claim")
+  try {
+    await runGatedDeletionChild({
+      configDir: candidates[0].locator.configDir,
+      gateToken,
+      script: `${DELETION_CHILD_SCRIPT}
+process.stdin.setEncoding("utf8");
+let payload = "";
+for await (const chunk of process.stdin) payload += chunk;
+await Promise.all(JSON.parse(payload).map(async ({ token, sessionId, projectDir, absentPhrase }) => {
+  let verdict;
+  try { verdict = { status: await deleteTranscript(sessionId, projectDir, absentPhrase) }; }
+  catch (error) { verdict = { status: "failed", error: messageOf(error).slice(0, 1000) }; }
+  process.stdout.write("\\n" + ${JSON.stringify(prefix)} + JSON.stringify({ token, ...verdict }) + "\\n");
+}));
+`,
+      attachExecutor: async (executor, processGroupId) => {
+        const armed = await attachDeletionExecutor(candidates, { executor, processGroupId }, options)
+        if (!armed.length) throw new SessionLifecycleError("all deletion leases were lost before executor handshake")
+        return JSON.stringify(armed.map(candidate => ({
+          token: candidate.deletionToken,
+          sessionId: candidate.locator.sessionId,
+          projectDir: candidate.locator.projectDir,
+          absentPhrase: sessionAbsentPhrase(candidate.locator.sessionId),
+        })))
+      },
+      collect,
+    }, timeoutMs, options)
+  } catch (error) {
+    if (error instanceof DeletionStillRunningError) {
+      return candidates.map(candidate => ({ candidate, outcome: "still-running" }))
+    }
+    failure = error
+  }
+  return candidates.map(candidate => ({
+    candidate, outcome: verdicts.get(candidate.deletionToken ?? "") ?? { failure },
+  }))
+}
+
+interface GatedDeletionChild {
+  readonly configDir: string
+  readonly gateToken: string
+  readonly script: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly attachExecutor: (executor: ProcessIncarnation, processGroupId: number) => Promise<string | void>
+  readonly collect?: (chunk: string) => void
+}
+
+async function runGatedDeletionChild(
+  execution: GatedDeletionChild,
+  timeoutMs: number,
+  options: SessionLifecycleOptions,
+): Promise<number> {
+  const sdkUrl = options.sdkModuleUrl ?? import.meta.resolve("@anthropic-ai/claude-agent-sdk")
+  const gateDirectory = join(getStoreDir(options), "deletion-gates")
+  await mkdir(gateDirectory, { recursive: true, mode: 0o700 })
+  const gatePath = join(gateDirectory, `${execution.gateToken}.go`)
+  await unlink(gatePath).catch((error) => {
+    if (!hasCode(error, "ENOENT")) throw error
+  })
+  const child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", execution.script], {
     env: {
       ...process.env,
-      CLAUDE_CONFIG_DIR: locator.configDir,
+      ...execution.env,
+      CLAUDE_CONFIG_DIR: execution.configDir,
       MERIDIAN_GC_SDK_URL: sdkUrl,
-      MERIDIAN_GC_SESSION_ID: locator.sessionId,
-      MERIDIAN_GC_ABSENT_PHRASE: sessionAbsentPhrase(locator.sessionId),
-      MERIDIAN_GC_PROJECT_DIR: locator.projectDir ?? "",
       MERIDIAN_GC_GATE_PATH: gatePath,
       // The child counts its gate deadline from its own start, but the parent
       // only opens the gate after capturing the child's incarnation — a
@@ -1335,16 +1447,19 @@ try {
       // loaded Windows host.
       MERIDIAN_GC_GATE_TIMEOUT_MS: String(timeoutMs + processIncarnationProbeBudgetMs() + DELETION_GATE_ADMISSION_MS),
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [execution.collect ? "pipe" : "ignore", "pipe", "pipe"],
     windowsHide: true,
     detached: process.platform !== "win32",
   })
   let output = ""
   const collect = (chunk: Buffer | string): void => {
-    if (output.length < 64 * 1024) output += chunk.toString()
+    if (output.length < 64 * 1024) output += chunk.toString().slice(0, 64 * 1024 - output.length)
   }
   child.stdout?.on("data", collect)
   child.stderr?.on("data", collect)
+  if (execution.collect) child.stdout?.setEncoding("utf8").on("data", execution.collect)
+  child.stdin?.on("error", collect)
+  const closed = execution.collect ? new Promise<void>(resolveClose => child.once("close", resolveClose)) : undefined
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null } | { error: Error }>((resolveExit) => {
     child.once("error", (error) => resolveExit({ error }))
     child.once("exit", (code, signal) => resolveExit({ code, signal }))
@@ -1377,7 +1492,7 @@ try {
     }
     const executor = captureProcessIncarnation(processGroupId)
     if (!executor) throw new Error("cannot capture session deletion executor incarnation")
-    await attachExecutor(executor, processGroupId)
+    const payload = await execution.attachExecutor(executor, processGroupId)
     // Not fsynced: only the live child polls for it, and an OS crash ends it.
     const gateHandle = await open(gatePath, "wx", 0o600)
     try {
@@ -1385,10 +1500,10 @@ try {
     } finally {
       await gateHandle.close()
     }
+    if (payload !== undefined) child.stdin?.end(payload)
 
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        killDeletionTree()
         reject(new Error("session deletion process group timed out and was killed"))
       }, timeoutMs)
       timer.unref?.()
@@ -1406,20 +1521,22 @@ try {
       ? true
       : await waitForProcessGroupEmpty(processGroupId, joinTimeoutMs)
     if (!joined) {
-      throw new DeletionStillRunningError("session deletion process group remains active")
+      throw new Error("session deletion process group remains active after leader exit")
     }
-    if (status.code === SESSION_GC_NOT_FOUND_EXIT_CODE) {
-      throw new TranscriptAlreadyAbsentError(
-        `session deletion child reported transcript ${locator.sessionId} already absent`,
-      )
-    }
-    if (status.code !== 0) {
+    if (status.code !== 0 && (execution.collect || status.code !== SESSION_GC_NOT_FOUND_EXIT_CODE)) {
       throw new Error(`session deletion child exited ${status.code ?? status.signal}: ${clipChildOutput(output)}`)
     }
+    return status.code
   } finally {
     if (timer) clearTimeout(timer)
+    child.stdin?.destroy()
+    let killFailure: Error | undefined
     if (!joined && processGroupId) {
-      killDeletionTree()
+      try { killDeletionTree() }
+      catch (error) {
+        if (!(error instanceof Error)) throw error
+        killFailure = error
+      }
       const [leaderExited, groupEmpty] = await Promise.all([
         waitForDeletionExit(exited, joinTimeoutMs),
         // win32: the leader's ChildProcess handle is the only reuse-proof
@@ -1431,13 +1548,17 @@ try {
       joined = leaderExited && groupEmpty
       unjoined = !joined
     }
+    if (closed && !await waitForDeletionExit(closed, joinTimeoutMs)) {
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+    }
     await unlink(gatePath).catch((error) => {
       if (!hasCode(error, "ENOENT")) {
         console.error("[sessionLifecycle] deletion gate cleanup failed:", errorMessage(error))
       }
     })
     if (unjoined) {
-      throw new DeletionStillRunningError("session deletion process group remains unjoined")
+      throw new DeletionStillRunningError("session deletion process group remains unjoined", { cause: killFailure })
     }
   }
 }

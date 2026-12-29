@@ -517,7 +517,13 @@ A mapping pins its conversation's transcripts until it is removed, and nothing r
 
 ## SQLite reconcile and batched deletion
 
-This fork keeps the lifecycle journal in `sessions.db` and never installs upstream's SQLite bookkeeping backend: `sessionDeletionRuntime` refuses every deleting member, `deleteBatchWithSdkChild` included. The section below records upstream's design (#1682) so the modules it describes stay coherent when merged.
+This fork keeps the lifecycle journal in `sessions.db` and never installs upstream's optional SQLite bookkeeping backend: `sessionDeletionRuntime` refuses every deleting member, `deleteBatchWithSdkChild` included. The fork batches in `runGc` instead:
+
+- The existing claim cap (eight at a time), pin and writer-lease checks, shutdown allowance, and run deadline are unchanged. Each claim wave groups SDK deletions by exact config root; roots run independently. The project directory is still passed per transcript, including the supported dir-less retry. Singletons and custom deleters keep their individual paths. No sweep waits to collect more work.
+- The shared child waits behind one gate. Under the lifecycle write lock, the parent compares each claim's token and generation and records the child's exact incarnation and process group for the matching rows. Only those rows are sent over stdin, after the executor commit and gate opening. A stale claim never reaches the SDK. Crash recovery still requires a dead executor and, on POSIX, an empty process group, or a dead owner before the executor handshake.
+- A root's SDK calls start together under the existing deletion timeout. The child reports one framed outcome per token, separate from clipped diagnostics. Once the child is joined, a timeout or crash keeps the completed outcomes: deleted and session-specific absence tombstone; explicit errors and missing outcomes return to retirement with backoff. The parent drains the verdict pipe independently of leader exit. If the child or its process group cannot be joined, its claims remain fenced rather than treating a receipt as proof that the executor can no longer delete. The final settlement checks each claim again and commits valid sibling outcomes even if a claim was lost.
+
+The section below records upstream's design (#1682) so the modules it describes stay coherent when merged.
 
 - **Clean pinned-page skipping** (`bookkeeping/lifecycleReconcileSql.ts`). Both
   `rescue` and `retire` passes query SQLite for candidate keys only (`PAGE_SIZE`
