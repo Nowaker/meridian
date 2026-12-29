@@ -309,6 +309,10 @@ import { AutomaticStrategy, chatGptStrategy, chosenStrategy, describeStrategy, p
 import { parseRenewalWaitMinutes, RENEWAL_WAIT_CAPABILITY, RENEWAL_WAIT_DEFAULT_MINUTES, RENEWAL_WAIT_MAX_MINUTES, RenewalWaits, type ClosedHome } from "./renewalWait"
 import { describePlacement, identifyPlacement, OUTLOOK_VALID_MS, SESSION_OUTLOOK_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
 import { SPEND_HISTORY_MS, type AdmissionWindow, type Outlook } from "./sessionAdmission"
+import {
+  SESSION_FROM_HEADER, SESSION_PULL_TIMEOUT_MS, checkSessionBundle, isClientSessionId, parseSessionBundle,
+  removeTranscriptFile, transcriptPath, writeTranscriptFile, type SessionBundle,
+} from "./sessionTransfer"
 import { organizationNames, organizationNeedsRefresh, organizationRecordCurrent, organizationLookupEnabled, refreshOrganizationNameSoon, refreshOrganizationNow, type OrganizationRecord } from "./organizationName"
 import { findDuplicateProfiles, type IdentifiedProfile } from "./duplicateProfiles"
 import { ProfileFactsRefresh } from "./profileFactsRefresh"
@@ -459,6 +463,7 @@ import {
   lookupSharedSessionResult,
   lookupPriorityAssignmentResult,
   lookupPriorityRecoveryState,
+  storeSharedSession,
   claimPriorityAttempt,
   releasePriorityAttempt,
   blockPriorityAttempt,
@@ -615,6 +620,12 @@ interface RequestMeta {
   sessionTurnLease?: SessionTurnLease
   /** Durable revisions observed before cross-process turn acquisition. */
   sharedSessionRevisionsAtArrival?: Record<string, string | null>
+  /**
+   * A session that moved here from another Meridian (sessionTransfer.ts): its
+   * pulled bundle until the attempt on its account installs it, and what came
+   * of the move, for the request log line (`pull=`).
+   */
+  sessionPull?: { bundle?: SessionBundle; outcome: string }
   /** Verified before queueing so attestation freshness cannot expire while waiting. */
   routingTurnIdentity?: {
     readonly kind: "human"
@@ -1329,6 +1340,78 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** A conversation's copy on an account is kept under the client's key scoped to that account. */
   const mappingKeyOn = (profileId: string, sessionId: string): string =>
     profileId !== "default" ? `${profileId}:${sessionId}` : sessionId
+
+  const sessionPullOn = (): boolean => {
+    const switched = env("SESSION_PULL")
+    if (switched !== undefined) return switched !== "0" && switched.toLowerCase() !== "false"
+    return loadSettings().sessionPull !== false
+  }
+
+  /**
+   * A conversation that moved here from the Meridian `x-meridian-session-from`
+   * names, with nothing of it on this one: fetch its bundle and check it
+   * against the request, so the attempt on its account installs it and
+   * resumes (sessionTransfer.ts). Returns that account, or undefined, and the
+   * request replays as before. Any failure, including a slow peer, is a
+   * replay: the pull never fails a request that would work without it.
+   */
+  async function pullMovedSession(input: {
+    readonly from: string | undefined
+    readonly adapterName: string
+    readonly sessionId: string | undefined
+    readonly rootSessionId: string | undefined
+    readonly sideCall: boolean
+    readonly accounts: readonly string[]
+    readonly usable: (profileId: string) => boolean
+    readonly messages: Array<{ role: string; content: any }>
+    readonly requestMeta: RequestMeta
+  }): Promise<string | undefined> {
+    if (!input.from) return undefined
+    const started = Date.now()
+    const replay = (reason: string): undefined => {
+      input.requestMeta.sessionPull = { outcome: `replay:${reason}` }
+      claudeLog("session.pull", { outcome: "replay", reason, ms: Date.now() - started })
+      return undefined
+    }
+    const sessionId = input.sessionId
+    if (!sessionPullOn()) return replay("off")
+    const source = finalConfig.sessionBundleSource
+    if (!source) return replay("no-source")
+    if (input.adapterName !== "opencode" || !isClientSessionId(sessionId)) return replay("no-session")
+    if (input.sideCall) return replay("side-call")
+    if (input.rootSessionId !== undefined && input.rootSessionId !== sessionId) return replay("subagent")
+    // Only a conversation this Meridian holds nothing of: no route and no
+    // mapping on any account. The request holds the session's turn lease, so
+    // no other turn of it runs here.
+    const route = lookupPriorityAssignmentResult(`${input.adapterName}:${sessionId}`)
+    if (route.status !== "missing" || route.attempt !== undefined) return replay("local-route")
+    for (const id of input.accounts) {
+      if (lookupSharedSessionResult(mappingKeyOn(id, sessionId)).status !== "missing") return replay("local-mapping")
+    }
+    let answer: unknown
+    try {
+      answer = await source(input.from, sessionId, AbortSignal.timeout(SESSION_PULL_TIMEOUT_MS))
+    } catch (error) {
+      const name = error instanceof Error ? error.name : ""
+      return replay(name === "TimeoutError" || name === "AbortError" ? "peer-slow" : "peer-failed")
+    }
+    if (answer === undefined) return replay("peer-refused")
+    const bundle = parseSessionBundle(answer)
+    if (!bundle) return replay("bundle-invalid")
+    const records = organizationNames()
+    const checked = checkSessionBundle(bundle, {
+      sessionId,
+      identityOf: id => input.accounts.includes(id)
+        ? { accountUuid: records[id]?.accountUuid ?? undefined, organizationUuid: records[id]?.organizationUuid ?? undefined }
+        : null,
+      messages: input.messages,
+    })
+    if (!checked.ok) return replay(checked.reason)
+    if (!input.usable(bundle.account.profileId)) return replay("account-unavailable")
+    input.requestMeta.sessionPull = { bundle, outcome: "pulled" }
+    claudeLog("session.pull", { outcome: "pulled", profileId: bundle.account.profileId, ms: Date.now() - started })
+    return bundle.account.profileId
+  }
 
   const SESSION_TURN_MAX_HOLD_MS = envInt("SESSION_TURN_MAX_HOLD_MS", 600_000)
   const sessionTurnMaxTotalMs = Math.max(SESSION_TURN_MAX_HOLD_MS, envInt("SESSION_TURN_MAX_TOTAL_MS", 1_800_000))
@@ -5073,6 +5156,54 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         durableTail = run.catch(() => undefined)
         return run
       }
+      /**
+       * Install a pulled session (sessionTransfer.ts) under this account's key:
+       * its transcript where this Meridian's Claude Code reads it, then its
+       * mapping, published with the transcript's lifecycle record in one step
+       * like a mapping that predates those records. Returns `resumed`, or the
+       * reason the request replays instead.
+       */
+      const installPulledSession = async (bundle: SessionBundle, key: string, locator: TranscriptLocator): Promise<string> => {
+        const existing = lookupSharedSessionResult(key)
+        if (existing.status !== "missing" || !existing.generation) return "replay:local-mapping"
+        const path = transcriptPath(locator)
+        if (!path) return "replay:path"
+        const written = writeTranscriptFile(path, bundle.transcript)
+        if (written === "local-newer" || written === "unwritable") return `replay:${written}`
+        const mapping = bundle.mapping
+        let stored: StoredSessionGeneration | false = false
+        try {
+          stored = await inDurableOrder(() => attachPinnedTranscript(locator, () => {
+            assertDurableWritesAllowed()
+            return storeSharedSession(
+              key,
+              mapping.claudeSessionId,
+              mapping.messageCount,
+              mapping.lineageHash,
+              mapping.messageHashes,
+              mapping.sdkMessageUuids,
+              undefined,
+              mapping.messageBlockHashes,
+              mapping.passthroughToolCallAssistantUuid ?? null,
+              mapping.passthroughToolCallIds ?? null,
+              locator,
+              undefined,
+              existing.generation,
+              null,
+              mapping.resumeContextHash ?? null,
+              mapping.instructionSections ?? null,
+              assertDurableWritesAllowed,
+            )
+          }, admissionLifecycleOptions))
+        } catch (error) {
+          claudeLog("session.pull_install_failed", { error: error instanceof Error ? error.message : String(error) })
+        }
+        if (!stored) {
+          if (written === "created") removeTranscriptFile(path)
+          return "replay:store"
+        }
+        return "resumed"
+      }
       const inspectMappingLookup = (key: string) =>
         admitSessionStoreWrite(() => lookupSharedSessionResult(key), sessionGcOptions)
       const describeMappingMismatchSafe = async (
@@ -6315,6 +6446,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               lineageMessages,
               assignmentCwd,
             )
+            // A conversation that moved here resumes on the account it ran on.
+            const pulledHome = await pullMovedSession({
+              from: c.req.header(SESSION_FROM_HEADER),
+              adapterName: adapter.name,
+              sessionId: adapterSessionId,
+              rootSessionId,
+              sideCall: requestMeta.auxiliaryRequest === true || cyberRoute !== undefined,
+              accounts: effectivePool.map(p => p.id),
+              usable: id => order.includes(id) && !passedOver(id),
+              messages: lineageMessages,
+              requestMeta,
+            })
             const preferred = order[0]
             if (preferred !== undefined) {
               const trustedTurn = requestMeta.routingTurnIdentity
@@ -6417,6 +6560,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 }
               } else if (sessionKey && !cyberRoute) {
                 assignment = priorityAssignments.get(sessionKey)
+              }
+              // Pulled only when this Meridian had no route of it, so nothing
+              // above chose an account for it.
+              if (pulledHome !== undefined && assignment === undefined) {
+                assignment = { profileId: pulledHome, requestId: undefined }
               }
 
               const shouldPromote = assignment !== undefined
@@ -6555,7 +6703,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     limits: !loanerTier && !requireCvp,
                   }, requestMeta.requestId)
                 }
-                const home = nextHome(new Set())
+                // A pulled session's account was checked usable when it was pulled.
+                const home = pulledHome ?? nextHome(new Set())
                 if (home !== undefined) return dispatch(tried => tried.size === 0 ? home : nextHome(tried))
               }
               let candidates: string[]
@@ -6579,6 +6728,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       ...order.filter(id => extraUsage.lastResort.has(id) && !unavailable(id)),
                     ]
                 if (candidates.length === 0) candidates = [order[0]!]
+                // The active account leads ordinary work, but a pulled session
+                // resumes only on the account it ran on.
+                if (pulledHome !== undefined && candidates.includes(pulledHome)) {
+                  candidates = [pulledHome, ...candidates.filter(id => id !== pulledHome)]
+                }
               } else {
                 const pick = choosePriorityProfile(order, passedOver)
                 const first = retainOnlyProfile
@@ -7368,6 +7522,18 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const isIndependentSession = independentCause !== undefined
         // Once per process: the operator cannot see this in success metrics.
         if (independentCause === "headerless-tool-result") warnHeaderlessToolLoopOnce(adapter.name)
+        // A session pulled for this account (pullMovedSession) is installed
+        // before the lookup, which then resumes it like any other.
+        const pulled = requestMeta.sessionPull?.bundle
+        if (pulled && profile.id !== pulled.account.profileId) {
+          // Kept for a later attempt on the bundle's account, if one comes.
+          requestMeta.sessionPull = { bundle: pulled, outcome: "replay:other-account" }
+        } else if (pulled && durableMappingKey && durableMappingKey === profileSessionId && !isIndependentSession
+          && agentSessionId === pulled.sessionId) {
+          const outcome = await installPulledSession(pulled, durableMappingKey, transcriptLocator(pulled.mapping.claudeSessionId))
+          requestMeta.sessionPull = { outcome }
+          claudeLog("session.pull_install", { outcome })
+        }
         const durableMappingAtTurn = durableMappingKey
           ? lookupSharedSessionResult(durableMappingKey)
           : { status: "missing" as const }
@@ -7951,7 +8117,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const msgCount = Array.isArray(body.messages) ? body.messages.length : 0
         const toolCount = body.tools?.length ?? 0
         const sdkSnapshot = sdkSemaphore.snapshot
-        const requestLogLine = `${requestMeta.requestId} adapter=${adapter.name}${requestSource ? ` source=${requestSource}` : ""}${profile.id !== "default" ? ` profile=${profile.id}${routingMode === "sticky" ? "(sticky)" : options.forcedProfileId ? "(priority)" : ""}` : ""} model=${model} stream=${stream} tools=${toolCount} lineage=${lineageType} session=${resumeSessionId?.slice(0, 8) || "new"}${isUndo && undoRollbackUuid ? ` rollback=${undoRollbackUuid.slice(0, 8)}` : ""}${divergedReason ? ` diverged=${divergedReason}` : ""}${auxiliaryFork ? (isResume ? ` auxiliary=fork${auxiliaryForkShape ? `:${auxiliaryForkShape}` : ""}` : ` auxiliary=replay:${auxiliaryRefusal}`) : ""}${executionReplayReason ? ` replay=${executionReplayReason.replaceAll("_", "-")}` : ""}${agentMode ? ` agent=${agentMode}` : ""} sdkActive=${sdkSnapshot.active}/${sdkSnapshot.limit} sdkQueued=${sdkSnapshot.queued} sessionWait=${requestMeta.sessionQueueWaitMs}ms msgCount=${msgCount}`
+        const requestLogLine = `${requestMeta.requestId} adapter=${adapter.name}${requestSource ? ` source=${requestSource}` : ""}${profile.id !== "default" ? ` profile=${profile.id}${routingMode === "sticky" ? "(sticky)" : options.forcedProfileId ? "(priority)" : ""}` : ""} model=${model} stream=${stream} tools=${toolCount} lineage=${lineageType} session=${resumeSessionId?.slice(0, 8) || "new"}${isUndo && undoRollbackUuid ? ` rollback=${undoRollbackUuid.slice(0, 8)}` : ""}${divergedReason ? ` diverged=${divergedReason}` : ""}${auxiliaryFork ? (isResume ? ` auxiliary=fork${auxiliaryForkShape ? `:${auxiliaryForkShape}` : ""}` : ` auxiliary=replay:${auxiliaryRefusal}`) : ""}${executionReplayReason ? ` replay=${executionReplayReason.replaceAll("_", "-")}` : ""}${requestMeta.sessionPull ? ` pull=${requestMeta.sessionPull.outcome}` : ""}${agentMode ? ` agent=${agentMode}` : ""} sdkActive=${sdkSnapshot.active}/${sdkSnapshot.limit} sdkQueued=${sdkSnapshot.queued} sessionWait=${requestMeta.sessionQueueWaitMs}ms msgCount=${msgCount}`
         plog(`[PROXY] ${requestLogLine} msgs=${msgSummary}`)
         diagnosticLog.session(`${requestLogLine}`, requestMeta.requestId)
 

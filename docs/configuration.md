@@ -53,6 +53,7 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 | `MERIDIAN_ROUTING` | — | `active` | Session-to-profile routing: `active` (all traffic to the active profile), `sticky` ([sticky session routing](profiles.md#sticky-session-routing)), or `priority` ([priority failover](profiles.md#priority-failover-routing)) |
 | `MERIDIAN_PROFILE_ORDER` | — | *(config order)* | Priority-mode pool order, comma-separated, highest priority first (e.g. `work,personal`). Also editable at `/settings`. |
 | `MERIDIAN_SESSION_PLACEMENT` | `CLAUDE_PROXY_SESSION_PLACEMENT` | unset | `active+priority` routing: `1` makes every session keep an account of its own, `0` makes every session follow the active profile, whatever `routingStrategy` says, see [a home account per session](profiles.md#a-home-account-per-session). Overrides `sessionPlacement` in the settings JSON. |
+| `MERIDIAN_SESSION_PULL` | | on | `0` turns off resuming a session that moved here from another Meridian, see [a session that moved from another Meridian](#a-session-that-moved-from-another-meridian). Overrides `sessionPull` in the settings JSON. |
 | `MERIDIAN_RENEWAL_WAIT_MINUTES` | `CLAUDE_PROXY_RENEWAL_WAIT_MINUTES` | `10` | The longest a session waits for its own account's five hours to renew instead of moving, in minutes from 0 (never) to 20, see [a home account per session](profiles.md#a-home-account-per-session). |
 | `MERIDIAN_PRIORITY_FAILBACK` | — | `new-conversation` | Priority failback policy: `new-conversation` (current behavior) or `next-user-turn`. Environment value overrides `priorityFailback` in the settings JSON. Applies only to priority routing and the turn metadata signed by the OpenCode plugin and the Pi extension; other adapters retain `new-conversation` behavior. |
 | `MERIDIAN_CLAUDE_EXTRA_USAGE` | — | `reserve` | Pool routing: when an account drawing paid Extra Usage may take work. `reserve` only once no account has plan allowance left, `never` stop routing to it once it is seen drawing Extra Usage (`429` when no other account can take the work; not a spend cap, since the first paid turn and retain-only work still run there), `immediately` in normal order. Overrides `claudeExtraUsage` in the settings JSON. See [priority failover](profiles.md#priority-failover-routing). |
@@ -1347,6 +1348,34 @@ line reads `session=new`. One value applies, in this order:
 `headerless-tool-result` also prints a one-time warning at the first
 occurrence, because it is a property of how the client is wired rather than of
 a single turn.
+
+### A session that moved from another Meridian
+
+A proxy in front of several Meridians that moves a conversation from one to
+another names the one it ran on last in `x-meridian-session-from`. When this
+Meridian holds nothing of that conversation (no route and no mapping on any
+account) and routes with `active+priority` or `priority`, it fetches the
+conversation's bundle from there within 2 seconds: Claude Code's transcript,
+the session mapping and the account it ran on, by profile id and identity,
+never a login. If the request continues that history and this Meridian serves
+the same account, the transcript is installed for that account and the turn
+resumes there, so the prompt cache of that account reads the whole history
+instead of the conversation being written again. Anything else replays as
+before. The request line says what happened with `pull=`:
+
+| `pull=` | Meaning |
+|---|---|
+| `resumed` | The bundle was installed and the turn resumed it |
+| `replay:off` | `sessionPull` is false, or `MERIDIAN_SESSION_PULL=0` |
+| `replay:no-source` | This Meridian has no way to reach the other one |
+| `replay:no-session`, `replay:side-call`, `replay:subagent` | Not a conversation's own turn with a valid session id |
+| `replay:local-route`, `replay:local-mapping` | This Meridian already holds the conversation |
+| `replay:peer-slow`, `replay:peer-failed`, `replay:peer-refused` | The other Meridian took longer than 2 seconds, failed, or does not hold the conversation (or is answering a turn of it) |
+| `replay:bundle-invalid` | Its answer was not a bundle |
+| `replay:session-mismatch`, `replay:lineage` | The bundle is of another session, or this request does not continue its history |
+| `replay:account-missing`, `replay:account-differs`, `replay:account-unavailable` | This Meridian does not serve that account, serves another account under its name, or cannot use it now |
+| `replay:other-account` | The turn ran on another account after the bundle's account refused it |
+| `replay:path`, `replay:local-newer`, `replay:unwritable`, `replay:store` | The transcript could not be put where Claude Code reads it, this Meridian has a transcript of its own the bundle lacks, or the mapping could not be published |
 
 ### Stopping a turn
 
