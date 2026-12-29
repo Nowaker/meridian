@@ -333,6 +333,10 @@ reclaim, not through a second `releaseOwned`: a bare release racing a
 same-process reclaim could move a successor's live lock between its check and
 its rename, breaking mutual exclusion.
 
+## Session turn watchdog
+
+Keyed Claude turns arm a watchdog before local FIFO and cross-process lease acquisition. Both waits retain the configured hold budget and the cross-process acquire timeout is still derived from it. Once SDK messages arrive, real upstream progress extends the silence deadline, never the hard total deadline. Transport pings do not count. Non-stream turns may request SDK partial events for this purpose without forwarding the additional events to stage accounting or response assembly. A timeout aborts the request but leaves lease release to normal cleanup or fence recovery. Transcript GC grace and unarmed lease TTL continue to follow the silence budget, not the hard cap: a running SDK child protects its source and target with active transcript leases, while a read-only auxiliary fork pins its source locally and can replay fresh if it disappears. The cleanup backlog follows the resolved retirement grace, deletion cap, and sweep interval.
+
 ## Session turn fence recovery
 
 When a resumed or published turn fails mandatory durable cleanup — a failed

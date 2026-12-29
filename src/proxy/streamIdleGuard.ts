@@ -55,7 +55,7 @@ const realClock: IdleGuardClock = {
   clearTimeout: (handle) => clearTimeout(handle),
 }
 
-function isSdkStreamPing(value: unknown): boolean {
+export function isSdkStreamPing(value: unknown): boolean {
   return typeof value === "object" && value !== null
     && "type" in value && value.type === "stream_event"
     && "event" in value && typeof value.event === "object" && value.event !== null

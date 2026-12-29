@@ -27,6 +27,7 @@ let maxActiveQueries = 0
 let queryCalls = 0
 let controls: AttemptControl[] = []
 let heldAttempts: readonly ReturnType<typeof deferredAttempt>[] | undefined
+let watchdogPulses: readonly ReturnType<typeof deferredAttempt>[] = []
 let capturedParams: Array<{ prompt?: unknown; options?: { resume?: string; resumeSessionAt?: string; sessionId?: string; env?: Record<string, string> } }> = []
 let rateLimitWorkQueries = false
 let loggedEvents: Array<{ event: string; fields?: Record<string, unknown> }> = []
@@ -40,7 +41,7 @@ function deferredAttempt(): AttemptControl & { wait: Promise<void>; markStarted:
 }
 
 installSdkMock(() => ({
-  query: (params: { options?: { resume?: string; sessionId?: string; env?: Record<string, string> } }) => {
+  query: (params: { options?: { resume?: string; sessionId?: string; env?: Record<string, string>; includePartialMessages?: boolean } }) => {
     capturedParams.push(params)
     queryCalls++
     const held = heldAttempts?.[queryCalls - 1]
@@ -57,6 +58,11 @@ installSdkMock(() => ({
           throw new Error("429 rate limit reached for this account")
         }
         yield { ...messageStart(), session_id: sessionId }
+        for (const pulse of watchdogPulses) {
+          await pulse.wait
+          if (params.options?.includePartialMessages) yield { ...textDelta(0, "progress"), session_id: sessionId }
+          pulse.markStarted()
+        }
         await control.wait
         yield { ...textBlockStart(0), session_id: sessionId }
         yield { ...textDelta(0, "ok"), session_id: sessionId }
@@ -1485,6 +1491,68 @@ describe("SDK and Session concurrency coordination", () => {
     expect((await secondP).status).toBe(200)
     expect(queryCalls).toBe(2)
   })
+
+  for (const { stream, silent } of [{ stream: false, silent: false }, { stream: true, silent: false }, { stream: true, silent: true }]) {
+    it(`enforces the watchdog after ${silent ? "silence" : "sustained progress"} (stream=${stream})`, async () => {
+      const holdMs = 60_138
+      process.env.MERIDIAN_SESSION_TURN_MAX_HOLD_MS = String(holdMs)
+      const previousCap = process.env.MERIDIAN_SESSION_TURN_MAX_TOTAL_MS
+      process.env.MERIDIAN_SESSION_TURN_MAX_TOTAL_MS = String(holdMs * 2)
+      const pulses = [deferredAttempt(), deferredAttempt()] as const
+      watchdogPulses = pulses
+      const timers = spyOn(globalThis, "setTimeout")
+      const now = spyOn(Date, "now")
+      const initialClock = Date.now()
+      now.mockReturnValue(initialClock)
+      const aborts = () => loggedEvents.filter(event => event.event === "session.turn_watchdog_abort")
+      let seenTimers = 0
+      const fire = (elapsed: number) => {
+        now.mockReturnValue(initialClock + elapsed)
+        const index = timers.mock.calls.findIndex(([, delay], index) => index >= seenTimers && (delay === holdMs || delay === holdMs - 137 || delay === 137))
+        const call = timers.mock.calls[index]
+        const result = timers.mock.results[index]
+        if (!call || result?.type !== "return") throw new Error("No watchdog callback captured")
+        seenTimers = index + 1
+        Reflect.apply(clearTimeout, globalThis, [result.value])
+        call[0]()
+      }
+      let requestPromise: Promise<Response> | undefined
+      let responseBody: Promise<string> | undefined
+      try {
+        const app = createProxyServer({ port: 0, host: "127.0.0.1", silent: true }).app
+        requestPromise = Promise.resolve(app.fetch(request([{ role: "user", content: "one" }], "watchdog-progress", stream)))
+        if (stream) responseBody = requestPromise.then(response => response.text())
+        const control = await waitForControl(0)
+        if (silent) {
+          fire(holdMs)
+          expect(aborts().map(event => event.fields?.reason)).toEqual(["upstream silence or lock wait"])
+          return
+        }
+        now.mockReturnValue(initialClock + holdMs - 137)
+        pulses[0].release()
+        await pulses[0].started
+        fire(holdMs)
+        expect(aborts()).toHaveLength(0)
+        now.mockReturnValue(initialClock + holdMs * 2 - 274)
+        pulses[1].release()
+        await pulses[1].started
+        fire(holdMs * 2 - 137)
+        expect(aborts()).toHaveLength(0)
+        fire(holdMs * 2)
+        expect(aborts().map(event => event.fields?.reason)).toEqual(["maximum total time"])
+        control.release()
+      } finally {
+        for (const pulse of pulses) pulse.release()
+        for (const control of controls) control.release()
+        await Promise.allSettled([requestPromise, responseBody])
+        watchdogPulses = []
+        now.mockRestore()
+        timers.mockRestore()
+        if (previousCap === undefined) delete process.env.MERIDIAN_SESSION_TURN_MAX_TOTAL_MS
+        else process.env.MERIDIAN_SESSION_TURN_MAX_TOTAL_MS = previousCap
+      }
+    })
+  }
 
   it("aborts a wedged turn without releasing its fencing lease early", async () => {
     process.env.MERIDIAN_MAX_CONCURRENT = "2"

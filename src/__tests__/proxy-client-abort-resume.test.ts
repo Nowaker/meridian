@@ -611,7 +611,12 @@ describe("stops Meridian decides on still replay", () => {
       expect(watchdogs).toHaveLength(2)
       const interruptedWatchdog = watchdogs.at(-1)
       if (!interruptedWatchdog) throw new Error("The interrupted turn did not arm a watchdog")
-      interruptedWatchdog.fire()
+      const clock = spyOn(Date, "now").mockReturnValue(Date.now() + holdMs)
+      try {
+        interruptedWatchdog.fire()
+      } finally {
+        clock.mockRestore()
+      }
       while (!(await reader.read()).done) { /* the watchdog ends the stream */ }
 
       const [opening, interrupted] = calls

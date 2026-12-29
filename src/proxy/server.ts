@@ -66,7 +66,7 @@ import { configPath } from "../configDir"
 import { refuseClaudeOnLiveLogin } from "../liveState"
 import { query } from "@anthropic-ai/claude-agent-sdk"
 import { rateLimitStore } from "./rateLimitStore"
-import { guardUpstreamIdle, UpstreamIdleError, type LateIdleDeadline } from "./streamIdleGuard"
+import { guardUpstreamIdle, isSdkStreamPing, UpstreamIdleError, type LateIdleDeadline } from "./streamIdleGuard"
 import { IdleStallCeilingError, IdleStallTracker, idleStallRequestKey } from "./idleStallCeiling"
 import { resolveSessionGcLimits } from "./sessionGcLimits"
 import { isClientStop, linkRequestAbort, type RequestAbortLink } from "./requestAbort"
@@ -624,6 +624,7 @@ interface RequestMeta {
   admissionAdapter?: ReturnType<typeof detectAdapter>
   /** Retain the session lease and schedule recovery when mandatory durable cleanup fails. */
   retainSessionTurnFence?: (record: SessionTurnFenceRecord) => void
+  noteSessionTurnProgress?: () => void
   /** Who the request belongs to for account placement, which keeps count while it is off as well. */
   placement?: PlacementIdentity
   /** This request as the exclusion lists see it, for asking them again later. */
@@ -1320,14 +1321,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const mappingKeyOn = (profileId: string, sessionId: string): string =>
     profileId !== "default" ? `${profileId}:${sessionId}` : sessionId
 
-  // Hard ceiling on how long one turn may hold its session lease. The lease is
-  // released when the request finishes, which for a stream means when the body
-  // completes — so any path that leaves that promise unsettled would wedge the
-  // session for the lifetime of the process. On timeout the session degrades to
-  // pre-coordination behavior (concurrent turns, possibly a replay), which is
-  // recoverable; a permanent deadlock is not. Read per instance (like the busy
-  // retry delay above) so tests don't have to wait out the real ceiling.
   const SESSION_TURN_MAX_HOLD_MS = envInt("SESSION_TURN_MAX_HOLD_MS", 600_000)
+  const sessionTurnMaxTotalMs = Math.max(SESSION_TURN_MAX_HOLD_MS, envInt("SESSION_TURN_MAX_TOTAL_MS", 1_800_000))
   // The in-memory coordinator prevents overlap only inside this process. Most
   // Meridian deployments run one proxy per terminal, so the same OpenCode
   // session must also be serialized through the shared session directory.
@@ -2244,6 +2239,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const stageClock = currentStageClock()
     const common = {
       stageClock, loanerDispatchAllowed: requestMeta.loanerDispatchAllowed,
+      noteSessionTurnProgress: requestMeta.noteSessionTurnProgress,
       onOwnTool: requestMeta.runsOwnTools ? () => { requestMeta.ownToolRan = true } : undefined,
     }
     // A debug capture never hands the child a real credential.
@@ -2311,7 +2307,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly nativeStore?: CredentialStore; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock; readonly loanerDispatchAllowed?: () => boolean; readonly onOwnTool?: () => void } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore }; readonly nativeStore?: CredentialStore; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock; readonly loanerDispatchAllowed?: () => boolean; readonly onOwnTool?: () => void; readonly noteSessionTurnProgress?: () => void } = {},
   ) {
     // Explicit, not read from AsyncLocalStorage: a keepalive beat's timer
     // inherits the context of the turn that scheduled it.
@@ -2422,7 +2418,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         clock.info("meridian-info.loop-lag", load.maxLagMs, describeLoadWindow(load, "lock"))
       }
       stages.begin()
-      sdkQuery = query(params)
+      const watchdogOnlyPartials = custody.noteSessionTurnProgress !== undefined && params.options?.includePartialMessages !== true
+      sdkQuery = query(watchdogOnlyPartials ? { ...params, options: { ...params.options, includePartialMessages: true } } : params)
       if (custody.observeUpstream === false) {
         yield* sdkQuery
         return
@@ -2436,6 +2433,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         claudeReachability,
         { includePartialMessages: params.options?.includePartialMessages === true },
       )) {
+        if ((message.type === "stream_event" && !isSdkStreamPing(message))
+          || message.type === "assistant" || message.type === "user" || message.type === "result") {
+          custody.noteSessionTurnProgress?.()
+        }
+        // Non-stream callers must still see the original event sequence.
+        if (watchdogOnlyPartials && message.type === "stream_event") continue
         stages.observe(message)
         if (capture && custody.debugCapture && capture.answered() === 0) {
           const rewritten = rewriteLocalRefusal(message, custody.debugCapture, params.options?.includePartialMessages === true)
@@ -13934,6 +13937,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     let turnKey: string | undefined
     const pendingTurnFences: SessionTurnFenceRecord[] = []
     let leaseWatchdog: ReturnType<typeof setTimeout> | undefined
+    let noteSessionTurnProgress: RequestMeta["noteSessionTurnProgress"]
     const finishHttpEntry = () => {
       owner.entry?.end()
       c.req.raw.signal.removeEventListener("abort", finishHttpEntry)
@@ -14184,21 +14188,32 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           [...arrivalProfileIds],
         )
         try {
-          // Bound both lock acquisition and SDK ownership with the same
-          // shutdown/hold signal. Starting this only after acquisition leaves
-          // local waiters impossible to drain.
-          leaseWatchdog = setTimeout(() => {
-            claudeLog("session.turn_watchdog_abort", { requestId, heldMs: SESSION_TURN_MAX_HOLD_MS })
-            plog(`[PROXY] ${requestId} session turn exceeded ${SESSION_TURN_MAX_HOLD_MS}ms — aborting without releasing its fencing lease`)
+          const watchdogStartedAt = Date.now()
+          const totalDeadline = watchdogStartedAt + sessionTurnMaxTotalMs
+          let lastProgressAt = watchdogStartedAt
+          const checkWatchdog = () => {
+            const now = Date.now()
+            const remaining = Math.min(totalDeadline, lastProgressAt + SESSION_TURN_MAX_HOLD_MS) - now
+            if (remaining > 0) {
+              leaseWatchdog = setTimeout(checkWatchdog, Math.min(remaining, 2_147_483_647))
+              leaseWatchdog.unref?.()
+              return
+            }
+            if (requestAbortLink.controller.signal.aborted) return
+            const reason = now >= totalDeadline ? "maximum total time" : "upstream silence or lock wait"
+            claudeLog("session.turn_watchdog_abort", { requestId, heldMs: now - watchdogStartedAt, reason })
+            plog(`[PROXY] ${requestId} session turn exceeded its ${reason} budget — aborting without releasing its fencing lease`)
             requestAbortLink.setCause("session_watchdog")
-            turnWatchdogAbort.abort(new Error("Session turn exceeded its maximum hold time"))
-          }, SESSION_TURN_MAX_HOLD_MS)
+            turnWatchdogAbort.abort(new Error(`Session turn exceeded its ${reason} budget`))
+          }
+          leaseWatchdog = setTimeout(checkWatchdog, Math.min(SESSION_TURN_MAX_HOLD_MS, 2_147_483_647))
           leaseWatchdog.unref?.()
           const acquireSignal = AbortSignal.any([c.req.raw.signal, turnWatchdogAbort.signal])
           const leaveTurnQueue = inflightEntry.enterQueue()
           try {
             sessionTurnLease = await timeStage("meridian.queue", () => processSessionTurns.acquire(key, acquireSignal), "session")
             crossProcessTurnLease = await timeStage("meridian.lock.session-xproc", () => crossProcessSessionTurns.acquire(key, acquireSignal))
+            noteSessionTurnProgress = () => { lastProgressAt = Date.now() }
           } finally {
             leaveTurnQueue()
           }
@@ -14246,6 +14261,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         admissionAdapter: owner.reservation ? adapter : undefined,
         auxiliaryRequest,
         retainSessionTurnFence: (record) => { pendingTurnFences.push(record) },
+        noteSessionTurnProgress,
         cascadeSubtreeCancel,
         inflight: inflightEntry,
       }

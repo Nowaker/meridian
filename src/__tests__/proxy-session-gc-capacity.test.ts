@@ -38,6 +38,7 @@ const { registerLiveTranscript, readSessionGcSnapshot } = lifecycle
 const GC_SETTINGS = [
   "MERIDIAN_SESSION_GC_MAX_PENDING", "MERIDIAN_SESSION_GC_MAX_DELETES", "MERIDIAN_SESSION_GC_GRACE_MS",
   "MERIDIAN_SESSION_GC_INTERVAL_MS", "MERIDIAN_WORKDIR", "MERIDIAN_CONFIG_DIR",
+  "MERIDIAN_SESSION_TURN_MAX_HOLD_MS", "MERIDIAN_SESSION_TURN_MAX_TOTAL_MS",
 ]
 let root: string
 const savedEnv: Record<string, string | undefined> = {}
@@ -82,6 +83,32 @@ afterEach(() => {
 })
 
 describe("session GC capacity", () => {
+  it("makes a retired transcript due after the silence budget plus one minute, not the hard cap", async () => {
+    process.env.MERIDIAN_SESSION_TURN_MAX_HOLD_MS = "600000"
+    process.env.MERIDIAN_SESSION_TURN_MAX_TOTAL_MS = "3600000"
+    await registerLiveTranscript({ sessionId: crypto.randomUUID(), configDir: join(root, "profile") })
+    const runGc = lifecycle.runGc
+    let now = Date.now()
+    const sweep = spyOn(lifecycle, "runGc").mockImplementation((pins, options) => runGc(pins, {
+      ...options,
+      now: () => now,
+      deleter: async () => {},
+    }))
+    try {
+      const proxy = createProxyServer({ port: 0, host: "127.0.0.1" })
+      await proxy.sweepSessionGc?.()
+      expect(resourceStates()).toEqual(["retired"])
+      now += 659_999
+      await proxy.sweepSessionGc?.()
+      expect(resourceStates()).toEqual(["retired"])
+      now++
+      await proxy.sweepSessionGc?.()
+      expect(resourceStates()).toEqual(["deleted"])
+    } finally {
+      sweep.mockRestore()
+    }
+  })
+
   for (const [label, draining, configuredCap, expected] of [
     ["the default cap", false, undefined, 70],
     ["a lower configured cap", false, "8", 70],
