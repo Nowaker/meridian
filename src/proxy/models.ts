@@ -1365,7 +1365,7 @@ export async function readClaudeVersion(path: string, timeoutMs = CLAUDE_VERSION
 }
 
 /** The npm version a packaged binary was installed from, read from the package beside it. */
-function packagedVersion(binary: string): string | null {
+export function packagedVersion(binary: string): string | null {
   // The bundled binary sits in the package's bin/; a platform package's at its root.
   for (const pkgJson of [join(dirname(binary), "package.json"), join(dirname(binary), "..", "package.json")]) {
     const version = claudeCodePackageVersion(pkgJson)

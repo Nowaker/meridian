@@ -14,7 +14,7 @@ import { stopAfterForwardedBatch } from "./passthroughDenial"
 import { env, envInt } from "../env"
 import type { Effort } from "./effort"
 import { thinkingCompatibilityError } from "./haikuCompatibility"
-import { servedClaudeModel } from "./models"
+import { getResolvedClaudeExecutableInfo, packagedVersion, servedClaudeModel } from "./models"
 
 /**
  * Env defaults that quiet the subprocess's own outbound traffic.
@@ -700,6 +700,10 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
   // does not disable installed plugins, and their names are not client tools.
   // Keep client-provided instructions and explicit SDK settings/hooks instead.
   const sdkSettingSources = passthrough ? [] : (settingSources ?? [])
+  const resolvedExecutable = passthrough ? getResolvedClaudeExecutableInfo() : null
+  const suppressGitInstructions = resolvedExecutable?.path === claudeExecutable &&
+    (resolvedExecutable.source === "bundled" || resolvedExecutable.source === "platform-package") &&
+    packagedVersion(claudeExecutable) === "2.1.354"
   const resolvedModel = servedClaudeModel(model, ctx.envOverrides, cleanEnv)
   const thinkingError = thinkingCompatibilityError(resolvedModel, thinking)
   if (thinkingError) throw new Error(thinkingError)
@@ -851,6 +855,7 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
       env: {
         // First, so an operator-set value of any kind overrides it.
         ...QUIET_SUBPROCESS_ENV,
+        ...(suppressGitInstructions ? { CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1" } : {}),
         ...(targetsFirstPartyApi({ ...cleanEnv, ...ctx.envOverrides }) ? FINE_GRAINED_TOOL_STREAMING_ENV : {}),
         // Passthrough clients own filesystem context. The CLI otherwise parses
         // replayed Ruby @app/@config as file mentions and invents Bash listings.
