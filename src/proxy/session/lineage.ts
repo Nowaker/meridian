@@ -76,6 +76,8 @@ export interface SessionState {
   /** Exact SDK transcript roots for cross-process lifecycle retention. */
   currentTranscript?: { sessionId: string; configDir: string; projectDir?: string }
   previousTranscript?: { sessionId: string; configDir: string; projectDir?: string }
+  /** The client asked again for the reply this session ends with (sessionStore.ts). */
+  lastReplyReasked?: boolean
 }
 
 /**
@@ -694,6 +696,35 @@ function replyCallIds(content: unknown): string[] {
   return Array.isArray(content)
     ? content.flatMap(block => block?.type === "tool_use" && typeof block.id === "string" ? [block.id] : [])
     : []
+}
+
+/**
+ * Whether `message`, the client's right after what the session was asked, is
+ * the reply the session ends with. Tool ids identify it. A text reply is taken
+ * for it by position, which fails once the client asked for that reply again
+ * (`lastReplyReasked`): what it holds there may be the new one.
+ */
+export function holdsLastReply(session: SessionState, message: { role: string; content: unknown } | undefined): boolean {
+  if (message?.role !== "assistant") return false
+  const pending = session.passthroughToolCallIds ?? []
+  const calls = replyCallIds(message.content)
+  return calls.length === pending.length && pending.every(id => calls.includes(id))
+    && !(pending.length === 0 && session.lastReplyReasked)
+}
+
+/**
+ * Whether the session was published for exactly these messages, however the
+ * client groups its user messages now, so that sending them asks for its last
+ * reply again. Runs on every turn, so the whole history is compared only when
+ * its length or its last content block is the stored one's.
+ */
+export function asksForLastReply(session: SessionState, messages: Array<{ role: string; content: any }>): boolean {
+  if (messages.length === 0) return false
+  if (messages.length !== session.messageCount
+    && session.messageBlockHashes?.at(-1)?.at(-1) !== computeMessageBlockHashes(messages.slice(-1))[0]!.at(-1)) return false
+  // With a reply appended, such a request continues the session right there.
+  const answered = verifyLineage(session, [...messages, { role: "assistant", content: "" }])
+  return answered.type === "continuation" && answered.resumeFrom === messages.length
 }
 
 /**
