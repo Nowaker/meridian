@@ -25,6 +25,7 @@
  * `hooks` option; see ChatGptHooks.
  */
 import { randomUUID } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import { CACHE_KEEPALIVE_TIMEOUT_MS } from "../cacheKeepalive"
 import { meridianWarmAttribution, readClientAttribution } from "../clientIdentity"
 import { AssignmentStore, type ProfileExhaustion } from "../routing"
@@ -118,8 +119,8 @@ export interface ChatGptSeatRefusal {
   rateLimit: ChatGptRateLimit | null
   /** When the refused attempt started, so a refusal of a token since renewed can be told apart. */
   startedAt: number
-  /** The seat was benched already when it refused. */
-  whileBenched: boolean
+  /** A 429 that arrived while an earlier one benched the seat: it answers a request that was under way, and only extends the bench. */
+  repeatsBench: boolean
 }
 
 export interface ChatGptHooks {
@@ -367,6 +368,10 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
   const affinity = new AssignmentStore(MAX_CONVERSATIONS)
   const observed = new Map<string, ObservedSeatLimits>()
   const observedCredits = new Map<string, { credits: CodexCredits; at: number }>()
+  /** When each seat last said something that a usage reading begun before cannot answer for. */
+  const newestEvidenceAt = new Map<string, number>()
+  /** The end of the bench each seat's 429s put it on. */
+  const limitedUntil = new Map<string, number>()
   const reserveRefusedUntil = new Map<string, number>()
   const modelRefusedUntil = new Map<string, number>()
   const reserveKey = (seat: string, model: string | undefined) => `${seat}\u0000${model ?? ""}`
@@ -508,6 +513,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       quotaBenchedAt.delete(seat)
       observed.delete(seat)
       observedCredits.delete(seat)
+      newestEvidenceAt.delete(seat)
+      limitedUntil.delete(seat)
       lastServedOnCredits.delete(seat)
       exhaustion.forget(seat)
       for (const map of [reserveRefusedUntil, modelRefusedUntil]) {
@@ -800,8 +807,12 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           const sniffed = await sniffChatGptFailure(upstream)
           if (sniffed.sawOutput && clock) noteUpstreamFirstToken(clock)
           const rateLimit = chatGptRateLimitFromHeaders(upstream.headers)
-          if (rateLimit) observed.set(seat, { rateLimit, at: now() })
           const stated = chatGptCreditsFromHeaders(upstream.headers)
+          const repeatsBench = sniffed.failure?.kind === "rate_limited" && exhaustion.isExhausted(seat) && (limitedUntil.get(seat) ?? 0) > now()
+          const statesNews = (rateLimit !== null && !(repeatsBench && chatGptCooldownUntil(rateLimit, now()) !== null)) ||
+            (stated !== null && !(repeatsBench && isDeepStrictEqual(stated, observedCredits.get(seat)?.credits)))
+          if (statesNews) newestEvidenceAt.set(seat, now())
+          if (rateLimit) observed.set(seat, { rateLimit, at: now() })
           if (stated) observedCredits.set(seat, { credits: stated, at: now() })
           attempts.push({ seat, status: upstream.status, failure: sniffed.failure?.kind ?? null })
           const headersOut = forwardHeaders(upstream)
@@ -874,6 +885,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
           if (failureKind === "requires_reauth" && credential.account.injectedGeneration) {
             await source.rejectInjected?.(seat, credential.account.injectedGeneration)
+            // The same access may be pushed again.
+            newestEvidenceAt.set(seat, now())
             pushRefused.add(seat)
             reasons.add("requires_reauth")
             void sniffed.body.cancel().catch(() => undefined)
@@ -892,9 +905,10 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           }
 
           const refusal: ChatGptSeatRefusal = {
-            requestId, seat, kind: failureKind, status: upstream.status, whileBenched: exhaustion.isExhausted(seat),
+            requestId, seat, kind: failureKind, status: upstream.status, repeatsBench,
             until: bench(seat, failureKind, rateLimit), rateLimit, startedAt: authAttemptStartedAt,
           }
+          if (failureKind === "rate_limited") limitedUntil.set(seat, Math.max(refusal.until, repeatsBench ? limitedUntil.get(seat) ?? 0 : 0))
           refusals.push(refusal)
           if (onCredits) reserveRefusedUntil.set(reserveKey(seat, model), refusal.until)
           hooks?.onSeatRefused?.(refusal)
@@ -985,7 +999,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       if (refusalBinding && route.kind === "pool" && !inbound.signal.aborted) {
         const input: ChatGptRefusalInput = {
           binding: refusalBinding, poolKey: refusalPoolKey, excluded: route.excluded, listed: new Set(listed), reserveHeld, uncertainty,
-          newerSeatEvidence: (seat, at) => (observed.get(seat)?.at ?? 0) > at || (observedCredits.get(seat)?.at ?? 0) > at ||
+          newerSeatEvidence: (seat, at) => (newestEvidenceAt.get(seat) ?? 0) > at ||
             refusesModel(seat, model) || (reserveRefusedUntil.get(reserveKey(seat, model)) ?? 0) > now(),
         }
         const unsent = dispatched.size === 0 && queue.length === 0 && sittingOut.length === 0
