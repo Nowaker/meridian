@@ -71,8 +71,29 @@ export function toEpochMs(value: number | undefined): number | undefined {
   return value < MIN_EPOCH_MS ? Math.round(value * 1000) : value
 }
 
+/** One window as the CLI reads it from the response's anthropic-ratelimit-unified-* headers. */
+interface UnifiedWindow {
+  utilization?: number
+  resetsAt?: number
+  status?: string
+}
+
 interface ProviderRateLimitInfo extends Omit<SDKRateLimitInfo, "rateLimitType"> {
   rateLimitType?: SDKRateLimitInfo["rateLimitType"] | "seven_day_fable" | "seven_day_overage_included"
+  /**
+   * Every window the response named, with its utilization. Claude Code 2.1.354
+   * sends it beside the representative window and leaves that window's own
+   * `utilization` out when it refuses (a 429), so a spent window read only
+   * the top level reads as unknown. Not in the SDK's types.
+   */
+  unifiedWindows?: Record<string, UnifiedWindow | undefined>
+}
+
+/** The event's own utilization, or, when it states none, the one its window has in `unifiedWindows`. */
+function utilizationOf(info: ProviderRateLimitInfo): number | undefined {
+  if (typeof info.utilization === "number") return info.utilization
+  const stated = info.rateLimitType ? info.unifiedWindows?.[info.rateLimitType]?.utilization : undefined
+  return typeof stated === "number" && Number.isFinite(stated) ? stated : undefined
 }
 
 export interface RateLimitEntry extends ProviderRateLimitInfo {
@@ -106,8 +127,10 @@ class RateLimitStore {
     }
     // Normalize units here, at the single boundary where SDK data enters, so no
     // consumer has to remember that the SDK speaks seconds (#708).
+    const utilization = utilizationOf(info)
     const entry = {
       ...info,
+      ...(utilization === undefined ? {} : { utilization }),
       resetsAt: toEpochMs(info.resetsAt),
       overageResetsAt: toEpochMs(info.overageResetsAt),
       observedAt,

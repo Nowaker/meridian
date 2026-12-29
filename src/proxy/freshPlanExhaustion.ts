@@ -37,7 +37,8 @@ function freshExhaustion(buckets: readonly string[], { now, oauth, sdk }: PlanOb
       : sampled && oauth && !oauth.stale
         ? { at: oauth.fetchedAt, utilization: sampled.utilization, resetsAt: sampled.resetsAt }
         : undefined
-    return window && capacityObservationIsFresh(window.at, now) && window.utilization === 1 && typeof window.resetsAt === "number" &&
+    // At least 1: the provider reports a window gone slightly over as it is (1.02).
+    return window && capacityObservationIsFresh(window.at, now) && typeof window.utilization === "number" && window.utilization >= 1 && typeof window.resetsAt === "number" &&
       Number.isFinite(window.resetsAt) && window.resetsAt > now ? [window.resetsAt] : []
   })
   return resetTimes.length === 0 ? null : Math.max(...resetTimes)

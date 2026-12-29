@@ -213,3 +213,37 @@ describe("rateLimitStore", () => {
     expect(store.get("default", "five_hour")?.utilization).toBe(0.42)
   })
 })
+
+describe("a refusal's window utilization (Claude Code 2.1.354)", () => {
+  /** What the CLI emitted for a 429 naming a spent five-hour window (loopback API, 2026-12-29). */
+  const refusal = (fiveHour: number, now: number) => ({
+    status: "rejected" as const, resetsAt: Math.floor(now / 1000) + 3600, rateLimitType: "five_hour" as const,
+    overageStatus: "rejected" as const, overageDisabledReason: "org_level_disabled", isUsingOverage: false,
+    unifiedWindows: {
+      five_hour: { utilization: fiveHour, resetsAt: Math.floor(now / 1000) + 3600, status: fiveHour >= 1 ? "rejected" : "allowed" },
+      seven_day: { utilization: 0.4, resetsAt: Math.floor(now / 1000) + 90_000, status: "allowed" },
+    },
+  })
+
+  it("takes the window's utilization from unifiedWindows when the event states none", () => {
+    const store = new _RateLimitStoreForTests()
+    const now = Date.now()
+    expect(store.record(WORK, refusal(1, now) as never, now)?.utilization).toBe(1)
+    expect(store.record(WORK, { ...FIVE_HOUR, unifiedWindows: { five_hour: { utilization: 1 } } } as never, now)?.utilization).toBe(0.42)
+    expect(store.record(WORK, { status: "rejected", rateLimitType: "five_hour" }, now)?.utilization).toBeUndefined()
+  })
+
+  it("lets a refusal of a spent window attest it, and not a refusal whose window has room", async () => {
+    const { freshPlanExhaustion } = await import("../proxy/freshPlanExhaustion")
+    const now = Date.now()
+    const spent = new _RateLimitStoreForTests()
+    spent.record(WORK, refusal(1, now) as never, now)
+    expect(freshPlanExhaustion({ now, policy: "never", sdk: spent.getAll(WORK) })).toBe((Math.floor(now / 1000) + 3600) * 1000)
+    const over = new _RateLimitStoreForTests()
+    over.record(WORK, refusal(1.02, now) as never, now)
+    expect(freshPlanExhaustion({ now, policy: "never", sdk: over.getAll(WORK) })).toBe((Math.floor(now / 1000) + 3600) * 1000)
+    const throttled = new _RateLimitStoreForTests()
+    throttled.record(WORK, refusal(0.62, now) as never, now)
+    expect(freshPlanExhaustion({ now, policy: "never", sdk: throttled.getAll(WORK) })).toBeNull()
+  })
+})
