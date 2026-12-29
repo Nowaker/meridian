@@ -231,8 +231,8 @@ describe("cached and reasoning tokens are valued exactly once", () => {
 
   it("values a real gpt-5.6-sol turn once per token at its built-in list price", () => {
     const rates = resolveModelPricing("gpt-5.6-sol")!
-    expect(rates).toMatchObject({ inputPerMTok: 4, cacheReadPerMTok: 0.4, outputPerMTok: 20 })
-    const listPrice = (600 * 4 + 400 * 0.4 + 200 * 20) / 1e6
+    expect(rates).toMatchObject({ inputPerMTok: 5, cacheReadPerMTok: 0.5, outputPerMTok: 30 })
+    const listPrice = (600 * 5 + 400 * 0.5 + 200 * 30) / 1e6
     expect(chatGptCostUsd(usage, rates)).toBeCloseTo(listPrice, 12)
     const metric = { requestId: "r", timestamp: 0, model: "gpt-5.6-sol", requestModel: "gpt-5.6-sol", mode: "stream", isResume: false,
       isPassthrough: true, status: 200, queueWaitMs: 0, proxyOverheadMs: 0, ttfbMs: null, upstreamDurationMs: 0, totalDurationMs: 0,
@@ -253,7 +253,7 @@ describe("cached and reasoning tokens are valued exactly once", () => {
   it("budgets a fallback turn at the served model's rate", () => {
     const notes: ChatGptTurnNotes = { features: { ...CHATGPT_FEATURE_DEFAULTS, maxBudgetUsd: 0.005, fallbackModel: "gpt-5.4" }, fallbackFrom: "gpt-5.6-sol" }
     const event = turnEvent({ requestModel: "gpt-5.4", model: "gpt-5.4", usage })
-    // $0.0046 at gpt-5.4 rates stays under $0.005; the $0.00656 gpt-5.6-sol price would not.
+    // $0.0046 at gpt-5.4 rates stays under $0.005; the $0.0092 gpt-5.6-sol price would not.
     expect(decorateChatGptTurn(event, notes, resolveModelPricing).error).toBeNull()
   })
 })
