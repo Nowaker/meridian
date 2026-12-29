@@ -1374,7 +1374,9 @@ The bundle is served on `GET /session-transfer/<session id>`, and asked for
 only over HTTPS, only from an origin in `sessionPullPeers` (or
 `MERIDIAN_SESSION_PULL_PEERS`), and without following a redirect.
 `PUT /settings/api/routing` takes `sessionPullPeers` as at most 16 HTTPS
-origins, or `null` to clear it; `GET` reports it. Both sides
+origins, or `null` to clear it, only from a direct connection to this
+machine's loopback address without a browser's `Origin`, `Sec-Fetch-Site` or
+cookies: the list decides where the secret is sent. `GET` reports it. Both sides
 need the fleet's secret in `session-transfer.secret` in the config directory,
 mode `0600`: line one the secret (43 base64url characters), an optional line
 two the one it replaced and until when that is still accepted,

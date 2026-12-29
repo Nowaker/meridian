@@ -15997,6 +15997,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     if (body.sessionPullPeers !== undefined) {
       // The Meridians a moved session may be pulled from (sessionTransferRoute.ts).
+      // The list decides where the transfer secret is sent, so only a direct
+      // loopback caller may change it: never a browser, signed in or not.
+      if (!trustedLoopback(c) || c.req.raw.headers.has("cookie")) {
+        return c.json({ error: "sessionPullPeers is set only on a direct, non-browser connection to this machine's loopback address" }, 403)
+      }
       const peers = body.sessionPullPeers === null ? [] : Array.isArray(body.sessionPullPeers) && body.sessionPullPeers.length <= 16
         ? body.sessionPullPeers.map(peer => typeof peer === "string" ? peerOrigin(peer) : undefined)
         : undefined
