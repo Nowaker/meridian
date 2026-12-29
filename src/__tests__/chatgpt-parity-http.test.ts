@@ -408,6 +408,61 @@ describe("telemetry", () => {
   })
 })
 
+describe("Fast mode asked for on a ChatGPT turn", () => {
+  /** The backend ends every turn with `default`, one it served in Fast mode too; the public API would name the tier. */
+  const answered = (tier: string) => completedStream("gpt-6-sol").replaceAll(`"id":"resp_1"`, `"id":"resp_1","service_tier":"${tier}"`)
+
+  async function askFor(tier: string | undefined, { stream = true, servedTier = "default" } = {}) {
+    const { app } = makeServer()
+    upstream = () => streamResponse(answered(servedTier))
+    await (await post(app, codexBody("gpt-6-sol", { stream, ...(tier === undefined ? {} : { service_tier: tier }) }))).text()
+    const rows = await (await app.fetch(new Request("http://localhost/telemetry/requests?limit=1"))).json() as Record<string, unknown>[]
+    return rows[0]!
+  }
+
+  for (const stream of [true, false]) {
+    it.each(["priority", "fast"])(`records that %s was asked for and leaves the served speed open (stream: ${stream})`, async tier => {
+      const row = await askFor(tier, { stream })
+      expect(calls.map(call => call.body.service_tier)).toEqual([tier])
+      expect(row).toMatchObject({ adapter: "chatgpt", status: 200, requestedSpeed: "fast" })
+      expect(row).not.toHaveProperty("effectiveSpeed")
+    })
+  }
+
+  it.each(["default", "priority", "fast"])("does not take the served speed from an answer that says %s", async servedTier => {
+    expect(await askFor("priority", { servedTier })).not.toHaveProperty("effectiveSpeed")
+  })
+
+  it("records an explicit default tier as standard, as an explicit standard speed is for Claude", async () => {
+    const row = await askFor("default")
+    expect(row).toMatchObject({ requestedSpeed: "standard" })
+    expect(row).not.toHaveProperty("effectiveSpeed")
+  })
+
+  it.each([undefined, "auto", "flex", "ultrafast"])("records nothing for a tier of %s", async tier => {
+    const row = await askFor(tier)
+    expect(row).not.toHaveProperty("requestedSpeed")
+    expect(row).not.toHaveProperty("effectiveSpeed")
+  })
+
+  it("keeps the request on record when the turn fails", async () => {
+    const { app } = makeServer()
+    upstream = () => new Response(JSON.stringify({ error: { message: "bad request" } }), { status: 400, headers: { "content-type": "application/json" } })
+    await (await post(app, codexBody("gpt-6-sol", { service_tier: "priority" }))).text()
+    const [row] = telemetryStore.getRecent({ limit: 1 })
+    expect(row).toMatchObject({ status: 400, requestedSpeed: "fast" })
+  })
+
+  it("prices the turn as Standard, which is a floor", async () => {
+    await askFor("priority")
+    const fast = telemetryStore.summarize(3_600_000).costEstimate?.totalUsd
+    telemetryStore.clear()
+    await askFor(undefined)
+    expect(fast).toBeGreaterThan(0)
+    expect(fast).toBe(telemetryStore.summarize(3_600_000).costEstimate?.totalUsd)
+  })
+})
+
 describe("ChatGPT dispatch diagnostics", () => {
   const hostile = "synthetic-private-value"
   const hostileMessage = `https://example.test/private?token=${hostile}\nerror_stage=spoofed`

@@ -27,8 +27,9 @@
  * tokens, cacheReadInputTokens holding the cached tokens, and outputTokens
  * including reasoning tokens, so every token is valued exactly once.
  * OpenAI rates are the Standard service tier, including the long-context
- * rate (see ContextTierPricing); Fast mode requests bill higher, so for those
- * the estimate is a floor.
+ * rate (see ContextTierPricing); Fast and Ultrafast requests bill higher, so for
+ * those the estimate is a floor. A ChatGPT answer does not say which of them
+ * served it: a row that asked for Fast says so (requestedSpeed) and no more.
  *
  * Models without a table entry are excluded from the total and surfaced via
  * `unpricedRequestCount` instead of silently costing $0.

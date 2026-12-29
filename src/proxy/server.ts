@@ -14773,6 +14773,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       cacheHitRate: usage && usage.inputTokens > 0 ? usage.cachedInputTokens / usage.inputTokens : undefined,
       ...(usage ? { reasoningOutputTokens: usage.reasoningTokens } : {}),
       ...(decoration.fallbackFromModel ? { fallbackFromModel: decoration.fallbackFromModel } : {}),
+      // No effectiveSpeed: with a ChatGPT sign-in the answer's `service_tier` is
+      // `default` also for turns that measurably ran faster, and OpenAI says it
+      // does not tell (github.com/openai/codex/issues/14204#issuecomment-4033184620).
+      ...(event.requestedSpeed ? { requestedSpeed: event.requestedSpeed } : {}),
     })
     const dispatchDiagnostic = event.errorStage
       ? ` error_stage=${event.errorStage}${event.errorName ? ` error_name=${event.errorName}` : ""}${event.errorCode ? ` error_code=${event.errorCode}` : ""}`
