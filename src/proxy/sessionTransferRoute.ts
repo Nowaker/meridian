@@ -101,24 +101,34 @@ export function peerOrigin(value: string): string | undefined {
  * Fetches bundles over HTTPS, and only from an origin this Meridian's own
  * peer list names: an address that arrives in the header alone is never
  * asked, so the secret goes nowhere else. Redirects are not followed.
+ * While a changed secret is still reaching every machine, a peer that holds
+ * only the one before refuses the current one: the previous one is tried
+ * once more, for as long as it is accepted.
  */
 export function httpSessionBundleSource(deps: {
   readonly peers: () => readonly string[]
-  readonly secret: () => string | undefined
+  readonly secrets: () => SessionTransferSecrets | undefined
   readonly fetch?: typeof fetch
+  readonly now?: () => number
 }): SessionBundleSource {
   return async (from, sessionId, signal) => {
     const origin = peerOrigin(from)
     if (!origin || !deps.peers().some(peer => peerOrigin(peer) === origin)) throw new SessionPullRefusal("peer-unknown")
     if (!isClientSessionId(sessionId)) throw new SessionPullRefusal("no-session")
-    let secret: string | undefined
-    try { secret = deps.secret() } catch { secret = undefined }
-    if (!secret) throw new SessionPullRefusal("no-secret")
-    const response = await (deps.fetch ?? fetch)(`${origin}${SESSION_TRANSFER_PATH}/${sessionId}`, {
+    let secrets: SessionTransferSecrets | undefined
+    try { secrets = deps.secrets() } catch { secrets = undefined }
+    if (!secrets) throw new SessionPullRefusal("no-secret")
+    const ask = (secret: string) => (deps.fetch ?? fetch)(`${origin}${SESSION_TRANSFER_PATH}/${sessionId}`, {
       headers: { Authorization: `Bearer ${secret}`, "Accept-Encoding": "gzip" },
       redirect: "manual",
       signal,
     })
+    let response = await ask(secrets.current)
+    const previous = secrets.previous
+    if (response.status === 401 && previous && (deps.now ?? Date.now)() < previous.until) {
+      await response.body?.cancel()
+      response = await ask(previous.secret)
+    }
     if ([401, 404, 409, 413, 503].includes(response.status)) {
       await response.body?.cancel()
       return undefined
