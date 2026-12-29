@@ -102,7 +102,7 @@ User-facing behavior: `docs/configuration.md` → *ChatGPT subscriptions*,
 
 - Only the Responses and Images APIs reach ChatGPT; `/v1/chat/completions` and
   `/v1/messages` refuse a ChatGPT-served model rather than serving it.
-- Cost figures use OpenAI list prices; Fast-mode requests are underestimated.
+- Cost figures use OpenAI list prices; Fast-mode requests are underestimated, because the answer does not say which mode served it. Their rows record that Fast was asked for ([`proxy`](../SPEC.md), *Fast mode*).
 - With `MERIDIAN_CREDENTIALS_READONLY=1`, owned seats are not renewed ahead of
   expiry by this instance.
 - The reset retry is eligible only during the first 2,000 ms from fetch dispatch, inclusive, using the backend clock. A later reset is not replayed, including for image generation, because the upstream may already have done the work.

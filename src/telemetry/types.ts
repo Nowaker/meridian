@@ -62,7 +62,7 @@ export interface StageSpan {
   attempt: number
 }
 
-/** The Messages API's inference speed modes; "fast" is Claude fast mode. */
+/** Inference speed modes; "fast" is Claude fast mode, or OpenAI's on a ChatGPT row. */
 export type RequestSpeed = "fast" | "standard"
 
 export type RequestClient = {
@@ -259,11 +259,11 @@ export interface RequestMetric extends RequestAttribution {
    *  retry served this request on `model` instead. */
   fallbackFromModel?: string
 
-  /** The speed the client asked for (`speed` in the request), when it named one. */
+  /** The speed asked for (`speed` in a Claude request, `service_tier` in a ChatGPT one), when it named one. */
   requestedSpeed?: RequestSpeed
 
   /** The speed the answer's `usage.speed` reports; the cost estimate follows it.
-   *  Absent when no answer said. See proxy/fastMode.ts. */
+   *  Absent when no answer said, as on every ChatGPT row. See proxy/fastMode.ts. */
   effectiveSpeed?: RequestSpeed
 
   /** Where the request spent its time, stage by stage (proxy/stageClock.ts).

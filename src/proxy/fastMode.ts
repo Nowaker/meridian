@@ -1,6 +1,7 @@
 /**
  * Claude fast mode: which requests ask for it, which models have it, and what
- * a request really ran at. Pure; the contract is SPEC.md, *Fast mode*.
+ * a request really ran at; and which ChatGPT requests ask for theirs. Pure; the
+ * contract is SPEC.md, *Fast mode*.
  */
 
 import type { RequestMetric, RequestSpeed } from "../telemetry/types"
@@ -20,6 +21,16 @@ function speedOf(value: unknown): RequestSpeed | undefined {
 /** The speed the client asked for in the Messages API's `speed` field, if any. */
 export function requestedSpeedOf(body: { readonly speed?: unknown } | undefined): RequestSpeed | undefined {
   return speedOf(body?.speed)
+}
+
+/**
+ * The speed a ChatGPT request asks for in the `service_tier` that is sent on.
+ * `priority` is Fast mode's older name. Ultrafast is a mode of its own with its
+ * own rates, so it is not recorded as fast.
+ */
+export function requestedSpeedOfTier(body: { readonly service_tier?: unknown }): RequestSpeed | undefined {
+  if (body.service_tier === "priority" || body.service_tier === "fast") return "fast"
+  return body.service_tier === "default" ? "standard" : undefined
 }
 
 /**

@@ -40,7 +40,7 @@ import type { CodexCredits, CodexUsageWindow } from "../codex/types"
 import type { ChatGptCreditsPolicy, ChatGptFreeSeatOrder } from "../chatgpt/features"
 import { seatWindows } from "../chatgpt/profiles"
 import type { ChatGptCredentialSource, SeatUnavailableReason } from "../chatgpt/source"
-import type { RequestAttribution, StageSpan } from "../../telemetry/types"
+import type { RequestAttribution, RequestSpeed, StageSpan } from "../../telemetry/types"
 import { currentStageClock, noteUpstreamFirstToken, noteUpstreamTotal, timeUpstreamFetch } from "../stageClock"
 import { errorEnvelope, recoveryFor, type RecoveryReason, type RefusalRecovery } from "../refusal"
 import { parseRetryAfterMs, retryAfterHeaders, retryAfterSeconds } from "../retryAfter"
@@ -50,6 +50,7 @@ import { loanerTierResponse, stripLoanerTierRefusalHeader, type LoanerTier } fro
 import { boundRecovery, poolRecovery, type NoRoutableProfile, type NoRoutableReason } from "../profileHealth"
 import { decidedByNote, refusalOrigin, type RefusalOrigin } from "../refusalOrigin"
 import { chatGptCaptureResponse, DEBUG_CAPTURE_HEADER, parseDebugCapture } from "../debugCapture"
+import { requestedSpeedOfTier } from "../fastMode"
 import {
   describeUsageReserveHold,
   soonestOpening,
@@ -91,6 +92,8 @@ export interface ChatGptTurnEvent extends RequestAttribution, Partial<ChatGptDis
   adaptations: BodyAdaptation[]
   attempts: ChatGptAttempt[]
   usage: ChatGptUsage | null
+  /** The speed the body sent on asks for, when its tier names one. */
+  requestedSpeed?: RequestSpeed
   ttfbMs: number | null
   durationMs: number
   error: string | null
@@ -551,13 +554,15 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       const attempts: ChatGptAttempt[] = []
       const fetchResetRetrySeats: string[] = []
 
+      const requestedSpeed = requestedSpeedOfTier(adapted.body)
+
       const report = (fields: Partial<ChatGptTurnEvent> & { status: number }) => {
         hooks?.onTurn?.({
           requestId, startedAt, requestModel: model ?? null, model: model ?? null, seat: null,
           clientSessionId: request.clientSessionId,
           stream: adapted.clientWantsStream, adaptations: adapted.applied, attempts,
           usage: null, ttfbMs: null, durationMs: now() - startedAt, error: null,
-          reasoningSummaryEvents: 0, ...(requestSource ? { requestSource } : {}), ...attribution,
+          reasoningSummaryEvents: 0, ...(requestedSpeed ? { requestedSpeed } : {}), ...(requestSource ? { requestSource } : {}), ...attribution,
           ...(fetchResetRetrySeats.length ? { chatGptFetchResetRetries: fetchResetRetrySeats.length, fetchResetRetrySeats } : {}),
           ...(clock ? { stages: clock.snapshot(), ...(clock.clientAddress ? { clientAddress: clock.clientAddress } : {}) } : {}),
           ...fields,
