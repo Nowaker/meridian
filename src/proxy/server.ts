@@ -311,7 +311,7 @@ import { describePlacement, identifyPlacement, OUTLOOK_VALID_MS, SESSION_OUTLOOK
 import { SPEND_HISTORY_MS, type AdmissionWindow, type Outlook } from "./sessionAdmission"
 import {
   SESSION_FROM_HEADER, SESSION_PULL_TIMEOUT_MS, checkSessionBundle, decodeSessionBundle, isClientSessionId,
-  removeTranscriptFile, sessionStateOf, transcriptPath, writeTranscriptFile, type SessionBundle,
+  createTranscriptFile, removeTranscriptFile, sessionStateOf, transcriptPath, type SessionBundle,
 } from "./sessionTransfer"
 import { httpSessionBundleSource, peerOrigin, SESSION_TRANSFER_CAPABILITY, SESSION_TRANSFER_PATH, SessionPullRefusal, sessionTransferRoute } from "./sessionTransferRoute"
 import { readSessionTransferSecrets } from "./sessionTransferSecret"
@@ -1437,8 +1437,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       || route.assignment.mappingGeneration !== local.generation)) return replay("local-route")
     if (local !== undefined) {
       // A copy the conversation continues cleanly never left: nothing to pull.
+      // Calls are checked whatever the session's passthrough turns out to be,
+      // which only ever asks for more pulls; the attempt judges the copy again
+      // with the lookup's own check before it installs anything.
       const lineage = verifyLineage(sessionStateOf(local.session), input.messages)
-      if ((lineage.type === "continuation" || lineage.type === "compaction") && !hasForeignSteps(lineage, input.messages, false)) {
+      if ((lineage.type === "continuation" || lineage.type === "compaction") && !hasForeignSteps(lineage, input.messages, true)) {
         return replay("local-current")
       }
     }
@@ -5224,6 +5227,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         replaces: StoredSessionGeneration | undefined,
         messages: Array<{ role: string; content: any }>,
         cwd: string | undefined,
+        checkCalls: boolean,
       ): Promise<string> => {
         const existing = lookupSharedSessionResult(key)
         if (existing.status === "error" || !existing.generation) return "replay:local-mapping"
@@ -5231,14 +5235,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (replaces === undefined ? existing.status !== "missing" : existing.status !== "found" || existing.generation !== replaces) {
           return "replay:local-changed"
         }
+        // Judged again as the lookup will judge it: the pull was asked for
+        // with the stricter check, which can only call more copies stale.
+        if (existing.status === "found") {
+          const lineage = verifyLineage(sessionStateOf(existing.session), messages)
+          if ((lineage.type === "continuation" || lineage.type === "compaction") && !hasForeignSteps(lineage, messages, checkCalls)) {
+            return "replay:local-current"
+          }
+        }
         const path = transcriptPath(locator)
         if (!path) return "replay:path"
-        const written = writeTranscriptFile(path, bundle.transcript)
-        if (written === "local-newer" || written === "unwritable") return `replay:${written}`
+        const written = createTranscriptFile(path, bundle.transcript)
+        if (written !== "created") return `replay:${written}`
         const mapping = bundle.mapping
-        const replaced = existing.status === "found" && existing.session.claudeSessionId !== mapping.claudeSessionId
-          ? existing.session.currentTranscript
-          : undefined
+        const replaced = existing.status === "found" ? existing.session.currentTranscript : undefined
         let stored: StoredSessionGeneration | false = false
         try {
           // Published like a turn of this attempt: under a durable route its
@@ -5248,7 +5258,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             return storeSession(
               key,
               messages.slice(0, mapping.messageCount),
-              mapping.claudeSessionId,
+              locator.sessionId,
               cwd,
               mapping.sdkMessageUuids,
               undefined,
@@ -5268,7 +5278,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           claudeLog("session.pull_install_failed", { error: error instanceof Error ? error.message : String(error) })
         }
         if (!stored) {
-          if (written === "created") removeTranscriptFile(path)
+          removeTranscriptFile(path)
           return "replay:store"
         }
         return "resumed"
@@ -7591,6 +7601,41 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const isIndependentSession = independentCause !== undefined
         // Once per process: the operator cannot see this in success metrics.
         if (independentCause === "headerless-tool-result") warnHeaderlessToolLoopOnce(adapter.name)
+        // Passthrough mode — resolved early so the concurrent-conflict guards
+        // below can gate on passthrough status. When enabled, ALL tool execution
+        // is forwarded to OpenCode instead of being handled internally.
+        // Adapter can override the global passthrough env var per-agent.
+        // Instance passthrough override (#476) beats the adapter transform's
+        // default, which beats the global env var.
+        // NOTE: Polytoken-specific. Passthrough is MANDATORY for this protocol:
+        // the client owns the tool loop, so an instance passthrough:false or a
+        // global MERIDIAN_PASSTHROUGH=0 would strand every tool call on the
+        // proxy host. The setting is ineffective for polytoken (documented);
+        // every other adapter's precedence is unchanged.
+        const passthrough = adapterBase === "polytoken"
+          ? true
+          : adapter.instancePassthrough !== undefined
+            ? adapter.instancePassthrough
+            : pipelineCtx.passthrough !== undefined
+              ? pipelineCtx.passthrough
+              : envBool("PASSTHROUGH")
+        requestMeta.runsOwnTools = !passthrough
+        // A synthesized key is Meridian's own inference, not a client contract.
+        // The client never asked for a session and cannot "retry with a
+        // distinct session ID" as the conflict message instructs, so a lost
+        // race must degrade to the replay it would have done anyway rather
+        // than refuse the turn.
+        //
+        // The marker alone is not proof: it is read off the ordinary
+        // client-facing request path, so any caller could send
+        // `x-meridian-synthesized-session: 1` and claim an exemption meant for
+        // the gateway's own hop. Require the per-instance internal-hop token as
+        // well — the same randomUUID that never leaves the process and already
+        // backs the draining exemption — so the marker cannot be spoofed from
+        // the wire.
+        const carriesSynthesizedSessionKey =
+          c.req.header("x-meridian-internal-hop") === internalHopToken
+          && c.req.header(SYNTHESIZED_SESSION_HEADER) === "1"
         // A session pulled for this account (pullMovedSession) is installed
         // before the lookup, which then resumes it like any other.
         const pulled = requestMeta.sessionPull?.bundle
@@ -7599,8 +7644,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           requestMeta.sessionPull = { bundle: pulled, outcome: "replay:other-account" }
         } else if (pulled && durableMappingKey && durableMappingKey === profileSessionId && !isIndependentSession
           && agentSessionId === pulled.sessionId) {
-          const outcome = await installPulledSession(pulled, durableMappingKey, transcriptLocator(pulled.mapping.claudeSessionId),
-            requestMeta.sessionPull?.replaces, lineageMessages, profileScopedCwd)
+          // Under a new session id: no transcript of this Meridian's own is
+          // ever changed, so a turn rolled back after the install, or an undo
+          // to before it, resumes the old one exactly as it was.
+          const outcome = await installPulledSession(pulled, durableMappingKey, transcriptLocator(randomUUID()),
+            requestMeta.sessionPull?.replaces, lineageMessages, profileScopedCwd, passthrough && !carriesSynthesizedSessionKey)
           requestMeta.sessionPull = { outcome }
           claudeLog("session.pull_install", { outcome })
         }
@@ -7678,25 +7726,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           || adapterBase === "opencode" || adapterBase === "passthrough"
           ? { allowTrailingSystemReminder: true }
           : undefined
-        // Passthrough mode — resolved early so the concurrent-conflict guards
-        // below can gate on passthrough status. When enabled, ALL tool execution
-        // is forwarded to OpenCode instead of being handled internally.
-        // Adapter can override the global passthrough env var per-agent.
-        // Instance passthrough override (#476) beats the adapter transform's
-        // default, which beats the global env var.
-        // NOTE: Polytoken-specific. Passthrough is MANDATORY for this protocol:
-        // the client owns the tool loop, so an instance passthrough:false or a
-        // global MERIDIAN_PASSTHROUGH=0 would strand every tool call on the
-        // proxy host. The setting is ineffective for polytoken (documented);
-        // every other adapter's precedence is unchanged.
-        const passthrough = adapterBase === "polytoken"
-          ? true
-          : adapter.instancePassthrough !== undefined
-            ? adapter.instancePassthrough
-            : pipelineCtx.passthrough !== undefined
-              ? pipelineCtx.passthrough
-              : envBool("PASSTHROUGH")
-        requestMeta.runsOwnTools = !passthrough
         // An auxiliary request is still independent: it never takes the turn
         // lease, publishes or invalidates the mapping. An adapter whose side
         // calls share the conversation's system prompt and tools
@@ -7855,22 +7884,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const declaresPerRequestConcurrentFlow =
           requestSource?.startsWith("fork-") === true
           || isSubagentRequest
-        // A synthesized key is Meridian's own inference, not a client contract.
-        // The client never asked for a session and cannot "retry with a
-        // distinct session ID" as the conflict message instructs, so a lost
-        // race must degrade to the replay it would have done anyway rather
-        // than refuse the turn.
-        //
-        // The marker alone is not proof: it is read off the ordinary
-        // client-facing request path, so any caller could send
-        // `x-meridian-synthesized-session: 1` and claim an exemption meant for
-        // the gateway's own hop. Require the per-instance internal-hop token as
-        // well — the same randomUUID that never leaves the process and already
-        // backs the draining exemption — so the marker cannot be spoofed from
-        // the wire.
-        const carriesSynthesizedSessionKey =
-          c.req.header("x-meridian-internal-hop") === internalHopToken
-          && c.req.header(SYNTHESIZED_SESSION_HEADER) === "1"
         const declaresConcurrentFlow =
           declaresPerRequestConcurrentFlow
           || protocolRunsConcurrentTurnsPerSessionKey

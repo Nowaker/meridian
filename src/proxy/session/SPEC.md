@@ -170,10 +170,14 @@ written: the same client session, an account served here under the same
 identity (an account or organization UUID known on both sides and equal, none
 differing; a profile name alone proves nothing) and usable now, and a request
 that continues the stored history (`verifyLineage`). That account then leads the request's candidates, and its
-attempt writes the transcript through a temporary file where its Claude Code
-reads it (`claudeProjectDirName`, Claude Code's own naming), never over a
-transcript of this Meridian's own the bundle does not extend, and publishes
-the mapping with the transcript's lifecycle record (`attachPinnedTranscript`).
+attempt writes the transcript where its Claude Code reads it
+(`claudeProjectDirName`, Claude Code's own naming) under a new session id,
+created whole and never over a file already there: no transcript of this
+Meridian's own is ever changed, so a turn that fails after the install, or an
+undo to before it, never resumes a transcript holding steps it should not.
+A copy resumes byte for byte under another name; the id names the file and is
+not in the prompt. The mapping is published with the transcript's lifecycle
+record (`attachPinnedTranscript`).
 The ordinary lookup then resumes it. An older copy of its own is replaced
 only by a bundle of the same account and not of fewer messages, and only if
 it is still the generation the pull was checked against. The mapping is
