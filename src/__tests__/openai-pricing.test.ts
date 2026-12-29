@@ -15,6 +15,7 @@ import {
   updateOpenAiPricing,
   type CatalogRates,
   type CatalogTier,
+  type PricingSourceName,
 } from "../telemetry/openaiPricingUpdate"
 import type { RequestMetric } from "../telemetry/types"
 
@@ -97,6 +98,23 @@ describe("OpenAI pricing lookup", () => {
     const metric = makeMetric({ model: "gpt-6.1-sol", inputTokens: 80_000, cacheReadInputTokens: 20_000, outputTokens: 50_000 })
     // 0.08 * $2 + 0.02 * $0.10 + 0.05 * $10
     expect(computeCostEstimate([metric]).totalUsd).toBeCloseTo(0.16 + 0.002 + 0.5, 6)
+  })
+
+  it("prices gpt-6.3-astra and gpt-5.6-sol as the official page lists them on 2026-12-29", () => {
+    expect(resolveModelPricing("gpt-6.3-astra")).toEqual({
+      inputPerMTok: 8, outputPerMTok: 40, cacheReadPerMTok: 0.4, cacheWritePerMTok: 10,
+      contextTiers: [{ aboveInputTokens: 272_000, inputPerMTok: 16, outputPerMTok: 60, cacheReadPerMTok: 0.8, cacheWritePerMTok: 20 }],
+    })
+    const sol: ModelPricing = {
+      inputPerMTok: 5, outputPerMTok: 30, cacheReadPerMTok: 0.5, cacheWritePerMTok: 6.25,
+      contextTiers: [{ aboveInputTokens: 272_000, inputPerMTok: 10, outputPerMTok: 45, cacheReadPerMTok: 1, cacheWritePerMTok: 12.5 }],
+    }
+    expect(resolveModelPricing("gpt-5.6-sol")).toEqual(sol)
+    expect(resolveModelPricing("gpt-daybreak-blue-latest")).toEqual(sol)
+  })
+
+  it("keeps the last known price of gpt-5.3-codex-spark, which no catalog lists any more", () => {
+    expect(resolveModelPricing("gpt-5.3-codex-spark")).toEqual({ inputPerMTok: 1.75, outputPerMTok: 14, cacheReadPerMTok: 0.175, cacheWritePerMTok: 1.75 })
   })
 
   it("leaves unknown GPT models unpriced instead of guessing a family rate", () => {
@@ -307,6 +325,42 @@ describe("buildOpenAiPricing", () => {
     expect(build.errors).toEqual(["gpt-5.2: missing from models.dev and LiteLLM"])
   })
 
+  describe("a model listed as delisted", () => {
+    const spark = { inputPerMTok: 1.75, outputPerMTok: 14, cacheReadPerMTok: 0.175, cacheWritePerMTok: 1.75 }
+    const delisted = { "gpt-5.3-codex-spark": "gone from both catalogs" }
+    const required = [...base.required, "gpt-5.3-codex-spark"]
+
+    it("keeps its last known price, and says so", () => {
+      const build = buildOpenAiPricing({ ...base, required, delisted, previous: { "gpt-5.3-codex-spark": spark } })
+      expect(build.errors).toEqual([])
+      expect(build.table["gpt-5.3-codex-spark"]).toEqual(spark)
+      expect(build.sources["gpt-5.3-codex-spark"]).toBe("last known")
+      expect(build.notes).toContain("gpt-5.3-codex-spark: last known price kept (gone from both catalogs)")
+    })
+
+    it("does not excuse another model that disappears", () => {
+      const build = buildOpenAiPricing({ ...base, required, delisted, previous: { "gpt-5.3-codex-spark": spark, "gpt-5.2": spark } })
+      expect(build.errors).toEqual(["gpt-5.2: missing from models.dev and LiteLLM"])
+    })
+
+    it("fails without a last known price", () => {
+      expect(buildOpenAiPricing({ ...base, required, delisted }).errors).toEqual(["gpt-5.3-codex-spark: missing from models.dev and LiteLLM"])
+    })
+
+    it("follows a catalog again once one lists it", () => {
+      const litellm = { ...base.litellm, "gpt-5.3-codex-spark": catalog(1, 0.1, 8) }
+      const build = buildOpenAiPricing({ ...base, required, delisted, litellm, previous: { "gpt-5.3-codex-spark": spark } })
+      expect(build.errors).toEqual([])
+      expect(build.table["gpt-5.3-codex-spark"]).toMatchObject({ inputPerMTok: 1, outputPerMTok: 8 })
+      expect(build.sources["gpt-5.3-codex-spark"]).toBe("litellm")
+    })
+  })
+
+  it("fails when the catalog disagrees with an official cache-write rate", () => {
+    const build = buildOpenAiPricing({ ...base, official: { "gpt-6-sol": { ...official["gpt-6-sol"], cacheWrite: 3 } } })
+    expect(build.errors).toEqual(["gpt-6-sol: catalog and official rates disagree on cacheWrite (2.5 vs 3)"])
+  })
+
   it("fails when the catalogs disagree beyond the tolerance", () => {
     const build = buildOpenAiPricing({ ...base, litellm: { ...base.litellm, "gpt-6-sol": catalog(2, 0.2, 12) } })
     expect(build.errors).toEqual(["gpt-6-sol: models.dev and LiteLLM disagree on output (10 vs 12)"])
@@ -466,7 +520,7 @@ describe("updateOpenAiPricing", () => {
   it("renders the committed table byte-for-byte", () => {
     const committed = readFileSync(join(import.meta.dir, "..", "telemetry", "openaiPricingData.ts"), "utf-8")
     const sources = Object.fromEntries(
-      [...committed.matchAll(/^  "([^"]+)": .* \/\/ (models\.dev|litellm)$/gm)].map(m => [m[1]!, m[2] as "models.dev" | "litellm"]),
+      [...committed.matchAll(/^  "([^"]+)": .* \/\/ (models\.dev|litellm|last known)$/gm)].map(m => [m[1]!, m[2] as PricingSourceName]),
     )
     expect(renderOpenAiPricingModule(OPENAI_MODEL_PRICING, sources)).toBe(committed)
   })

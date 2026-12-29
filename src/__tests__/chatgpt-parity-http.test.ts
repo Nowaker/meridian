@@ -402,8 +402,8 @@ describe("telemetry", () => {
     expect(row?.reasoningOutputTokens).toBe(50)
     expect(row?.profileId).toBe("a-user-a")
     const summary = telemetryStore.summarize(3_600_000)
-    // gpt-5.6-sol list price: $4 input, $0.40 cached input, $20 output per 1M.
-    expect(summary.costEstimate?.totalUsd).toBeCloseTo((600 * 4 + 400 * 0.4 + 200 * 20) / 1e6, 9)
+    // gpt-5.6-sol list price: $5 input, $0.50 cached input, $30 output per 1M.
+    expect(summary.costEstimate?.totalUsd).toBeCloseTo((600 * 5 + 400 * 0.5 + 200 * 30) / 1e6, 9)
     expect(summary.costEstimate?.unpricedRequestCount).toBe(0)
   })
 })

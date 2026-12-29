@@ -40,8 +40,8 @@ describe("credits rate card", () => {
     expect(codexCreditRate("gpt-6-luna-2026-09-01", NOW)).toMatchObject({ ok: true, rate: { input: 2.5, cachedInput: 0.25, output: 12.5 } })
   })
 
-  it("agrees with the USD API price / $0.04 on every row whose USD price is known", () => {
-    expect(rateCardDisagreements()).toEqual([])
+  it("agrees with the USD API price / $0.04 on every row whose USD price is known, but for the expired GPT-5.6 Sol promotion", () => {
+    expect(rateCardDisagreements().map(row => row.slug)).toEqual(["gpt-5.6-sol", "gpt-daybreak-blue-latest"])
     expect(CODEX_CREDIT_RATE_CARD.find(row => row.slug === "gpt-6.1-sol")).toMatchObject({ input: 50, cachedInput: 2.5, output: 250 })
   })
 

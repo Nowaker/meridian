@@ -26,10 +26,12 @@
  *   - a context tier the committed table or the official rates list is
  *     missing, which would under-price every long-context request;
  *   - two sources disagree beyond the tolerance.
+ *
+ * DELISTED_OPENAI_MODELS names the exceptions to the second rule one by one.
  */
 
 import type { ContextTierPricing, FlatModelPricing, ModelPricing } from "./pricing"
-import type { OfficialOpenAiRates } from "./openaiOfficialPricing"
+import type { OfficialOpenAiRates, OfficialOpenAiRateSet } from "./openaiOfficialPricing"
 
 export const MODELS_DEV_URL = "https://models.dev/api.json"
 export const LITELLM_URL =
@@ -71,6 +73,15 @@ export const REQUIRED_OPENAI_MODELS: readonly string[] = [
 ]
 
 /**
+ * Models every catalog has dropped, with why. Each keeps the price the
+ * committed table has until a catalog lists it again, so that it does not
+ * block every later update; any other model that disappears still does.
+ */
+export const DELISTED_OPENAI_MODELS: Readonly<Record<string, string>> = {
+  "gpt-5.3-codex-spark": "gone from models.dev and LiteLLM and not on OpenAI's pricing page, seen 2026-12-29",
+}
+
+/**
  * New models.dev entries join the table automatically when they look like a
  * GPT-5-or-later text model. Variants billed or served differently (pro,
  * chat-latest aliases, image/audio/realtime/search) are left out.
@@ -78,7 +89,7 @@ export const REQUIRED_OPENAI_MODELS: readonly string[] = [
 const DISCOVERABLE_MODEL = /^gpt-([5-9]|\d{2,})(\.\d+)?(-[a-z0-9]+)*$/
 const EXCLUDED_VARIANT = /-(pro|chat|latest|image|audio|realtime|search|transcribe|tts)(-|$)/
 
-export type PricingSourceName = "models.dev" | "litellm"
+export type PricingSourceName = "models.dev" | "litellm" | "last known"
 
 export interface CatalogRateSet {
   input: number
@@ -228,18 +239,23 @@ function differs(a: number, b: number, tolerance: number): boolean {
   return Math.abs(a - b) / Math.max(Math.abs(a), Math.abs(b)) > tolerance
 }
 
+/** The rates two catalogs are compared on: a cache write is only checked against the official rate. */
+const CATALOG_FIELDS = ["input", "cachedInput", "output"] as const
+const OFFICIAL_FIELDS = [...CATALOG_FIELDS, "cacheWrite"] as const
+
 function compareRates(
   id: string,
   label: string,
-  a: { input: number; cachedInput: number | null; output: number },
-  b: { input: number; cachedInput: number | null; output: number },
+  a: CatalogRateSet,
+  b: CatalogRateSet | OfficialOpenAiRateSet,
   tolerance: number,
+  fields: readonly (typeof OFFICIAL_FIELDS)[number][] = CATALOG_FIELDS,
 ): string[] {
   const errors: string[] = []
-  for (const field of ["input", "cachedInput", "output"] as const) {
+  for (const field of fields) {
     const left = a[field]
     const right = b[field]
-    if (left === null || right === null) continue
+    if (left === null || right === null || right === undefined) continue
     if (differs(left, right, tolerance)) {
       errors.push(`${id}: ${label} disagree on ${field} (${left} vs ${right})`)
     }
@@ -284,12 +300,14 @@ export interface BuildOptions {
   /** The committed table; a model it prices may not silently disappear. */
   previous: Record<string, ModelPricing>
   required?: readonly string[]
+  delisted?: Readonly<Record<string, string>>
   tolerance?: number
 }
 
 export function buildOpenAiPricing(options: BuildOptions): OpenAiPricingBuild {
   const { modelsDev, litellm, official, previous } = options
   const required = new Set(options.required ?? REQUIRED_OPENAI_MODELS)
+  const delisted = options.delisted ?? DELISTED_OPENAI_MODELS
   const tolerance = options.tolerance ?? PRICE_TOLERANCE
   const known = new Set([...required, ...Object.keys(previous)])
   const discovered = Object.keys(modelsDev).filter(
@@ -302,6 +320,13 @@ export function buildOpenAiPricing(options: BuildOptions): OpenAiPricingBuild {
     const fromModelsDev = modelsDev[id]
     const fromLiteLlm = litellm[id]
     const chosen = fromModelsDev ?? fromLiteLlm
+    const lastKnown = previous[id]
+    if (!chosen && lastKnown && delisted[id]) {
+      build.table[id] = lastKnown
+      build.sources[id] = "last known"
+      build.notes.push(`${id}: last known price kept (${delisted[id]})`)
+      continue
+    }
     if (!chosen) {
       build.errors.push(`${id}: missing from models.dev and LiteLLM`)
       continue
@@ -341,9 +366,9 @@ export function buildOpenAiPricing(options: BuildOptions): OpenAiPricingBuild {
     const errors = [
       ...(other ? compareRates(id, "models.dev and LiteLLM", chosen, other, tolerance) : []),
       ...tierCheck.errors,
-      ...(official[id] ? compareRates(id, "catalog and official rates", chosen, official[id], tolerance) : []),
+      ...(official[id] ? compareRates(id, "catalog and official rates", chosen, official[id], tolerance, OFFICIAL_FIELDS) : []),
       ...(officialTier && chosenOfficialTier
-        ? compareRates(id, `catalog and official ${tierLabel(officialTier.aboveInputTokens)}`, chosenOfficialTier, officialTier, tolerance)
+        ? compareRates(id, `catalog and official ${tierLabel(officialTier.aboveInputTokens)}`, chosenOfficialTier, officialTier, tolerance, OFFICIAL_FIELDS)
         : []),
       ...[...missingTiers].sort((a, b) => a - b).map(above => `${id}: ${tierLabel(above)} missing from the catalog`),
     ]
