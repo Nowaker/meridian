@@ -19,15 +19,24 @@ describe("exact ChatGPT work-route availability", () => {
   })
 
   it.each([
-    ["stale", { ...live, stale: true }],
-    ["expired", { ...live, fetchedAt: NOW - 30_001 }],
-    ["from the future", { ...live, fetchedAt: NOW + 1 }],
-    ["unknown", { ...live, windows: [{ ...windows[0]!, utilization: null }] }],
-    ["exhausted", { ...live, windows: [{ ...windows[0]!, utilization: 1 }] }],
-  ] as const)("does not claim %s plan allotment", (_name, entry) => {
+    ["stale", { ...live, stale: true }, "usage_stale"],
+    ["expired", { ...live, fetchedAt: NOW - 30_001 }, "usage_stale"],
+    ["from the future", { ...live, fetchedAt: NOW + 1 }, "usage_stale"],
+    ["unknown", { ...live, windows: [{ ...windows[0]!, utilization: null }] }, "usage_unconfirmed"],
+    ["exhausted", { ...live, windows: [{ ...windows[0]!, utilization: 1 }] }, "no_room"],
+  ] as const)("does not claim %s plan allotment", (_name, entry, reason) => {
     const response = routeAvailability(request, [entry], NOW)
 
-    expect(response).toEqual({ ...request, version: 1, available: false, routable_allotment: 0, observed_at: null })
+    expect(response).toEqual({ ...request, version: 1, available: false, routable_allotment: 0, observed_at: null, reason })
+  })
+
+  it("gives the reason of the account nearest to a yes, and none beside a yes", () => {
+    const spent = { ...live, windows: [{ ...windows[0]!, utilization: 1 }] }
+
+    expect(routeAvailability(request, ["account_excluded", spent, "usage_unread", "model_not_offered"], NOW)).toHaveProperty("reason", "usage_unread")
+    expect(routeAvailability(request, [spent, "account_excluded"], NOW)).toHaveProperty("reason", "no_room")
+    expect(routeAvailability(request, [], NOW)).toHaveProperty("reason", "no_account")
+    expect(routeAvailability(request, ["usage_unread", live], NOW)).not.toHaveProperty("reason")
   })
 
   it("names the newest observation among accounts with as much room", () => {
@@ -129,27 +138,27 @@ describe("exact Claude Opus return availability", () => {
       expect(answered({ reading: { ...reading, fetchedAt: NOW - 5 * 60_000 } }).available).toBe(true)
     })
 
-    it.each<[string, Parameters<typeof answered>[0]]>([
-      ["an answer older than 30 seconds", { answeredAt: NOW - 30_001 }],
-      ["an answer from the future", { answeredAt: NOW + 1 }],
-      ["no answer", { answeredAt: undefined }],
-      ["a reading older than five minutes", { reading: { ...reading, fetchedAt: NOW - 5 * 60_000 - 1 } }],
-      ["a refusal since the reading", { refusedAt: reading.fetchedAt + 1 }],
+    it.each<[string, Parameters<typeof answered>[0], RouteUnavailableReason]>([
+      ["an answer older than 30 seconds", { answeredAt: NOW - 30_001 }, "usage_read_failed"],
+      ["an answer from the future", { answeredAt: NOW + 1 }, "usage_read_failed"],
+      ["no answer", { answeredAt: undefined }, "usage_read_failed"],
+      ["a reading older than five minutes", { reading: { ...reading, fetchedAt: NOW - 5 * 60_000 - 1 } }, "usage_read_failed"],
+      ["a refusal since the reading", { refusedAt: reading.fetchedAt + 1 }, "refused_since_reading"],
       ["a refusal since a clean, fresh reading", { reading: { ...reading, fetchedAt: NOW - 20_000 }, readingFailed: false,
-        answeredAt: undefined, refusedAt: NOW - 10_000 }],
+        answeredAt: undefined, refusedAt: NOW - 10_000 }, "refused_since_reading"],
       ["a rejected SDK event since the reading", { sdk: [{ status: "rejected" as const, rateLimitType: "seven_day" as const,
-        resetsAt: NOW + 86_400_000, observedAt: reading.fetchedAt + 1 }] }],
-      ["a spent window", { reading: { ...reading, windows: [plan[0]!, { ...plan[1]!, utilization: 1 }] } }],
-    ])("does not count on %s", (_name, input) => {
-      expect(answered(input)).toEqual(unavailable)
+        resetsAt: NOW + 86_400_000, observedAt: reading.fetchedAt + 1 }] }, "usage_unconfirmed"],
+      ["a spent window", { reading: { ...reading, windows: [plan[0]!, { ...plan[1]!, utilization: 1 }] } }, "no_room"],
+    ])("does not count on %s", (_name, input, reason) => {
+      expect(answered(input)).toEqual({ ...unavailable, reason })
     })
 
     it("needs a clean reading at most 30 seconds old when it has not answered", () => {
       const idle = { answeredAt: undefined, readingFailed: false }
 
       expect(answered({ ...idle, reading: { ...reading, fetchedAt: NOW - 30_000 } }).observed_at).toBe(NOW - 30_000)
-      expect(answered({ ...idle, reading: { ...reading, fetchedAt: NOW - 30_001 } })).toEqual(unavailable)
-      expect(answered({ answeredAt: undefined, reading: { ...reading, fetchedAt: NOW - 1_000 } })).toEqual(unavailable)
+      expect(answered({ ...idle, reading: { ...reading, fetchedAt: NOW - 30_001 } })).toEqual({ ...unavailable, reason: "usage_stale" })
+      expect(answered({ answeredAt: undefined, reading: { ...reading, fetchedAt: NOW - 1_000 } })).toEqual({ ...unavailable, reason: "usage_read_failed" })
     })
 
     it("reports the newer of a clean reading and an answer", () => {

@@ -424,7 +424,7 @@ it.each([
     expect(res.status).toBe(200)
     expect(res.headers.get("cache-control")).toBe("no-store")
     expect(await res.json()).toEqual({ version: 1, provider: "claude", model, variant: effort,
-      available: expected > 0, routable_allotment: expected, observed_at: expected > 0 ? sample?.fetchedAt : null })
+      available: expected > 0, routable_allotment: expected, observed_at: expected > 0 ? sample?.fetchedAt : null, ...(expected > 0 ? {} : { reason: expect.any(String) }) })
     if (exactTier) {
       if (!sample) throw new Error("Expected the scratch OAuth usage sample")
       const observedAt = sample.fetchedAt
@@ -440,7 +440,8 @@ it.each([
         url.searchParams.set("loaner_tier", tier)
         const available = !sdkBucket && tier === "unrestricted"
         expect(await (await fetch(url)).json()).toEqual({ version: 1, provider: "claude", model, variant: effort, loaner_tier: tier,
-          available, routable_allotment: available ? expected : 0, observed_at: available ? observedAt : null, valid_until: available ? validUntil : null })
+          available, routable_allotment: available ? expected : 0, observed_at: available ? observedAt : null, valid_until: available ? validUntil : null,
+          ...(available ? {} : { reason: expect.any(String) }) })
       }
     }
     expect(sdkCalls).toBe(0)

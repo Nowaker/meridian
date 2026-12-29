@@ -3382,4 +3382,38 @@ describe("route availability on pushed ChatGPT seats alone", () => {
     at(45_000)
     expect(await ask(app)).toMatchObject({ available: true })
   }, 10_000)
+
+  it("says why not until its reading is in and once it has lapsed, and nothing beside a yes", async () => {
+    const app = await pushedServer(1)
+    const no = { version: 1, provider: "chatgpt", model, variant: "low", available: false, routable_allotment: 0, observed_at: null }
+    expect(await ask(app)).toEqual({ ...no, reason: "usage_unread" })
+    expect(await until(app, answer => answer.available)).not.toHaveProperty("reason")
+    at(60_000)
+    expect(await ask(app)).toEqual({ ...no, reason: "usage_stale" })
+  }, 10_000)
+
+  it.each([
+    ["no_room", { spent: true }],
+    ["usage_read_failed", { usage: 401 }],
+    ["usage_unconfirmed", { stranger: true }],
+    ["model_not_offered", { asked: "gpt-5" }],
+    ["models_unread", { catalog: 503 }],
+    ["account_excluded", { excluded: true }],
+    ["unsupported_request", { headers: { "x-meridian-require": "cvp" } }],
+    ["no_account", { headers: { "x-meridian-profile": "nobody" } }],
+  ] as const)("says why not: %s", async (reason, given) => {
+    if ("spent" in given) used = { 0: 100 }
+    if ("usage" in given) usageOf = () => new Response("{}", { status: given.usage })
+    if ("stranger" in given) usageOf = () => Response.json({ plan_type: "pro", rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 604_800, reset_at: Math.floor(NOW / 1000) + 86_400 } } })
+    if ("catalog" in given) catalog = () => new Response("{}", { status: given.catalog })
+    if ("excluded" in given) saveSettings({ routingExcludedProfiles: ["seat-0"] })
+    const app = await pushedServer(1)
+    const headers = "headers" in given ? given.headers : {}
+    const answer = async () => ask(app, headers, "asked" in given ? given.asked : model)
+    const deadline = AbortSignal.timeout(8_000)
+    let last = await answer()
+    while (last.reason !== reason && !deadline.aborted) { await new Promise(resolve => setImmediate(resolve)); last = await answer() }
+    expect(last).toMatchObject({ available: false, routable_allotment: 0, observed_at: null, reason })
+    expect(JSON.stringify(last)).not.toContain("seat-0")
+  }, 10_000)
 })

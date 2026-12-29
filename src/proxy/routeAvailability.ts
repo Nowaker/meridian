@@ -16,11 +16,16 @@ interface RouteQuery {
   readonly loaner_tier?: LoanerTier
 }
 
-/** Why an account is not available, the reasons nearest to a yes last. */
-export type RouteUnavailableReason =
-  | "unsupported_request" | "pool_routing_off" | "tier_not_published" | "no_account"
-  | "account_excluded" | "login_unusable" | "account_held_back" | "model_not_offered" | "no_room"
-  | "refused_since_reading" | "usage_unconfirmed" | "usage_unread" | "usage_read_failed" | "usage_stale" | "models_unread"
+/**
+ * Why no account is available, the reasons nearest to a yes last. An answer
+ * gives the nearest one of its accounts, and never says whose it is.
+ */
+const UNAVAILABLE_REASONS = [
+  "unsupported_request", "pool_routing_off", "tier_not_published", "no_account",
+  "account_excluded", "login_unusable", "account_held_back", "model_not_offered", "no_room",
+  "refused_since_reading", "usage_unconfirmed", "usage_unread", "usage_read_failed", "usage_stale", "models_unread",
+] as const
+export type RouteUnavailableReason = typeof UNAVAILABLE_REASONS[number]
 
 export type RouteUsage = {
   readonly fetchedAt: number | null
@@ -33,20 +38,23 @@ export type RouteUsage = {
 
 /** Each candidate account's usage evidence, or why it has none. */
 export function routeAvailability(route: RouteQuery, candidates: readonly (RouteUsage | RouteUnavailableReason)[], now: number) {
+  let nearest = candidates.length === 0 ? UNAVAILABLE_REASONS.indexOf("no_account") : -1
+  const rule = (reason: RouteUnavailableReason) => { nearest = Math.max(nearest, UNAVAILABLE_REASONS.indexOf(reason)) }
   let allotment = 0
   let observedAt: number | null = null
   let validUntil: number | null = null
   for (const usage of candidates) {
-    if (typeof usage === "string") continue
+    if (typeof usage === "string") { rule(usage); continue }
     const at = usage.fetchedAt
-    if (usage.stale || usage.error || usage.failure || at === null || !Number.isFinite(at) || now < at || now - at > MAX_USAGE_AGE_MS) continue
-    if (usage.windows.length === 0) continue
+    if (usage.stale || usage.error || usage.failure || at === null || !Number.isFinite(at) || now < at || now - at > MAX_USAGE_AGE_MS) { rule("usage_stale"); continue }
+    if (usage.windows.length === 0) { rule("usage_unconfirmed"); continue }
     let expires = Math.min(usage.validUntil ?? 0, at + MAX_USAGE_AGE_MS)
     let remaining = 1
     for (const { utilization, resetsAt } of usage.windows) {
       if (utilization === null || !Number.isFinite(utilization) || utilization < 0 || utilization >= 1 ||
         resetsAt === null || !Number.isFinite(resetsAt) || resetsAt <= now) {
         remaining = 0
+        rule(utilization !== null && utilization >= 1 ? "no_room" : "usage_unconfirmed")
         break
       }
       remaining = Math.min(remaining, 1 - utilization)
@@ -59,7 +67,8 @@ export function routeAvailability(route: RouteQuery, candidates: readonly (Route
     }
   }
   return { ...route, version: 1, available: allotment > 0, routable_allotment: allotment, observed_at: observedAt,
-    ...(route.loaner_tier ? { valid_until: validUntil } : {}) }
+    ...(route.loaner_tier ? { valid_until: validUntil } : {}),
+    ...(allotment > 0 ? {} : { reason: UNAVAILABLE_REASONS[nearest] ?? "usage_stale" }) }
 }
 
 /**

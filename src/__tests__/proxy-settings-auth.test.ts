@@ -45,7 +45,7 @@ it("returns no speculative route availability through the authenticated API", as
   expect(response.headers.get("cache-control")).toBe("no-store")
   expect(await response.json()).toEqual({
     version: 1, provider: "chatgpt", model: "gpt-6.2-sol", variant: "xhigh",
-    available: false, routable_allotment: 0, observed_at: null,
+    available: false, routable_allotment: 0, observed_at: null, reason: "no_account",
   })
 })
 
