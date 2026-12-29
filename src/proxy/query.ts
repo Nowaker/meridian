@@ -617,8 +617,34 @@ export const SCRATCHPAD_COUNTER_INSTRUCTION =
  * `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` suppresses the CLI's native
  * `deferred_tools_delta` attachment (#1368).
  */
-export function buildDeferredToolsNote(deferredToolNames: readonly string[]): string {
+function catalogCoversDeferredTools(systemContext: string, mcp: NonNullable<QueryContext["passthroughMcp"]>): boolean {
+  const tags = systemContext.match(/<\/?deferred_tools\b/g)
+  if (tags?.length !== 2) return false
+  const payload = /^<deferred_tools>\r?\n([\s\S]*?)\r?\n<\/deferred_tools>\r?$/m.exec(systemContext)?.[1]
+  if (payload === undefined) return false
+  let entries: unknown
+  try {
+    entries = JSON.parse(payload)
+  } catch {
+    return false
+  }
+  if (!Array.isArray(entries)) return false
+  const names = new Set<string>()
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object" || typeof entry.name !== "string" || !entry.name ||
+      typeof entry.description !== "string" || names.has(entry.name)) return false
+    names.add(entry.name)
+  }
+  return mcp.deferredToolNames.every(registered => {
+    if (!registered.startsWith(mcp.prefix)) return false
+    const name = registered.slice(mcp.prefix.length)
+    return names.has(name) && mcp.clientNameByAlias.get(name) === name
+  })
+}
+
+export function buildDeferredToolsNote(deferredToolNames: readonly string[], catalogPrefix?: string): string {
   if (deferredToolNames.length === 0) return ""
+  if (catalogPrefix) return `\n<meridian-note>\nPrefix deferred tool names in the client catalog with "${catalogPrefix}" and call native ToolSearch with "select:<prefixed-name>" to load the schema before invoking a tool.\n</meridian-note>`
   return (
     `\n<meridian-note>\n` +
     `The following deferred tools are available via ToolSearch (call ToolSearch with "select:<tool_name>" or keywords to load their schemas before invoking them):\n` +
@@ -752,7 +778,11 @@ export function buildQueryOptions(ctx: QueryContext, abortController?: AbortCont
             .toLowerCase()
             .trim(),
         )
-          ? buildDeferredToolsNote(passthroughMcp?.deferredToolNames ?? [])
+          ? buildDeferredToolsNote(
+              passthroughMcp?.deferredToolNames ?? [],
+              !resumeSessionId && clientSystemPrompt !== false && systemContext && passthroughMcp &&
+                catalogCoversDeferredTools(systemContext, passthroughMcp) ? passthroughMcp.prefix : undefined,
+            )
           : "",
       ),
       ...(passthrough

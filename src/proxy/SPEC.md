@@ -245,7 +245,7 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   registered set. Other client-deferral keeps the inner ToolSearch and maps
   `tool_reference` names to the registered names at a checkpoint.
 - **A search call under the client prefix is the SDK's when Meridian owns the
-  search.** The deferred-tools note lists `mcp__oc__*` names, and a model can
+  search.** On fresh passthrough SDK queries (including fresh replays), when attachments are suppressed and the included client system prompt has one valid standalone `<deferred_tools>` JSON catalog covering every deferred tool by exact, unaliased name, the note gives only the runtime prefix and the native `ToolSearch` selector `select:<prefixed-name>`. Missing, hidden, partial or ambiguous catalogs and aliased names retain the full list. Native resumes and forks keep the legacy option text to avoid rewriting existing context. The legacy note lists `mcp__oc__*` names, and a model can
   call `mcp__oc__ToolSearch`. With deferred tools and no client tool behind
   that name, it is filtered like the bare `ToolSearch` and never arms the
   early-stop tracker, so the CLI's refusal stays inside the SDK and the model

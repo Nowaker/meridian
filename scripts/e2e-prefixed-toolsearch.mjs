@@ -20,7 +20,8 @@
  *
  * No subscription or model is involved: the CLI talks to a local fixture.
  *
- *   bun scripts/e2e-prefixed-toolsearch.mjs [--stream]
+ *   bun scripts/e2e-prefixed-toolsearch.mjs [--stream] [--catalog]
+ *   --catalog checks the fresh short note and its inheritance on native resume.
  */
 import assert from "node:assert/strict"
 import { mkdtempSync, realpathSync } from "node:fs"
@@ -30,6 +31,7 @@ import { join } from "node:path"
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "meridian-prefixed-search-")))
 const stream = process.argv.includes("--stream")
+const catalog = process.argv.includes("--catalog")
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("MERIDIAN_") || key.startsWith("CLAUDE_PROXY_")) delete process.env[key]
 }
@@ -40,6 +42,10 @@ const tool = { name: "read_fixture", description: "Read synthetic data without s
 const deferredTool = { name: "aux_fixture", description: "Deferred fixture tool", input_schema: { type: "object", properties: {} }, defer_loading: true }
 const steps = []
 const upstreamErrors = []
+const catalogSystem = `<deferred_tools>\n${JSON.stringify([{ name: deferredTool.name, description: deferredTool.description }])}\n</deferred_tools>`
+const firstUser = { role: "user", content: "Start the catalog fixture." }
+const firstAssistant = { role: "assistant", content: "Catalog fixture ready." }
+let originalSystem
 
 function sse(block, stopReason) {
   const events = [{ type: "message_start", message: { id: `msg_${randomUUID()}`, type: "message", role: "assistant", content: [], model: "fixture",
@@ -64,6 +70,27 @@ function answer(body) {
   const loaded = results.some(block => Array.isArray(block.content) && block.content.some(item => item.type === "tool_reference"))
   const refused = results.some(block => JSON.stringify(block.content).includes("No such tool available"))
   const query = { query: `select:${prefix}${deferredTool.name}`, max_results: 1 }
+  if (catalog) {
+    const system = typeof body.system === "string" ? body.system : body.system?.map(block => block.text).join("\n")
+    const note = system?.match(/<meridian-note>\nPrefix deferred tool names[^\n]+\n<\/meridian-note>/)?.[0]
+    assert(note?.includes(prefix) && note.includes("native ToolSearch") && note.includes("select:<prefixed-name>"))
+    assert(!system.includes("The following deferred tools are available via ToolSearch"))
+    if (steps.length === 0) {
+      originalSystem = body.system
+      steps.push("fresh_short_note")
+      return sse({ type: "text", text: firstAssistant.content }, "end_turn")
+    }
+    assert.deepEqual(body.system, originalSystem)
+    assert(body.messages.some(message => message.role === "assistant" && JSON.stringify(message.content).includes(firstAssistant.content)),
+      "Expected native assistant history rather than rendered replay")
+    if (!loaded) {
+      assert.equal(steps.length, 1)
+      assert(names.includes("ToolSearch"))
+      steps.push("resumed_original_note_and_native_search")
+      return sse({ type: "tool_use", id: `toolu_${randomUUID().slice(0, 8)}`, name: "ToolSearch", input: query }, "tool_use")
+    }
+    assert(results.some(block => block.content.some(item => item.type === "tool_reference" && item.tool_name === `${prefix}${deferredTool.name}`)))
+  }
   if (loaded) {
     steps.push("call_loaded_tool")
     return sse({ type: "tool_use", id: `toolu_${randomUUID().slice(0, 8)}`, name: `${prefix}${deferredTool.name}`, input: {} }, "tool_use")
@@ -101,7 +128,8 @@ assert(address && typeof address === "object")
 async function request(messages) {
   const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, {
     method: "POST", headers: { "content-type": "application/json", "x-opencode-session": `prefixed-search-${stream}` },
-    body: JSON.stringify({ model: "haiku", stream, max_tokens: 256, tools: [tool, deferredTool], messages }), signal: AbortSignal.timeout(120_000),
+    body: JSON.stringify({ model: "haiku", stream, max_tokens: 256, tools: [tool, deferredTool], messages,
+      ...(catalog ? { system: catalogSystem } : {}) }), signal: AbortSignal.timeout(120_000),
   })
   const raw = await response.text()
   if (!stream) {
@@ -117,13 +145,20 @@ async function request(messages) {
 }
 
 try {
-  const handoff = await request([{ role: "user", content: "Load the deferred fixture tool and call it." }])
+  if (catalog) {
+    const first = await request([firstUser])
+    assert.equal(first.status, 200, first.raw)
+    assert.equal(first.stop, "end_turn", first.raw)
+  }
+  const handoff = await request([...(catalog ? [firstUser, firstAssistant] : []),
+    { role: "user", content: "Load the deferred fixture tool and call it." }])
   assert.equal(handoff.status, 200, handoff.raw)
   const calls = handoff.content.filter(block => block.type === "tool_use").map(block => block.name)
   assert(!calls.some(name => name.endsWith("ToolSearch")), `A ToolSearch call reached the client: ${JSON.stringify(calls)}`)
   assert.deepEqual(calls, [deferredTool.name], handoff.raw)
   assert.equal(handoff.stop, "tool_use", handoff.raw)
-  assert.deepEqual(steps, ["prefixed_search", "real_search_after_refusal", "call_loaded_tool"])
+  assert.deepEqual(steps, catalog ? ["fresh_short_note", "resumed_original_note_and_native_search", "call_loaded_tool"]
+    : ["prefixed_search", "real_search_after_refusal", "call_loaded_tool"])
   assert.deepEqual(upstreamErrors, [])
   console.log(JSON.stringify({ result: "PASS", stream, steps, root }))
 } finally {

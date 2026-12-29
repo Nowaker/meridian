@@ -662,6 +662,34 @@ describe("buildQueryOptions", () => {
     expect(promptText).not.toContain("mcp__passthrough__read")
   })
 
+  it("uses the included catalog only on fresh queries with full exact coverage", () => {
+    const passthroughMcp = createPassthroughMcpServer([
+      { name: "deferred_alpha", defer_loading: true },
+      { name: "deferred_beta", defer_loading: true },
+    ], undefined, "custom")
+    const catalog = (...names: string[]) => `<deferred_tools>\n${JSON.stringify(names.map(name => ({ name, description: "fixture" })))}\n</deferred_tools>`
+    const full = catalog("deferred_alpha", "deferred_beta")
+    const append = (overrides: Partial<QueryContext> = {}) => {
+      const prompt = buildQueryOptions(makeContext({
+        passthrough: true, hasDeferredTools: true, passthroughMcp,
+        systemContext: full, envOverrides: { CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" }, ...overrides,
+      })).options.systemPrompt
+      return typeof prompt === "string" ? prompt : Array.isArray(prompt) ? prompt.join("\n") : prompt?.append
+    }
+    const legacy = "mcp__custom__deferred_alpha\nmcp__custom__deferred_beta"
+    expect(append()).toContain("native ToolSearch")
+    expect(append()).toContain("select:<prefixed-name>")
+    expect(append()).toContain("mcp__custom__")
+    expect(append()).not.toContain(legacy)
+    for (const systemContext of [undefined, catalog("deferred_alpha"), catalog("deferred_alpha", "Deferred_beta"),
+      catalog("deferred_alpha", "deferred_beta", "deferred_beta"), `${full}\n${full}`, `inline ${full}`, `${full}\n</deferred_tools>`,
+      '<deferred_tools>\n[{"name":"deferred_alpha"}]\n</deferred_tools>']) {
+      expect(append({ systemContext })).toContain(legacy)
+    }
+    expect(append({ clientSystemPrompt: false })).toContain(legacy)
+    expect(append({ resumeSessionId: "resume-fixture" })).toContain(legacy)
+  })
+
   it("omits the deferred-tools note when CLAUDE_CODE_DISABLE_ATTACHMENTS is explicitly disabled (#1368)", () => {
     const passthroughMcp = createPassthroughMcpServer(
       [{ name: "deferred_alpha", defer_loading: true }],
