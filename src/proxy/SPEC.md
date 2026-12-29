@@ -600,6 +600,7 @@ response response.created → response.in_progress → output_item.added →
   client that leaves before the first byte (a startup warning says so).
 - **Anthropic server tools** (`web_search_*`, `web_fetch_*`) cannot be produced
   through the subscription path and are rejected with a 400.
+- **Git instructions in passthrough** are disabled by default for Meridian-packaged Claude Code 2.1.354 only. The CLI skips the fresh-turn Git snapshot and preserves the original snapshot in native resumed history. A remote lookup can still run on resume. Other versions and operator-selected executables keep their existing behavior, and an explicit environment value takes precedence.
 - **Implicit SDK attachments** in passthrough are suppressed by default
   (`CLAUDE_CODE_DISABLE_ATTACHMENTS=1`), which also bypasses the CLI's
   kept-deferred-tools optimization.
