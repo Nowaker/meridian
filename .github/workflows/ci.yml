@@ -35,6 +35,7 @@ jobs:
       - run: bun scripts/e2e-capped-turns.mjs --case=unparsed-input --stream
       - run: bun scripts/e2e-compaction-summary.mjs
       - run: bun scripts/e2e-compaction-summary.mjs --legacy
+      - run: bun scripts/e2e-picture-copies.mjs
       - run: bun run build
 
   # Windows smoke test — catches platform-specific regressions in:

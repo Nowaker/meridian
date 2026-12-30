@@ -1112,6 +1112,10 @@ your own `cleanupPeriodDays`, or its default of 30 days, as it always has. A
 loaded project settings file or your organisation's managed settings that name
 a period are applied the same way.
 
+### Picture copies
+
+For every picture in a prompt Claude Code writes a copy to `claude-<uid>/<project>/<session>/images/` in its temp folder (`CLAUDE_CODE_TMPDIR`, else `TMPDIR` on Linux, else `/tmp`) and never removes it: on a busy host that was 1.9 GB of pictures in a day. Meridian removes a request's copies as soon as its Claude Code process has exited, and once at start and every hour removes copies older than an hour that a crash left behind. Only numbered pictures in `<session>/images/` folders are removed; Claude Code's scratchpads and task folders beside them stay. Nothing to configure; on Windows the copies are not removed.
+
 ## Conversation retention
 
 Meridian keeps a session mapping for every conversation it has served, up to `MERIDIAN_MAX_STORED_SESSIONS` (10,000). Each mapping pins the Claude Code transcripts of that conversation (`projects/<project>/<session>.jsonl` and its sidecar directory) in the config directory of the profile that served it, and session GC deletes only transcripts no mapping pins. Without a limit those directories grow with every conversation ever held: an agent-heavy instance measured 5 GiB across its profiles, growing by about 0.3 GB an hour.

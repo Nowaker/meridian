@@ -549,6 +549,27 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   Anthropic's `count_tokens` would send the conversation upstream. Prompt-cache
   keepalive never tracks a capture.
 
+- **Picture copies go once the turn ends.** For every picture in a prompt,
+  Claude Code writes `<root>/<project>/<session id>/images/<n>.<ext>` and never
+  removes it, also in passthrough where none of its own tools runs. The
+  picture is in the transcript as well, and a conversation goes on from there
+  without the file (measured on CLI 2.1.354), so Meridian removes the copies
+  (`pictureCopies.ts`). `<root>` is `claude-<uid>` under `CLAUDE_CODE_TMPDIR`,
+  else on Linux the child's `TMPDIR`, else `/tmp`; macOS ignores `TMPDIR`
+  (measured on 2.1.354, both platforms). `<project>` is
+  `claudeProjectDirName` of the child's working directory. Once a request's
+  child has exited and been joined, while its turn still holds the session,
+  the numbered pictures of the child's own session go (its `--session-id`, a
+  resume it did not fork, and the session ids it reported), then the folders
+  they leave empty. A sweep at start and every hour removes what a crash left:
+  numbered pictures older than 60 minutes under `<root>/<project>/<uuid>/images/`
+  of every root a child used, then the empty folders. Nothing else below the
+  root is touched (scratchpads and task folders of Claude Code sessions on the
+  same machine live beside them), and no symlink is followed. A failure is
+  logged (`picture_copies.remove_failed`, `picture_copies.sweep_failed`) and
+  never fails a request. No Claude Code setting stops the copies; Windows,
+  where the root is not known, is not cleaned.
+
 ## Stage timings
 
 Requested by the owner (2026-12-20): say whether a slow first byte was Meridian (admission, queues, locks, account choice) or the model. `stageClock.ts` owns it.

@@ -234,6 +234,7 @@ import { createSdkModelKnowledge } from "./sdkModelKnowledge"
 import { createUnknownModels, MODEL_WITHHELD_CODE, modelDecisionBody, UNKNOWN_MODELS_CAPABILITY } from "./unknownModels"
 import { cvpAccessFor, cvpReadingBody, cvpAccessOn, lastClaudeAiReadingAt, cvpActive, cyberVerificationField, cyberVerificationOf, forgetCvpAccess, holdsCvpAccess, isCvpModelId, normalizeCvpModel, parseRoutingRequirements, recordCvpReading, routingRequireOf, recordCvpRefusal, ROUTING_REQUIRE_HEADER, setCvpOrganizationLookup, type CyberVerificationField } from "./cvpAccess"
 import { DEBUG_CAPTURE_HEADER, estimateMessagesTokens, parseDebugCapture, rewriteLocalRefusal, startClaudeCapture, startDebugCaptureSweep, type CaptureContext } from "./debugCapture"
+import { claudeTempRoot, removeChildPictures, startPictureCopiesSweep, type ClaudeChild } from "./pictureCopies"
 import { normalizeJcodeSessionId } from "./adapters/jcode"
 import { extractLettaConversationId, LETTA_CONVERSATION_HEADER } from "./adapters/letta"
 import { extractZedSessionId, isZedUserAgent, ZED_SESSION_HEADER } from "./adapters/zed"
@@ -1625,6 +1626,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     () => { void sweepSessionGc() },
   )
   const sessionDeletionOwner = new SessionDeletionCleanupOwner()
+  // Claude Code's temp folders its children used, swept for the picture
+  // copies a crash left behind (src/proxy/SPEC.md "Picture copies").
+  const claudeTempRoots = new Set<string>()
+  const ownTempRoot = claudeTempRoot(process.env)
+  if (ownTempRoot) claudeTempRoots.add(ownTempRoot)
+  const stopPictureCopiesSweep = startPictureCopiesSweep({
+    roots: () => claudeTempRoots,
+    onError: error => claudeLog("picture_copies.sweep_failed", { error: error instanceof Error ? error.message : String(error) }),
+    onSwept: removed => { if (removed > 0) claudeLog("picture_copies.swept", { removed }) },
+  })
   const stopDebugCaptureSweep = startDebugCaptureSweep({ onError: error => claudeLog("debug_capture.prune_failed", {
     error: error instanceof Error ? error.message : String(error),
   }) })
@@ -2517,6 +2528,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     let processGate: Awaited<ReturnType<typeof createSdkProcessGate>> | undefined
     let managedAccess: Awaited<ReturnType<typeof prepareManagedClaudeSdkAccess>> | undefined
     let capture: Awaited<ReturnType<typeof startClaudeCapture>> | undefined
+    // What each Claude Code child was started with and the session ids it
+    // reported, so its picture copies go once it has exited.
+    const children: ClaudeChild[] = []
+    const reportedSessionIds = new Set<string>()
     let writerJoined = true
     const admissionLifecycleOptions = { ...sessionGcOptions, admissionSignal: signal }
     const injection = custody.injectedAccess?.value
@@ -2586,9 +2601,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         params.options ??= {}
         const gate = processGate
         const access = managedAccess
-        params.options.spawnClaudeCodeProcess = access
-          ? spawnOptions => gate.spawnClaudeCodeProcess({ ...spawnOptions, env: access.childEnv(spawnOptions.env) }, access.accessToken)
-          : gate.spawnClaudeCodeProcess
+        params.options.spawnClaudeCodeProcess = spawnOptions => {
+          const child = access ? { ...spawnOptions, env: access.childEnv(spawnOptions.env) } : spawnOptions
+          children.push(child)
+          const root = claudeTempRoot(child.env)
+          if (root) claudeTempRoots.add(root)
+          return gate.spawnClaudeCodeProcess(child, access?.accessToken)
+        }
       }
       signal.throwIfAborted()
       if (injection && custody.injectedAccess?.retry && injectedTokens.claude(injection.id).injection?.generation !== injection.generation) {
@@ -2634,6 +2653,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           || message.type === "assistant" || message.type === "user" || message.type === "result") {
           custody.noteSessionTurnProgress?.()
         }
+        if (typeof message.session_id === "string") reportedSessionIds.add(message.session_id)
         // Non-stream callers must still see the original event sequence.
         if (watchdogOnlyPartials && message.type === "stream_event") continue
         stages.observe(message)
@@ -2714,6 +2734,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
         if (!writerJoined) {
           throw new SessionLifecycleError("SDK writer could not be joined; transcript remains fenced")
+        }
+        // The child has exited, and the turn still holds its session, so no
+        // other process writes this folder. A failure is only logged.
+        for (const child of children) {
+          await removeChildPictures(child, reportedSessionIds).catch(error => claudeLog("picture_copies.remove_failed", {
+            mode, error: error instanceof Error ? error.message : String(error),
+          }))
         }
         if (activeTranscriptLease) {
           await releaseJoinedTranscriptLease(activeTranscriptLease, sessionGcOptions)
@@ -20526,6 +20553,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     draining = true
     sessionGcFollower.stop()
     stopDebugCaptureSweep()
+    stopPictureCopiesSweep()
     shutdownAdmission.abort(new Error("Proxy shutdown started"))
     // Held requests leave admission with 503; they remain owned through finally.
     admissionHold.end("shutdown")
