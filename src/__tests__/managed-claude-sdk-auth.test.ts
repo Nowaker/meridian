@@ -761,8 +761,8 @@ test.each([
       `http://localhost/profiles/route-availability?provider=claude&model=${model}&variant=high`))).json() as { available: boolean; reason?: string }
     expect(await ask()).toMatchObject({ available: false, reason: "usage_unread" })
     const deadline = AbortSignal.timeout(8_000)
-    const never = new Promise<never>((_, reject) => deadline.addEventListener("abort", () => reject(new Error(`never, after ${reads}`))))
-    if (used < 100) await Promise.race([listAsked.promise, never])
+    if (used < 100) await Promise.race([listAsked.promise,
+      new Promise<never>((_, reject) => deadline.addEventListener("abort", () => reject(new Error(`never, after ${reads}`))))])
     const seen = new Set<string | undefined>()
     for (let answer = await ask(); !answer.available; answer = await ask()) {
       if (deadline.aborted) throw new Error(`never, after ${reads}`)
