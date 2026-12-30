@@ -657,6 +657,52 @@ test.each([true, false])("route availability turns positive for a signed-out acc
   expect(launches).toEqual([])
 }, 10_000)
 
+test.each([
+  { first: "has room", used: 20, expected: ["usage a", "models a"] },
+  { first: "is spent", used: 100, expected: ["usage a", "usage b", "models b"] },
+])("a Claude usage reading with room has that account's model list read without a further question (the first account $first)", async ({ used, expected }) => {
+  process.env.MERIDIAN_ROUTING = "priority"
+  process.env.MERIDIAN_PROFILE_ORDER = "a,b"
+  const model = "claude-sonnet-4-6", expiresAt = Date.now() + 3_600_000
+  configured.splice(0, configured.length, ...["a", "b"].map(id => ({ id, claudeConfigDir: join(root, id) })))
+  for (const id of ["a", "b"]) { clearOAuthUsageForProfile(`${id} (pushed)`); clearAccountModels(`${id} (pushed)`) }
+  const reads: string[] = []
+  const listAsked = Promise.withResolvers<void>()
+  const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const { pathname } = new URL(String(input)), id = new Headers(init?.headers).get("authorization")?.replace("Bearer pushed-", "")
+    const resets_at = new Date(expiresAt).toISOString()
+    if (pathname === "/api/oauth/usage") {
+      reads.push(`usage ${id}`)
+      return Response.json({ five_hour: { utilization: id === "a" ? used : 20, resets_at }, seven_day: { utilization: 40, resets_at }, extra_usage: { is_enabled: false } })
+    }
+    reads.push(`models ${id}`)
+    listAsked.resolve()
+    return Response.json({ data: [{ id: model, capabilities: { effort: { supported: true, high: { supported: true } } } }] })
+  }, { preconnect: globalThis.fetch.preconnect }))
+  try {
+    writeFileSync(join(root, "injected-tokens.json"), JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), generation: randomUUID(), source: "master",
+      claude: ["a", "b"].map(id => ({ id, accessToken: `pushed-${id}`, expiresAt })), chatgpt: [] }), { mode: 0o600 })
+    const ask = async () => await (await proxy.app.fetch(new Request(
+      `http://localhost/profiles/route-availability?provider=claude&model=${model}&variant=high`))).json() as { available: boolean; reason?: string }
+    expect(await ask()).toMatchObject({ available: false, reason: "usage_unread" })
+    const deadline = AbortSignal.timeout(8_000)
+    const never = new Promise<never>((_, reject) => deadline.addEventListener("abort", () => reject(new Error(`never, after ${reads}`))))
+    if (used < 100) await Promise.race([listAsked.promise, never])
+    const seen = new Set<string | undefined>()
+    for (let answer = await ask(); !answer.available; answer = await ask()) {
+      if (deadline.aborted) throw new Error(`never, after ${reads}`)
+      seen.add(answer.reason)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    expect(reads).toEqual([...expected])
+    // A list still on its way does not mean that the account lacks the model.
+    expect([...seen]).not.toContain("model_not_offered")
+    expect(launches).toEqual([])
+  } finally {
+    network.mockRestore()
+  }
+}, 10_000)
+
 test("route availability reaches every pushed Claude account, and a slow Claude read keeps no ChatGPT seat waiting", async () => {
   process.env.MERIDIAN_ROUTING = "priority"
   process.env.MERIDIAN_PROFILE_ORDER = "a,b,c"

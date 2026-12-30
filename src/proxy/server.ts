@@ -15613,6 +15613,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const weekly = tier || pinned ? undefined : weeklyReserveHolds(routable,
         parseWeeklyReserves(process.env.MERIDIAN_WEEKLY_RESERVE, getSetting("weeklyReserve")).reserves, weeklyUsageReadings, checkedAt)
       const reserves = usageReserves()
+      const readModels = ({ account, store, evidenceKey }: (typeof observed)[number]) => fetchAccountModels({ cacheKey: evidenceKey, force: true,
+        auth: () => resolveDesignAuthHeaders({ designToken: null, profile: account, credentialStore: store }),
+      }).then(models => { unknownModels.notice((models ?? []).map(model => model.id)) })
       let catalogProbe: (typeof observed)[number] | undefined
       const reads: PushedUsageRead[] = []
       const judged = observed.flatMap((candidate): (RouteUsage | RouteUnavailableReason)[] => {
@@ -15626,25 +15629,36 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const served = pushed ? { kind: "injected", id: pushed.generation } as const : { kind: "own", id: tokenDigest } as const
         if ([served, undefined].some(login => claudeSdkOAuthRejections.retryAt(id, login, checkedAt) !== undefined)) return ["login_unusable"]
         const followOptions = { followedProfileId: id, locallyOwned: !pushed }
-        const authority = isIndependentFollowUsageEnabled() ? followedUsageAuthority(id, followOptions) : { kind: "local" as const }
-        const snapshot = authority.kind === "followed" ? authority.snapshot
-          : authority.kind === "covered" ? undefined : peekLastGoodOAuthUsage(evidenceKey, tokenDigest)
+        const authorityNow = () => isIndependentFollowUsageEnabled() ? followedUsageAuthority(id, followOptions) : { kind: "local" as const }
+        const hasRoom = (usage: RouteUsage | RouteUnavailableReason, at: number): usage is RouteUsage =>
+          typeof usage !== "string" && routeAvailability({ provider, model, variant }, [usage], at).available
+        /** What the usage readings in memory say of its room. */
+        const usageAt = (at: number): RouteUsage | RouteUnavailableReason => {
+          const authority = authorityNow()
+          const snapshot = authority.kind === "followed" ? authority.snapshot
+            : authority.kind === "covered" ? undefined : peekLastGoodOAuthUsage(evidenceKey, tokenDigest)
+          if (snapshot && !snapshot.extraUsage) return "usage_unconfirmed"
+          const usage = claudeReturnEvidence(model, { now: at, reading: snapshot,
+            readingFailed: storedOAuthUsageResult(evidenceKey, followOptions).failure !== null, answeredAt: claudeAnsweredAt.get(id),
+            refusedAt: spentProfiles.get(id)?.at, sdk: rateLimitStore.getAll(id) })
+          if (tier !== "unrestricted" && hasRoom(usage, at) && usageReserveHold(usage.windows, reserves[id], at)) return "account_held_back"
+          return usage
+        }
+        const authority = authorityNow()
         if (pushed && (authority.kind === "local" || authority.kind === "fallback")) reads.push({ key: evidenceKey, digest: tokenDigest, run: async () => {
           await fetchOAuthUsageResult({ profileId: evidenceKey, ...followOptions, store, force: true, refreshImpl: async () => false })
+          const at = Date.now()
+          if (hasRoom(usageAt(at), at) && accountModelReadDue(evidenceKey, at, tokenDigest)) await readModels(candidate)
           // One account per question: Anthropic refuses a reader that asks for many at once.
           return true
         } })
-        if (snapshot && !snapshot.extraUsage) return ["usage_unconfirmed"]
-        const usage = claudeReturnEvidence(model, { now: checkedAt, reading: snapshot,
-          readingFailed: storedOAuthUsageResult(evidenceKey, followOptions).failure !== null, answeredAt: claudeAnsweredAt.get(id),
-          refusedAt: spentProfiles.get(id)?.at, sdk: rateLimitStore.getAll(id) })
-        if (typeof usage === "string" || !routeAvailability({ provider, model, variant }, [usage], checkedAt).available) return [usage]
-        if (tier !== "unrestricted" && usageReserveHold(usage.windows, reserves[id], checkedAt)) return ["account_held_back"]
+        const usage = usageAt(checkedAt)
+        if (!hasRoom(usage, checkedAt)) return [usage]
         const catalogUntil = accountModelEffortValidUntil(evidenceKey, query, { now: checkedAt, tokenDigest })
         if (catalogUntil !== undefined) return tier
           ? projection ? [{ ...usage, validUntil: Math.min(projection.validUntil, catalogUntil, credential.expiresAt) }] : ["tier_not_published"]
           : [usage]
-        if (!accountModelReadDue(evidenceKey, checkedAt, tokenDigest)) return ["model_not_offered"]
+        if (!accountModelReadDue(evidenceKey, checkedAt, tokenDigest)) return [accountModelsState(evidenceKey).listedAt === null ? "models_unread" : "model_not_offered"]
         catalogProbe ??= candidate
         return ["models_unread"]
       })
@@ -15652,10 +15666,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         : [returnPool().length === 0 ? "no_account" : routable.length === 0 ? (tier && !projection ? "tier_not_published" : "account_excluded") : "usage_unread"], checkedAt)
       if (pushedReadWanted(query, judged, checkedAt)) pushedUsageReads.start("claude", reads)
       if (!answer.available && !returnModelRead && catalogProbe) {
-        const { account, store, evidenceKey } = catalogProbe
-        returnModelRead = fetchAccountModels({ cacheKey: evidenceKey, force: true,
-          auth: () => resolveDesignAuthHeaders({ designToken: null, profile: account, credentialStore: store }),
-        }).then(models => { unknownModels.notice((models ?? []).map(model => model.id)) }).finally(() => { returnModelRead = undefined })
+        returnModelRead = readModels(catalogProbe).finally(() => { returnModelRead = undefined })
       }
       return c.json(answer)
     }
