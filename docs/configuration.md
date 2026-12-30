@@ -1114,7 +1114,7 @@ a period are applied the same way.
 
 ### Picture copies
 
-For every picture in a prompt Claude Code writes a copy to `claude-<uid>/<project>/<session>/images/` in its temp folder (`CLAUDE_CODE_TMPDIR`, else `TMPDIR` on Linux, else `/tmp`) and never removes it: on a busy host that was 1.9 GB of pictures in a day. Meridian removes a request's copies as soon as its Claude Code process has exited, and once at start and every hour removes copies older than an hour that a crash left behind. Only numbered pictures in `<session>/images/` folders are removed; Claude Code's scratchpads and task folders beside them stay. Nothing to configure; on Windows the copies are not removed.
+For every picture in a prompt Claude Code writes a copy to `claude-<uid>/<project>/<session>/images/` in its temp folder (`CLAUDE_CODE_TMPDIR`, else `TMPDIR` on Linux, else `/tmp`) and never removes it: on a busy host that was 1.9 GB of pictures in a day. Meridian removes a request's copies as soon as its Claude Code process has exited. Copies a crash left behind go when the session GC deletes that session's transcript. Only the numbered pictures in the `<session>/images/` folder of that one session are removed; other sessions' pictures, and Claude Code's scratchpads and task folders beside them, stay however old. A project whose folder name Claude Code hashes (paths over 200 characters) keeps a crash's leftovers. Nothing to configure; on Windows the copies are not removed.
 
 ## Conversation retention
 

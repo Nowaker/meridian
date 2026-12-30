@@ -3,7 +3,8 @@
  * `<root>/<project>/<session id>/images/<n>.<ext>` and never removes it.
  * The picture is in the transcript as well, and a conversation goes on from
  * there without the file, so Meridian removes the copies once the process
- * that wrote them has exited, and sweeps up what a crash leaves behind.
+ * that wrote them has exited, and with the transcript when it deletes one.
+ * Only the numbered pictures of one exact session folder ever go.
  * See src/proxy/SPEC.md "Picture copies".
  */
 import type { Dirent } from "node:fs"
@@ -14,10 +15,6 @@ import { claudeProjectDirName } from "./sessionTransfer"
 /** A picture Claude Code numbered; nothing else in the folder is touched. */
 const PICTURE_FILE = /^\d+\.(?:jpe?g|png|gif|webp)$/i
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-/** How old a picture must be before the sweep removes it. */
-export const PICTURE_SWEEP_MIN_AGE_MS = 60 * 60_000
-export const PICTURE_SWEEP_INTERVAL_MS = 60 * 60_000
 
 /** What Meridian started a Claude Code child with. */
 export interface ClaudeChild {
@@ -62,27 +59,34 @@ async function entries(dir: string): Promise<Dirent[]> {
 }
 
 /**
- * Remove the numbered pictures of one session folder older than `minAgeMs`,
- * then its `images` folder and the session folder once they are empty.
- * Symlinks are never followed. Returns how many pictures went.
+ * Remove the numbered pictures of one session folder, then its `images`
+ * folder and the session folder once they are empty. Symlinks are never
+ * followed. Returns how many pictures went.
  */
-async function prunePictures(sessionDir: string, minAgeMs: number, now: number): Promise<number> {
+async function prunePictures(sessionDir: string): Promise<number> {
   const images = join(sessionDir, "images")
   if (!await isRealDirectory(sessionDir) || !await isRealDirectory(images)) return 0
   let removed = 0
   for (const entry of await entries(images)) {
     if (!entry.isFile() || !PICTURE_FILE.test(entry.name)) continue
-    const path = join(images, entry.name)
-    if (minAgeMs > 0) {
-      const info = await lstat(path).catch(() => null)
-      if (info === null || !info.isFile() || now - info.mtimeMs < minAgeMs) continue
-    }
-    await unlink(path)
+    await unlink(join(images, entry.name))
     removed++
   }
   await rmdir(images).catch(() => undefined)
   await rmdir(sessionDir).catch(() => undefined)
   return removed
+}
+
+/**
+ * Remove the pictures of one session of the project at `projectDir`, below
+ * Claude Code's temp folder `root` (`claudeTempRoot`). Nothing happens when
+ * the project's folder name or the session id cannot be had exactly.
+ */
+export async function removeSessionPictures(root: string | undefined, projectDir: string | undefined, sessionId: string): Promise<number> {
+  const project = projectDir ? claudeProjectDirName(projectDir) : undefined
+  if (root === undefined || project === undefined || !SESSION_ID.test(sessionId) || !await isRealDirectory(root)) return 0
+  if (!await isRealDirectory(join(root, project))) return 0
+  return prunePictures(join(root, project, sessionId))
 }
 
 /**
@@ -97,49 +101,8 @@ export async function removeChildPictures(
   uid: number | undefined = process.getuid?.(),
 ): Promise<number> {
   const root = claudeTempRoot(child.env, platform, uid)
-  const project = child.cwd ? claudeProjectDirName(child.cwd) : undefined
-  if (root === undefined || project === undefined || !await isRealDirectory(root)) return 0
-  const ids = new Set([...childSessionIds(child.args), ...[...reportedIds].filter(id => SESSION_ID.test(id))])
+  const ids = new Set([...childSessionIds(child.args), ...reportedIds])
   let removed = 0
-  for (const id of ids) removed += await prunePictures(join(root, project, id), 0, Date.now())
+  for (const id of ids) removed += await removeSessionPictures(root, child.cwd, id)
   return removed
-}
-
-/**
- * Remove numbered pictures older than `minAgeMs` under `<root>/<project>/<uuid>/images/`,
- * then the folders they leave empty. Nothing else below the root is looked at.
- */
-export async function sweepPictureCopies(root: string, now = Date.now(), minAgeMs = PICTURE_SWEEP_MIN_AGE_MS): Promise<number> {
-  if (!await isRealDirectory(root)) return 0
-  let removed = 0
-  for (const project of await entries(root)) {
-    if (!project.isDirectory()) continue
-    for (const session of await entries(join(root, project.name))) {
-      if (!session.isDirectory() || !SESSION_ID.test(session.name)) continue
-      removed += await prunePictures(join(root, project.name, session.name), minAgeMs, now)
-    }
-  }
-  return removed
-}
-
-/** Sweep every root now, then every `intervalMs`, until the returned stop is called. */
-export function startPictureCopiesSweep(options: {
-  readonly roots: () => Iterable<string>
-  readonly onError: (error: unknown) => void
-  readonly onSwept?: (removed: number) => void
-  readonly intervalMs?: number
-  readonly minAgeMs?: number
-}): () => void {
-  const { roots, onError, onSwept, intervalMs = PICTURE_SWEEP_INTERVAL_MS, minAgeMs = PICTURE_SWEEP_MIN_AGE_MS } = options
-  const sweep = () => {
-    void (async () => {
-      let removed = 0
-      for (const root of new Set(roots())) removed += await sweepPictureCopies(root, Date.now(), minAgeMs).catch((error: unknown) => { onError(error); return 0 })
-      onSwept?.(removed)
-    })()
-  }
-  sweep()
-  const timer = setInterval(sweep, intervalMs)
-  timer.unref?.()
-  return () => clearInterval(timer)
 }

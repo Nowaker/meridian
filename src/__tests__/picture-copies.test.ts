@@ -1,8 +1,9 @@
 import { describe, expect, it, onTestFinished } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { childSessionIds, claudeTempRoot, removeChildPictures, startPictureCopiesSweep, sweepPictureCopies } from "../proxy/pictureCopies"
+import { childSessionIds, claudeTempRoot, removeChildPictures } from "../proxy/pictureCopies"
+import { abandonFork, prepareFork, runGc, type TranscriptLocator } from "../proxy/sessionLifecycle"
 import { claudeProjectDirName } from "../proxy/sessionTransfer"
 
 const ID = "11111111-2222-4333-8444-555555555555"
@@ -86,38 +87,55 @@ describe("removeChildPictures", () => {
   })
 })
 
-describe("sweepPictureCopies", () => {
-  it("removes numbered pictures past the age in <uuid>/images and nothing else", async () => {
-    const root = scratch()
-    const old = file(join(root, "-proj", ID, "images", "1.png"), 2 * HOUR)
-    const fresh = file(join(root, "-proj", OTHER, "images", "1.png"))
-    const scratchpad = file(join(root, "-proj", ID, "scratchpad", "1.png"), 2 * HOUR)
-    const task = file(join(root, "-proj", "tasks", "images", "1.png"), 2 * HOUR)
-    const elsewhere = file(join(root, "..", `${ID}-target`, "images", "1.png"), 2 * HOUR)
-    symlinkSync(join(root, "..", `${ID}-target`), join(root, "-proj", "99999999-2222-4333-8444-555555555555"))
-    onTestFinished(() => rmSync(join(root, "..", `${ID}-target`), { recursive: true, force: true }))
+describe("pictures with their transcript", () => {
+  // The session GC takes the temp folder of Meridian's own environment.
+  function ownTempFolder(dir: string): string {
+    const before = process.env.CLAUDE_CODE_TMPDIR
+    process.env.CLAUDE_CODE_TMPDIR = dir
+    onTestFinished(() => {
+      if (before === undefined) delete process.env.CLAUDE_CODE_TMPDIR
+      else process.env.CLAUDE_CODE_TMPDIR = before
+    })
+    return join(dir, `claude-${process.getuid!()}`)
+  }
 
-    expect(await sweepPictureCopies(root, Date.now(), HOUR)).toBe(1)
-    expect(existsSync(old)).toBe(false)
-    expect(existsSync(join(root, "-proj", ID, "images"))).toBe(false)
-    for (const kept of [fresh, scratchpad, task, elsewhere]) expect(existsSync(kept)).toBe(true)
+  async function deleteTranscript(dir: string, locator: TranscriptLocator) {
+    const options = { storeDir: join(dir, "store"), preparedGraceMs: 0, retiredGraceMs: 0, lockWaitMs: 2_000, lockRetryMs: 1 }
+    await abandonFork(await prepareFork(locator, options), options)
+    return runGc([], { ...options, deleter: async () => undefined })
+  }
+
+  it("removes a crash leftover when the transcript is deleted, and keeps another session's pictures however old", async () => {
+    const dir = scratch()
+    const project = join(dir, "project")
+    mkdirSync(project)
+    const folder = join(ownTempFolder(dir), claudeProjectDirName(project)!)
+    file(join(folder, ID, "images", "1.png"), 30 * 24 * HOUR)
+    file(join(folder, ID, "images", "2.png"))
+    const other = file(join(folder, OTHER, "images", "1.png"), 30 * 24 * HOUR)
+
+    const result = await deleteTranscript(dir, { sessionId: ID, configDir: join(dir, "config"), projectDir: project })
+
+    expect(result.deleted).toBe(1)
+    expect(existsSync(join(folder, ID))).toBe(false)
+    expect(existsSync(other)).toBe(true)
   })
 
-  it("sweeps at start and on each interval until stopped", async () => {
-    const root = scratch()
-    file(join(root, "-proj", ID, "images", "1.png"), 2 * HOUR)
-    let swept = Promise.withResolvers<number>()
-    const errors: unknown[] = []
-    const stop = startPictureCopiesSweep({ roots: () => [root], intervalMs: 20, onError: error => errors.push(error), onSwept: removed => swept.resolve(removed) })
-    onTestFinished(stop)
-    expect(await swept.promise).toBe(1)
-    const later = file(join(root, "-proj", OTHER, "images", "3.gif"), 2 * HOUR)
-    // A sweep already under way may have listed the folder before the file
-    // was there; a later one must take it.
-    while (existsSync(later)) {
-      swept = Promise.withResolvers<number>()
-      await swept.promise
+  it("deletes the transcript although its pictures cannot be removed", async () => {
+    if (process.getuid!() === 0) return
+    const dir = scratch()
+    const project = join(dir, "project")
+    mkdirSync(project)
+    const images = join(ownTempFolder(dir), claudeProjectDirName(project)!, ID, "images")
+    const picture = file(join(images, "1.png"))
+    chmodSync(images, 0o500)
+    try {
+      const result = await deleteTranscript(dir, { sessionId: ID, configDir: join(dir, "config"), projectDir: project })
+
+      expect(result).toEqual({ deleted: 1, notFound: 0, failed: 0, deferred: 0 })
+      expect(existsSync(picture)).toBe(true)
+    } finally {
+      chmodSync(images, 0o700)
     }
-    expect(errors).toEqual([])
   })
 })

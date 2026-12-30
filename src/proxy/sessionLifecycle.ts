@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { claudeTempRoot, removeSessionPictures } from "./pictureCopies"
 import { spawn, spawnSync } from "node:child_process"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import {
@@ -980,7 +981,11 @@ export async function runGc(
       }
       verdicts.push({ candidate, outcome })
     }
-    await finishDeletions(verdicts, options)
+    try {
+      await finishDeletions(verdicts, options)
+    } finally {
+      await removeDeletedSessionPictures(verdicts)
+    }
     for (const { outcome } of verdicts) {
       if (outcome === "deleted") result.deleted++
       else if (outcome === "not-found") result.notFound++
@@ -997,6 +1002,22 @@ export async function runGc(
 }
 
 type DeletionOutcome = "deleted" | "not-found" | "still-running" | { failure: unknown }
+
+/**
+ * The picture copies of each session whose transcript is gone go with it:
+ * what a crash left behind before the removal after its answer ran
+ * (`pictureCopies.ts`). The children of this process run in its own temp
+ * folder. A failure is only logged; the transcript is deleted either way.
+ */
+async function removeDeletedSessionPictures(verdicts: readonly DeletionVerdict[]): Promise<void> {
+  const root = claudeTempRoot(process.env)
+  for (const { candidate, outcome } of verdicts) {
+    if (typeof outcome !== "string") continue
+    await removeSessionPictures(root, candidate.locator.projectDir, candidate.locator.sessionId).catch((error: unknown) => {
+      console.error("[sessionLifecycle] picture copies of a deleted transcript could not be removed:", errorMessage(error))
+    })
+  }
+}
 
 interface DeletionVerdict {
   candidate: TranscriptResource

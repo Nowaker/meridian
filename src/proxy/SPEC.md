@@ -561,13 +561,19 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   child has exited and been joined, while its turn still holds the session,
   the numbered pictures of the child's own session go (its `--session-id`, a
   resume it did not fork, and the session ids it reported), then the folders
-  they leave empty. A sweep at start and every hour removes what a crash left:
-  numbered pictures older than 60 minutes under `<root>/<project>/<uuid>/images/`
-  of every root a child used, then the empty folders. Nothing else below the
-  root is touched (scratchpads and task folders of Claude Code sessions on the
-  same machine live beside them), and no symlink is followed. A failure is
-  logged (`picture_copies.remove_failed`, `picture_copies.sweep_failed`) and
-  never fails a request. No Claude Code setting stops the copies; Windows,
+  they leave empty. What a crash left goes with the transcript: when the
+  session GC deletes a transcript of Meridian's own (retired, idle, or a
+  deletion a dead process left and the next one recovered; also when the SDK
+  finds it already gone), the numbered pictures of that one session id go,
+  under the root of Meridian's own environment and `claudeProjectDirName` of
+  the locator's project folder, then the empty folders. A project folder name
+  Claude Code hashes (over 200 characters) is not guessed; those pictures
+  stay. Nothing runs on a timer, and nothing else below the root is touched
+  (other sessions' pictures, and scratchpads and task folders of Claude Code
+  sessions on the same machine, live beside them), however old; no symlink is
+  followed. A failure is logged (`picture_copies.remove_failed`, or
+  `[sessionLifecycle]` on stderr for the GC) and never fails a request or a
+  transcript's deletion. No Claude Code setting stops the copies; Windows,
   where the root is not known, is not cleaned.
 
 ## Stage timings
