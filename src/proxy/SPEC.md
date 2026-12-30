@@ -540,7 +540,8 @@ Contract*, *Cancellation Contract*; public routes and headers are in
   capture replaces the one `dispatch` call after the seat and its credential
   were chosen, and returns a Responses stream through the normal tap. Files
   live in `<config>/debug-captures/` (0700), one 0600 file per request,
-  removed after 24 hours or past the newest 20. Headers keep every name;
+  removed after 24 hours or past the newest 20, checked at each capture,
+  when Meridian starts and every hour. Headers keep every name;
   credential values become `****` with the scheme and a known non-secret
   prefix kept (`Bearer sk-ant-oat01-****`, `glpat-****`); secrets in the body
   are masked the same way, and a body with none is stored byte for byte. The

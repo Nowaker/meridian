@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, ut
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  CAPTURE_MAX_FILES, maskBody, maskHeaders, maskSecretValue, maskText, parseDebugCapture, pruneDebugCaptures,
+  CAPTURE_MAX_AGE_MS, CAPTURE_MAX_FILES, maskBody, maskHeaders, maskSecretValue, maskText, parseDebugCapture, pruneDebugCaptures, startDebugCaptureSweep,
   rewriteLocalRefusal, startClaudeCapture, type CaptureContext,
 } from "../proxy/debugCapture"
 
@@ -94,6 +94,39 @@ describe("pruneDebugCaptures", () => {
     expect(left).not.toContain("old.json")
     expect(left[0]).toBe("f00.json")
     rmSync(dir, { recursive: true, force: true })
+  })
+})
+
+describe("startDebugCaptureSweep", () => {
+  it("removes a capture past its age at start and on each later sweep, until stopped", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "meridian-sweep-"))
+    const aged = (name: string) => {
+      const path = join(dir, name)
+      writeFileSync(path, "{}")
+      const at = (Date.now() - CAPTURE_MAX_AGE_MS - 60_000) / 1000
+      utimesSync(path, at, at)
+    }
+    aged("before-restart.json")
+    writeFileSync(join(dir, "fresh.json"), "{}")
+    let swept = Promise.withResolvers<void>()
+    const errors: unknown[] = []
+    const stop = startDebugCaptureSweep({ dir, intervalMs: 20, onError: error => errors.push(error), onSwept: () => swept.resolve() })
+    try {
+      await swept.promise
+      expect(readdirSync(dir)).toEqual(["fresh.json"])
+      aged("later.json")
+      // A sweep already under way may have listed the folder before the file
+      // was there; the next one must take it.
+      while (readdirSync(dir).includes("later.json")) {
+        swept = Promise.withResolvers<void>()
+        await swept.promise
+      }
+      expect(readdirSync(dir)).toEqual(["fresh.json"])
+      expect(errors).toEqual([])
+    } finally {
+      stop()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

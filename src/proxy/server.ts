@@ -233,7 +233,7 @@ import { accountModelReadDue, accountModelsState, accountModelEffortValidUntil, 
 import { createSdkModelKnowledge } from "./sdkModelKnowledge"
 import { createUnknownModels, MODEL_WITHHELD_CODE, modelDecisionBody, UNKNOWN_MODELS_CAPABILITY } from "./unknownModels"
 import { cvpAccessFor, cvpReadingBody, cvpAccessOn, lastClaudeAiReadingAt, cvpActive, cyberVerificationField, cyberVerificationOf, forgetCvpAccess, holdsCvpAccess, isCvpModelId, normalizeCvpModel, parseRoutingRequirements, recordCvpReading, routingRequireOf, recordCvpRefusal, ROUTING_REQUIRE_HEADER, setCvpOrganizationLookup, type CyberVerificationField } from "./cvpAccess"
-import { DEBUG_CAPTURE_HEADER, estimateMessagesTokens, parseDebugCapture, rewriteLocalRefusal, startClaudeCapture, type CaptureContext } from "./debugCapture"
+import { DEBUG_CAPTURE_HEADER, estimateMessagesTokens, parseDebugCapture, rewriteLocalRefusal, startClaudeCapture, startDebugCaptureSweep, type CaptureContext } from "./debugCapture"
 import { normalizeJcodeSessionId } from "./adapters/jcode"
 import { extractLettaConversationId, LETTA_CONVERSATION_HEADER } from "./adapters/letta"
 import { extractZedSessionId, isZedUserAgent, ZED_SESSION_HEADER } from "./adapters/zed"
@@ -1625,6 +1625,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     () => { void sweepSessionGc() },
   )
   const sessionDeletionOwner = new SessionDeletionCleanupOwner()
+  const stopDebugCaptureSweep = startDebugCaptureSweep({ onError: error => claudeLog("debug_capture.prune_failed", {
+    error: error instanceof Error ? error.message : String(error),
+  }) })
   let sessionGcBacklog: (GcBacklog & { observedAt: string }) | undefined
   let sessionGcSaturationLoggedAt = 0
   // Shutdown joins a running sweep within a short deadline, so a sweep stops
@@ -20522,6 +20525,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (draining) return
     draining = true
     sessionGcFollower.stop()
+    stopDebugCaptureSweep()
     shutdownAdmission.abort(new Error("Proxy shutdown started"))
     // Held requests leave admission with 503; they remain owned through finally.
     admissionHold.end("shutdown")

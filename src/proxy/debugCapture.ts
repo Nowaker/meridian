@@ -280,6 +280,28 @@ export async function pruneDebugCaptures(dir = debugCaptureDir(), now = Date.now
   await Promise.all(doomed.map(file => rm(file.path, { force: true })))
 }
 
+/** How often captures past the caps are looked for besides at each capture. */
+export const CAPTURE_SWEEP_INTERVAL_MS = 60 * 60_000
+
+/**
+ * Prune now, then every `intervalMs`, until the returned stop is called. A
+ * capture's own removal timer dies with the process, so without this a
+ * capture written before a restart outlived its 24 hours until the next one.
+ */
+export function startDebugCaptureSweep(options: {
+  readonly onError: (error: unknown) => void
+  readonly onSwept?: () => void
+  readonly dir?: string
+  readonly intervalMs?: number
+}): () => void {
+  const { onError, onSwept, dir = debugCaptureDir(), intervalMs = CAPTURE_SWEEP_INTERVAL_MS } = options
+  const sweep = () => { pruneDebugCaptures(dir).catch(onError).finally(onSwept) }
+  sweep()
+  const timer = setInterval(sweep, intervalMs)
+  timer.unref?.()
+  return () => clearInterval(timer)
+}
+
 /** Write one capture under the private directory (0700) as a 0600 file; returns its path. */
 export async function writeDebugCapture(context: CaptureContext, requests: CapturedRequest[], extra: Record<string, unknown> = {}): Promise<string> {
   const dir = debugCaptureDir()
