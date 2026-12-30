@@ -339,6 +339,48 @@ describe("terminal publication under a stalled lifecycle lock", () => {
       })
     }
 
+    if (stream) for (const interruption of ["cancel", "shutdown"] as const) {
+      it(`relays the error and message_stop of a stream whose publication ${interruption} came while the relay waited`, async () => {
+        // Pool routing relays every attempt to the client, which is where
+        // the frames written after the abort were dropped.
+        const routing = process.env.MERIDIAN_ROUTING
+        process.env.MERIDIAN_ROUTING = "priority"
+        const proxy = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles })
+        const key = `publication-relay-${interruption}`
+        expect((await proxy.app.fetch(turn(key, FIRST_TURN, false))).status).toBe(200)
+        const controller = new AbortController()
+        const blocksRead = Promise.withResolvers<void>()
+        const spy = spyOn(lifecycle, "publishPinnedTranscript").mockImplementation(async () => {
+          // The client has read the answer's blocks, so the relay is waiting
+          // on the attempt's next frame when the request is aborted.
+          await blocksRead.promise
+          if (interruption === "cancel") controller.abort(new Error("controlled publication cancellation"))
+          else proxy.forceAbortInFlight?.()
+          throw stalled()
+        })
+        try {
+          const response = await proxy.app.fetch(turn(key, SECOND_TURN, true, { signal: controller.signal }))
+          const reader = response.body!.getReader()
+          const decoder = new TextDecoder()
+          let text = ""
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            text += decoder.decode(value, { stream: true })
+            if (text.includes("event: content_block_stop")) blocksRead.resolve()
+          }
+          expectFailedPublication(response.status, text, true)
+          expect(text.trimEnd().endsWith('data: {"type":"message_stop"}')).toBe(true)
+          expect(lookupSharedSession(`personal:${key}`)).toBeUndefined()
+        } finally {
+          blocksRead.resolve()
+          spy.mockRestore()
+          if (routing === undefined) delete process.env.MERIDIAN_ROUTING
+          else process.env.MERIDIAN_ROUTING = routing
+        }
+      })
+    }
+
     for (const rejection of ["queue", "external"] as const) {
       it(`delivers ${stream ? "stream" : "non-stream"} answer after an actual ${rejection} rejection before callback entry`, async () => {
         const { app } = createProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles })

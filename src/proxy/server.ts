@@ -4090,7 +4090,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               await enqueue(unavailableFrame())
               return
             }
-            const verdict = await relayStreamAttempt(inner, { ...sink, isCancelled }, () => exposure.oauthRefusal !== undefined)
+            // Only the client leaving stops the copy. An aborted request is
+            // ended by the attempt itself, with its error and message_stop;
+            // stopping at the abort dropped those, and cancelling the attempt
+            // then settled its mapping a second time.
+            const verdict = await relayStreamAttempt(inner, sink, () => exposure.oauthRefusal !== undefined)
             if (exposure.loanerRefused) {
               await settle(exposure.committed ? "block" : "release")
               return
