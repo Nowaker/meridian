@@ -4,7 +4,7 @@
  * installed for the account it ran on, so the turn resumes instead of
  * replaying (proxy/sessionTransfer.ts). Every failure replays as before.
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -37,7 +37,7 @@ installMcpToolsMock(() => ({ createOpencodeMcpServer: () => ({ type: "sdk", name
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
 const { resetActiveProfile } = await import("../proxy/profiles")
-const { saveSettings } = await import("../settings")
+const { loadSettings, saveSettings } = await import("../settings")
 const { setSessionStoreDir, lookupSharedSession } = await import("../proxy/sessionStore")
 const { computeLineageHash, computeMessageHashes, computeMessageBlockHashes } = await import("../proxy/session/lineage")
 const transfer = await import("../proxy/sessionTransfer")
@@ -67,6 +67,14 @@ const ACCOUNT_1 = "55555555-5555-4555-8555-555555555555"
 const ORGANIZATION = "33333333-3333-4333-8333-333333333333"
 
 let root: string
+// The settings file is the whole test run's: what these tests set (routing,
+// profile order, session pull) put every later file on pool routing.
+let settingsBefore: Record<string, unknown> = {}
+beforeAll(() => { settingsBefore = { ...loadSettings() } })
+afterAll(() => {
+  const changed = { ...loadSettings() } as Record<string, unknown>
+  saveSettings(Object.fromEntries([...new Set([...Object.keys(changed), ...Object.keys(settingsBefore)])].map(key => [key, settingsBefore[key]])))
+})
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), "meridian-transfer-")) })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
