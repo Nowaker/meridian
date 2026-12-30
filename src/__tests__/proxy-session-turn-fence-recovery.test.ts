@@ -526,8 +526,10 @@ describe("HTTP session turn fence recovery (#1589)", () => {
       await turn1.text()
 
       let evictCalls = 0
-      evictSpy = spyOn(sessionStore, "evictSharedSession").mockImplementation(() => {
-        evictCalls++
+      // Counts this fence's own retries: the spy sees every caller in the
+      // process, and work an earlier file left running evicts its own keys.
+      evictSpy = spyOn(sessionStore, "evictSharedSession").mockImplementation((key: string) => {
+        if (key === sessionId) evictCalls++
         return Promise.resolve(false)
       })
 

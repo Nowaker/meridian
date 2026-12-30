@@ -91,7 +91,15 @@ installModelsMock(() => ({
   isExtendedContextKnownUnavailable: () => false,
 }))
 
-const { createProxyServer, clearSessionCache } = await import("../proxy/server")
+const { createProxyServer: openProxyServer, clearSessionCache } = await import("../proxy/server")
+// Every proxy closes with its test: one left open kept retrying a fenced
+// turn's eviction into the files that run after this one.
+const openProxies: Array<ReturnType<typeof openProxyServer>> = []
+const createProxyServer = (...args: Parameters<typeof openProxyServer>): ReturnType<typeof openProxyServer> => {
+  const proxy = openProxyServer(...args)
+  openProxies.push(proxy)
+  return proxy
+}
 const { resetActiveProfile } = await import("../proxy/profiles")
 
 // Profile config dirs live under a private temporary root, never the host's
@@ -154,7 +162,8 @@ describe("terminal publication under a stalled lifecycle lock", () => {
     capturedQueries.length = 0
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    await Promise.all(openProxies.splice(0).map(proxy => proxy.closeBackend?.()))
     rmSync(sessionDir, { recursive: true, force: true })
   })
 
