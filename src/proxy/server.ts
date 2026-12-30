@@ -2496,7 +2496,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               await enqueue(unavailableFrame())
               return
             }
-            const verdict = await relayStreamAttempt(inner, { ...sink, isCancelled })
+            // Only the client leaving stops the copy. An aborted request is
+            // ended by the attempt itself, with its error and message_stop;
+            // stopping at the abort dropped those, and cancelling the attempt
+            // then settled its mapping a second time.
+            const verdict = await relayStreamAttempt(inner, sink)
             if (verdict.kind === "suppressed") {
               // Cancel BEFORE joining cleanup, then read the final exposure
               // state. Cleanup may itself latch a side effect; testing the
