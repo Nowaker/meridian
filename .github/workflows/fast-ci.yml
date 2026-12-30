@@ -1,0 +1,61 @@
+name: Fast CI
+
+# Every test of `npm test`, split over parallel runners. Runs on ci/** branches only.
+on:
+  push:
+    branches: ["ci/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [bulk-1, bulk-2, bulk-3, bulk-4, bulk-5, bulk-6, bulk-7, bulk-8, solo-1, solo-2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: "1.4.3" }
+      - run: bun install
+      - run: node .github/fast-ci.mjs ${{ matrix.part }}
+
+  types-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: "1.4.3" }
+      - run: bun install
+      - run: npm run typecheck
+      - run: bun run build
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: "1.4.3" }
+      - run: bun install
+      - run: bun scripts/e2e-implicit-attachments.mjs --run
+      - run: bun scripts/e2e-rejected-tool-handoff.mjs --case=rejected
+      - run: bun scripts/e2e-rejected-tool-handoff.mjs --case=registered
+      - run: bun scripts/e2e-capped-turns.mjs --case=client-refusal --stream
+      - run: bun scripts/e2e-capped-turns.mjs --case=unparsed-input --stream
+      - run: bun scripts/e2e-compaction-summary.mjs
+      - run: bun scripts/e2e-compaction-summary.mjs --legacy
