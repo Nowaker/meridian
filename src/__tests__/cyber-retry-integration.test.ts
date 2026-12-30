@@ -622,6 +622,25 @@ describe("x-meridian-cyber-retry: the stream", () => {
     expect((await refusals(server)).counts.retried_failed).toBe(1)
   })
 
+  it("ends the turn, marked, when the relay of the retry fails after the retry started", async () => {
+    const server = await app()
+    scripts["token-max"] = [thinkingRefusal()]
+    let thrown = false
+    __setCyberRetryFrameForTests(async frame => {
+      if (!thrown && frame.includes("content_block_start")) { thrown = true; throw new Error("relay broke") }
+    })
+
+    const sse = await events(await post(server, { headers: RETRY }))
+
+    expect(served).toEqual(["token-max", "token-team"])
+    const error = streamError(sse)
+    expect(error.cyber_retry).toBe("failed")
+    expect(error.recovery).toEqual({ kind: "request", retry_at: null, reason: "safeguard_refusal" })
+    expect(error.message.endsWith(outcomeLine("failed"))).toBe(true)
+    expect(sse.map(e => e.event).at(-1)).toBe("message_stop")
+    expect((await refusals(server)).counts.retried_cut).toBe(1)
+  })
+
   it("starts no retry when the client leaves between the refusal and the retry", async () => {
     const server = await app()
     scripts["token-max"] = [thinkingRefusal()]
@@ -995,6 +1014,23 @@ describe("x-meridian-cyber-retry: the conversation afterwards", () => {
     const log = await refusals(server)
     expect(log.refusals).toBe(2)
     expect(log.counts.not_retried_after_cvp_failure).toBe(1)
+  })
+
+  it("keeps a takeover cut short, with no refusal before it, an ordinary failure to retry", async () => {
+    const server = await retried()
+    scripts["token-team"] = [limitInStream()]
+    let thrown = false
+    __setCyberRetryFrameForTests(async frame => {
+      if (!thrown && frame.includes("content_block_start")) { thrown = true; throw new Error("relay broke") }
+    })
+
+    const sse = await events(await post(server, { headers: RETRY, messages: afterRetry("limit, then cut") }))
+
+    expect(served).toEqual(["token-team", "token-max"])
+    const error = streamError(sse)
+    expect(error).not.toHaveProperty("cyber_retry")
+    expect(error.recovery).toEqual({ kind: "retry", retry_at: null, reason: "unclassified" })
+    expect(error.message).not.toContain("[cyber-retry:")
   })
 
   it("routes as usual when the CVP account's limit runs out during a kept turn, and ends the affinity", async () => {

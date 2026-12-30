@@ -13,7 +13,7 @@
  */
 
 import { assistantRefusalOf, refusalCategoryOf, type RefusalCategory } from "./errors"
-import { errorEnvelope } from "./refusal"
+import { errorEnvelope, recoveryFor, type RefusalError } from "./refusal"
 import { unclassifiedRefusal } from "./unclassifiedRefusal"
 
 export const CYBER_RETRY_HEADER = "x-meridian-cyber-retry"
@@ -469,6 +469,11 @@ export class CyberSplice {
    * How B ended, and the frames that end the answer. A refused B ends with A's
    * original ending, unless `ownRefusal`: B was not a retry of A's refusal but
    * took over after A failed, so its refusal is the answer.
+   *
+   * B cut short after A's refusal was that refusal's one retry: its error is
+   * a marked cyber refusal (`cyber_retry`, restated by the caller) whose
+   * recovery ends the turn, so no client retries the step on a timer. Cut
+   * short after anything else it stays an unclassified failure to retry.
    */
   retryEnd(ownRefusal = false): { outcome: RetryOutcome; frames: string[] } {
     if (this.releasedB) return { outcome: this.terminalB.sawError ? "failed" : "served", frames: [] }
@@ -484,12 +489,16 @@ export class CyberSplice {
     const ended = this.terminalB.sawDelta || this.terminalB.sawError || this.terminalB.sawStop
     if (!ended) {
       const open = this.startedA || this.startedB
+      const message = "The retried answer ended before it was complete"
+      const error: RefusalError = !ownRefusal && refusalOf(this.terminalA).refused
+        ? withCyberRetryOutcome({ type: "api_error", message, recovery: recoveryFor("safeguard_refusal") }, "failed", false)
+        : { type: "api_error", message, recovery: unclassifiedRefusal(message) }
       return {
         outcome: "cut",
         frames: [
           ...closeOpen,
           ...(open ? [serialize("message_delta", { type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null }, usage: { output_tokens: 0 } })] : []),
-          serialize("error", errorEnvelope("anthropic", { type: "api_error", message: "The retried answer ended before it was complete", recovery: unclassifiedRefusal("The retried answer ended before it was complete") })),
+          serialize("error", errorEnvelope("anthropic", error)),
           ...(open ? [serialize("message_stop", { type: "message_stop" })] : []),
         ],
       }

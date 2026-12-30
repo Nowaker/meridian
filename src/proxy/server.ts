@@ -4824,7 +4824,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         if (!sink.isCancelled()) {
           const crashed = pending?.told(phase === "second" ? "cut" : "crashed")
           await send(phase === "gap" ? told(splice.firstHeld(), crashed)
-            : phase === "second" ? told(splice.retryEnd().frames, crashed)
+            : phase === "second" ? told(splice.retryEnd(pending?.ownRefusal ?? false).frames, crashed)
             : [errorFrame({ type: "api_error", message: "The answer could not be completed",
                 recovery: unclassifiedRefusal(String(error), requestMeta.requestId) }).trimEnd()])
         }

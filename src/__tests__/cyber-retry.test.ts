@@ -292,6 +292,32 @@ describe("CyberSplice: the retry continues the same answer", () => {
     expect(data(cutEnd.frames[1]!).delta.stop_reason).toBe("max_tokens")
   })
 
+  it("ends a retry cut short after the refusal as that refusal's one retry, which ends the turn", () => {
+    const cut = new CyberSplice()
+    feedFirst(cut, thinkingRefusal)
+    feedRetry(cut, [messageStart("msg_b"), blockStart(0, { type: "thinking", thinking: "" })])
+    const end = cut.retryEnd()
+    expect(end.outcome).toBe("cut")
+    const error = data(end.frames.find(f => eventOf(f) === "error")!).error
+    expect(error.cyber_retry).toBe("failed")
+    expect(error.recovery).toEqual({ kind: "request", retry_at: null, reason: "safeguard_refusal" })
+    // The caller restates it with the request's outcome; the line comes last.
+    const told = restateCyberRetryFrames(end.frames, "failed", true)
+    expect(data(told.find(f => eventOf(f) === "error")!).error.message).toBe("The retried answer ended before it was complete\n\n[cyber-retry: failed]")
+  })
+
+  it("keeps a second attempt cut short without a refusal before it an ordinary failure to retry", () => {
+    const cut = new CyberSplice()
+    feedFirst(cut, [messageStart("msg_a"), frame("error", { type: "error", error: { type: "rate_limit_error", message: "limit" } })])
+    feedRetry(cut, [messageStart("msg_b"), blockStart(0, { type: "thinking", thinking: "" })])
+    const end = cut.retryEnd(true)
+    expect(end.outcome).toBe("cut")
+    const error = data(end.frames.find(f => eventOf(f) === "error")!).error
+    expect(error).not.toHaveProperty("cyber_retry")
+    expect(error.recovery).toEqual({ kind: "retry", retry_at: null, reason: "unclassified" })
+    expect(restateCyberRetryFrames(end.frames, "failed", true)).toEqual(end.frames)
+  })
+
   it("lets the refusal stand when every CVP account failed before answering", () => {
     const splice = new CyberSplice()
     feedFirst(splice, thinkingRefusal)
