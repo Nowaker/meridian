@@ -84,9 +84,13 @@ export class WorkerWriter {
    * Close the connection once every request sent before it has run; `closed`
    * settles when the thread is gone. The worker holds the process open until
    * then, so a caller awaiting `closed` is never left behind by its exit.
+   * The thread is ended here once its reply is in: a worker that has closed
+   * its port does not always exit by itself (Bun on Windows), and nothing
+   * else is left for it to do.
    */
   close(): void {
     this.closing = true
-    void this.send({ kind: "close" }).catch(() => undefined)
+    const end = () => { void this.worker.terminate() }
+    void this.send({ kind: "close" }).then(end, end)
   }
 }
