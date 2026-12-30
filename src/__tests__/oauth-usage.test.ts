@@ -1038,8 +1038,8 @@ describe("toUsageEntry", () => {
 /**
  * A stuck access token: one host kept a token that had expired 39 hours
  * earlier, and the usage endpoint answered every check with 429 — 235 in a
- * row — while other hosts on the same account read fine. The endpoint limits
- * per access token, so only a new token gets out of that bucket.
+ * row — while other hosts on the same account read fine. An expired token is
+ * renewed for its age; a 429 alone renews nothing.
  */
 describe("token refresh outside the 401 path", () => {
   const HOUR = 60 * 60_000
@@ -1128,95 +1128,36 @@ describe("token refresh outside the 401 path", () => {
     expect(result.error).toBe("rate_limited")
   })
 
-  test("a run of 429s on one token refreshes once and retries with the new token", async () => {
-    const { store, refreshImpl, getRefreshes } = rotatingStore()
-    const { fetchImpl, seen } = tokenFetch(token => token === "old" ? limited() : ok())
-    const opts = { force: true, store, refreshImpl, fetchImpl, profileId: "run-429", rateLimitBackoffMs: 0 }
-
-    expect((await fetchOAuthUsageResult(opts)).error).toBe("rate_limited")
-    expect((await fetchOAuthUsageResult(opts)).error).toBe("rate_limited")
-    expect(getRefreshes()).toBe(0)
-
-    const third = await fetchOAuthUsageResult(opts)
-    expect(getRefreshes()).toBe(1)
-    expect(seen).toEqual(["old", "old", "old", "new1"])
-    expect(third.error).toBeNull()
-    expect(third.snapshot).not.toBeNull()
-    expect(third.failure).toBeNull()
-  })
-
-  test("a second 429 run inside the window does not refresh again", async () => {
-    const { store, refreshImpl, getRefreshes } = rotatingStore()
-    const { fetchImpl } = tokenFetch(limited)
-    const opts = { force: true, store, refreshImpl, fetchImpl, profileId: "window", rateLimitBackoffMs: 0 }
-
-    for (let i = 0; i < 3; i++) await fetchOAuthUsageResult(opts)
-    expect(getRefreshes()).toBe(1)
-
-    // The retry on new1 opened a fresh run; push it well past the threshold.
-    for (let i = 0; i < 5; i++) await fetchOAuthUsageResult(opts)
-    expect(getRefreshes()).toBe(1)
-  })
-
-  test("allows another 429 refresh once the window has passed", async () => {
+  test("many 429s in a row renew nothing, and readings go on with the same token once the back-off is over", async () => {
     const start = Date.now()
     setSystemTime(start)
-    const { store, refreshImpl, getRefreshes } = rotatingStore()
-    const { fetchImpl } = tokenFetch(limited)
-    const opts = { force: true, store, refreshImpl, fetchImpl, profileId: "window-lapsed", rateLimitBackoffMs: 0 }
+    const { store, refreshImpl, getRefreshes } = rotatingStore({ expiresAt: start + 8 * HOUR })
+    let blocked = true
+    const { fetchImpl, seen } = tokenFetch(() => blocked ? limited() : ok())
+    const opts = { force: true, store, refreshImpl, fetchImpl, profileId: "limited", rateLimitBackoffMs: 60_000 }
 
-    for (let i = 0; i < 3; i++) await fetchOAuthUsageResult(opts)
-    expect(getRefreshes()).toBe(1)
+    // Four hours of an account that is asked every 16 minutes, past the longest back-off.
+    for (let i = 0; i < 15; i++) {
+      setSystemTime(start + i * 16 * 60_000)
+      expect((await fetchOAuthUsageResult(opts)).error).toBe("rate_limited")
+    }
+    expect(seen).toEqual(Array(15).fill("old"))
+    // Within the back-off nothing is asked, whatever the endpoint would say now.
+    blocked = false
+    expect((await fetchOAuthUsageResult(opts)).error).toBe("rate_limited")
+    expect(seen).toHaveLength(15)
 
-    setSystemTime(start + HOUR + 1_000)
-    for (let i = 0; i < 3; i++) await fetchOAuthUsageResult(opts)
-    expect(getRefreshes()).toBe(2)
-  })
+    setSystemTime(start + 15 * 16 * 60_000)
+    const recovered = await fetchOAuthUsageResult(opts)
 
-  test("a success between 429s breaks the run", async () => {
-    const { store, refreshImpl, getRefreshes } = rotatingStore()
-    let call = 0
-    const { fetchImpl } = tokenFetch(() => ++call === 3 ? ok() : limited())
-    const opts = { force: true, store, refreshImpl, fetchImpl, profileId: "broken-run", rateLimitBackoffMs: 0 }
-
-    for (let i = 0; i < 4; i++) await fetchOAuthUsageResult(opts)
-
+    expect(recovered.error).toBeNull()
+    expect(recovered.snapshot).not.toBeNull()
+    expect(recovered.failure).toBeNull()
+    expect(seen).toEqual(Array(16).fill("old"))
     expect(getRefreshes()).toBe(0)
   })
 
-  test("a token rotated by someone else starts a new run", async () => {
-    const { store, refreshImpl, getRefreshes } = rotatingStore()
-    const { fetchImpl } = tokenFetch(limited)
-    const opts = { force: true, store, refreshImpl, fetchImpl, profileId: "rotated", rateLimitBackoffMs: 0 }
-
-    await fetchOAuthUsageResult(opts)
-    await fetchOAuthUsageResult(opts)
-    // Another process (the CLI, the background scheduler) renews the token.
-    await refreshImpl()
-    await fetchOAuthUsageResult(opts)
-    await fetchOAuthUsageResult(opts)
-
-    expect(getRefreshes()).toBe(1)
-  })
-
-  test("a failed 429 refresh leaves the cooldown in force", async () => {
-    const { store, refreshImpl, getRefreshes } = rotatingStore({ refreshOk: false })
-    const { fetchImpl, seen } = tokenFetch(limited)
-    const opts = { force: true, store, refreshImpl, fetchImpl, profileId: "refresh-dead", rateLimitBackoffMs: 0 }
-
-    await fetchOAuthUsageResult(opts)
-    await fetchOAuthUsageResult(opts)
-    const third = await fetchOAuthUsageResult({ ...opts, rateLimitBackoffMs: 60_000 })
-    expect(getRefreshes()).toBe(1)
-    expect(third.error).toBe("rate_limited")
-    expect(third.failure?.consecutiveFailures).toBe(3)
-
-    const suppressed = await fetchOAuthUsageResult({ ...opts, rateLimitBackoffMs: 60_000 })
-    expect(suppressed.error).toBe("rate_limited")
-    expect(seen).toEqual(["old", "old", "old"])
-  })
-
-  test("a read-only instance refreshes neither on expiry nor on a 429 run", async () => {
+  test("a read-only instance does not refresh an expired token", async () => {
     process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
     const { store, refreshImpl, getRefreshes } = rotatingStore({ expiresAt: Date.now() - HOUR })
     const { fetchImpl, seen } = tokenFetch(limited)

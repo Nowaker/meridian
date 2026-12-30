@@ -13,9 +13,9 @@
  *
  * We reuse `tokenRefresh.ts`'s cross-platform credential store (macOS Keychain
  * or `~/.claude/.credentials.json`) to read the access token. We refresh it on
- * 401, before the call when it has expired, and once after a run of 429s
- * (reports say the endpoint rate-limits per access token, so a new token gets a
- * new bucket).
+ * 401 and before the call when it has expired, never because of a 429: a new
+ * token ends the access every companion of this instance serves on
+ * (profiles-routing.spec.md, "A rate limit renews no login").
  *
  * Per-profile caching: each profile has its own TTL cache (30s by default,
  * `MERIDIAN_USAGE_CACHE_TTL_MS`) so multi-account setups can be queried
@@ -256,15 +256,6 @@ const RATE_LIMIT_BACKOFF_MS_DEFAULT = 60_000
 // failed refresh before its retry). An expired token has drawn 429s from this
 // endpoint, not 401s, so the 401 path alone does not cover it.
 const EXPIRY_REFRESH_MARGIN_MS = 60_000
-// A community report on anthropics/claude-code#31021 says the usage endpoint
-// rate-limits per access token, so one token's bucket can stay full while a
-// new token reads fine (not measured here). After this many 429s in a row on
-// one token, refresh once to get a new token and a new bucket.
-const RATE_LIMIT_REFRESH_AFTER = 3
-// At most one 429-triggered refresh per profile in this window. A real rate
-// limit outlasts a new token, and each refresh rotates the refresh token, so
-// an unbounded retry would spend refresh grants for nothing.
-const RATE_LIMIT_REFRESH_WINDOW_MS = 60 * 60_000
 const RATE_LIMIT_BACKOFF_MAX_MS = 15 * 60_000
 /** Timeout for the upstream OAuth usage GET, also used to bound followed snapshots' earliest start time. */
 export const OAUTH_USAGE_UPSTREAM_TIMEOUT_MS = 10_000
@@ -286,10 +277,6 @@ const inflightByProfile = new Map<string, InflightUsageFetch>()
 const rateLimitedUntilByProfile = new Map<string, number>()
 const rateLimitBackoffByProfile = new Map<string, number>()
 const failureByProfile = new Map<string, OAuthUsageFailure>()
-/** The current run of 429s: which token drew them (a hash, never the token)
- *  and how many in a row. */
-const rateLimitRunByProfile = new Map<string, { tokenHash: string; count: number }>()
-const lastRateLimitRefreshAtByProfile = new Map<string, number>()
 const DEFAULT_KEY = "__default__"
 
 function recordFailure(cacheKey: string, reason: OAuthUsageError): void {
@@ -498,25 +485,6 @@ async function tokenForCall(store: CredentialStore, refresh: RefreshFn, cacheKey
   return renewed.token !== null ? renewed : credential
 }
 
-/** Count a 429 against the token that drew it. A new token starts a new run. */
-function countRateLimited(cacheKey: string, token: string): number {
-  const tokenHash = createHash("sha256").update(token).digest("hex")
-  const prev = rateLimitRunByProfile.get(cacheKey)
-  const count = prev?.tokenHash === tokenHash ? prev.count + 1 : 1
-  rateLimitRunByProfile.set(cacheKey, { tokenHash, count })
-  return count
-}
-
-/** Whether this 429 run may spend the profile's one refresh for the window.
- *  Claims the window when it says yes, so a failed refresh counts too. */
-function claimRateLimitRefresh(cacheKey: string, runLength: number): boolean {
-  if (runLength < RATE_LIMIT_REFRESH_AFTER || isCredentialsReadOnly()) return false
-  const last = lastRateLimitRefreshAtByProfile.get(cacheKey)
-  if (last !== undefined && Date.now() - last < RATE_LIMIT_REFRESH_WINDOW_MS) return false
-  lastRateLimitRefreshAtByProfile.set(cacheKey, Date.now())
-  return true
-}
-
 /** Minimal fetch shape used by callAnthropic. Avoids `typeof fetch`'s
  *  `preconnect` property, which makes test casts unwieldy. */
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
@@ -552,35 +520,10 @@ async function callAnthropic(
   return (await res.json()) as RawOAuthUsageResponse
 }
 
-type UsageCallResult = Awaited<ReturnType<typeof callAnthropic>>
-
 class FollowedUsageRead extends Error {
   constructor(readonly snapshot: OAuthUsageSnapshot | null) {
     super("Independent usage source owns this read")
   }
-}
-
-/**
- * Count a 429 into its token's run; once the run is long enough and the
- * profile's window allows it, refresh and retry once with the new token.
- * Returns the result to report: the retry's, or the original 429. The caller
- * applies the cooldown to whatever 429 comes back, so a failed refresh or a
- * second 429 leaves the throttle as it was.
- */
-async function retryAfterRateLimitRun(
-  limited: UsageCallResult,
-  ctx: { store: CredentialStore; refresh: RefreshFn; cacheKey: string; token: string; readUsage: (token: string) => Promise<UsageCallResult>; owner: InflightUsageFetch },
-): Promise<{ result: UsageCallResult; token: string }> {
-  const runLength = countRateLimited(ctx.cacheKey, ctx.token)
-  if (!claimRateLimitRefresh(ctx.cacheKey, runLength)) return { result: limited, token: ctx.token }
-  claudeLog("oauth_usage.refresh_on_429", { profile: ctx.cacheKey, runLength })
-  const { token: newToken } = await refreshAndRead(ctx.store, ctx.refresh, ctx.cacheKey, "rate_limited")
-  if (!newToken || inflightByProfile.get(ctx.cacheKey) !== ctx.owner) return { result: limited, token: ctx.token }
-  const retried = await ctx.readUsage(newToken)
-  if (inflightByProfile.get(ctx.cacheKey) !== ctx.owner) return { result: retried, token: newToken }
-  if ("__status" in retried && retried.__status === 429) countRateLimited(ctx.cacheKey, newToken)
-  else rateLimitRunByProfile.delete(ctx.cacheKey)
-  return { result: retried, token: newToken }
 }
 
 interface FollowedUsageIdentity {
@@ -1139,15 +1082,6 @@ async function fetchOAuthUsageImpl(opts?: FetchOAuthUsageOpts): Promise<RawUsage
       }
       if (inflightByProfile.get(cacheKey) !== current) return retrySuperseded()
       checkAuthority()
-      if ("__status" in result && result.__status === 429) {
-        const retry = await retryAfterRateLimitRun(result, { store, refresh, cacheKey, token, readUsage, owner: current })
-        result = retry.result
-        token = retry.token
-      } else {
-        rateLimitRunByProfile.delete(cacheKey)
-      }
-      if (inflightByProfile.get(cacheKey) !== current) return retrySuperseded()
-      checkAuthority()
       if ("__status" in result) {
         if (result.__status === 429) {
           const floorMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, rateLimitBackoffMs)
@@ -1264,8 +1198,6 @@ export function clearOAuthUsageForProfile(profileId?: string | null): void {
   rateLimitedUntilByProfile.delete(key)
   rateLimitBackoffByProfile.delete(key)
   failureByProfile.delete(key)
-  rateLimitRunByProfile.delete(key)
-  lastRateLimitRefreshAtByProfile.delete(key)
 }
 
 /** Test-only / shutdown helper — clears all cached snapshots and pending fetches. */
@@ -1276,8 +1208,6 @@ export function resetOAuthUsageCache(): void {
   rateLimitedUntilByProfile.clear()
   rateLimitBackoffByProfile.clear()
   failureByProfile.clear()
-  rateLimitRunByProfile.clear()
-  lastRateLimitRefreshAtByProfile.clear()
   resetInflightByScope.clear()
   resetLedger.clear()
 }
