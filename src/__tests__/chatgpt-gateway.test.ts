@@ -3324,13 +3324,13 @@ describe("route availability on pushed ChatGPT seats alone", () => {
   type App = Awaited<ReturnType<typeof server>>["app"]
   const at = (ms: number) => { ahead = ms }
   const usageReads = () => whamCalls.filter(call => call.url.endsWith("/wham/usage")).map(call => [0, 1, 2].find(seat => call.authorization === `Bearer ${pushedAccess(seat)}`))
-  const ask = async (app: App, headers: Record<string, string> = {}, wanted = model) => (await (await app.fetch(new Request(
-    `http://localhost/profiles/route-availability?provider=chatgpt&model=${wanted}&variant=low`, { headers }))).json()) as Answer
+  const ask = async (app: App, headers: Record<string, string> = {}, wanted = model, tier?: string) => (await (await app.fetch(new Request(
+    `http://localhost/profiles/route-availability?provider=chatgpt&model=${wanted}&variant=low${tier ? `&loaner_tier=${tier}` : ""}`, { headers }))).json()) as Answer
   /** Asks until the background reads the first question started have ended in `wanted`. */
-  const until = async (app: App, wanted: (answer: Answer) => boolean) => {
+  const until = async (app: App, wanted: (answer: Answer) => boolean, tier?: string) => {
     const deadline = AbortSignal.timeout(8_000)
     for (;;) {
-      const answer = await ask(app)
+      const answer = await ask(app, {}, model, tier)
       if (wanted(answer)) return answer
       if (deadline.aborted) throw new Error(`still ${JSON.stringify(answer)}`)
       await new Promise(resolve => setImmediate(resolve))
@@ -3388,6 +3388,19 @@ describe("route availability on pushed ChatGPT seats alone", () => {
     expect(usageReads()).toEqual([0, 1, 2])
     at(45_000)
     expect(await ask(app)).toMatchObject({ available: true })
+  }, 10_000)
+
+  it.each(["prioritized", "unrestricted"])("a question about the %s tier has a seat of that tier read, and no other", async tier => {
+    const app = await pushedServer(2)
+    const saved = await app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ routingLoanerTiers: { version: 1, pools: { openai: {
+        observedAt: NOW, validUntil: NOW + 120_000, profiles: ["seat-0", "seat-1"], prioritized: ["seat-1"], unrestricted: ["seat-1"] } } } }),
+    }))
+    expect(saved.status).toBe(200)
+    expect(await ask(app, {}, model, tier)).toMatchObject({ available: false, reason: "usage_unread" })
+    await until(app, answer => answer.available, tier)
+    expect(usageReads()).toEqual([1])
+    expect(upstreamCalls).toEqual([])
   }, 10_000)
 
   it("counts a seat that has just answered on a reading up to five minutes old, until it refuses", async () => {

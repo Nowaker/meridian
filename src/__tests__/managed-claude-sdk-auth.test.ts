@@ -26,7 +26,7 @@ const tokens = await import("../proxy/tokenRefresh")
 const { noteAuthLogin, noteRefreshRejected, settleAuthLifecycleWrites } = await import("../proxy/authLifecycle")
 const { createProxyServer } = await import("../proxy/server")
 const { setSessionStoreDir } = await import("../proxy/sessionStore")
-const { clearOAuthUsageForProfile } = await import("../proxy/oauthUsage")
+const { clearOAuthUsageForProfile, fetchOAuthUsage } = await import("../proxy/oauthUsage")
 const { clearAccountModels, fetchAccountModels } = await import("../proxy/accountModels")
 const { resetCodexUsageCache } = await import("../proxy/codex/service")
 const launches: string[] = []
@@ -719,6 +719,45 @@ test("route availability reaches every pushed Claude account, and a slow Claude 
     network.mockRestore()
   }
 }, 20_000)
+
+test.each([
+  { missing: "its usage and model list", usageRead: false },
+  { missing: "only its model list", usageRead: true },
+])("a question about a loaner tier has an account of that tier read, and no other: $missing", async ({ usageRead }) => {
+  const model = "claude-sonnet-4-6", now = Date.now()
+  configured.splice(0, configured.length, ...["a", "b"].map(id => ({ id, claudeConfigDir: join(root, id) })))
+  for (const id of ["a", "b"]) { clearOAuthUsageForProfile(`${id} (pushed)`); clearAccountModels(`${id} (pushed)`) }
+  const resets_at = new Date(now + 3_600_000).toISOString()
+  const usage = () => Response.json({ five_hour: { utilization: 20, resets_at }, seven_day: { utilization: 40, resets_at }, extra_usage: { is_enabled: false } })
+  const reads: string[] = []
+  const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const { pathname } = new URL(String(input))
+    reads.push(`${pathname} ${new Headers(init?.headers).get("authorization")}`)
+    // With the reading there already, nothing but the question itself can start the read of the model list.
+    if (pathname === "/api/oauth/usage") return usageRead ? new Promise<Response>(() => {}) : usage()
+    return Response.json({ data: [{ id: model, capabilities: { effort: { supported: true, high: { supported: true } } } }] })
+  }, { preconnect: globalThis.fetch.preconnect }))
+  try {
+    writeFileSync(join(root, "injected-tokens.json"), JSON.stringify({ version: 1, generatedAt: new Date(now).toISOString(), generation: randomUUID(), source: "master",
+      claude: ["a", "b"].map(id => ({ id, accessToken: `pushed-${id}`, expiresAt: now + 3_600_000 })), chatgpt: [] }), { mode: 0o600 })
+    const saved = await proxy.app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ routingLoanerTiers: { version: 1, pools: { anthropic: {
+        observedAt: now, validUntil: now + 120_000, profiles: ["a", "b"], prioritized: ["b"], unrestricted: ["b"] } } } }),
+    }))
+    expect(saved.status).toBe(200)
+    if (usageRead) await fetchOAuthUsage({ profileId: "b (pushed)", force: true, fetchImpl: async () => usage(),
+      store: { read: async () => ({ claudeAiOauth: { accessToken: "pushed-b", refreshToken: "", expiresAt: now + 3_600_000 } }), write: async () => false } })
+    const ask = async () => await (await proxy.app.fetch(new Request(
+      `http://localhost/profiles/route-availability?provider=claude&model=${model}&variant=high&loaner_tier=prioritized`))).json() as { available: boolean; reason?: string }
+    expect(await ask()).toMatchObject({ available: false, reason: usageRead ? "models_unread" : "usage_unread" })
+    const deadline = AbortSignal.timeout(8_000)
+    while (!(await ask()).available) { if (deadline.aborted) throw new Error("never"); await new Promise(resolve => setImmediate(resolve)) }
+    expect(reads.toSorted()).toEqual(["/api/oauth/usage Bearer pushed-b", "/v1/models Bearer pushed-b"])
+    expect(launches).toEqual([])
+  } finally {
+    network.mockRestore()
+  }
+}, 10_000)
 
 test.each([
   { listed: "fixture-profile (pushed)", cut: true },

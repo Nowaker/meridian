@@ -15645,12 +15645,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           ? projection ? [{ ...usage, validUntil: Math.min(projection.validUntil, catalogUntil, credential.expiresAt) }] : ["tier_not_published"]
           : [usage]
         if (!accountModelReadDue(evidenceKey, checkedAt, tokenDigest)) return ["model_not_offered"]
-        if (!tier) catalogProbe ??= candidate
+        catalogProbe ??= candidate
         return ["models_unread"]
       })
       const answer = routeAvailability(query, judged.length > 0 ? judged
         : [returnPool().length === 0 ? "no_account" : routable.length === 0 ? (tier && !projection ? "tier_not_published" : "account_excluded") : "usage_unread"], checkedAt)
-      if (!tier && pushedReadWanted(query, judged, checkedAt)) pushedUsageReads.start("claude", reads)
+      if (pushedReadWanted(query, judged, checkedAt)) pushedUsageReads.start("claude", reads)
       if (!answer.available && !returnModelRead && catalogProbe) {
         const { account, store, evidenceKey } = catalogProbe
         returnModelRead = fetchAccountModels({ cacheKey: evidenceKey, force: true,
@@ -15697,7 +15697,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const readings = new Map([...own, ...codexUsageReadings(chatGptSource.pushedUsagePool?.() ?? { error: null, pool: null })])
     const asked = [...seats.values()].filter(seat => route.kind === "pool" || seat.id === route.seat)
     const judged = asked.map(seat => judgeSeat(seat, readings.get(seat.id), now))
-    if (!tier && pushedReadWanted(query, judged, now)) {
+    if (pushedReadWanted(query, judged, now)) {
       const reads = pushedChatGptReads(id => {
         const seat = asked.find(candidate => candidate.id === id)
         return seat !== undefined && seatClosed(seat) === undefined
