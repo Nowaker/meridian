@@ -2673,7 +2673,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             ? { kind: "own", id: createHash("sha256").update(managedAccess.accessToken).digest("hex") }
             : undefined)
         if (oauthRefusal) {
-          if (injection) await injectedTokens.refuse("claude", injection.id, injection.generation)
+          if (injection) {
+            const recorded = injectedTokens.refuse("claude", injection.id, injection.generation)
+            void injectedClaudeRefresh.expect(injection, recorded)
+            await recorded
+          }
           throw oauthRefusal
         }
       }
@@ -2683,7 +2687,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           const confirmed = sdkQuery && classified.status === 401 && classified.type === "authentication_error"
             && (explicitAuthRefusal || isExplicitClaudeAccessRefusal(error.message))
           if (confirmed) diagnosticLog.log({ level: "warn", category: "auth", message: injectedClaudeRefusalMarker(injection.id), requestId: custody.injectedAccess.requestId })
-          await injectedTokens.refuse("claude", injection.id, injection.generation)
+          const recorded = injectedTokens.refuse("claude", injection.id, injection.generation)
+          if (confirmed) void injectedClaudeRefresh.expect(injection, recorded)
+          await recorded
           const said = authRefusalText ?? error.message
           if (confirmed) throw new InjectedClaudeAccessRefused(said)
           throw new ClaudeSdkAuthenticationFailed(said, true)
@@ -3844,7 +3850,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     requestAbortLink = options.requestAbortLink,
     exposure: PriorityAttemptExposure = { committed: false },
   ) {
-    if (claudeSdkOAuthRejections.hasRecent(candidate, Date.now())) {
+    const signal = requestAbortLink?.controller.signal ?? options.context.req.raw.signal
+    const waited = injectedClaudeRefresh.awaiting(candidate)
+    if (waited) await injectedClaudeRefresh.settled(candidate, signal)
+    if (waited || claudeSdkOAuthRejections.hasRecent(candidate, Date.now())) {
       const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, candidate)
       const access = await claudeInjection(profile)
       const store = access.known ? undefined : credentialStoreForProfile(profile)
@@ -3852,8 +3861,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const credential = access.injection
         ? { kind: "injected", id: access.injection.generation } as const
         : digest ? { kind: "own", id: digest } as const : undefined
+      // A turn that waited in vain leaves as the refused one does: the login failed it, not a spent limit.
       const retryAt = claudeSdkOAuthRejections.retryAt(candidate, credential, Date.now())
-      const signal = requestAbortLink?.controller.signal ?? options.context.req.raw.signal
+        ?? (waited && access.known && !access.injection ? Date.now() + INJECTION_PUSH_WAIT_MS : undefined)
       if (retryAt !== undefined && !signal.aborted) {
         exposure.oauthRefusal = { id: candidate, reason: access.known ? "awaiting_push" : "logged_out", resetsAt: retryAt, provenAt: null, ends: access.ends }
         const inner = options.context.json(errorEnvelope("anthropic", {
@@ -6517,7 +6527,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             const eligibleOrder = (await Promise.all(eligibleForModel.map(async id => {
               if (injectedTokens.claude(id).state === "missing") return id
               const access = await claudeInjection(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id))
-              return !access.known || access.injection ? id : undefined
+              return !access.known || access.injection || injectedClaudeRefresh.awaiting(id) ? id : undefined
             }))).filter(id => id !== undefined)
             if (eligibleOrder.length === 0) return refuseInjectionExpired(eligibleForModel)
             // Upstream's opt-in weekly reserve (#1484) passes a holding profile
@@ -7019,6 +7029,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           routingMode,
         })
 
+        await injectedClaudeRefresh.settled(profile.id, requestAbort.controller.signal)
         let injected = await claudeInjection(profile)
         if (injected.known && !injected.injection && !requestedProfileId) {
           for (const alternative of routingAccess.profiles) {

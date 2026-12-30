@@ -3,8 +3,11 @@ import { isAbsolute } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { claudeLog } from "../logger"
 import type { ClaudeAccess, Injected, InjectedAccessTokens } from "./injectedAccessTokens"
+import { settledWithin } from "./pushedUsageReads"
 
 const DEMAND_TIMEOUT_MS = 5_000
+/** How long an account's turns wait for the push that replaces its refused access, the demand for it included. */
+const PUSH_WAIT_MS = 15_000
 const RECEIPT_POLL_MS = 100
 const EXPLICIT_AUTH_REFUSAL = /^\s*(?:(?:error|claude code returned an error result):\s*)*(?:api error:\s*401(?=\s|[:{]|$)|(?:http\s+)?401\s+(?:unauthorized|authentication_error)\b)/i
 
@@ -23,13 +26,7 @@ export class InjectedClaudeAccessRefused extends Error {
 type Access = Injected<ClaudeAccess>
 type Receipt = { readonly replacement: Access } | { readonly reason: "no_usable_replacement" | "same_bearer" | "unexpected_source" }
 type RefreshOutcome = Receipt | { readonly reason: "not_configured" | "invalid_helper_path" | "missing_source" | "helper_failed" | "helper_timeout" | "cancelled" }
-type SharedDemand = {
-  readonly path: string
-  readonly reuseUntil: number
-  readonly controller: AbortController
-  readonly acknowledgement: Promise<boolean>
-  waiters: number
-}
+type Wait = { readonly accessToken: string; readonly outcome: Promise<RefreshOutcome>; over: boolean }
 
 function runDemand(path: string, signal: AbortSignal): Promise<boolean> {
   return new Promise(resolve => {
@@ -45,8 +42,16 @@ function runDemand(path: string, signal: AbortSignal): Promise<boolean> {
   })
 }
 
+/**
+ * What follows when Anthropic refuses a pushed access. The login's owner has
+ * usually just renewed it, which soon ends the old access, and the new one is
+ * on its way: the account's turns wait for that one instead of moving their
+ * conversations to other accounts (profiles-routing.spec.md, "Injected serving
+ * access").
+ */
 export class InjectedClaudeRefresh {
-  private demand: SharedDemand | undefined
+  /** Per account, the wait its last refused access began. */
+  private readonly waits = new Map<string, Wait>()
 
   constructor(private readonly store: InjectedAccessTokens) {}
 
@@ -58,58 +63,63 @@ export class InjectedClaudeRefresh {
     return { replacement: injection }
   }
 
-  private async acknowledge(path: string, signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted) return false
-    const now = performance.now()
-    let demand = this.demand
-    if (!demand || demand.path !== path || demand.reuseUntil <= now) {
-      const controller = new AbortController()
-      demand = { path, reuseUntil: now + DEMAND_TIMEOUT_MS, controller, waiters: 0,
-        acknowledgement: runDemand(path, AbortSignal.any([controller.signal, AbortSignal.timeout(DEMAND_TIMEOUT_MS)])) }
-      this.demand = demand
-    }
+  /**
+   * Asks for the access that replaces a refused one. Called in the same step
+   * that refuses it, so that no turn sees the account closed in between, and
+   * the asking starts once that refusal is `recorded`. One access is asked for
+   * and waited for once, however many turns it is refused to.
+   */
+  expect(rejected: Access, recorded?: Promise<void>): Promise<RefreshOutcome> {
+    const receipt = this.readReplacement(rejected)
+    if ("replacement" in receipt) return Promise.resolve(receipt)
+    const known = this.waits.get(rejected.id)
+    if (known?.accessToken === rejected.accessToken) return known.outcome
+    const wait: Wait = { accessToken: rejected.accessToken, over: false,
+      outcome: this.receive(rejected, recorded).finally(() => { wait.over = true }) }
+    this.waits.set(rejected.id, wait)
+    return wait.outcome
+  }
 
-    demand.waiters++
-    const { promise, resolve } = Promise.withResolvers<boolean>()
-    const cancel = () => resolve(false)
-    signal.addEventListener("abort", cancel, { once: true })
-    try {
-      return await Promise.race([demand.acknowledgement, promise])
-    } finally {
-      signal.removeEventListener("abort", cancel)
-      if (--demand.waiters === 0 && signal.aborted) demand.controller.abort()
-    }
+  /** Whether an access that replaces the account's refused one may still arrive. */
+  awaiting(id: string): boolean {
+    return this.waits.get(id)?.over === false
+  }
+
+  /** Resolves once the account's wait is over, at once when there is none. */
+  async settled(id: string, signal: AbortSignal): Promise<void> {
+    const wait = this.waits.get(id)
+    if (!wait || wait.over) return
+    claudeLog("injected_access.turn_waiting", { profile: id })
+    await settledWithin(wait.outcome, PUSH_WAIT_MS, signal)
   }
 
   async replacement(rejected: Access, requestSignal: AbortSignal): Promise<RefreshOutcome> {
+    const outcome = this.expect(rejected)
+    await settledWithin(outcome, PUSH_WAIT_MS, requestSignal)
+    return requestSignal.aborted ? { reason: "cancelled" } : outcome
+  }
+
+  private async receive(rejected: Access, recorded?: Promise<void>): Promise<RefreshOutcome> {
+    await recorded
     const path = process.env.MERIDIAN_CLAUDE_ACCESS_REFRESH_HELPER
     if (!path) return { reason: "not_configured" }
     if (!isAbsolute(path) || path.includes("\0")) return { reason: "invalid_helper_path" }
     if (!rejected.source) return { reason: "missing_source" }
-    if (requestSignal.aborted) return { reason: "cancelled" }
 
-    const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(DEMAND_TIMEOUT_MS)])
-    const proactive = this.readReplacement(rejected)
-    if ("replacement" in proactive) return proactive
-
-    const acknowledged = await this.acknowledge(path, signal)
-    if (requestSignal.aborted) return { reason: "cancelled" }
-    if (signal.aborted) return { reason: "helper_timeout" }
-    let receipt = this.readReplacement(rejected)
-    if ("replacement" in receipt) return receipt
-    if (!acknowledged) return { reason: "helper_failed" }
-
-    claudeLog("injected_access.awaiting_push")
-    while (!signal.aborted) {
-      try {
-        await delay(RECEIPT_POLL_MS, undefined, { signal })
-      } catch (error) {
-        if (!signal.aborted) throw error
-      }
-      if (signal.aborted) break
-      receipt = this.readReplacement(rejected)
+    const until = performance.now() + PUSH_WAIT_MS
+    const demandSignal = AbortSignal.timeout(DEMAND_TIMEOUT_MS)
+    let acknowledged: boolean | undefined
+    void runDemand(path, demandSignal).then(answer => {
+      acknowledged = answer
+      if (answer) claudeLog("injected_access.awaiting_push")
+    })
+    for (;;) {
+      await delay(RECEIPT_POLL_MS)
+      const refused = acknowledged === false
+      const receipt = this.readReplacement(rejected)
       if ("replacement" in receipt) return receipt
+      if (refused) return { reason: demandSignal.aborted ? "helper_timeout" : "helper_failed" }
+      if (performance.now() >= until) return receipt
     }
-    return requestSignal.aborted ? { reason: "cancelled" } : receipt
   }
 }

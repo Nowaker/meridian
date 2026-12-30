@@ -423,7 +423,8 @@ test.each([false, true])("exact injected terminal OAuth parks only before exposu
   const response = await request(true, false)
   expect(launches).toEqual(["first"])
   expect(response.text.includes('"code":"no_routable_account"')).toBe(!exposed)
-  expect(existsSync(join(root, "demands"))).toBe(!exposed)
+  // The account's other turns need the newer access even when this one cannot be sent again.
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
   if (exposed) expect(response.text).toContain("before-refusal")
 })
 
@@ -453,14 +454,13 @@ test("concurrent refusals share one nudge and wait for a later trusted push afte
     if (launches.length === 2) bothLaunched.resolve()
     await bothLaunched.promise
   }
-  const bothAwaitingPush = Promise.withResolvers<void>()
-  let waiting = 0
+  const awaitingPush = Promise.withResolvers<void>()
   observeClaudeLog = event => {
-    if (event === "injected_access.awaiting_push" && ++waiting === 2) bothAwaitingPush.resolve()
+    if (event === "injected_access.awaiting_push") awaitingPush.resolve()
   }
   const pending = [request(), request(true)] as const
   await Promise.race([
-    bothAwaitingPush.promise,
+    awaitingPush.promise,
     Promise.race(pending).then(() => { throw new Error("Request finished before its acknowledged nudge received a push") }),
   ])
 
@@ -491,7 +491,81 @@ test.each([
   expect(launches).toEqual(["first"])
   expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
   expect(requests).toBe(0)
-}, 10_000)
+}, 20_000)
+
+/** Two accounts under pool routing, both on pushed access; the first in the order is the fixture profile. */
+async function pushedPool() {
+  process.env.MERIDIAN_ROUTING = "priority"
+  process.env.MERIDIAN_PROFILE_ORDER = "fixture-profile,other"
+  process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+  configured.push({ id: "other", type: "claude-max", claudeConfigDir: join(root, "other") })
+  const push = async (accessToken: string) => await proxy.app.fetch(new Request("http://localhost/profiles/injected-tokens", {
+    method: "POST", headers: { host: "localhost", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
+    body: JSON.stringify({ ...injectedPush(accessToken, Date.now() + 3_600_000), claude: [
+      { id: "fixture-profile", accessToken, expiresAt: Date.now() + 3_600_000 }, { id: "other", accessToken: renewed, expiresAt: Date.now() + 3_600_000 }] }),
+  }), { incoming: { socket: { remoteAddress: "127.0.0.1" } } })
+  expect((await push(initial)).status).toBe(200)
+  return push
+}
+const servedBy = (count: number) => telemetryStore.getRecent({ limit: count }).map(({ status, profileId }) => `${status} ${profileId}`).toSorted()
+
+test.each([false, true])("the turns of an account whose pushed access is refused stay on it until the newer access arrives (stream=%s)", async stream => {
+  const push = await pushedPool()
+  installDemandFixture("exit 0")
+  const acknowledged = Promise.withResolvers<void>()
+  const bothWaiting = Promise.withResolvers<void>()
+  let waiting = 0
+  observeClaudeLog = event => {
+    if (event === "injected_access.awaiting_push") acknowledged.resolve()
+    if (event === "injected_access.turn_waiting" && ++waiting === 2) bothWaiting.resolve()
+  }
+
+  const refused = request(stream, false)
+  await Promise.race([acknowledged.promise, refused.then(() => { throw new Error("the refused turn did not wait") })])
+  const others = [request(stream, false), request(stream, false)]
+  // Another account's renewal is pushed first: the refused access comes along unchanged and is not tried again.
+  expect((await push(initial)).status).toBe(200)
+  await Promise.race([bothWaiting.promise, Promise.race(others).then(() => { throw new Error("a turn left without waiting") })])
+  expect(launches).toEqual(["first"])
+  expect((await push(renewed)).status).toBe(200)
+
+  const responses = await Promise.all([refused, ...others])
+  expect(responses.map(response => response.status)).toEqual([200, 200, 200])
+  for (const response of responses) expect(response.text).toContain("fixture-ok")
+  expect(launches).toEqual(["first", "renewed", "renewed", "renewed"])
+  expect(servedBy(3)).toEqual(["200 fixture-profile", "200 fixture-profile", "200 fixture-profile"])
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+}, 20_000)
+
+test("an account whose newer access never comes closes when the wait ends, for every turn that waited and without a bench", async () => {
+  const push = await pushedPool()
+  // The machine that owns the login cannot be reached: the helper gives up, and so do the turns.
+  installDemandFixture("while [ ! -e give-up ]; do /bin/sleep 0.05; done\nexit 9")
+  const seen = Promise.withResolvers<void>()
+  beforeRefusal = async () => { seen.resolve() }
+  const refused = request(false, false)
+  await seen.promise
+  const asked = AbortSignal.timeout(5_000)
+  while (!existsSync(join(root, "demands"))) { if (asked.aborted) throw new Error("no demand"); await new Promise(resolve => setImmediate(resolve)) }
+  const joined = Promise.withResolvers<void>()
+  observeClaudeLog = event => { if (event === "injected_access.turn_waiting") joined.resolve() }
+  const waiting = request(false, false)
+  await Promise.race([joined.promise, waiting.then(() => { throw new Error("the second turn did not wait") })])
+  writeFileSync(join(root, "give-up"), "")
+
+  expect((await Promise.all([refused, waiting])).map(response => response.status)).toEqual([200, 200])
+  expect(servedBy(2)).toEqual(["200 other", "200 other"])
+  // Closed at once for the next turn, which asks for nothing again.
+  expect((await request(false, false)).status).toBe(200)
+  expect(launches.filter(launch => launch === "first")).toEqual(["first"])
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+  // It was never spent, so the next newer access opens it again: a new conversation goes there.
+  expect((await push(renewed)).status).toBe(200)
+  const fresh = await proxy.app.fetch(new Request("http://localhost/v1/messages", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(makeRequest({ stream: false, messages: [{ role: "user", content: "another conversation" }] })) }))
+  expect(fresh.status).toBe(200)
+  expect(servedBy(1)).toEqual(["200 fixture-profile"])
+}, 20_000)
 
 test("a hanging demand is killed and the original injected refusal surfaces", async () => {
   expectInjectedRoot = true
@@ -529,7 +603,7 @@ test.each([false, true])("the replacement's own refusal is terminal on the same 
   expect(response.status).toBe(stream ? 200 : 401)
   expect(response.text).toContain('"authentication_error"')
   expect(launches).toEqual(["first", "renewed"])
-  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\ndemand\n")
   expect(requests).toBe(0)
 })
 
@@ -553,7 +627,8 @@ test.each([
   if (exposure === "stream_tool") expect(response.text).toContain('"id":"observed-tool"')
   expect(launches).toEqual(["first"])
   expect(toolEffects).toBe(exposure === "tool" ? 1 : 0)
-  expect(existsSync(join(root, "demands"))).toBe(false)
+  // The account's other turns need the newer access even when this one cannot be sent again.
+  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
   expect(requests).toBe(0)
 })
 
