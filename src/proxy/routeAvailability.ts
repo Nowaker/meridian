@@ -8,6 +8,7 @@ import type { CodexUsageReading } from "./codex/service"
 import type { CodexUsageWindow } from "./codex/types"
 import { oauthUsageCacheTtlMs } from "./usageCacheConfig"
 
+/** How old an answer's observation may be for a client to act on it: OpenCode and Vibeterm refuse an older one. */
 const MAX_USAGE_AGE_MS = 30_000
 const ANSWERED_USAGE_MAX_AGE_MS = 5 * 60_000
 
@@ -39,20 +40,26 @@ export type RouteUsage = {
   readonly validUntil?: number
 }
 
-/** Each candidate account's usage evidence, or why it has none. */
+/**
+ * Each candidate account's usage evidence, or why it has none. The answer
+ * names an account observed in the last 30 seconds before any other, and the
+ * one with the most room among those: a reading may prove room for minutes,
+ * but a client would refuse the answer for its age.
+ */
 export function routeAvailability(route: RouteQuery, candidates: readonly (RouteUsage | RouteUnavailableReason)[], now: number) {
   let nearest = candidates.length === 0 ? UNAVAILABLE_REASONS.indexOf("no_account") : -1
   const rule = (reason: RouteUnavailableReason) => { nearest = Math.max(nearest, UNAVAILABLE_REASONS.indexOf(reason)) }
   let allotment = 0
   let observedAt: number | null = null
   let validUntil: number | null = null
+  let recent = false
   for (const usage of candidates) {
     if (typeof usage === "string") { rule(usage); continue }
     const at = usage.fetchedAt
     const maxAge = usage.proofMaxAgeMs ?? MAX_USAGE_AGE_MS
     if (usage.stale || usage.error || usage.failure || at === null || !Number.isFinite(at) || now < at || now - at > maxAge) { rule("usage_stale"); continue }
     if (usage.windows.length === 0) { rule("usage_unconfirmed"); continue }
-    let expires = Math.min(usage.validUntil ?? 0, at + maxAge)
+    let expires = Math.min(usage.validUntil ?? 0, at + MAX_USAGE_AGE_MS)
     let remaining = 1
     for (const { utilization, resetsAt } of usage.windows) {
       if (utilization === null || !Number.isFinite(utilization) || utilization < 0 || utilization >= 1 ||
@@ -64,7 +71,11 @@ export function routeAvailability(route: RouteQuery, candidates: readonly (Route
       remaining = Math.min(remaining, 1 - utilization)
       expires = Math.min(expires, resetsAt)
     }
-    if ((remaining > allotment || (allotment > 0 && remaining === allotment && at > (observedAt ?? at))) && (!route.loaner_tier || Number.isSafeInteger(expires) && expires > now)) {
+    if (remaining === 0) continue
+    if (route.loaner_tier && !(Number.isSafeInteger(expires) && expires > now)) { rule("usage_stale"); continue }
+    const isRecent = now - at <= MAX_USAGE_AGE_MS
+    if (observedAt === null || (isRecent !== recent ? isRecent : remaining > allotment || (remaining === allotment && at > observedAt))) {
+      recent = isRecent
       observedAt = at
       allotment = remaining
       validUntil = expires

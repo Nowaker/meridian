@@ -182,6 +182,37 @@ describe("exact Claude Opus return availability", () => {
       }
     })
 
+    describe("beside accounts read minutes ago", () => {
+      const roomy = [plan[0]!, plan[1]!].map(window => ({ ...window, utilization: 0.1 }))
+      const read = (secondsAgo: number, windows = roomy) => ({ fetchedAt: NOW - secondsAgo * 1_000, windows, proofMaxAgeMs: 210_000, validUntil: NOW + 120_000 })
+      const justAnswered = { ...read(8, [plan[0]!, plan[1]!]), proofMaxAgeMs: 30_000 }
+      const tiered = { ...claude, loaner_tier: "prioritized" as const }
+
+      it.each([[claude], [tiered]])("is named before one with more room, whatever their order (%o)", (query) => {
+        for (const accounts of [[read(120), justAnswered], [justAnswered, read(120)]]) {
+          expect(routeAvailability(query, accounts, NOW)).toMatchObject({ available: true, routable_allotment: 0.5, observed_at: NOW - 8_000 })
+        }
+      })
+
+      it("counts as recent for 30 seconds, and among recent ones the most room decides", () => {
+        expect(routeAvailability(claude, [justAnswered, read(30)], NOW)).toMatchObject({ routable_allotment: 0.9, observed_at: NOW - 30_000 })
+        expect(routeAvailability(claude, [justAnswered, read(31)], NOW)).toMatchObject({ routable_allotment: 0.5, observed_at: NOW - 8_000 })
+      })
+
+      it("leaves the answer to the most room when none is recent", () => {
+        expect(routeAvailability(claude, [read(60, [plan[0]!, plan[1]!]), read(120)], NOW)).toEqual({
+          ...claude, version: 1, available: true, routable_allotment: 0.9, observed_at: NOW - 120_000 })
+      })
+
+      it("bounds a tier's proof to 30 seconds after the observation", () => {
+        const none = { available: false, routable_allotment: 0, observed_at: null, valid_until: null, reason: "usage_stale" }
+
+        expect(routeAvailability(tiered, [read(20)], NOW)).toMatchObject({ available: true, valid_until: NOW + 10_000 })
+        expect(routeAvailability(tiered, [{ ...read(20), validUntil: NOW + 4_000 }], NOW)).toMatchObject({ valid_until: NOW + 4_000 })
+        expect(routeAvailability(tiered, [read(31), { ...read(5), windows: [{ ...plan[0]!, utilization: 1 }] }], NOW)).toMatchObject(none)
+      })
+    })
+
     it("reports the newer of a clean reading and an answer", () => {
       expect(answered({ readingFailed: false, reading: { ...reading, fetchedAt: NOW - 2_000 } }).observed_at).toBe(NOW - 2_000)
       expect(answered({ readingFailed: false, reading: { ...reading, fetchedAt: NOW - 9_000 } }).observed_at).toBe(NOW - 5_000)
