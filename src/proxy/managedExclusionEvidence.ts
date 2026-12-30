@@ -1,4 +1,16 @@
+import { oauthUsageCacheTtlMs } from "./usageCacheConfig"
+
 export const CAPACITY_OBSERVATION_MAX_AGE_MS = 120_000
+
+/**
+ * How old a Claude usage reading may be and still prove its account closed. A
+ * refusal needs that proof for every account at once, so the oldest reading
+ * decides: it is nearly the cache's time old when the supervisor sees it, and
+ * the supervisor's evidence is up to a minute older before the next arrives.
+ */
+export function claudeReadingMaxAgeMs(): number {
+  return Math.max(CAPACITY_OBSERVATION_MAX_AGE_MS, oauthUsageCacheTtlMs() + 60_000)
+}
 
 /**
  * A CVP holder the supervisor keeps out of general work by policy: it covers
@@ -52,6 +64,6 @@ export function parseManagedExclusionEvidence(value: unknown, allowed: ReadonlyS
   return { observedAt: value.observedAt, profiles: new Set(reasons.keys()), reasons }
 }
 
-export function capacityObservationIsFresh(at: number, now: number): boolean {
-  return Number.isFinite(at) && at <= now && now - at <= CAPACITY_OBSERVATION_MAX_AGE_MS
+export function capacityObservationIsFresh(at: number, now: number, maxAgeMs = CAPACITY_OBSERVATION_MAX_AGE_MS): boolean {
+  return Number.isFinite(at) && at <= now && now - at <= maxAgeMs
 }

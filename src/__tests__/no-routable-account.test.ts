@@ -763,6 +763,26 @@ describe("no_routable_account when the supervisor's exclusions empty the pool", 
     expect(sdkCalls).toBe(0)
   })
 
+  it.each([[230_000, "quota_exhausted"], [241_000, "managed_pool_blocked"]] as const)(
+    "with a 180-second usage cache, fleet evidence %i ms old answers %s", async (age, reason) => {
+      const key = "MERIDIAN_USAGE_CACHE_TTL_MS"
+      const previous = process.env[key]
+      process.env[key] = "180000"
+      try {
+        const app = createTestApp()
+        setSetting("routingManagedExcludedProfiles", ["work", "personal", "spare"])
+        expect(await (await app.fetch(new Request("http://localhost/settings/api/routing"))).json()).toMatchObject({ claudeReadingMaxAgeMs: 240_000 })
+        expect((await setFleetEvidence(app, { work: "spent", personal: "weekly-reserve", spare: "loaner-gate" }, Date.now() - age)).status).toBe(200)
+
+        const error = await errorOf(await post(app, { stream: true, attest: true, requestId }))
+
+        expect(error.route_refusal).toMatchObject({ sent: false, reason })
+      } finally {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      }
+    })
+
   for (const routing of ["active", "active+priority"]) {
     it(`answers 429 instead of no_eligible_profiles under ${routing}, naming each profile excluded`, async () => {
       process.env.MERIDIAN_ROUTING = routing

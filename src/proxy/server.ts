@@ -35,7 +35,7 @@ import { createHash } from 'node:crypto'
 import { chatGptRouteEvidence, claudeReturnEvidence, isExactClaudeWireModel, routeAvailability, type RouteUnavailableReason, type RouteUsage } from './routeAvailability'
 import { PushedUsageReads, REFUSAL_READ_WAIT_MS, settledWithin, type PushedUsageRead } from './pushedUsageReads'
 import { freshFamilyPlanExhaustion, freshPlanExhaustion } from './freshPlanExhaustion'
-import { capacityObservationIsFresh, CYBERSEC_PRESERVATION_HEADER, parseManagedExclusionEvidence, POLICY_PRESERVED_REASON, resolveCybersecPreservation, type ManagedExclusionEvidence } from './managedExclusionEvidence'
+import { capacityObservationIsFresh, claudeReadingMaxAgeMs, CYBERSEC_PRESERVATION_HEADER, parseManagedExclusionEvidence, POLICY_PRESERVED_REASON, resolveCybersecPreservation, type ManagedExclusionEvidence } from './managedExclusionEvidence'
 import { CHATGPT_MANAGED_PROTECTION_REASONS, chatGptRefusalPoolKey, proveChatGptRouteRefusal, type ChatGptRefusalInput, type ChatGptRouteRefusalProof } from './chatgpt/routeRefusal'
 import { createCodexClientVersion } from './chatgpt/clientVersion'
 import { CHATGPT_WARM_MODELS, chatGptRefusalDiagnosis, chatGptWarmBody, createChatGptProfileSurface } from './chatgpt/profileSurface'
@@ -6346,7 +6346,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           c.req.header("x-request-id") === requestMeta.requestId &&
           /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(requestMeta.requestId) &&
           isExactClaudeWireModel(cvpModel) ? cvpModel : undefined
-        const freshFleetEvidence = () => managedExclusionEvidence && capacityObservationIsFresh(managedExclusionEvidence.observedAt, Date.now())
+        const freshFleetEvidence = () => managedExclusionEvidence && capacityObservationIsFresh(managedExclusionEvidence.observedAt, Date.now(), claudeReadingMaxAgeMs())
           ? managedExclusionEvidence : undefined
         const lacksCvp = requireCvp ? (id: string) => !cvpActive(id, cvpModel) : undefined
         // What took a profile out of this request's routing, when cvp work's
@@ -16081,6 +16081,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingManagedReasons: parseRoutingManagedReasons(getSetting("routingManagedReasons")),
       routingManagedChatGptExclusionEvidenceActive: managedChatGptExclusionEvidence !== undefined &&
         capacityObservationIsFresh(managedChatGptExclusionEvidence.observedAt, Date.now()),
+      // How old a reading behind `routingManagedExclusionEvidence` may be and
+      // still count; it follows this instance's usage cache.
+      claudeReadingMaxAgeMs: claudeReadingMaxAgeMs(),
       allowForcingForbiddenProfile: getSetting("allowForcingForbiddenProfile") === true,
       // The force in effect: while it holds, the supervisor's lists above
       // still name the profile but do not act on it (forcedProfile.ts).
