@@ -229,6 +229,16 @@ describe("profile surface routing", () => {
     expect(body).toMatchObject({ model: "gpt-6-luna", stream: false, reasoning: { effort: "low" } })
   })
 
+  it("stands in for an excluded pointer with the first open seat of the saved order, not of the login store", () => {
+    const withOrder = (order: string[] | undefined) => createChatGptProfileSurface({
+      source, observed: () => new Map(), usage: () => null, reserved: () => new Set(), names: () => undefined,
+      activeSeat: () => "user-b__ws-bbbbbb", excluded: () => ["b-bbbbbb"], order: () => order, spent: () => undefined,
+    })
+    expect(withOrder(["b-bbbbbb", "c-cccccc", "a-aaaaaa"]).route(undefined, "work")).toMatchObject({ kind: "pool", preferred: "user-c__ws-cccccc" })
+    expect(withOrder(["b-bbbbbb", "c-cccccc", "a-aaaaaa"]).activeProfileId()).toBe("c-cccccc")
+    expect(withOrder(undefined).activeProfileId()).toBe("a-aaaaaa")
+  })
+
   it("fails over in the saved profile order, which may name seats by id, former id or seat id", () => {
     const withOrder = (order: string[]) => createChatGptProfileSurface({
       source, observed: () => new Map(), usage: () => null, reserved: () => new Set(), names: () => undefined,

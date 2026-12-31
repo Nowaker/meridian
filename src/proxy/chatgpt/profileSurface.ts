@@ -207,16 +207,17 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
     new Set([...refusedSeats(list), ...heldSeats(list)])
 
   /**
-   * The pointer while it names a seat that may take work; otherwise the
-   * credential owner's own pick, which is where an unpinned turn would go
-   * anyway. An exhausted active seat stays active - the pointer is the
-   * supervisor's decision, and serving around it is failover, not a switch.
+   * The pointer while it names a seat that may take work. A closed one is stood
+   * in for by the first open seat of the saved order; without a pointer or an
+   * order the credential owner's own pick leads. An exhausted active seat stays
+   * active - the pointer is the supervisor's decision, and serving around it is
+   * failover, not a switch.
    */
   const active = (list: readonly ChatGptProfile[]): ChatGptProfile | undefined => {
     const excluded = excludedSeats(list)
     const pointer = findChatGptProfile(list, deps.activeSeat())
     if (pointer && !excluded.has(pointer.seat)) return pointer
-    return firstServing(list.filter(profile => !excluded.has(profile.seat)))
+    return firstServing(list.filter(profile => !excluded.has(profile.seat)), pointer !== undefined)
   }
 
   /** The seat shown as active: the forced one while a force holds, else the one work goes to. */
@@ -228,16 +229,20 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
 
   // The seat a turn would go to first among `candidates`: a paid seat with
   // plan quota (or whose policy spends its credits at once) before a free one.
-  const firstServing = (candidates: readonly ChatGptProfile[]): ChatGptProfile | undefined => {
+  // Once somebody has set a pointer, the owner's pick leads no saved order.
+  const firstServing = (candidates: readonly ChatGptProfile[], pointerSet: boolean): ChatGptProfile | undefined => {
     const servesFirst = (profile: ChatGptProfile) => !deps.creditState?.(profile.seat).planSpent
       || deps.creditsPolicy?.(profile.seat).policy === "immediately"
-    const paid = candidates.filter(profile => profile.planTier !== "free")
-    for (const pool of [paid, candidates]) {
-      const pick = pool.find(profile => profile.ownerActive && servesFirst(profile))
+    const ownerLeads = !pointerSet || savedSeatOrder(candidates) === undefined
+    const ownerActive = (profile: ChatGptProfile) => ownerLeads && profile.ownerActive
+    const ordered = inOrder(candidates)
+    const paid = ordered.filter(profile => profile.planTier !== "free")
+    for (const pool of [paid, ordered]) {
+      const pick = pool.find(profile => ownerActive(profile) && servesFirst(profile))
         ?? pool.find(profile => profile.eligible && servesFirst(profile))
       if (pick) return pick
     }
-    return candidates.find(profile => profile.ownerActive) ?? candidates.find(profile => profile.eligible)
+    return ordered.find(ownerActive) ?? ordered.find(profile => profile.eligible)
   }
 
   /** Paid seats that could take an unpinned turn ahead of `profile`, when it is a free one. */
