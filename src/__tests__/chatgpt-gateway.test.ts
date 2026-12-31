@@ -278,6 +278,45 @@ describe("ChatGPT gateway routing", () => {
     expect(upstreamCalls.map(call => call.accountId)).toEqual(["workspace-0", "workspace-0"])
   })
 
+  it("neither the unrestricted tier nor a warm passes a strict ChatGPT reserve, though a person who forces the seat does", async () => {
+    writePool([account(0), account(1)])
+    let used = 24
+    respond = () => completed("pong", codexWindows([{ minutes: 10080, used, resetInS: 3 * 86400 }]))
+    const { app } = await server("follow-external")
+    const [seat, other] = ["seat0-pace-0", "seat1-pace-1"]
+    const observedAt = Date.now()
+    const saved = await app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({
+        usageReserves: { [seat]: { seven_day: { floor: 25, ceiling: 25 }, strict: true } },
+        routingLoanerTiers: { version: 1, pools: { openai: {
+          observedAt, validUntil: observedAt + 120_000, profiles: [seat, other], prioritized: [], unrestricted: [seat],
+        } } },
+      }),
+    }))
+    expect(saved.status).toBe(200)
+    const unrestricted = async () => {
+      const response = await app.fetch(new Request("http://localhost/loaner-tiers/v1/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json", "x-meridian-loaner-tier": "unrestricted" },
+        body: JSON.stringify({ ...LUNA, stream: false }),
+      }))
+      await response.text()
+      return response.status
+    }
+    const warm = async () => (await app.fetch(new Request(`http://localhost/profiles/${seat}/warm`, { method: "POST" }))).status
+    expect(await unrestricted()).toBe(200)
+    expect(await warm()).toBe(200)
+    used = 25
+    expect(await unrestricted()).toBe(200)
+    expect(await unrestricted()).toBe(503)
+    expect(await warm()).toBe(429)
+    expect(upstreamCalls).toHaveLength(3)
+    saveSettings({ allowForcingForbiddenProfile: true })
+    expect((await app.fetch(new Request("http://localhost/profiles/active", {
+      method: "POST", headers: { "content-type": "application/json", origin: "http://localhost" }, body: JSON.stringify({ profile: seat, force: true }),
+    }))).status).toBe(200)
+    expect(await unrestricted()).toBe(200)
+  })
+
   it("unrestricted ChatGPT fallback passes a separately attested baseline reserve", async () => {
     writePool([account(0), account(1)])
     const { app } = await server("follow-external")
@@ -1858,6 +1897,10 @@ describe("ChatGPT seats on the profile surface", () => {
       exact.search = new URLSearchParams({ provider: "chatgpt", model, variant: effort, loaner_tier: "unrestricted" }).toString()
       expect(await (await realFetch(exact)).json()).toMatchObject({ version: 1, provider: "chatgpt", model, variant: effort,
         loaner_tier: "unrestricted", available: true, routable_allotment: 0.8, valid_until: validUntil })
+      const strictly = (strict: boolean) => saveSettings({ usageReserves: { [seat]: { seven_day: { floor: 10, ceiling: 10 }, ...(strict ? { strict } : {}) } } })
+      strictly(true)
+      expect(await (await realFetch(exact)).json()).toMatchObject({ loaner_tier: "unrestricted", available: false })
+      strictly(false)
       exact.searchParams.set("loaner_tier", "prioritized")
       expect(await (await realFetch(exact)).json()).toMatchObject({ loaner_tier: "prioritized", available: false, observed_at: null, valid_until: null })
       exact.searchParams.append("loaner_tier", "unrestricted")

@@ -298,6 +298,7 @@ import { filterEligibleProfileIds, mergeRoutingExcludedProfiles, parseRoutingExc
 import { canonicalRoutingExcludedProfileIds, evaluateRoutingProfileAccess, noEligibleProfilesResponse, profileExcludedResponse, profileHasCvpResponse, profileHeldResponse, profileNoCvpResponse, replacementForExcludedActive } from "./routingExclusionRuntime"
 import {
   describeUsageReserveHold,
+  STRICT_USAGE_RESERVE_CAPABILITY,
   newestClaudeWindows,
   usageReserveStates,
   parseUsageReserves,
@@ -3387,6 +3388,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** The usage reserves a supervisor last wrote (usageReserve.ts), re-read per request. */
   const usageReserves = (): UsageReserveMap => readUsageReserves(getSetting("usageReserves"))
 
+  /** Whether the reserve on a profile also stops the unrestricted tier and warms. A person who forced the profile meant to pass it. */
+  const strictReserve = (id: string, reserves = usageReserves()): boolean =>
+    reserves[id]?.strict === true && forcedProfileId() !== id && liveForcedSeat()?.profile !== id
+
   /** The window a Claude profile's usage reserve holds it back on, from its newest reading; null when none does. */
   function claudeReserveHold(profileId: string, reserves: UsageReserveMap, now = Date.now(), refresh = true): UsageReserveState | null {
     const reserve = reserves[profileId]
@@ -6346,7 +6351,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const loanerTier = options.cyberRoute || cyberRole === "retry" || cyberRole === "affinity" ? undefined : loanerTierFor(c.req.raw)
         const applyLocalReserves = loanerTier !== "unrestricted"
         const requestReserveHold: typeof claudeReserveHold = (id, reserves, now, refresh) =>
-          applyLocalReserves ? claudeReserveHold(id, reserves, now, refresh) : null
+          applyLocalReserves || strictReserve(id, reserves) ? claudeReserveHold(id, reserves, now, refresh) : null
         const refuseLoanerTier = (recovery: "loaner_tier" | "invalid_request" = "loaner_tier") => {
           if (options.priorityAttemptExposure) options.priorityAttemptExposure.loanerRefused = true
           return loanerTierResponse(false, undefined, recovery)
@@ -6972,8 +6977,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // default - goes to the first profile in priority order that is not
         // held, which is where the supervisor that owns the pointer would move
         // it next; the pointer itself stays where the supervisor put it. A
-        // warm keeps the exemption it has from exclusions.
-        if (!warmProfileId && applyLocalReserves) {
+        // warm keeps the exemption it has from exclusions, unless the reserve
+        // is strict.
+        if (applyLocalReserves && (!warmProfileId || strictReserve(profile.id))) {
           const reserves = usageReserves()
           const now = Date.now()
           const hold = claudeReserveHold(profile.id, reserves, now)
@@ -15097,7 +15103,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       !priorityExhaustion.isExhausted(id, family) && !profileDrawsExtraUsage(id) &&
       (!spent || spent.modelFamily !== null && spent.modelFamily !== family) && knownUsageReset(id, now) === null &&
       freshFamilyPlanExhaustion(family, { now, oauth: peekSuccessfulOAuthUsage(id), sdk: rateLimitStore.getAll(id) }) === null &&
-      (tier === "unrestricted" || !currentWeeklyReserveHolds([id]).has(id) && claudeReserveHold(id, usageReserves(), now, false) === null)
+      (tier === "unrestricted" || !currentWeeklyReserveHolds([id]).has(id)) &&
+      (tier === "unrestricted" && !strictReserve(id) || claudeReserveHold(id, usageReserves(), now, false) === null)
   }
   const chatGptLoanerRoute = (tier: LoanerTier, now: number) => {
     const relief = loanerTiers.relief("openai", tier, now)
@@ -15494,6 +15501,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if (profile === undefined) return null
       const reserve = usageReserves()[profile]
       return profile !== undefined && reserve ? { profile, reserve } : null
+    },
+    strictReserve: (seat) => {
+      const profile = chatGptProfiles?.profileIdFor(seat)
+      return profile !== undefined && strictReserve(profile)
     },
     // Only an internal hop carrying this instance's token may claim to be a
     // warm, which is what lets it use a seat excluded from work.
@@ -16137,7 +16148,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ROUTING_STRATEGY_CAPABILITY, RENEWAL_WAIT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, "pushed-access-resets-v1", "follow-usage-outage-v1", ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : []), ...(sessionTransferReady() ? [SESSION_TRANSFER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ROUTING_STRATEGY_CAPABILITY, RENEWAL_WAIT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, STRICT_USAGE_RESERVE_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, "pushed-access-resets-v1", "follow-usage-outage-v1", ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : []), ...(sessionTransferReady() ? [SESSION_TRANSFER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,

@@ -113,6 +113,13 @@ describe("the reserves a supervisor writes", () => {
     expect(parseUsageReserves([1])).toMatchObject({ ok: false })
   })
 
+  it("takes a strict mark beside the windows, and none without a reserve", () => {
+    expect(parseUsageReserves({ a: { ...FLAT_WEEK, strict: true }, b: { ...FLAT_WEEK, strict: false }, c: { strict: true } }))
+      .toEqual({ ok: true, value: { a: { ...FLAT_WEEK, strict: true }, b: FLAT_WEEK } })
+    expect(parseUsageReserves({ a: { ...FLAT_WEEK, strict: "yes" } })).toEqual({ ok: false, error: "usageReserves.a: strict must be true or false" })
+    expect(readUsageReserves({ a: { ...FLAT_WEEK, strict: true } })).toEqual({ a: { ...FLAT_WEEK, strict: true } })
+  })
+
   it("reads a stored map leniently, dropping only what cannot be drawn", () => {
     expect(readUsageReserves({ a: FLAT_WEEK, b: { seven_day: { floor: 96, ceiling: 95 } } })).toEqual({ a: FLAT_WEEK })
     expect(readUsageReserves(undefined)).toEqual({})

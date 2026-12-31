@@ -42,8 +42,15 @@ export interface UsageReserveBounds {
   readonly ceiling: number
 }
 
-/** One profile's bounds per window; a window without an entry has no reserve. */
-export type UsageReserve = Readonly<Partial<Record<UsageReserveWindow, UsageReserveBounds>>>
+/** Advertised while `usageReserves` takes `strict`; an earlier build refuses a write that has it. */
+export const STRICT_USAGE_RESERVE_CAPABILITY = "usage-reserve-strict-v1"
+
+/**
+ * One profile's bounds per window; a window without an entry has no reserve.
+ * `strict`: the unrestricted loaner tier and warms, which pass any other
+ * reserve, stop at this one too. Only a person's force passes it.
+ */
+export type UsageReserve = Readonly<Partial<Record<UsageReserveWindow, UsageReserveBounds>>> & { readonly strict?: true }
 
 /** Per profile id. A profile without an entry has no reserve. */
 export type UsageReserveMap = Readonly<Record<string, UsageReserve>>
@@ -66,7 +73,9 @@ function isWindow(value: string): value is UsageReserveWindow {
 function parseReserve(raw: unknown): UsageReserve | string {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "must map windows to { floor, ceiling }"
   const out: Partial<Record<UsageReserveWindow, UsageReserveBounds>> = {}
-  for (const [window, bounds] of Object.entries(raw as Record<string, unknown>)) {
+  const { strict, ...windows } = raw as Record<string, unknown>
+  if (strict !== undefined && typeof strict !== "boolean") return "strict must be true or false"
+  for (const [window, bounds] of Object.entries(windows)) {
     if (!isWindow(window)) return `unknown window "${window}" (expected ${USAGE_RESERVE_WINDOWS.join(" or ")})`
     if (!bounds || typeof bounds !== "object" || Array.isArray(bounds)) return `${window} must be { floor, ceiling }`
     const { floor, ceiling } = bounds as Record<string, unknown>
@@ -76,7 +85,7 @@ function parseReserve(raw: unknown): UsageReserve | string {
     if (floor > ceiling) return `${window} floor is above its ceiling`
     out[window] = { floor, ceiling }
   }
-  return out
+  return strict === true && Object.keys(out).length > 0 ? { ...out, strict } : out
 }
 
 /** A `usageReserves` write, refused whole when any entry cannot be drawn. */
