@@ -231,6 +231,34 @@ describe("exact loaner tier HTTP routing", () => {
     }
   })
 
+  it.each(["active", "priority"])("no tier passes a strict Claude reserve in %s mode, though a person who forces the account does", async routing => {
+    const app = createTestApp()
+    const { pools: { anthropic } } = envelope()
+    expect((await update(app, { routing, usageReserves: { work: { seven_day: { floor: 50, ceiling: 50 }, strict: true } },
+      routingLoanerTiers: { version: 1, pools: { anthropic: { ...anthropic, unrestricted: ["work", "personal"] } } },
+    })).status).toBe(200)
+    const resetsAt = Date.now() + 3_600_000
+    const used = (utilization: number) => rateLimitStore.record("work", { rateLimitType: "seven_day", status: "allowed", utilization, resetsAt })
+    const send = async () => { expect((await app.fetch(exact("unrestricted"))).status).toBe(200) }
+    try {
+      used(0.4)
+      await send()
+      used(0.5)
+      await send()
+      setSetting("allowForcingForbiddenProfile", true)
+      expect((await app.fetch(new Request("http://localhost/profiles/active", {
+        method: "POST", headers: { "content-type": "application/json", origin: "http://localhost" }, body: JSON.stringify({ profile: "work", force: true }),
+      }))).status).toBe(200)
+      await send()
+      expect(queryCalls.map(call => call.oauthToken)).toEqual(["token-work", "token-personal", "token-work"])
+    } finally {
+      setSetting("forcedActiveProfile", undefined)
+      setSetting("allowForcingForbiddenProfile", undefined)
+      setSetting("usageReserves", {})
+      rateLimitStore.clear("work")
+    }
+  })
+
   it.each(["usage-reserve", "spent"])("requires an unrestricted reserve receipt and honors a conflicting %s reason", async reason => {
     const app = createTestApp()
     const { pools: { anthropic } } = envelope()
