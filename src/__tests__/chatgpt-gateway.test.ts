@@ -682,6 +682,29 @@ describe("ChatGPT sessions placed by room", () => {
     expect(await turn(app, "b")).toBe(2)
   })
 
+  it("has pushed seats read that nobody has read yet, so that the first one to answer does not collect all sessions", async () => {
+    used = [50, 10, 30]
+    writePool([])
+    respond = call => completed("pong", codexWindows([{ minutes: 10080, used: used[Number(call.accountId!.at(-1))]!, resetInS: 3 * 86_400 }]))
+    const reads: number[] = []
+    const allRead = Promise.withResolvers<void>()
+    wham = (url, authorization) => {
+      const n = [0, 1, 2].find(seat => authorization === `Bearer ${pushedAccess(seat)}`)
+      if (!url.endsWith("/wham/usage") || n === undefined) return undefined
+      if (reads.push(n) === 3) allRead.resolve()
+      return Response.json({ user_id: `user-${n}`, account_id: `workspace-${n}`, plan_type: "pro",
+        rate_limit: { primary_window: { used_percent: used[n], limit_window_seconds: 604_800, reset_at: Math.floor(NOW / 1000) + 3 * 86_400 } } })
+    }
+    saveSettings({ routing: "active+priority" })
+    const { app } = await server("follow-external")
+    await pushSeats(app, [0, 1, 2].map(n => pushedSeat(n)))
+    await turn(app, "a")
+    await Promise.race([allRead.promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`read only ${reads}`)), 5_000))])
+    for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve))
+    expect(reads.toSorted()).toEqual([0, 1, 2])
+    expect(await turn(app, "b")).toBe(1)
+  })
+
   it("counts a reserved seat up to its reserve and a borrowed one up to its limit, after our own", async () => {
     const app = await start()
     expect((await put(app, { usageReserves: { [SEATS[1]!]: { seven_day: { floor: 25, ceiling: 25 } } } })).status).toBe(200)
