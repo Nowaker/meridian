@@ -168,6 +168,7 @@ export function switchChatGptSeat(id: string, ctx: SeatCliContext): boolean {
     return false
   }
   setSetting("chatGptActiveSeat", activation.profile.seat)
+  setSetting("chatGptActiveSeatPicked", activation.profile.seat)
   io.log(`${GREEN}✓ Active ChatGPT seat: ${activation.profile.id}${RESET}`)
   if (activation.profile.planTier === "free") io.log("  It is on the free plan: paid seats with plan usage left still serve unpinned work first.")
   return true

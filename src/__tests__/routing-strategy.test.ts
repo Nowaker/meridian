@@ -61,11 +61,12 @@ describe("what a person reads", () => {
 })
 
 describe("routingStrategy", () => {
-  it("is round-robin for ChatGPT whatever is saved", () => {
+  it("places ChatGPT sessions by room unless round-robin is saved", () => {
     expect([undefined, "automatic", "balanced", "round-robin"].map(saved => {
       const { setting, inUse, why } = chatGptStrategy(saved as Parameters<typeof chatGptStrategy>[0])
       return [setting, inUse, why]
-    })).toEqual([["automatic", "round-robin", "shared_cache"], ["automatic", "round-robin", "shared_cache"], ["automatic", "round-robin", "shared_cache"], ["round-robin", "round-robin", "shared_cache"]])
+    })).toEqual([["automatic", "balanced", "by_room"], ["automatic", "balanced", "by_room"], ["automatic", "balanced", "by_room"], ["round-robin", "round-robin", "set"]])
+    expect(describeStrategy(chatGptStrategy("round-robin"))).toBe("Round-robin, as set.")
   })
 
   it("takes known providers and strategies only", () => {

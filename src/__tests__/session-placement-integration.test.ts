@@ -266,11 +266,11 @@ describe("the setting", () => {
       return [routingStrategy.claude.setting, routingStrategy.claude.inUse, sessionPlacement, routingStrategy.chatgpt.setting, routingStrategy.chatgpt.inUse]
     }
     expect((await routing(app)).capabilities).toContain("routing-strategy-v1")
-    expect(await strategies()).toEqual(["automatic", "balanced", true, "automatic", "round-robin"])
+    expect(await strategies()).toEqual(["automatic", "balanced", true, "automatic", "balanced"])
     expect(await turn(app, "s")).toBe("loaner")
     await activate(app, "own2")
     await put(app, { routingStrategy: { claude: "round-robin" } })
-    expect(await strategies()).toEqual(["round-robin", "round-robin", false, "automatic", "round-robin"])
+    expect(await strategies()).toEqual(["round-robin", "round-robin", false, "automatic", "balanced"])
     expect(await turn(app, "s")).toBe("own2")
     expect(await turn(app, "new")).toBe("own2")
     // What was counted meanwhile is where they stay.
@@ -281,7 +281,7 @@ describe("the setting", () => {
     await put(app, { sessionPlacement: false })
     expect(await strategies()).toEqual(["round-robin", "round-robin", false, "round-robin", "round-robin"])
     await put(app, { routingStrategy: null })
-    expect(await strategies()).toEqual(["automatic", "balanced", true, "automatic", "round-robin"])
+    expect(await strategies()).toEqual(["automatic", "balanced", true, "automatic", "balanced"])
     expect((await send(app, "PUT", "/settings/api/routing", { routingStrategy: { claude: "sticky" } })).status).toBe(400)
     expect((await send(app, "PUT", "/settings/api/routing", { routingStrategy: { chatgpt: "balanced" } })).status).toBe(400)
     const view = await (await send(app, "GET", "/profiles/sessions")).json() as any

@@ -772,7 +772,11 @@ function strategyNotesHtml(counts) {
     return strategy && counts.get(pair[0]) > 1 ? '<div class="order-note">' + pair[1] + ' accounts: ' + esc(strategy.text) + '</div>' : '';
   }).join('');
 }
-function runningSessionsStay() { return !!lastRouting && lastRouting.sessionPlacement === true && lastRouting.routing === 'active+priority'; }
+function runningSessionsStay(provider) {
+  if (!lastRouting || lastRouting.routing !== 'active+priority') return false;
+  if (provider === 'claude') return lastRouting.sessionPlacement === true;
+  return ((lastRouting.routingStrategy || {})[provider] || {}).inUse === 'balanced';
+}
 
 async function refresh() {
   if (editingProfile || removingProfile || detailFactFocused()) return;
@@ -1508,7 +1512,7 @@ function render(data, quotaData, viewOnly) {
         cells.chatgptReset = { value: p.resets.available, html: esc(formatResets(p.resets, Date.now())) };
       }
       const activate = isActive || p.catalogPlaceholder ? '' : '<button type="button" class="switch-btn switch-to" aria-label="Activate ' + attr(p.id)
-        + (slot.provider === 'claude' && runningSessionsStay() ? '" title="For new sessions. Running ones stay where they are.' : '')
+        + (runningSessionsStay(slot.provider) ? '" title="For new sessions. Running ones stay where they are.' : '')
         + '" onclick="switchProfile(' + attr(JSON.stringify(p.id)) + ')">Activate</button>';
       tableRows.push({
         id: p.id, anchorId: profileAnchorElementId(p.id), cells: cells,
@@ -1571,7 +1575,7 @@ function render(data, quotaData, viewOnly) {
 
     if (!isActive && !p.catalogPlaceholder) {
       html += '<button class="switch-btn switch-to" onclick="switchProfile(&quot;'+esc(p.id)+'&quot;)">Switch to ' + esc(p.id) + '</button>'
-        + (slot.provider === 'claude' && runningSessionsStay() ? '<span class="switch-note">For new sessions. Running ones stay where they are.</span>' : '');
+        + (runningSessionsStay(slot.provider) ? '<span class="switch-note">For new sessions. Running ones stay where they are.</span>' : '');
     } else if (isActive) {
       const currentLabel = routing === 'priority' ? 'Selected for active routing' : 'Currently ' + selectionLabel;
       html += '<button class="switch-btn current" disabled>' + currentLabel + '</button>';

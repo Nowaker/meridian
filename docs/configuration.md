@@ -1930,7 +1930,8 @@ in to oc-codex-multi-auth move over with [`meridian chatgpt-migrate`](#chatgpt-m
 list|switch|rename|remove|login` cover seats as they cover Claude profiles,
 with `type: "chatgpt"`. Each provider has its own active account. A turn goes
 to the active seat, else the next seat with plan quota in the saved profile
-order; a seat that is rate limited or refuses a model is benched and the next
+order; with `active+priority` routing every session gets [a seat by room](profiles.md)
+instead. A seat that is rate limited or refuses a model is benched and the next
 one is tried before any output reaches the client. `x-meridian-profile` pins a
 turn to one seat. `POST /profiles/chatgpt/remove` deletes an owned seat with
 its credentials.

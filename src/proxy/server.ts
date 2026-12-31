@@ -6,7 +6,7 @@ import { PAGE_LAYOUTS, isPageLayout, resolvePageLayout, withSavedLayout } from '
 import { ClaudeProviderFacts, disabledProvider, providerSnapshot } from './backends/providerStatus'
 import { chatGptProvider, CHATGPT_ADAPTER } from './backends/chatgptStatus'
 import { chatGptVerdict, combineBackendVerdicts, type BackendStatus } from './chatgpt/health'
-import { createChatGptBackend, type ChatGptSeatCreditState, type ChatGptSeatRefusal, type ChatGptTurnEvent, type ObservedSeatLimits } from './backends/chatgpt'
+import { createChatGptBackend, type ChatGptSeatCreditState, type ChatGptSeatRefusal, type ChatGptTurnEvent, type ChatGptTurnInfo, type ObservedSeatLimits } from './backends/chatgpt'
 import { internalClientAttributionHeaders, meridianWarmAttribution, readClientAttribution, readClientSessionId } from "./clientIdentity"
 import { sanitizeClaudeEgressEnv } from "./claudeEgress"
 import { managedClaudeSdkAccessOnly, ManagedClaudeSdkUnavailable, prepareManagedClaudeSdkAccess, prepareInjectedClaudeSdkAccess, requireSavedClaudeLogin } from "./managedClaudeSdkAuth"
@@ -314,10 +314,10 @@ import {
 import { activateProfile } from "./profileActivation"
 import { ACCOUNT_LIMITS_CAPABILITY, acceptAccountLimits, currentAccountLimits } from "./accountLimits"
 import { LOANER_EXCEPTIONS_CAPABILITY, LoanerExceptionStore, type LoanerException } from "./loanerExceptions"
-import { AutomaticStrategy, chatGptStrategy, chosenStrategy, describeStrategy, parseRoutingStrategies, PROVIDER_STRATEGIES, ROUTING_STRATEGY_CAPABILITY, type RoutingStrategy, type StrategyStatus } from "./routingStrategy"
+import { AutomaticStrategy, chatGptStrategy, chosenStrategy, describeStrategy, parseRoutingStrategies, PROVIDER_STRATEGIES, CHATGPT_PLACEMENT_CAPABILITY, ROUTING_STRATEGY_CAPABILITY, type RoutingStrategy, type StrategyStatus } from "./routingStrategy"
 import { parseRenewalWaitMinutes, RENEWAL_WAIT_CAPABILITY, RENEWAL_WAIT_DEFAULT_MINUTES, RENEWAL_WAIT_MAX_MINUTES, RenewalWaits, type ClosedHome } from "./renewalWait"
 import { describePlacement, identifyPlacement, OUTLOOK_VALID_MS, SESSION_OUTLOOK_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, SessionPlacement, type FactsReader, type FactsScope, type PlacementIdentity, type ServedUsage, type WindowObservation } from "./sessionPlacement"
-import { SPEND_HISTORY_MS, type AdmissionWindow, type Outlook } from "./sessionAdmission"
+import { requestSize, SPEND_HISTORY_MS, type AdmissionWindow, type Outlook } from "./sessionAdmission"
 import {
   SESSION_FROM_HEADER, SESSION_PULL_TIMEOUT_MS, checkSessionBundle, decodeSessionBundle, isClientSessionId,
   createTranscriptFile, removeTranscriptFile, sessionStateOf, transcriptPath, type SessionBundle,
@@ -15140,6 +15140,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!refusal.repeatsBench) {
       chatGptDecisiveRefusalAt.set(refusal.seat, refusedAt)
       if (refusal.kind === "rate_limited") chatGptBenchedAt.set(refusal.seat, refusedAt)
+      if (getSetting("chatGptActiveSeatPicked") === refusal.seat) setSetting("chatGptActiveSeatPicked", undefined)
     }
     // `spent` means quota, as it does for Claude; a refused credential is an
     // auth problem and is published as an event only.
@@ -15213,17 +15214,60 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const watchChatGptSeats = (now: number): ReadonlyMap<string, SeatReading> => {
     chatGptWatchedAt = now
     const reserves = usageReserves()
+    const published = currentAccountLimits(getSetting("routingAccountLimits"), now).limits
     const entries = new Map(chatGptProfiles?.quotaEntries().map(entry => [entry.id, entry]) ?? [])
     const seats = new Map((chatGptProfiles?.profiles() ?? []).map(profile => {
       const pushed = seatWindows({ usage: pushedChatGptUsage.get(profile.seat) })
       const listed = entries.get(profile.id)
       const reading = listed && (listed.fetchedAt ?? 0) >= (pushed.fetchedAt ?? 0) ? listed : pushed
       const reserve = reserves[profile.id]
-      const limits = Object.fromEntries((reserve ? usageReserveStates(reading.windows, reserve, now) : []).map(state => [state.window, state.allowancePct / 100]))
-      return [profile.seat, { id: profile.id, planWeight: profile.allowanceWeight, reading, limits }] as const
+      const kept = Object.fromEntries((reserve ? usageReserveStates(reading.windows, reserve, now) : []).map(state => [state.window, state.allowancePct / 100]))
+      // The supervisor states limits for borrowed accounts only.
+      const limit = Object.hasOwn(published, profile.id) ? published[profile.id] : undefined
+      const limits = { five_hour: Math.min(1, kept.five_hour ?? 1, limit?.fiveHour ?? 1), seven_day: Math.min(1, kept.seven_day ?? 1, limit?.sevenDay ?? 1) }
+      return [profile.seat, {
+        id: profile.id, planWeight: profile.allowanceWeight, reading, limits,
+        borrowed: limit !== undefined, closesAt: limit?.closesAt, useUpFirst: limit?.useUpFirst,
+      }] as const
     }))
     chatGptOutlook.watch([...seats.values()])
     return seats
+  }
+  /** Whether ChatGPT sessions have seats of their own; like Claude's homes, only under active+priority. */
+  const chatGptByRoom = (settings = loadSettings()): boolean => getRoutingMode(process.env.MERIDIAN_ROUTING ?? settings.routing) === ACTIVE_PRIORITY
+    && chatGptStrategy(settings.routingStrategy?.chatgpt).inUse === "balanced"
+  /**
+   * The seat for a turn of ordinary work, of those that may serve it: a forced
+   * one, else by room. An old reading proves no room, so one has the seats read
+   * again, for the next turn.
+   */
+  const chooseChatGptSeat = (turn: ChatGptTurnInfo, seats: readonly string[], sessionId: string | undefined): string | undefined => {
+    const forced = liveForcedSeat()?.seat
+    if (forced !== undefined && seats.includes(forced)) return forced
+    const now = Date.now()
+    const nameOf = (seat: string) => chatGptProfiles?.profileIdFor(seat) ?? seat
+    const seatOf = new Map(seats.map(seat => [nameOf(seat), seat]))
+    const { chatGptActiveSeat, chatGptActiveSeatPicked: picked } = loadSettings()
+    const placement = chatGptOutlook.place({
+      sessionId, model: turn.model ?? "", now, open: [...seatOf.keys()], picked: picked !== undefined && picked === chatGptActiveSeat ? nameOf(picked) : undefined,
+      size: requestSize({ system: turn.body.instructions, tools: turn.body.tools, messages: turn.body.input }),
+      read: () => [...watchChatGptSeats(now).values()],
+    })
+    if (!placement) return undefined
+    if (placement.passedOver.some(({ why }) => why === "unproven")) void refreshChatGptUsage()
+    if (placement.moment !== "resident") {
+      const { account, from, moment, choice, context, room, passedOver } = placement
+      claudeLog("placement.session", { provider: "chatgpt", sessionKey: sessionId, account, from, moment, choice, context, room, passedOver })
+      const line = describePlacement({ key: sessionId === undefined ? null : `chatgpt:${sessionId}` }, placement)
+      plog(`[PROXY] ${turn.requestId} PLACEMENT ${line}`)
+      diagnosticLog.log({ level: "info", category: "routing", message: `placement: ${line}`, requestId: turn.requestId })
+    }
+    return seatOf.get(placement.account)
+  }
+  /** Who lives on which seat, as `GET /profiles/sessions` shows Claude's accounts. */
+  const chatGptAccounts = (now: number) => {
+    const open = new Set(openChatGptProfiles().map(({ id }) => id))
+    return chatGptOutlook.view([...watchChatGptSeats(now).values()], now).map(account => ({ ...account, open: open.has(account.account) }))
   }
   /** How long the seats can go on. Asking also has their usage read again where that is due, for the next answer. */
   const chatGptHoursLeft = (now: number): Outlook => {
@@ -15541,7 +15585,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       const route = chatGptProfiles!.route(turn.headers.get("x-meridian-profile") ?? undefined, warm ? "warm" : "work")
       if (route.kind === "unknown") return { kind: "refuse", error: "unknown_profile", response: unknownProfileResponse(route.id) }
-      if (route.kind !== "refuse") return warm ? { ...route, spendCredits: false, warm: true } : route
+      if (warm && route.kind !== "refuse") return { ...route, spendCredits: false, warm: true }
+      if (route.kind === "pool" && chatGptByRoom()) {
+        return { ...route, choose: (seats: readonly string[], sessionId: string | undefined) => chooseChatGptSeat(turn, seats, sessionId) }
+      }
+      if (route.kind !== "refuse") return route
       if (route.reason === "held") {
         return {
           kind: "refuse",
@@ -16148,7 +16196,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       routingLoanerTiers: loanerTiers.active(Date.now()),
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, ROUTING_STRATEGY_CAPABILITY, RENEWAL_WAIT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, STRICT_USAGE_RESERVE_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, "pushed-access-resets-v1", "follow-usage-outage-v1", ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : []), ...(sessionTransferReady() ? [SESSION_TRANSFER_CAPABILITY] : [])],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", CYBER_RETRY_CAPABILITY, CYBER_RETRY_OUTCOME_CAPABILITY, REFUSAL_RECOVERY_CAPABILITY, UNKNOWN_MODELS_CAPABILITY, "cvp-organization-inference", "restricted-routing", "forced-active-profile", "forced-active-chatgpt-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh", LOANER_TIER_CAPABILITY, SESSION_PLACEMENT_CAPABILITY, CHATGPT_PLACEMENT_CAPABILITY, ROUTING_STRATEGY_CAPABILITY, RENEWAL_WAIT_CAPABILITY, SESSION_OUTLOOK_CAPABILITY, STRICT_USAGE_RESERVE_CAPABILITY, ACCOUNT_LIMITS_CAPABILITY, LOANER_EXCEPTIONS_CAPABILITY, "pushed-access-resets-v1", "follow-usage-outage-v1", ...(injectedTokens.holdsLiveAccess() ? [RELAYED_LOANER_TIER_CAPABILITY] : []), ...(sessionTransferReady() ? [SESSION_TRANSFER_CAPABILITY] : [])],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -17762,6 +17810,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       waiting: renewalWaits.view(now),
       strategies: strategyStatuses(),
       accounts: accounts.map(account => ({ ...account, open: open.includes(account.account) })),
+      chatgpt: chatGptByRoom() ? { accounts: chatGptAccounts(now) } : null,
     })
   })
 
@@ -17842,6 +17891,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     })
 
   const releaseForceForSchema = z.object({ profile: z.string().min(1), forcedAt: z.number() }).optional()
+  /**
+   * Who moved the active profile. Several surfaces can (the Meridian pages, the
+   * CLI, a supervisor, a companion app) and the pointer is global state, so an
+   * unexplained flip has to be answerable from the logs: the stored routing log
+   * keeps the time, the line in the log file does not.
+   */
+  const logSwitch = (c: Context, { provider, from, to, automatic, forced }: {
+    readonly provider: "claude" | "chatgpt"; readonly from: string | null | undefined; readonly to: string; readonly automatic: boolean; readonly forced: boolean
+  }): void => {
+    const userAgent = c.req.header("user-agent")?.slice(0, 120) ?? null
+    const origin = c.req.header("origin") ?? c.req.header("referer")?.slice(0, 120) ?? null
+    claudeLog("profile.switched", { from: from ?? null, to, provider, automatic, forced, userAgent, origin })
+    const line = `Active ${provider === "chatgpt" ? "ChatGPT profile" : "profile"} switched to: ${to} (from ${from ?? "unset"}, ua: ${(userAgent ?? "unknown").slice(0, 60)}`
+      + `${origin ? `, page: ${origin}` : ""}${automatic ? ", automatic" : ""}${forced ? ", forced" : ""})`
+    plog(`[PROXY] ${line}`)
+    diagnosticLog.log({ level: "info", category: "routing", message: line })
+  }
+
   app.post("/profiles/active", async (c) => {
     // A ChatGPT seat has its own pointer, which follow mode does not follow,
     // so it is decided before the Claude checks below. Hono memoizes the
@@ -17908,6 +17975,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
         const previous = chatGptProfiles.activeProfileId()
         setSetting("chatGptActiveSeat", seat.seat)
+        setSetting("chatGptActiveSeatPicked", seatBody.automatic === true ? undefined : seat.seat)
         const releasedForce = forced?.profile === seat.id ? null : forced
         let forcedNow = releasedForce ? null : forced
         if (forcing) {
@@ -17920,15 +17988,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         }
         if (releasedForce) claudeLog("profile.force_released", { profile: releasedForce.profile, provider: "chatgpt", source: "switch" })
         scheduleForcedExpiry()
-        claudeLog("profile.switched", {
-          from: previous,
-          to: seat.id,
-          provider: "chatgpt",
-          userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
-          origin: c.req.header("origin") ?? c.req.header("referer")?.slice(0, 120) ?? null,
+        logSwitch(c, { provider: "chatgpt", from: previous, to: seat.id, automatic: seatBody.automatic === true, forced: forcing })
+        return c.json({
+          success: true, activeProfile: seat.id, provider: "chatgpt", ...(forcedNow ? { forced: forcedNow } : {}),
+          ...(!forcedNow && chatGptByRoom() ? { runningSessionsStay: true } : {}),
         })
-        plog(`[PROXY] Active ChatGPT profile switched to: ${seat.id} (from ${previous ?? "unset"}, ua: ${(c.req.header("user-agent") || "unknown").slice(0, 60)})`)
-        return c.json({ success: true, activeProfile: seat.id, provider: "chatgpt", ...(forcedNow ? { forced: forcedNow } : {}) })
       }
     }
     // Refuse rather than accept-and-lose. Under follow mode the write would
@@ -18066,17 +18130,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // longer read the old one's quotas, and other profiles' snapshots stay
     // valid (consumers judge staleness from `observedAt`).
 
-    // Attribute the switch: multiple surfaces can POST here (the meridian UI,
-    // the CLI, pylon's provider switcher, the iOS companion) and the active
-    // profile is GLOBAL state — an unexplained flip should be answerable from
-    // the logs, not an investigation.
-    claudeLog("profile.switched", {
-      from: previousProfile,
-      to: body.profile,
-      userAgent: c.req.header("user-agent")?.slice(0, 120) ?? null,
-      origin: c.req.header("origin") ?? c.req.header("referer")?.slice(0, 120) ?? null,
-    })
-    plog(`[PROXY] Active profile switched to: ${body.profile} (from ${previousProfile ?? "unset"}, ua: ${(c.req.header("user-agent") || "unknown").slice(0, 60)})`)
+    logSwitch(c, { provider: "claude", from: previousProfile, to: requested, automatic: body.automatic === true, forced: forcedNow?.profile === requested })
     return c.json({
       success: true, activeProfile: body.profile, ...(forcedNow ? { forced: forcedNow } : {}),
       // Every session keeps its account: the page says so where it was clicked.
@@ -18445,6 +18499,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       return
     }
     applyChatGptRename(plan)
+    chatGptOutlook.renameSeat(plan.from, plan.to)
     plog(`[PROXY] ChatGPT seat named ${plan.to} (still answers to: ${plan.aliases.join(", ")})`)
   }
   // Set when shutdown closes the sign-in flow; resolves once a code exchange
@@ -18700,6 +18755,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const plan = chatGptProfiles.planRename(body.from, body.to)
       if (!plan.ok) return c.json({ error: plan.error }, 400)
       applyChatGptRename(plan)
+      chatGptOutlook.renameSeat(plan.from, plan.to)
       profileFactsRefresh.forget(plan.from)
       claudeLog("profile.renamed", {
         from: plan.from,

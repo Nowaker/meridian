@@ -1,14 +1,14 @@
 /**
- * How long the ChatGPT seats can carry the work at its present rate, and when
- * one session's cache expires, counted by the same ledger that places Claude
- * sessions (sessionAdmission.ts). Seats are not placed by it.
+ * Which ChatGPT seat a session works on, how long the seats can carry the work
+ * at its present rate, and when one session's cache expires, all by the ledger
+ * that places Claude sessions (sessionAdmission.ts).
  *
  * Pure: the caller passes readings, prices come from the credit rate card.
  * Costs are in units of one uncached GPT-6.2 Sol input token.
  */
 
 import type { UsageStep } from "../../telemetry/types"
-import { SessionAdmission, type AdmissionWindow, type Outlook, type SessionOutlook, type TokenCounts } from "../sessionAdmission"
+import { SessionAdmission, type AccountView, type AdmissionAccount, type AdmissionWindow, type Outlook, type Placement, type SessionOutlook, type TokenCounts } from "../sessionAdmission"
 import { codexCreditRate, turnCredits, type CreditRate } from "./creditRates"
 import type { SeatWindowsReading } from "./profiles"
 
@@ -35,6 +35,11 @@ export function seatUnitsPerPoint(window: AdmissionWindow, planWeight: number | 
   return weight <= 5 ? 0.23 * M + (weight - 1) * 2.27 * M / 4 : 2.5 * M + (weight - 5) * 2.3 * M / 15
 }
 
+/** A seat's week against a 5x plan's, by what was measured: 9.6 for a 20x plan, 0.46 for 1x. Null while the plan is unknown. */
+export function measuredSeatWeight(planWeight: number | null): number | null {
+  return planWeight === null ? null : 5 * seatUnitsPerPoint("seven_day", planWeight) / seatUnitsPerPoint("seven_day", 5)
+}
+
 /** `tokens.input` is without the cached ones, as telemetry records them. */
 export function chatGptUnits(model: string, tokens: TokenCounts, at: number): number {
   const priced = codexCreditRate(model, at)
@@ -42,13 +47,9 @@ export function chatGptUnits(model: string, tokens: TokenCounts, at: number): nu
   return credits * M / UNIT_CREDITS
 }
 
-export interface SeatReading {
-  /** The seat's profile id. */
-  readonly id: string
-  readonly planWeight: number | null
+/** A seat by its profile id. `limits` is what its usage reserve and the supervisor let work use now. */
+export interface SeatReading extends AdmissionAccount {
   readonly reading: Pick<SeatWindowsReading, "windows" | "fetchedAt">
-  /** Share of each window its usage reserve lets work use now. */
-  readonly limits?: Readonly<Partial<Record<AdmissionWindow, number>>>
 }
 
 export interface ChatGptTurn {
@@ -61,13 +62,15 @@ export interface ChatGptTurn {
   readonly keepalive?: boolean
 }
 
+const keyOf = (sessionId: string | undefined): string | null => sessionId === undefined ? null : `chatgpt:${sessionId}`
+
 export class ChatGptOutlook {
   private readonly ledger = new SessionAdmission({}, seatUnitsPerPoint)
   private watchedSince: number | undefined
 
   served({ account, sessionId, model, tokens, at, keepalive }: ChatGptTurn): void {
     this.ledger.observeStep({
-      key: sessionId === undefined ? null : `chatgpt:${sessionId}`, account, at, model, tokens, keepalive,
+      key: keyOf(sessionId), account, at, model, tokens, keepalive,
       units: chatGptUnits(model, tokens, at), cacheTtlMs: CHATGPT_CACHE_MS,
     })
   }
@@ -99,7 +102,42 @@ export class ChatGptOutlook {
     if (this.watchedSince === undefined || now - this.watchedSince < PACE_MS) {
       return { hoursLeft: null, atLeast: false, unknownBecause: "not_measured_yet", unmeasured: [] }
     }
-    return this.ledger.outlook(open.map(({ id, planWeight, limits }) => ({ id, planWeight, limits })), now)
+    return this.ledger.outlook(open, now)
+  }
+
+  /**
+   * The seat for this turn, booked before it returns. A session stays while
+   * its cache is warm and its seat is open; any other goes where there is most
+   * room. OpenAI keeps most of a history when its session changes seat, so a
+   * move is counted as a plain reload at most. `read` is asked for the open
+   * seats only when they have to be compared.
+   */
+  place({ sessionId, model, size, now, open, picked, read }: {
+    readonly sessionId: string | undefined
+    readonly model: string
+    /** The request in characters (`requestSize`). */
+    readonly size: number
+    readonly now: number
+    /** Profile ids of the seats that may serve it. */
+    readonly open: readonly string[]
+    /** The one a person made active, which is offered sessions first. */
+    readonly picked?: string
+    readonly read: () => readonly SeatReading[]
+  }): Placement | undefined {
+    const request = {
+      key: keyOf(sessionId), model, size, now, picked, byRoom: true, cacheTtlMs: CHATGPT_CACHE_MS,
+      reloadWeight: chatGptUnits(model, { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 }, now),
+    }
+    return this.ledger.settled({ ...request, accounts: open.map(id => ({ id })) })
+      ?? this.ledger.place({ ...request, accounts: read().filter(({ id }) => open.includes(id)) })
+  }
+
+  view(seats: readonly SeatReading[], now: number): AccountView[] {
+    return this.ledger.view(seats, now)
+  }
+
+  renameSeat(from: string, to: string): void {
+    this.ledger.renameAccount(from, to)
   }
 
   session(sessionId: string): SessionOutlook | undefined {

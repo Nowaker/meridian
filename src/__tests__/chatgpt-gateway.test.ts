@@ -98,6 +98,8 @@ function codexWindows(windows: Array<{ minutes: number; used: number; resetInS: 
   })
   return headers
 }
+const rateLimited = (headers: Record<string, string>) =>
+  new Response(JSON.stringify({ detail: "usage limit" }), { status: 429, headers: { "content-type": "application/json", ...headers } })
 const refused = () => new Response(JSON.stringify({ detail: "Unauthorized" }), { status: 401, headers: { "content-type": "application/json" } })
 
 function mockFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
@@ -626,6 +628,120 @@ describe("ChatGPT gateway routing", () => {
   })
 })
 
+describe("ChatGPT sessions placed by room", () => {
+  const SEATS = ["seat0-pace-0", "seat1-pace-1", "seat2-pace-2"]
+  /** Used percent of each seat's week, as its next answer states it. */
+  let used: number[] = []
+  const put = (app: App, body: unknown) => app.fetch(new Request("http://localhost/settings/api/routing", {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }))
+  const activate = async (app: App, body: Record<string, unknown>) => {
+    const res = await app.fetch(new Request("http://localhost/profiles/active", {
+      method: "POST", headers: { "content-type": "application/json", origin: "http://localhost", "user-agent": "a-browser" }, body: JSON.stringify(body),
+    }))
+    return await res.json() as { success?: boolean; runningSessionsStay?: boolean }
+  }
+  type App = Awaited<ReturnType<typeof server>>["app"]
+  const turn = async (app: App, session: string, headers: Record<string, string> = {}) => {
+    const res = await app.fetch(responses({ ...LUNA, prompt_cache_key: session }, { "x-meridian-session": session, ...headers }))
+    await res.text()
+    return res.status === 200 ? Number(upstreamCalls.at(-1)!.accountId!.at(-1)) : res.status
+  }
+  /** Three Pro seats, each having stated its week once. */
+  const start = async (settings: Parameters<typeof saveSettings>[0] = {}) => {
+    writePool([0, 1, 2].map(n => account(n, { planType: "pro" })))
+    respond = call => completed("pong", codexWindows([{ minutes: 10080, used: used[Number(call.accountId!.at(-1))]!, resetInS: 3 * 86_400 }]))
+    saveSettings({ routing: "active+priority", profileOrder: SEATS, ...settings })
+    const { app } = await server("follow-external")
+    for (const [n, seat] of SEATS.entries()) expect(await turn(app, `first-${n}`, { "x-meridian-profile": seat })).toBe(n)
+    return app
+  }
+  beforeEach(() => { used = [60, 20, 40] })
+  afterEach(() => { saveSettings({ routing: undefined, routingStrategy: undefined, routingAccountLimits: undefined, chatGptActiveSeatPicked: undefined }) })
+
+  it("gives a new session the seat with the most left, not the active or first one, and keeps it there while its cache is warm", async () => {
+    const app = await start({ chatGptActiveSeat: "user-0__workspace-0" })
+    expect(await turn(app, "a")).toBe(1)
+    used = [0, 90, 40]
+    await turn(app, "first-1", { "x-meridian-profile": SEATS[1]! })
+    await turn(app, "first-0", { "x-meridian-profile": SEATS[0]! })
+    expect(await turn(app, "a")).toBe(1)
+    expect(await turn(app, "b")).toBe(0)
+    const clock = Date.now
+    Date.now = () => clock() + 31 * 60_000
+    try { expect(await turn(app, "a")).toBe(0) } finally { Date.now = clock }
+  })
+
+  it("moves a session at once when its seat closes, to the next by room", async () => {
+    const app = await start()
+    expect(await turn(app, "a")).toBe(1)
+    respond = call => call.accountId === "workspace-1"
+      ? rateLimited(codexWindows([{ minutes: 10080, used: 100, resetInS: 3 * 86_400 }]))
+      : completed("pong", codexWindows([{ minutes: 10080, used: used[Number(call.accountId!.at(-1))]!, resetInS: 3 * 86_400 }]))
+    await turn(app, "a")
+    expect(await turn(app, "b")).toBe(2)
+  })
+
+  it("counts a reserved seat up to its reserve and a borrowed one up to its limit, after our own", async () => {
+    const app = await start()
+    expect((await put(app, { usageReserves: { [SEATS[1]!]: { seven_day: { floor: 25, ceiling: 25 } } } })).status).toBe(200)
+    expect(await turn(app, "a")).toBe(2)
+    expect((await put(app, { routingAccountLimits: { version: 1, observedAt: Date.now(), limits: { [SEATS[2]!]: { sevenDay: 0.9 } } } })).status).toBe(200)
+    expect(await turn(app, "b")).toBe(0)
+  })
+
+  it("offers sessions first to the seat a person picked, until it is refused; running ones stay", async () => {
+    const app = await start()
+    expect(await turn(app, "a")).toBe(1)
+    expect(await activate(app, { profile: SEATS[0] })).toMatchObject({ success: true, runningSessionsStay: true })
+    expect([await turn(app, "a"), await turn(app, "b")]).toEqual([1, 0])
+    // A supervisor's own move is no pick.
+    await activate(app, { profile: SEATS[2], automatic: true })
+    expect(await turn(app, "c")).toBe(1)
+    await activate(app, { profile: SEATS[0] })
+    respond = call => call.accountId === "workspace-0" ? rateLimited(codexWindows([{ minutes: 300, used: 100, resetInS: 60 }])) : completed()
+    await turn(app, "d")
+    expect(getSetting("chatGptActiveSeatPicked")).toBeUndefined()
+  })
+
+  it("goes back to one active seat for all with the setting, and in any other routing mode", async () => {
+    const app = await start({ chatGptActiveSeat: "user-0__workspace-0" })
+    expect(await turn(app, "a")).toBe(1)
+    expect((await put(app, { routingStrategy: { chatgpt: "round-robin" } })).status).toBe(200)
+    expect([await turn(app, "a"), await turn(app, "b")]).toEqual([0, 0])
+    expect((await put(app, { routingStrategy: { chatgpt: "automatic" }, routing: "active" })).status).toBe(200)
+    expect(await turn(app, "c")).toBe(0)
+  })
+
+  it("shows who lives where, keeps them through a rename, and sends every session to a forced seat", async () => {
+    const app = await start({ allowForcingForbiddenProfile: true })
+    expect(await turn(app, "a")).toBe(1)
+    const view = await (await app.fetch(new Request("http://localhost/profiles/sessions"))).json() as { chatgpt: { accounts: Array<{ account: string; open: boolean; residents: Array<{ key: string }> }> } }
+    expect(view.chatgpt.accounts.find(({ account: id }) => id === SEATS[1])).toMatchObject({ open: true, residents: expect.arrayContaining([expect.objectContaining({ key: "chatgpt:a" })]) })
+    const renamed = await app.fetch(new Request("http://localhost/profiles/rename", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: SEATS[1], to: "renamed" }),
+    }))
+    expect(renamed.status).toBe(200)
+    used = [0, 90, 40]
+    await turn(app, "first-0", { "x-meridian-profile": SEATS[0]! })
+    expect(await turn(app, "a")).toBe(1)
+    saveSettings({ routingHeldProfiles: [SEATS[0]!] })
+    expect((await activate(app, { profile: SEATS[0], force: true })).success).toBe(true)
+    saveSettings({ routingHeldProfiles: [] })
+    expect(await turn(app, "a")).toBe(0)
+  })
+
+  it("keeps in the stored routing log who switched the active profile, and when", async () => {
+    const app = await start()
+    const since = Date.now()
+    await activate(app, { profile: SEATS[2] })
+    const logs = await (await app.fetch(new Request(`http://localhost/telemetry/logs?category=routing&since=${since}`))).json() as Array<{ message: string; timestamp: number }>
+    const entry = logs.find(({ message }) => message.includes("switched to"))
+    expect(entry?.message).toBe(`Active ChatGPT profile switched to: ${SEATS[2]} (from ${SEATS[0]}, ua: a-browser, page: http://localhost)`)
+    expect(entry!.timestamp).toBeGreaterThanOrEqual(since)
+  })
+})
+
 describe("ChatGPT image generation", () => {
   const PNG_B64 = "iVBORw0KGgo="
   const image = (extra: Record<string, string> = {}) => new Response(JSON.stringify({ created: 1, data: [{ b64_json: PNG_B64 }] }), {
@@ -1139,9 +1255,6 @@ describe("ChatGPT seats on the profile surface", () => {
   }
   const post = (app: App, path: string, body?: unknown) =>
     app.fetch(new Request(`http://localhost${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }))
-  const rateLimited = (headers: Record<string, string>) =>
-    new Response(JSON.stringify({ detail: "usage limit" }), { status: 429, headers: { "content-type": "application/json", ...headers } })
-
   it("lists each seat as a chatgpt profile with its plan weight, and no dead default", async () => {
     writePool([account(0, { planType: "pro" }), account(1, { planType: "self_serve_business_prolite" }), account(2, { expiresAt: NOW - 1 })])
     const { app } = await server("follow-external")

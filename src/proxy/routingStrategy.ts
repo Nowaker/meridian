@@ -2,17 +2,19 @@
  * How a provider's accounts share the work: `balanced` gives every session an
  * account of its own, `round-robin` puts all work on one account until that
  * closes and then moves everything to the next, `automatic` takes whichever
- * the cost of such a move allows. See profiles-routing.spec.md, "Two
+ * the cost of such a move allows, which for ChatGPT is always `balanced`. See profiles-routing.spec.md, "Two
  * strategies".
  *
  * Pure leaf module: no I/O, the caller passes the clock and the figures.
  */
 
 export const ROUTING_STRATEGY_CAPABILITY = "routing-strategy-v1"
+/** `automatic` places ChatGPT sessions by room. */
+export const CHATGPT_PLACEMENT_CAPABILITY = "chatgpt-placement-v1"
 export const ROUTING_STRATEGIES = ["automatic", "balanced", "round-robin"] as const
 export type RoutingStrategy = typeof ROUTING_STRATEGIES[number]
 export type StrategyInUse = Exclude<RoutingStrategy, "automatic">
-/** ChatGPT seats are never balanced: OpenAI keeps most of a session's cache across them, so a move costs next to nothing. */
+/** ChatGPT's `automatic` always balances: OpenAI keeps most of a session's cache across seats, so nothing speaks for piling the work on one. */
 export const PROVIDER_STRATEGIES = { claude: ROUTING_STRATEGIES, chatgpt: ["automatic", "round-robin"] } as const satisfies Record<string, readonly RoutingStrategy[]>
 export type StrategyProvider = keyof typeof PROVIDER_STRATEGIES
 export type RoutingStrategies = Partial<Record<StrategyProvider, RoutingStrategy>>
@@ -32,7 +34,7 @@ export interface MoveFigures {
   readonly windowUnits: number
 }
 
-export type StrategyReason = "set" | "above" | "below" | "between" | "unknown" | "shared_cache"
+export type StrategyReason = "set" | "above" | "below" | "between" | "unknown" | "by_room"
 
 export interface StrategyStatus {
   readonly setting: RoutingStrategy
@@ -68,9 +70,9 @@ export function chosenStrategy(setting: StrategyInUse, figures: MoveFigures | nu
   return { setting, inUse: setting, since: null, why: "set", figures, share: shareOf(figures), ...LIMITS }
 }
 
-/** ChatGPT: automatic is round-robin there, and so is a `balanced` saved before that choice went away. */
+/** ChatGPT: automatic balances by room, and so does a `balanced` saved by an old version. */
 export function chatGptStrategy(setting: RoutingStrategy | undefined): StrategyStatus {
-  return { ...chosenStrategy("round-robin", null), setting: setting === "round-robin" ? setting : "automatic", why: "shared_cache" }
+  return setting === "round-robin" ? chosenStrategy(setting, null) : { ...chosenStrategy("balanced", null), setting: "automatic", why: "by_room" }
 }
 
 export class AutomaticStrategy {
@@ -112,7 +114,7 @@ const percent = (share: number): string => `${Number((100 * share).toFixed(100 *
 /** The status in one sentence, for a person. */
 export function describeStrategy(status: StrategyStatus): string {
   const { setting, inUse, why, figures, share } = status
-  if (why === "shared_cache") return "Round-robin: OpenAI keeps most of a session's cache when it changes seat, so there is next to nothing to save by balancing."
+  if (why === "by_room") return "By room: a session stays on its seat while its cache is warm, and otherwise goes to the seat with the most left until it renews. OpenAI keeps most of a session's cache when it changes seat, so spreading costs next to nothing."
   const cost = figures && share !== null
     ? `moving ${figures.sessions === 1 ? "the one running session" : `the ${figures.sessions} running sessions`} once would use ${percent(share)} of ${figures.account}'s ${figures.window === "five_hour" ? "five hours" : "week"}`
     : undefined
