@@ -15233,13 +15233,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     chatGptOutlook.watch([...seats.values()])
     return seats
   }
+  /** Has the seats read whose reading will soon prove nothing: this instance's own logins together, a pushed one by itself. Never waits. */
+  const readLapsedChatGptSeats = (seats: readonly string[], facts: ReadonlyMap<string, SeatReading>, now: number): void => {
+    const lapsed = new Set(seats.filter(seat => now - (facts.get(seat)?.reading.fetchedAt ?? 0) > PUSHED_OUTLOOK_READ_MS))
+    if (lapsed.size === 0) return
+    void refreshChatGptUsage()
+    pushedUsageReads.start("chatgpt", pushedChatGptReads(seat => lapsed.has(seat), () => false))
+  }
   /** Whether ChatGPT sessions have seats of their own; like Claude's homes, only under active+priority. */
   const chatGptByRoom = (settings = loadSettings()): boolean => getRoutingMode(process.env.MERIDIAN_ROUTING ?? settings.routing) === ACTIVE_PRIORITY
     && chatGptStrategy(settings.routingStrategy?.chatgpt).inUse === "balanced"
   /**
    * The seat for a turn of ordinary work, of those that may serve it: a forced
-   * one, else by room. An old reading proves no room, so one has the seats read
-   * again, for the next turn.
+   * one, else by room. A seat without a recent reading comes last, so a turn
+   * that compares seats has those read, for the next one.
    */
   const chooseChatGptSeat = (turn: ChatGptTurnInfo, seats: readonly string[], sessionId: string | undefined): string | undefined => {
     const forced = liveForcedSeat()?.seat
@@ -15248,13 +15255,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const nameOf = (seat: string) => chatGptProfiles?.profileIdFor(seat) ?? seat
     const seatOf = new Map(seats.map(seat => [nameOf(seat), seat]))
     const { chatGptActiveSeat, chatGptActiveSeatPicked: picked } = loadSettings()
+    let facts: ReadonlyMap<string, SeatReading> | undefined
+    const seatFacts = () => facts ??= watchChatGptSeats(now)
     const placement = chatGptOutlook.place({
       sessionId, model: turn.model ?? "", now, open: [...seatOf.keys()], picked: picked !== undefined && picked === chatGptActiveSeat ? nameOf(picked) : undefined,
       size: requestSize({ system: turn.body.instructions, tools: turn.body.tools, messages: turn.body.input }),
-      read: () => [...watchChatGptSeats(now).values()],
+      read: () => [...seatFacts().values()],
     })
     if (!placement) return undefined
-    if (placement.passedOver.some(({ why }) => why === "unproven")) void refreshChatGptUsage()
+    if (placement.moment !== "resident") readLapsedChatGptSeats(seats, seatFacts(), now)
     if (placement.moment !== "resident") {
       const { account, from, moment, choice, context, room, passedOver } = placement
       claudeLog("placement.session", { provider: "chatgpt", sessionKey: sessionId, account, from, moment, choice, context, room, passedOver })
@@ -15276,8 +15285,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const openSeats = openChatGptProfiles().map(({ seat }) => seat)
     const open = openSeats.flatMap(seat => seats.get(seat) ?? [])
     void refreshChatGptUsage()
-    const lapsed = new Set(openSeats.filter(seat => now - (seats.get(seat)?.reading.fetchedAt ?? 0) > PUSHED_OUTLOOK_READ_MS))
-    pushedUsageReads.start("chatgpt", pushedChatGptReads(seat => lapsed.has(seat), () => false))
+    readLapsedChatGptSeats(openSeats, seats, now)
     return chatGptOutlook.outlook(open, now)
   }
 
