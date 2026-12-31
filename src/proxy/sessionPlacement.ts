@@ -229,7 +229,7 @@ const MOMENT = {
   closed: "its account takes no work now",
 } as const
 const CHOICE = {
-  home: "it stays", fits: "first in the order with room", most_room: "no account has room for it, this one has the most left",
+  home: "it stays", fits: "first in the order with room", by_room: "the most room until it renews", most_room: "no account has room for it, this one has the most left",
   forced: "the account is forced", beside: "it carries most of its parent's history, which is cached there",
 } as const
 const PASSED = { no_room: "no room", reload_too_large: "closes too soon to be worth loading its history", unproven: "no recent usage reading" } as const
@@ -237,7 +237,7 @@ const PASSED = { no_room: "no room", reload_too_large: "closes too soon to be wo
 const count = (tokens: number): string => tokens >= 1_000_000 ? `${(tokens / 1_000_000).toFixed(1)}M` : `${Math.round(tokens / 1000)}k`
 
 /** A placement in plain words, for the log. */
-export function describePlacement(identity: PlacementIdentity, placement: Placement & Pick<FactsReader, "limitsGap">): string {
+export function describePlacement(identity: Pick<PlacementIdentity, "key">, placement: Placement & Pick<FactsReader, "limitsGap">): string {
   const passed = placement.passedOver.map(p => `${p.account} (${PASSED[p.why]})`).join(", ")
   return `${identity.key ?? "a request without a session"} -> ${placement.account}`
     + `${placement.from !== undefined && placement.from !== placement.account ? `, from ${placement.from}` : ""}`

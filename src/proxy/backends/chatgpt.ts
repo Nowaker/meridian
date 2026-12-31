@@ -163,6 +163,9 @@ export interface ChatGptHooks {
  * `warm` marks a warm, which a usage reserve does not hold back, as an
  * exclusion does not.
  *
+ * `choose` picks the seat by room (chatgpt/outlook.ts): it gets the seats
+ * that may lead this turn and its answer goes first, before `preferred`.
+ *
  * `free` names the seats on ChatGPT's free plan. They serve a pool turn only
  * after every paid seat with plan quota, `preferred` or not, and then either
  * before any seat serves on credits or after all of them (`freeSeatOrder`,
@@ -174,6 +177,7 @@ export type ChatGptRoute =
     free?: ReadonlySet<string>; freeSeatOrder?: ChatGptFreeSeatOrder; warm?: boolean
     loanerAllows?: (seat: string) => boolean
     loanerTier?: LoanerTier
+    choose?: (seats: readonly string[], clientSessionId: string | undefined) => string | undefined
   }
   | { kind: "pinned"; seat: string; spendCredits?: boolean; warm?: boolean }
   | { kind: "refuse"; response: Response; error: string }
@@ -700,14 +704,20 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         } else {
           tiers = [rest.filter(seat => planTier.includes(seat)), freePlan, rest.filter(seat => !planTier.includes(seat))]
         }
-        // The active seat leads its tier: a supervisor that moved the pointer
-        // wants the next turn there, at the price of a cold cache. Otherwise a
-        // conversation stays on the seat holding its prompt-cache prefix while
-        // that seat can serve. Neither lifts a free seat over a paid one.
+        // The seat chosen by room leads its tier. Without that choice the
+        // active seat does: a supervisor that moved the pointer wants the next
+        // turn there, at the price of a cold cache. Otherwise a conversation
+        // stays on the seat holding its prompt-cache prefix while that seat can
+        // serve. None lifts a free seat over a paid one.
         const lead = tiers.find(tier => tier.length > 0) ?? []
-        const active = route.kind === "pool" ? route.preferred : undefined
         const cached = cacheKey ? affinity.get(cacheKey)?.profileId : undefined
-        const first = [active, cached].find(seat => seat !== undefined && lead.includes(seat))
+        const choose = route.kind === "pool" ? route.choose : undefined
+        const leaders = choose
+          // Without a session only the affinity knows where the conversation is.
+          ? [request.clientSessionId === undefined && cached !== undefined && lead.includes(cached) ? cached
+            : choose(lead.filter(seat => !refusesModel(seat, model)), request.clientSessionId)]
+          : [route.kind === "pool" ? route.preferred : undefined, cached]
+        const first = leaders.find(seat => seat !== undefined && lead.includes(seat))
         const ordered = tiers.flat()
         return first === undefined ? ordered : [first, ...ordered.filter(seat => seat !== first)]
       })()

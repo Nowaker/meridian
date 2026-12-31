@@ -153,6 +153,8 @@ export interface MeridianSettings {
   claudeExtraUsage?: ClaudeExtraUsagePolicy
   /** The ChatGPT seat (accountUserId) unpinned ChatGPT turns go to first; POST /profiles/active. */
   chatGptActiveSeat?: string
+  /** `chatGptActiveSeat` while a person's pick: under placement by room it is offered new sessions first, until it is refused or the pointer moves. */
+  chatGptActiveSeatPicked?: string
   /** Operator-chosen profile ids for ChatGPT seats, keyed by seat id (accountUserId). */
   chatGptProfileNames?: Record<string, string>
   /**

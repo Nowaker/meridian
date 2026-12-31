@@ -38,6 +38,7 @@ import {
   type ChatGptTokenState,
   type ObservedRateLimit,
 } from "./profiles"
+import { measuredSeatWeight } from "./outlook"
 import { chatGptAuthLifecycleKey } from "./refresh"
 import type { CreditBurn } from "./creditRates"
 import type { ChatGptCreditsPolicy, ChatGptFreeSeatOrder } from "./features"
@@ -400,6 +401,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
           seatTier: null,
           allowance: profile.allowance,
           allowanceWeight: profile.allowanceWeight,
+          measuredWeight: measuredSeatWeight(profile.allowanceWeight),
           planLabel: profile.planLabel,
           accountType: profile.accountType,
           planName: profile.planName,

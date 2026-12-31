@@ -108,6 +108,8 @@ export interface AdmissionAccount {
   readonly closesAt?: number
   /** What is left of its week will be lost: a reload due anyway is best paid from it, and no margin is kept. */
   readonly useUpFirst?: boolean
+  /** Somebody else's: under `byRoom` it takes sessions only when no other account has room. */
+  readonly borrowed?: boolean
 }
 
 export interface AdmissionRequest<Account extends { readonly id: string } = AdmissionAccount> {
@@ -130,10 +132,16 @@ export interface AdmissionRequest<Account extends { readonly id: string } = Admi
   readonly besideKey?: string
   /** The home known from the stored route or session mapping when this ledger has none. */
   readonly knownHome?: string
+  /** Take the account that can give most an hour until its windows renew, whatever the order, so that all of them run down together. */
+  readonly byRoom?: boolean
+  /** Under `byRoom`, the account a person picked: before the others while it has room. */
+  readonly picked?: string
+  /** Units a token of the history costs on a new account; without it, a cache write. */
+  readonly reloadWeight?: number
 }
 
 export type PlacementMoment = "resident" | "new" | "compacted" | "cold" | "closed"
-export type PlacementChoice = "home" | "fits" | "most_room" | "forced" | "beside"
+export type PlacementChoice = "home" | "fits" | "by_room" | "most_room" | "forced" | "beside"
 
 export interface Placement {
   readonly account: string
@@ -511,7 +519,7 @@ export class SessionAdmission {
           : !request.sharedKey && sameModel(session.model, request.model) && hasCompacted(session, context) ? "compacted"
             : now > session.warmUntil ? "cold" : "resident"
     const from = session?.served?.account ?? session?.home
-    const moveCost = weight * UNIT_WEIGHTS.cacheWrite * context
+    const moveCost = (request.reloadWeight ?? weight * UNIT_WEIGHTS.cacheWrite) * context
     const estimate: UseEstimate = {
       rate: session?.rate, ageMs: session ? now - session.firstAt : 0, idleMs: 0, compactions: session?.compactions ?? 0,
     }
@@ -542,17 +550,21 @@ export class SessionAdmission {
     const { session, moment, moveCost, use, result } = this.look(request)
     const residents = this.residentsByAccount()
     const rooms = accounts.map(account => ({ account, room: this.room(account, now, residents.get(account.id) ?? [], request.key) }))
+    const turn = ({ account }: typeof rooms[number]) => account.id === request.picked ? -1 : turnOf(account)
+    if (request.byRoom) rooms.sort((a, b) => turn(a) - turn(b) || hourlyRoom(b.room, now) - hourlyRoom(a.room, now))
+    const fitting = request.byRoom ? "by_room" : "fits"
     const passedOver: { account: string; why: "no_room" | "reload_too_large" | "unproven" }[] = []
     let unproven: typeof rooms[number] | undefined
     for (const candidate of rooms) {
       const { account, room } = candidate
       const closesAt = account.closesAt ?? Number.POSITIVE_INFINITY
       const fits = room.windows.every(w => w.free >= moveCost + use(Math.min(now + this.tuning.horizonMs, w.endsAt, closesAt)))
-      const worth = account.useUpFirst || moveCost <= this.tuning.payoff * (moveCost + use(Math.min(now + this.tuning.horizonMs, closesAt)))
+      // By room there is no order to give up: only an account about to close can be the wrong place for a large history.
+      const worth = account.useUpFirst || (request.byRoom && account.closesAt === undefined) || moveCost <= this.tuning.payoff * (moveCost + use(Math.min(now + this.tuning.horizonMs, closesAt)))
       if (!fits || !worth) {
         passedOver.push({ account: account.id, why: fits ? "reload_too_large" : "no_room" })
       } else if (room.proven) {
-        return result(account.id, "fits", room, passedOver)
+        return result(account.id, fitting, room, passedOver)
       } else {
         unproven ??= candidate
         passedOver.push({ account: account.id, why: "unproven" })
@@ -560,7 +572,7 @@ export class SessionAdmission {
     }
     if (unproven) {
       const { account, room } = unproven
-      return result(account.id, "fits", room, passedOver.filter(p => p.account !== account.id))
+      return result(account.id, fitting, room, passedOver.filter(p => p.account !== account.id))
     }
     const home = moment === "cold" ? rooms.find(r => r.account.id === session?.home) : undefined
     const best = home ?? rooms.reduce((a, b) => freeForFallback(b.room) > freeForFallback(a.room) ? b : a)
@@ -801,6 +813,14 @@ function estimateContext(session: Session | undefined, size: number): number {
 function hasCompacted(session: Session, context: number): boolean {
   return session.context > COMPACTION_MIN_TOKENS
     && context < session.context * (session.size ? COMPACTED_SHARE : COMPACTED_SHARE_ROUGH)
+}
+
+/** What would be lost goes first, what is borrowed last. */
+const turnOf = (account: AdmissionAccount): number => account.useUpFirst ? 0 : account.borrowed ? 2 : 1
+
+/** Units an hour the account can still give until its windows renew. */
+function hourlyRoom(room: Room, now: number): number {
+  return Math.min(...room.windows.map(({ free, endsAt }) => free / Math.max(1, (endsAt - now) / HOUR)))
 }
 
 /** Room for the last resort: figures nobody confirmed count half. */

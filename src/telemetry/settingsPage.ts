@@ -863,26 +863,27 @@ async function loadRouting() {
         : '',
     ],
   }) + '</div>';
-  var strategyNames = { automatic: 'automatic', balanced: 'balanced', 'round-robin': 'round-robin' };
+  var strategyNames = { claude: ['automatic', 'balanced', 'round-robin'], chatgpt: ['automatic', 'round-robin'] };
   [['claude', 'Claude'], ['chatgpt', 'ChatGPT']].forEach(function (pair) {
     var status = (cfg.routingStrategy || {})[pair[0]];
     if (!status) return;
     var fixed = pair[0] === 'claude' && cfg.envOverride && cfg.envOverride.sessionPlacement;
     h += '<div style="margin-top:14px">' + settingRowHtml({
       label: 'How ' + pair[1] + ' accounts share the work',
-      forId: pair[0] === 'claude' ? 'routing-strategy-claude' : '',
-      controlHtml: pair[0] !== 'claude' ? '' : '<select id="routing-strategy-' + pair[0] + '" data-strategy="' + pair[0] + '" class="feature-select"' + (fixed ? ' disabled' : '') + '>'
-        + Object.keys(strategyNames).map(function (id) { return '<option value="' + id + '"' + (status.setting === id ? ' selected' : '') + '>' + strategyNames[id] + '</option>'; }).join('')
+      forId: 'routing-strategy-' + pair[0],
+      controlHtml: '<select id="routing-strategy-' + pair[0] + '" data-strategy="' + pair[0] + '" class="feature-select"' + (fixed ? ' disabled' : '') + '>'
+        + strategyNames[pair[0]].map(function (id) { return '<option value="' + id + '"' + (status.setting === id ? ' selected' : '') + '>' + id + '</option>'; }).join('')
         + '</select>',
       desc: pair[0] === 'claude'
         ? 'For active+priority routing. Balanced: every session gets an account of its own, the first in the pool order with room for it, and stays there. '
           + 'Round-robin: all work is on one account until it closes or another becomes active, then every session moves and loads its history again. Automatic balances where that move would cost too much of an account.'
-        : 'All work is on the active seat until it closes, then it moves to the next. There is nothing to choose here.',
+        : 'For active+priority routing. Automatic: a session stays on its seat while its cache is warm, about half an hour, and otherwise goes to the seat with the most left until it renews. '
+          + 'Round-robin: all work is on the active seat until it closes, then it moves to the next.',
       statusHtml: [
         nowLine(telemetryEsc(status.inUse)),
         telemetryEsc(status.text),
         fixed ? 'Set by <code>MERIDIAN_SESSION_PLACEMENT</code>.' : '',
-        pair[0] === 'claude' && status.inUse === 'balanced' && cfg.routing !== 'active+priority' ? 'Not in use: the routing mode is ' + telemetryEsc(cfg.routing) + '.' : '',
+        status.inUse === 'balanced' && cfg.routing !== 'active+priority' ? 'Not in use: the routing mode is ' + telemetryEsc(cfg.routing) + '.' : '',
       ],
     }) + '</div>';
   });
