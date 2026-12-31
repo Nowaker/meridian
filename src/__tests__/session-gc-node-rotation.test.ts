@@ -3,7 +3,7 @@ import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync,
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
-function runGcScenario(scenario: "pruned" | "non-executable" | "search-denied") {
+function runGcScenario(scenario: "pruned" | "broken" | "broken-no-other" | "both-broken" | "non-executable" | "search-denied") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "meridian-gc-node-rotation-")))
   const oldNodeDir = join(root, "old", "bin")
   let oldNodeDirMode: number | undefined
@@ -58,6 +58,18 @@ const posixTest = it.skipIf(process.platform === "win32")
 
 posixTest("GC deletes real SDK transcripts after the Node executable on PATH is rotated and pruned", () => {
   runGcScenario("pruned")
+}, 30_000)
+
+posixTest("GC deletes the transcript with the Node on PATH when the cached one is still there but dies before it runs anything", () => {
+  runGcScenario("broken")
+}, 30_000)
+
+posixTest("GC starts the cached Node once and keeps its error when PATH has no other", () => {
+  runGcScenario("broken-no-other")
+}, 30_000)
+
+posixTest("GC tries one other Node and no more", () => {
+  runGcScenario("both-broken")
 }, 30_000)
 
 posixTest("GC records a permission error and retains the transcript when the cached Node path is not executable", () => {

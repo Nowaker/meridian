@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { claudeTempRoot, removeSessionPictures } from "./pictureCopies"
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
 import {
   chmod,
   link,
@@ -83,6 +83,7 @@ import {
   processIncarnationProbeBudgetMs,
   type ProcessIncarnation,
 } from "./session/processIncarnation"
+import { otherNodeExecutable, resolveNodeExecutable } from "./session/nodeExecutable"
 
 const SIDECAR_VERSION = 2
 const SIDECAR_NAME = "session-gc.json"
@@ -1322,7 +1323,11 @@ if (verdict === "not-found") process.exit(${SESSION_GC_NOT_FOUND_EXIT_CODE});
   }
 }
 
+/** The deletion child's first output. Without it, none of the script ran. */
+const DELETION_CHILD_STARTED = "meridian-deletion-child-started\n"
+
 const DELETION_CHILD_SCRIPT = `
+process.stdout.write(${JSON.stringify(DELETION_CHILD_STARTED)});
 const { existsSync } = await import("node:fs");
 const { setTimeout: wait } = await import("node:timers/promises");
 const gateDeadline = Date.now() + Number(process.env.MERIDIAN_GC_GATE_TIMEOUT_MS);
@@ -1442,6 +1447,30 @@ async function runGatedDeletionChild(
   timeoutMs: number,
   options: SessionLifecycleOptions,
 ): Promise<number> {
+  const node = getSessionGcNodeExecutable()
+  const launch: DeletionChildLaunch = { diedUnstarted: false }
+  try {
+    return await launchGatedDeletionChild(node, launch, execution, timeoutMs, options)
+  } catch (error) {
+    const other = launch.diedUnstarted ? otherNodeExecutable(node) : null
+    if (other === null) throw error
+    console.error(`[sessionLifecycle] ${node} no longer runs; deleting with ${other}:`, errorMessage(error))
+    return launchGatedDeletionChild(other, { diedUnstarted: false }, execution, timeoutMs, options)
+  }
+}
+
+interface DeletionChildLaunch {
+  /** Set when the child has ended and never ran its script. */
+  diedUnstarted: boolean
+}
+
+async function launchGatedDeletionChild(
+  node: string,
+  launch: DeletionChildLaunch,
+  execution: GatedDeletionChild,
+  timeoutMs: number,
+  options: SessionLifecycleOptions,
+): Promise<number> {
   const sdkUrl = options.sdkModuleUrl ?? import.meta.resolve("@anthropic-ai/claude-agent-sdk")
   const gateDirectory = join(getStoreDir(options), "deletion-gates")
   await mkdir(gateDirectory, { recursive: true, mode: 0o700 })
@@ -1449,7 +1478,7 @@ async function runGatedDeletionChild(
   await unlink(gatePath).catch((error) => {
     if (!hasCode(error, "ENOENT")) throw error
   })
-  const child = spawn(getSessionGcNodeExecutable(), ["--input-type=module", "--eval", execution.script], {
+  const child = spawn(node, ["--input-type=module", "--eval", execution.script], {
     env: {
       ...process.env,
       ...execution.env,
@@ -1541,7 +1570,7 @@ async function runGatedDeletionChild(
       throw new Error("session deletion process group remains active after leader exit")
     }
     if (status.code !== 0 && (execution.collect || status.code !== SESSION_GC_NOT_FOUND_EXIT_CODE)) {
-      throw new Error(`session deletion child exited ${status.code ?? status.signal}: ${clipChildOutput(output)}`)
+      throw new Error(`session deletion child exited ${status.code ?? status.signal}: ${clipChildOutput(output.replace(DELETION_CHILD_STARTED, ""))}`)
     }
     return status.code
   } finally {
@@ -1574,6 +1603,7 @@ async function runGatedDeletionChild(
         console.error("[sessionLifecycle] deletion gate cleanup failed:", errorMessage(error))
       }
     })
+    launch.diedUnstarted = joined && processGroupId !== undefined && !output.includes(DELETION_CHILD_STARTED)
     if (unjoined) {
       throw new DeletionStillRunningError("session deletion process group remains unjoined", { cause: killFailure })
     }
@@ -2739,38 +2769,9 @@ function isNotFoundError(error: unknown, sessionId: string): boolean {
   return errorMessage(error).includes(sessionAbsentPhrase(sessionId))
 }
 
-/** Resolve a real Node runtime even when Meridian itself is bundled under Bun. */
-let sessionGcNodeExecutable: string | undefined
-
 export function getSessionGcNodeExecutable(): string {
-  if (typeof process.versions.bun !== "string") return process.execPath
-  if (sessionGcNodeExecutable) {
-    try {
-      statSync(sessionGcNodeExecutable)
-      return sessionGcNodeExecutable
-    } catch (cause) {
-      if (!hasCode(cause, "ENOENT")) throw deletionLaunchError("cannot inspect cached Node executable for session deletion", cause)
-    }
-  }
-
-  // PATH may select a version-manager shim rather than Node. Volta on Windows
-  // loses multiline --eval arguments, and its PID identifies the shim instead
-  // of the executor we need to fence. Use a short single-line probe, then spawn
-  // the actual Node binary directly. Re-resolve if an upgrade removed it.
-  const probe = spawnSync("node", ["-p", "process.execPath"], {
-    encoding: "utf8",
-    timeout: 5_000,
-    maxBuffer: 16 * 1024,
-    windowsHide: true,
-  })
-  const executable = probe.stdout?.trim()
-  if (probe.error) throw deletionLaunchError("cannot resolve Node executable for session deletion", probe.error)
-  if (probe.status !== 0 || !executable || !isAbsolute(executable)) {
-    throw new SessionLifecycleError("cannot resolve Node executable for session deletion")
-  }
   try {
-    sessionGcNodeExecutable = realpathSync(executable)
-    return sessionGcNodeExecutable
+    return resolveNodeExecutable()
   } catch (cause) {
     throw deletionLaunchError("cannot resolve Node executable for session deletion", cause)
   }
