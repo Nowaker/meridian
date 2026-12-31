@@ -443,6 +443,8 @@ it.each([
           available, routable_allotment: available ? expected : 0, observed_at: available ? observedAt : null, valid_until: available ? validUntil : null,
           ...(available ? {} : { reason: expect.any(String) }) })
       }
+      setSetting("usageReserves", { [profileId]: { seven_day: { floor: 50, ceiling: 50 }, strict: true } })
+      expect(await (await fetch(url)).json()).toMatchObject({ loaner_tier: "unrestricted", available: false })
     }
     expect(sdkCalls).toBe(0)
   } finally {

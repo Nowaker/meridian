@@ -223,6 +223,8 @@ export interface ChatGptBackendOptions<Ctx> {
    * the plan is billed first and the turn would spend the share kept back.
    */
   usageReserve?: (seat: string) => { profile: string; reserve: UsageReserve } | null
+  /** Whether the reserve on a seat also stops the unrestricted tier and warms, which pass any other. */
+  strictReserve?: (seat: string) => boolean
   /** The operator's Reasoning Summary level, read per turn; undefined keeps the client's. */
   reasoningSummary?: () => ReasoningSummaryLevel | undefined
   /** A pool turn on plan quota was answered in full: what a keepalive beat could repeat. */
@@ -408,6 +410,9 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
     return declared ? usageReserveHold(newestWindows(seat), declared.reserve, now()) : null
   }
 
+  /** The hold no route passes. */
+  const strictReserveHold = (seat: string): UsageReserveState | null => options.strictReserve?.(seat) ? reserveHold(seat) : null
+
   /** When the seat's spent plan window resets, by the newer of its usage reading and its last response; null when none is spent. */
   const planResetOf = (seat: string): number | null => {
     const seen = observed.get(seat)
@@ -468,7 +473,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
   const planSeatAvailable = (seat: string, model: string | undefined, tier?: LoanerTier): boolean =>
     source.candidateSeats(model).includes(seat) && !(source.reserveSeats?.(model) ?? []).includes(seat) &&
-    !exhaustion.isExhausted(seat) && !refusesModel(seat, model) && !readingSpent(seat) && (tier === "unrestricted" || reserveHold(seat) === null)
+    !exhaustion.isExhausted(seat) && !refusesModel(seat, model) && !readingSpent(seat) && (tier === "unrestricted" ? strictReserveHold(seat) : reserveHold(seat)) === null
 
   return {
     provider: "chatgpt",
@@ -641,7 +646,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       // seat benched for any reason but its plan stays out entirely, and so
       // does one its usage reserve holds back while its plan has quota left.
       // A seat whose plan is spent outright has nothing left to keep, so its
-      // credits serve as its policy says. A warm is not held back.
+      // credits serve as its policy says. Only a strict reserve holds back a warm.
       releaseRenewedBenches()
       const benched = new Map(exhaustion.snapshot().map(mark => [mark.id, mark.reason]))
       if ([...benched.values()].includes("requires_reauth")) {
@@ -659,7 +664,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         const reason = benched.get(seat)
         if (reason !== undefined && reason !== "quota_spent") { uncertainty.add(seat); reasons.add("quota_exhausted"); continue }
         const planLeft = !stampedSpent.includes(seat) && reason === undefined && !readingSpent(seat)
-        const hold = planLeft && route.warm !== true && applyLocalReserve ? reserveHold(seat) : null
+        const hold = !planLeft ? null : route.warm !== true && applyLocalReserve ? reserveHold(seat) : strictReserveHold(seat)
         if (hold) { reasons.add("reserved"); reserveHeld.set(seat, hold); continue }
         if (planLeft) { planTier.push(seat); continue }
         reasons.add("quota_exhausted")

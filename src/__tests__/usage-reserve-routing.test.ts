@@ -300,6 +300,20 @@ describe("a held Claude profile under active routing", () => {
     expect(response.status).toBe(200)
     expect(queryCalls.map(call => call.oauthToken)).toEqual(["token-work"])
   })
+
+  it("lets no warm past a strict reserve, only up to it", async () => {
+    const app = createTestApp()
+    const saved = await putRouting(app, { usageReserves: { work: { ...FLAT_WEEK_95, strict: true } } })
+    expect(saved.status).toBe(200)
+    expect(await routingSettings(app)).toMatchObject({ usageReserves: { work: { ...FLAT_WEEK_95, strict: true } },
+      capabilities: expect.arrayContaining(["usage-reserve-strict-v1"]) })
+    const warm = () => app.fetch(new Request("http://localhost/profiles/work/warm", { method: "POST" }))
+    recordUsage("work", "seven_day", 0.94, 3 * DAY)
+    expect((await warm()).status).toBe(200)
+    recordUsage("work", "seven_day", 0.95, 3 * DAY)
+    expect((await warm()).status).toBe(429)
+    expect(queryCalls.map(call => call.oauthToken)).toEqual(["token-work"])
+  })
 })
 
 describe("a held Claude profile in a priority pool", () => {
