@@ -696,6 +696,8 @@ interface RequestMeta {
   injectedClaude?: Injected<ClaudeAccess>
   /** What brings `injectedClaude` back once it is refused (claudeInjection). */
   injectedClaudeEnds?: PushEnds
+  /** A push replaced `injectedClaude` before the attempt's child got it; both fields already name the new one. */
+  injectedClaudeReplaced?: (current: Injected<ClaudeAccess>) => void
   /** Claude Code runs the tools of this request itself, instead of the client (passthrough off). */
   runsOwnTools?: boolean
   /** One of them was handed to it: the same request sent again would run it again. */
@@ -2443,7 +2445,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const keychainStub = requestMeta.passthrough === true
     // A debug capture never hands the child a real credential.
     const custody = requestMeta.debugCapture ? { debugCapture: requestMeta.debugCapture, ...common }
-      : injection ? { injectedAccess: { value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined, keychainStub }, ...common }
+      : injection ? { injectedAccess: {
+        value: injection, requestId: requestMeta.requestId, retry: requestMeta.injectedClaudeRetryRefusal !== undefined, keychainStub,
+        onReplaced: (current: Injected<ClaudeAccess>, ends: PushEnds | undefined) => {
+          requestMeta.injectedClaude = current
+          requestMeta.injectedClaudeEnds = ends
+          requestMeta.injectedClaudeReplaced?.(current)
+        },
+      }, ...common }
       : store ? { managedAccess: { store, keychainStub }, ...common } : { nativeStore: requestMeta.claudeSdkNativeStore, ...common }
     if (!keepalive) {
       try {
@@ -2506,7 +2515,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     lease: Pick<SemaphoreLease, "release">,
     mode: string,
     activeLocators: readonly TranscriptLocator[],
-    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore; readonly keychainStub?: boolean }; readonly nativeStore?: CredentialStore; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean; readonly keychainStub?: boolean }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock; readonly loanerDispatchAllowed?: () => boolean; readonly onOwnTool?: () => void; readonly noteSessionTurnProgress?: () => void } = {},
+    custody: { readonly observeUpstream?: boolean; readonly joinUntilExit?: boolean; readonly managedAccess?: { readonly store?: CredentialStore; readonly keychainStub?: boolean }; readonly nativeStore?: CredentialStore; readonly injectedAccess?: { readonly value: Injected<ClaudeAccess>; readonly requestId: string; readonly retry: boolean; readonly keychainStub?: boolean; readonly onReplaced: (current: Injected<ClaudeAccess>, ends: PushEnds | undefined) => void }; readonly debugCapture?: CaptureContext; readonly stageClock?: StageClock; readonly loanerDispatchAllowed?: () => boolean; readonly onOwnTool?: () => void; readonly noteSessionTurnProgress?: () => void } = {},
   ) {
     // Explicit, not read from AsyncLocalStorage: a keepalive beat's timer
     // inherits the context of the turn that scheduled it.
@@ -2525,7 +2534,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const reportedSessionIds = new Set<string>()
     let writerJoined = true
     const admissionLifecycleOptions = { ...sessionGcOptions, admissionSignal: signal }
-    const injection = custody.injectedAccess?.value
+    let injection = custody.injectedAccess?.value
     let explicitAuthRefusal = false
     let authRefusalText: string | undefined
     let lastRetryReported401 = false
@@ -2573,13 +2582,23 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         )
         endProcessGate?.()
         const endCredentials = clock?.start("meridian.account", "credentials")
-        if (injection) {
+        if (custody.injectedAccess && injection) {
           const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, injection.id)
-          if (profile.id !== injection.id || (await claudeInjection(profile)).injection?.generation !== injection.generation) {
+          const access = profile.id === injection.id ? await claudeInjection(profile) : undefined
+          const current = access?.injection
+          // Every push gives all accounts a new generation, so the account's
+          // current access serves the turn and every later refusal names it.
+          // The repeat after a refused access takes only its own replacement.
+          if (!current || (custody.injectedAccess.retry && current.generation !== injection.generation)) {
             claudeLog("injected_access.unavailable", { mode, reason: "snapshot_changed_before_dispatch" })
             throw new ManagedClaudeSdkUnavailable("credential")
           }
-          managedAccess = await prepareInjectedClaudeSdkAccess(injection, { keychainStub: custody.injectedAccess?.keychainStub })
+          if (current.generation !== injection.generation) {
+            injection = current
+            custody.injectedAccess.onReplaced(current, access.ends)
+            claudeLog("injected_access.replaced_before_dispatch", { mode })
+          }
+          managedAccess = await prepareInjectedClaudeSdkAccess(current, { keychainStub: custody.injectedAccess.keychainStub })
         } else if (custody.managedAccess) {
           managedAccess = await prepareManagedClaudeSdkAccess(custody.managedAccess.store, { keychainStub: custody.managedAccess.keychainStub }).catch(async (error: unknown) => {
             const { store } = custody.managedAccess!
@@ -7271,6 +7290,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           if (!profileCredentialStore) return undefined
           const digest = (await readStoredCredentialSnapshot(profileCredentialStore)).accessTokenDigest
           return digest ? { attemptStartedAt: Date.now(), credential: { kind: "own", id: digest } } : undefined
+        }
+        requestMeta.injectedClaudeReplaced = ({ generation }) => {
+          if (refusalEvidence) refusalEvidence = { ...refusalEvidence, credential: { kind: "injected", id: generation } }
         }
         const rememberRateLimit = (info: Parameters<typeof rateLimitStore.record>[1]) => {
           const event = rateLimitStore.record(profile.id, info)

@@ -374,15 +374,49 @@ test.each([
   }
 })
 
-test("a snapshot replaced before dispatch uses the existing retryable admission error without a demand or refusal marker", async () => {
-  expectInjectedRoot = true
-  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
-  installDemandFixture("exit 9", renewed)
-  observeClaudeLog = event => {
-    if (event !== "upstream.start") return
+/** For a turn that answers without waiting for the helper it started. */
+async function demanded(expected: string): Promise<void> {
+  const file = join(root, "demands")
+  const deadline = AbortSignal.timeout(5_000)
+  while (!deadline.aborted && (!existsSync(file) || readFileSync(file, "utf8").length < expected.length)) await new Promise(resolve => setImmediate(resolve))
+  expect(readFileSync(file, "utf8")).toBe(expected)
+}
+
+/** Another push lands once the turn has read its account's access and before its child gets it. */
+function pushBeforeDispatch(event = "upstream.start"): void {
+  observeClaudeLog = seen => {
+    if (seen !== event) return
     observeClaudeLog = undefined
     renameSync(join(root, "next-injection.json"), join(root, "injected-tokens.json"))
   }
+}
+
+test.each([
+  { bearer: "the same bearer", accessToken: initial, launched: "first", stream: false },
+  { bearer: "the same bearer", accessToken: initial, launched: "first", stream: true },
+  { bearer: "a renewed bearer", accessToken: renewed, launched: "renewed", stream: false },
+  { bearer: "a renewed bearer", accessToken: renewed, launched: "renewed", stream: true },
+])("a push of $bearer right before dispatch serves the turn (stream=$stream)", async ({ accessToken, launched, stream }) => {
+  expectInjectedRoot = true
+  rejectInitial = false
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("exit 9", accessToken)
+  pushBeforeDispatch()
+
+  const response = await request(stream)
+
+  expect(response.status).toBe(200)
+  expect(response.text).toContain("fixture-ok")
+  expect(launches).toEqual([launched])
+  expect(existsSync(join(root, "demands"))).toBe(false)
+})
+
+test("a push right before dispatch that leaves the account no usable access keeps the retryable admission error", async () => {
+  expectInjectedRoot = true
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("exit 9")
+  writeFileSync(join(root, "next-injection.json"), JSON.stringify({ ...injectedPush(renewed, Date.now() - 1), generation: randomUUID() }), { mode: 0o600 })
+  pushBeforeDispatch()
 
   const response = await request()
 
@@ -393,8 +427,39 @@ test("a snapshot replaced before dispatch uses the existing retryable admission 
   const metric = telemetryStore.getRecent({ limit: 1 })[0]
   expect(metric).toMatchObject({ status: 503, profileId: "fixture-profile" })
   expect(diagnosticLog.getRecent({ category: "auth" }).some(log => log.requestId === metric?.requestId)).toBe(false)
+  expect((await pushInjected(renewed, Date.now() + 60_000)).status).toBe(200)
   expect((await request()).status).toBe(200)
   expect(launches).toEqual(["renewed"])
+})
+
+test("a bearer taken from a push right before dispatch is the one its refusal closes", async () => {
+  expectInjectedRoot = true
+  rejectRenewed = true
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("exit 9", renewed)
+  pushBeforeDispatch()
+
+  expect((await request()).status).toBe(401)
+  expect((await request()).status).toBe(429)
+  expect(launches).toEqual(["renewed"])
+  rejectInitial = false
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  expect((await request()).status).toBe(200)
+  expect(launches).toEqual(["renewed", "first"])
+})
+
+test("a spent limit found on a bearer taken right before dispatch counts for that bearer", async () => {
+  expectInjectedRoot = true
+  process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+  refusal = { error: "You've hit your session limit · resets 11:59pm (UTC)" }
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("exit 9", initial)
+  pushBeforeDispatch()
+
+  expect((await request()).status).toBe(429)
+  expect(launches).toEqual(["first"])
+  const health = await proxy.app.fetch(new Request("http://localhost/health"))
+  expect(await health.json()).toMatchObject({ claudeRoutability: { status: "unavailable", reason: "no_routable_profile" } })
 })
 
 const terminalOAuth = { error: "Claude Code returned an error result: Failed to authenticate: OAuth session expired and could not be refreshed" }
@@ -412,6 +477,36 @@ test.each([false, true])("exact injected terminal OAuth retries a newer push on 
   expect(launches).toEqual(["first", "renewed"])
 })
 
+test("a refused bearer taken from a push right before dispatch is replaced on the same request", async () => {
+  expectInjectedRoot = true
+  process.env.MERIDIAN_ROUTING = "priority"
+  refusal = terminalOAuth
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("exit 9", initial)
+  pushBeforeDispatch()
+  beforeRefusal = async () => { expect((await pushInjected(renewed, Date.now() + 60_000)).status).toBe(200) }
+
+  const response = await request(false, false)
+
+  expect(response.status).toBe(200)
+  expect(launches).toEqual(["first", "renewed"])
+  expect(existsSync(join(root, "demands"))).toBe(false)
+})
+
+test("the repeat after a refused bearer takes no access but its replacement", async () => {
+  expectInjectedRoot = true
+  expect((await pushInjected(initial, Date.now() + 60_000)).status).toBe(200)
+  installDemandFixture("exit 9", renewed)
+  beforeRefusal = async () => { expect((await pushInjected(renewed, Date.now() + 60_000)).status).toBe(200) }
+  pushBeforeDispatch("injected_access.retrying")
+
+  const response = await request()
+
+  expect(response.status).toBe(401)
+  expect(JSON.parse(response.text)).toMatchObject({ error: { type: "authentication_error" } })
+  expect(launches).toEqual(["first"])
+})
+
 test.each([false, true])("exact injected terminal OAuth parks only before exposure when no replacement arrives (exposed=%s)", async exposed => {
   expectInjectedRoot = true
   process.env.MERIDIAN_ROUTING = "priority"
@@ -424,7 +519,7 @@ test.each([false, true])("exact injected terminal OAuth parks only before exposu
   expect(launches).toEqual(["first"])
   expect(response.text.includes('"code":"no_routable_account"')).toBe(!exposed)
   // The account's other turns need the newer access even when this one cannot be sent again.
-  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+  await demanded("demand\n")
   if (exposed) expect(response.text).toContain("before-refusal")
 })
 
@@ -603,7 +698,7 @@ test.each([false, true])("the replacement's own refusal is terminal on the same 
   expect(response.status).toBe(stream ? 200 : 401)
   expect(response.text).toContain('"authentication_error"')
   expect(launches).toEqual(["first", "renewed"])
-  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\ndemand\n")
+  await demanded("demand\ndemand\n")
   expect(requests).toBe(0)
 })
 
@@ -628,7 +723,7 @@ test.each([
   expect(launches).toEqual(["first"])
   expect(toolEffects).toBe(exposure === "tool" ? 1 : 0)
   // The account's other turns need the newer access even when this one cannot be sent again.
-  expect(readFileSync(join(root, "demands"), "utf8")).toBe("demand\n")
+  await demanded("demand\n")
   expect(requests).toBe(0)
 })
 
