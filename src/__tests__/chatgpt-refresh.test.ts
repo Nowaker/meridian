@@ -17,6 +17,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer, type AddressInfo, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { acquireWriterLease } from "../proxy/chatgpt/lease"
@@ -472,9 +473,9 @@ describe("ChatGPT refresh - why a refresh was refused", () => {
     })
   })
 
-  it("says only that it was refused when the provider names something else", async () => {
+  it("says only the status when the provider names something else", async () => {
     const { outcome } = await refuseWith("seat-cause-other", tokenResponse({ error: { code: STORED_REFRESH } }, 401))
-    expect(outcome).toEqual({ status: "requires-reauth", accountUserId: "seat-cause-other", reason: "rejected" })
+    expect(outcome).toEqual({ status: "requires-reauth", accountUserId: "seat-cause-other", reason: "rejected", cause: "HTTP 401" })
   })
 
   it("records the status of a provider failure, which says nothing about the login", async () => {
@@ -535,5 +536,116 @@ describe("ChatGPT refresh - the seat's renewal history", () => {
     raw.accounts[0]!.renewals = [{ at: AT, outcome: "sideways" }, { outcome: "kept" }, { at: AT, outcome: "refused", cause: "x".repeat(65) }]
     writeFileSync(storePath, JSON.stringify(raw))
     expect(onDisk()?.renewals).toEqual([{ at: AT, outcome: "refused" }])
+  })
+})
+
+// On 2027-01-02 an exchange failed within a second and nothing said how: the
+// error was thrown away. Its kind is recorded now, in this module's words, and
+// the two kinds that prove nothing was sent leave the grant to be used again.
+describe("ChatGPT refresh - an exchange without an answer", () => {
+  async function failWith(answer: () => Response | Promise<Response>) {
+    const store = await seededStore()
+    const mock = endpoint(answer)
+    const written: string[] = []
+    const original = console.error
+    console.error = (...args: unknown[]) => { written.push(args.join(" ")) }
+    try {
+      const refresher = createChatGptRefresher({ store, fetchImpl: mock.fetchImpl })
+      const outcome = await refresher.refreshAccount(SEAT)
+      return { outcome, written: written.join("\n"), refresher, mock }
+    } finally {
+      console.error = original
+    }
+  }
+  const secret = `https://auth.openai.com/?refresh_token=${STORED_REFRESH}`
+  const bun = (code: string) => Object.assign(new TypeError(secret), { code })
+  const node = (code: string) => new TypeError("fetch failed", { cause: Object.assign(new Error(secret), { code }) })
+
+  const spent: Array<[string, unknown, string]> = [
+    ["a timeout", new DOMException(secret, "TimeoutError"), "timed out"],
+    ["a lost connection in Bun", bun("ECONNRESET"), "connection lost"],
+    ["a lost connection in Node", node("UND_ERR_SOCKET"), "connection lost"],
+    ["a failed TLS handshake", bun("EPROTO"), "TLS failed (EPROTO)"],
+    ["a certificate", node("CERT_HAS_EXPIRED"), "TLS failed (CERT_HAS_EXPIRED)"],
+    ["any other code", bun("ENETUNREACH"), "request failed (ENETUNREACH)"],
+    ["a code that is no code", bun(secret), "request failed"],
+    ["no code at all", new Error(secret), "request failed"],
+  ]
+  it.each(spent)("counts the grant as spent after %s and names the kind only", async (_name, error, cause) => {
+    const { outcome, written, refresher, mock } = await failWith(() => { throw error })
+    expect(outcome).toEqual({ status: "requires-reauth", accountUserId: SEAT, reason: "unverifiable", cause })
+    expect(written).toContain(`(unverifiable: ${cause})`)
+    expect(written).not.toContain(STORED_REFRESH)
+    expect(onDisk()?.renewals).toEqual([{ at: expect.any(Number), outcome: "unverified", cause }])
+    expect(await refresher.refreshAccount(SEAT)).toMatchObject({ reason: "interrupted" })
+    expect(mock.calls).toHaveLength(1)
+  })
+
+  const unsent: Array<[string, unknown, string]> = [
+    ["a failed lookup in Bun", bun("ENOTFOUND"), "address not found"],
+    ["a failed lookup in Node", node("EAI_AGAIN"), "address lookup failed"],
+    ["a refused connection in Bun", bun("ECONNREFUSED"), "connection refused"],
+    ["a refused connection in Node", node("ECONNREFUSED"), "connection refused"],
+  ]
+  it.each(unsent)("keeps the grant after %s and sends it again when asked", async (_name, error, cause) => {
+    const { outcome, written, refresher, mock } = await failWith(() => { throw error })
+    expect(outcome).toEqual({ status: "unavailable", accountUserId: SEAT, reason: "provider-unreachable", cause })
+    expect(written).toContain(cause)
+    expect(written).not.toContain(STORED_REFRESH)
+    expect(onDisk()).toMatchObject({ refreshToken: STORED_REFRESH, exchangeStartedAt: null })
+    expect(onDisk()?.renewals).toBeUndefined()
+    await refresher.refreshAccount(SEAT)
+    expect(mock.calls).toHaveLength(2)
+  })
+
+  const unread: Array<[string, () => Response, string]> = [
+    ["a page instead of JSON", () => new Response("<html>"), "unreadable answer"],
+    ["an answer without its fields", () => tokenResponse({ access_token: "x" }), "unreadable answer"],
+    ["an answer cut off on the way", () => new Response(new ReadableStream({ start: controller => controller.error(bun("ECONNRESET")) })), "connection lost"],
+  ]
+  it.each(unread)("names %s", async (_name, answer, cause) => {
+    expect((await failWith(answer)).outcome).toMatchObject({ reason: "unverifiable", cause })
+  })
+
+  it("recognizes a refused connection and a lost one from the runtime itself", async () => {
+    const server = createServer(socket => { socket.on("error", () => {}); socket.once("data", () => socket.destroy()) })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
+    const store = await seededStore()
+    const send = () => {
+      store.commitAccount(SEAT, () => seat())
+      return createChatGptRefresher({ store, fetchImpl: (_url, init) => fetch(url, init) }).refreshAccount(SEAT)
+    }
+    expect(await send()).toMatchObject({ reason: "unverifiable", cause: "connection lost" })
+    await new Promise(resolve => server.close(resolve))
+    expect(await send()).toMatchObject({ reason: "provider-unreachable", cause: "connection refused" })
+  })
+
+  // Renewals in a row are a minute apart. A grant sent down the last one's
+  // connection just as the provider closes it is lost, so none may reuse it.
+  it("sends every exchange over a connection of its own", async () => {
+    const connections: Socket[] = []
+    const answer = JSON.stringify({ access_token: "fresh", expires_in: 3600 })
+    const server = createServer(socket => {
+      connections.push(socket)
+      let requests = 0
+      socket.on("error", () => {})
+      socket.on("data", () => {
+        if (++requests > 1) return void socket.destroy()
+        socket.write(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${answer.length}\r\n\r\n${answer}`)
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
+      const refresher = createChatGptRefresher({ store: await seededStore(), fetchImpl: (_url, init) => fetch(url, init) })
+      for (let exchange = 1; exchange <= 3; exchange++) {
+        expect(await refresher.refreshAccount(SEAT)).toMatchObject({ status: "refreshed" })
+        expect(connections).toHaveLength(exchange)
+      }
+    } finally {
+      for (const socket of connections) socket.destroy()
+      await new Promise(resolve => server.close(resolve))
+    }
   })
 })

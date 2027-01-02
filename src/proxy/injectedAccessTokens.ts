@@ -16,7 +16,9 @@ const access = {
 }
 const printableToken = (value: string) => !/[^\x21-\x7e]/.test(value)
 const claudeToken = z.strictObject({ id: label, ...access, accessToken: access.accessToken.max(4096).refine(printableToken) })
-const chatGptToken = z.strictObject({ name: label, accountUserId: label, accountId: label, email: label.nullable(), ...access, accessToken: access.accessToken.refine(printableToken) })
+const chatGptToken = z.strictObject({ name: label, accountUserId: label, accountId: label, email: label.nullable(), ...access, accessToken: access.accessToken.refine(printableToken),
+  /** Nothing renews the login this access comes from: without a sign-in at its own machine it ends then. */
+  signInBy: access.expiresAt.optional() })
 export const accessTokenPush = z.strictObject({
   version: z.literal(1),
   generatedAt: z.iso.datetime(),

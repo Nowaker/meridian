@@ -384,6 +384,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
         const owner = chatGptOwner(deps.source.mode, profile.storeIndex)
         if (profile.injected && !deps.source.connectAccount) owner.webSignIn = false
         const ahead = profile.id === activeId ? paidAhead(list, profile) : []
+        const signInBy = profile.renewalLost?.signInBy ?? profile.injected?.signInBy ?? null
         return {
           id: profile.id,
           type: CHATGPT_PROFILE_TYPE,
@@ -430,17 +431,20 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
           renewalHours: !profile.injected && owner.mode === "owned" ? deps.renewalHours?.(profile.seat) ?? null : null,
           renewals: profile.renewals,
           authProvenance: "live" as const,
+          // When a seat still serving stops, because nothing can renew it any
+          // more: on its own login, or on the one whose access was pushed here.
+          signInBy,
           // The fields a Claude profile reports about its login. A seat's
-          // provider states no login deadline, so those three stay empty.
+          // provider states no login deadline, so the first two stay empty.
           refreshTokenExpiresAt: null,
           daysUntilRenewal: null,
-          renewalRequiredSoon: false,
+          renewalRequiredSoon: signInBy !== null,
           accessTokenExpiresAt: profile.injected ? null : profile.accessTokenExpiresAt,
           authObtainedAt: signIn.at,
           authObtainedVia: signIn.via,
           lastRefreshAt: lastSeatRenewalAt(profile),
-          firstUnauthedAt: null,
-          unauthedReason: null,
+          firstUnauthedAt: profile.renewalLost?.at ?? null,
+          unauthedReason: profile.renewalLost?.reason ?? null,
           credentialDir: null,
         }
       })

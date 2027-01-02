@@ -73,21 +73,27 @@ var LOGIN_SOURCE = {
 // only when the server's login state agrees. Otherwise a refused renewal is a
 // countdown while its access token still works, a refusal with an unknown
 // access expiry stays a warning, and any other recorded logout is a warning.
+// A ChatGPT seat can also lose its renewal with no answer from OpenAI.
 function loginFacts(p, now) {
   var facts = [];
   if (!p.firstUnauthedAt) return facts;
   var since = new Date(p.firstUnauthedAt).toLocaleString();
-  var refused = p.unauthedReason === 'refresh_rejected';
+  var lost = p.unauthedReason === 'refresh_unverified';
+  var refused = lost || p.unauthedReason === 'refresh_rejected';
+  var provider = isChatGptProfile(p) ? 'OpenAI' : 'Anthropic';
+  var why = lost ? 'its last renewal got no usable answer, and is not repeated because the refresh token may be spent'
+    : provider + ' refused to renew the login';
   var accessLeft = p.accessTokenExpiresAt ? p.accessTokenExpiresAt - now : null;
   var ago = expirySpan(now - p.firstUnauthedAt) + ' ago';
   if (p.loginState === 'needs_login') {
     facts.push({ label: 'Logged out', value: ago, tone: 'err',
       title: 'Since ' + since + (!refused ? ': the stored credential has no access token.'
-        : accessLeft !== null ? ': Anthropic refused to renew the login, and its access token has expired.'
-        : ': Anthropic refused to renew the login.') });
+        : accessLeft !== null && accessLeft <= 0 ? ': ' + why + ', and its access token has expired.'
+        : ': ' + why + '.') });
   } else if (refused && accessLeft !== null && accessLeft > 0) {
-    facts.push({ label: 'Renewal refused', value: 'stops in ' + expirySpan(accessLeft), tone: 'warn',
-      title: 'Anthropic refused to renew the login at ' + since + '. It keeps serving until its access token expires at '
+    facts.push({ label: lost ? 'Renewal failed' : 'Renewal refused', value: 'stops in ' + expirySpan(accessLeft), tone: 'warn',
+      title: (lost ? 'The renewal at ' + since + ' got no usable answer, and is not repeated because the refresh token may be spent'
+        : provider + ' refused to renew the login at ' + since) + '. It keeps serving until its access token expires at '
         + new Date(p.accessTokenExpiresAt).toLocaleString() + '; log in again before then.' });
   } else if (refused && accessLeft === null) {
     facts.push({ label: 'Renewal refused', value: 'access token expiry unknown', tone: 'warn',
@@ -220,7 +226,9 @@ function profileFacts(p) {
   if (p.credentialSource === 'injected' && p.injectedExpiresAt) {
     var source = p.injectedSource || 'another Meridian';
     facts.push({ label: 'Serving access', value: 'Using a token from ' + source + ' until '
-      + new Date(p.injectedExpiresAt).toLocaleString() + '; sign in here to keep working when it is unavailable.', tone: 'warn' });
+      + new Date(p.injectedExpiresAt).toLocaleString() + (p.signInBy
+        ? '. ' + source + ' cannot renew it: sign in there by then.'
+        : '; sign in here to keep working when it is unavailable.'), tone: 'warn' });
   }
   if (chatgpt && !p.loggedIn && typeof p.renewalRetryAt === 'number') {
     var retryIn = p.renewalRetryAt - Date.now();

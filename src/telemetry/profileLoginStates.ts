@@ -27,8 +27,8 @@
  *    /profiles/list, the flag that turns the card's "Refresh deadline" fact
  *    amber (profileFacts.ts). The server sets it once the login deadline
  *    (refreshTokenExpiresAt) is MERIDIAN_AUTH_RENEWAL_WARN_DAYS away or less,
- *    3 days by default. A ChatGPT seat states no login deadline, so it is
- *    never in this state.
+ *    3 days by default. A ChatGPT seat states no login deadline; the server
+ *    sets the flag once nothing can renew the seat (`signInBy`).
  *  - Authenticated: every other account.
  *
  * The chips reuse `.provider-chip` for their look, keyboard behaviour and

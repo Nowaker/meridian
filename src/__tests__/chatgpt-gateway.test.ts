@@ -2816,9 +2816,9 @@ describe("owned mode signs its own seats in", () => {
       expect((await signIn({ name: "work-pro" })).status).toBe(200)
       const stored = () => JSON.parse(readFileSync(storePath, "utf8")) as { version: number; accounts: Array<Record<string, unknown>> }
       const doc = stored()
-      // A refresh that died mid-exchange leaves the seat needing a login, as on the live host.
-      doc.accounts[0]!.exchangeStartedAt = 1
-      doc.accounts.push({ ...doc.accounts[0], accountUserId: "user-1__ws-1", accountId: "ws-1", email: "other@example.test", refreshToken: "rt-other", exchangeStartedAt: null })
+      doc.accounts.push({ ...doc.accounts[0], accountUserId: "user-1__ws-1", accountId: "ws-1", email: "other@example.test", refreshToken: "rt-other" })
+      // A refresh that died mid-exchange leaves the seat needing a login once its access has run out, as on the live host.
+      Object.assign(doc.accounts[0]!, { exchangeStartedAt: 1, expiresAt: 1 })
       writeFileSync(storePath, JSON.stringify(doc))
       expect((await listed()).find(p => p.id === "work-pro")?.unavailable).toBe("requires_reauth")
       const other = (await listed()).find(p => p.seat === "user-1__ws-1")!
@@ -3010,7 +3010,7 @@ describe("owned mode signs its own seats in", () => {
         const listed = async () => {
           await proxy.app.fetch(new Request("http://localhost/v1/usage/quota/all"))
           const list = await (await proxy.app.fetch(new Request("http://localhost/profiles/list"))).json() as {
-            profiles: Array<{ seat?: string; loggedIn: boolean; tokenState?: string; firstUnauthedAt?: number | null; renewals?: unknown[] }>
+            profiles: Array<{ seat?: string; loggedIn: boolean; tokenState?: string; signInBy?: number | null; firstUnauthedAt?: number | null; renewals?: unknown[] }>
           }
           return list.profiles.find(p => p.seat === seat)
         }
@@ -3035,7 +3035,20 @@ describe("owned mode signs its own seats in", () => {
           reply.resolve(Response.json({ error: { code: "refresh_token_reused" } }, { status: 401 }))
           expect(await pass).toBe(false)
           const after = await listed()
-          expect(after).toMatchObject({ loggedIn: false, tokenState: "requires_reauth" })
+          // Still serving: its access token is good for another day.
+          expect(after).toMatchObject({ loggedIn: true, tokenState: "ok", signInBy: issuedAt + 10 * day, renewalRequiredSoon: true,
+            firstUnauthedAt: stamped?.exchangeStartedAt, unauthedReason: "refresh_rejected" })
+          const answer = await proxy.app.fetch(responses({ model: "gpt-6.2-sol", input: "hi", stream: true }))
+          expect(answer.status).toBe(200)
+          await answer.text()
+          const exported = async () => (await (await proxy.app.fetch(new Request("http://127.0.0.1/profiles/access-tokens", {
+            headers: { host: "127.0.0.1:3456", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() } }), LOOPBACK_PEER)).json() as { chatgpt: Array<{ accountUserId: string }> }).chatgpt
+          expect(await exported()).toMatchObject([{ accountUserId: seat }])
+          // Once chatgpt.com refuses that token the seat is closed here, and no other machine gets it.
+          respond = () => Response.json({ error: { message: "expired" } }, { status: 401 })
+          expect((await proxy.app.fetch(responses({ model: "gpt-6.2-sol", input: "hi", stream: true }))).status).toBe(401)
+          expect(await listed()).toMatchObject({ loggedIn: false, tokenState: "requires_reauth", signInBy: null, renewalRequiredSoon: false })
+          expect(await exported()).toEqual([])
           expect(after?.renewals).toEqual([{ at: expect.any(Number), outcome: "refused", cause: "refresh token already used" }])
           expect(storedSeat()).toMatchObject({ ...initialCredentials, exchangeStartedAt: stamped?.exchangeStartedAt })
         }

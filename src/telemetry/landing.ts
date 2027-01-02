@@ -816,6 +816,7 @@ function profileSection(q,s,pl,h){
       :'<span class="spend-pill needs-login">'+esc(access.pill)+'</span>');
     else if(p.configured&&loginStates[i]==='provider-unreachable')badge+=' <span class="spend-pill unreachable" title="'+esc(meridianLoginStates.unreachableTitle(p.loginState))+'">cannot reach the provider</span>';
     else if(spend.state==='spent')badge+=' <span class="spend-pill">spent</span>';
+    if(!access&&p.entry&&p.entry.signInBy)badge+=' <a class="spend-pill" href="'+esc(profileHref(p.id))+'" title="Nothing renews this login any more. It works until then.">sign in by '+esc(new Date(p.entry.signInBy).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}))+'</a>';
     // A free-plan seat serves unpinned work after the paid ones even while it
     // is the active seat, which the active badge alone would hide.
     var freeFact=chat&&p.entry&&p.entry.planTier==='free'?profileFacts(p.entry).filter(function(f){return f.label==='Routing'})[0]:null;

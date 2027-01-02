@@ -10,6 +10,7 @@ import { createOwnedCredentialStore, installModelsMock } from "./modelsMock"
 import { installSdkMock } from "./sdkMock"
 import { saveSettings } from "../settings"
 import { ensureTokenRouteSecret, TOKEN_ROUTE_SECRET_HEADER } from "../proxy/tokenRouteSecret"
+import type { AccessTokenPush } from "../proxy/injectedAccessTokens"
 
 const seatId = "user-fixture__ws-catalog"
 const claudeSecret = "claude-access-catalog-sentinel"
@@ -89,8 +90,8 @@ function plantClaude(dir: string) {
   writeFileSync(join(dir, ".credentials.json"), JSON.stringify(credential))
 }
 
-function plantChatGpt() {
-  writeFileSync(join(root, "chatgpt-accounts.json"), JSON.stringify({ version: 1, accounts: [account] }))
+function plantChatGpt(overrides: Partial<Omit<typeof account, "exchangeStartedAt">> & { exchangeStartedAt?: number } = {}) {
+  writeFileSync(join(root, "chatgpt-accounts.json"), JSON.stringify({ version: 1, accounts: [{ ...account, ...overrides }] }))
 }
 
 test("GET exports only cached identity and plan even when local stores contain credentials and histories", async () => {
@@ -219,6 +220,30 @@ test("access token export admits only a direct loopback client and contains no r
     await fetchExport("localhost:3899", "127.0.0.1", { "sec-fetch-site": "same-origin" })]) {
     expect(denied.status).toBe(403)
   }
+})
+
+// A receiver refuses a whole push over one field it does not know, so the
+// date is exported only to a caller that asks for it.
+test("a seat nothing renews any more is exported while it serves, and its date travels to the receiver's card on request", async () => {
+  plantChatGpt({ exchangeStartedAt: 1 })
+  saveSettings({ chatGptProfileNames: { [seatId]: "catalog-seat" } })
+  const exporter = createProxyServer({ silent: true, profiles: [] })
+  const headers = { host: "127.0.0.1:3899", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() }
+  const exported = async (query = "") => (await (await exporter.app.fetch(new Request(`http://127.0.0.1:3899/profiles/access-tokens${query}`, { headers }), loopback)).json()) as AccessTokenPush
+  const plain = await exported()
+  expect(plain.chatgpt).toEqual([{ name: "catalog-seat", accountUserId: seatId, accountId: account.accountId, email: account.email, accessToken: chatGptToken, expiresAt }])
+  const asked = await exported("?sign_in_by=1")
+  expect(asked.chatgpt).toEqual([{ ...plain.chatgpt[0]!, signInBy: expiresAt }])
+  expect((await list(exporter.app)).profiles.find(entry => entry.id === "catalog-seat")).toMatchObject({ loginState: "authenticated", signInBy: expiresAt })
+
+  plantChatGpt({ exchangeStartedAt: 1, expiresAt: 2 })
+  expect((await exported()).chatgpt).toEqual([])
+
+  rmSync(join(root, "chatgpt-accounts.json"))
+  const receiver = createProxyServer({ silent: true, profiles: [] })
+  const pushed = await receiver.app.fetch(new Request("http://127.0.0.1:3899/profiles/injected-tokens", { method: "POST", headers, body: JSON.stringify({ ...asked, source: "fixture-master" }) }), loopback)
+  expect(await pushed.json()).toEqual({ accepted: { claude: [], chatgpt: ["catalog-seat"] }, ignored: [] })
+  expect((await list(receiver.app)).profiles.find(entry => entry.id === "catalog-seat")).toMatchObject({ credentialSource: "injected", injectedSource: "fixture-master", signInBy: expiresAt })
 })
 
 function tokenRouteFixture(read: (owned: tokens.CredentialStore) => tokens.CredentialStore["read"]) {

@@ -25,18 +25,20 @@ import { createChatGptCredentialStore, type ChatGptAccount, type ChatGptCredenti
 import { acquireWriterLease, type WriterLease } from "./lease"
 import { chatGptLockPath } from "./paths"
 import { createChatGptRefresher, EXCHANGE_TIMEOUT_MS, type ChatGptRefresher, type RefreshOutcome, type TokenExchangeFetch } from "./refresh"
-import type { ChatGptCredentialSource, ChatGptRenewalPass, ChatGptSeatView } from "./source"
+import type { ChatGptCredentialSource, ChatGptRenewalPass, ChatGptSeatView, SeatCredential } from "./source"
 
 /** Renew this far ahead of expiry, matching the Claude path's own margin. */
 const ACCESS_TOKEN_BUFFER_MS = 5 * 60_000
 
 /**
- * A failed exchange leaves its seat needing a sign-in, so after one the
- * provider failed, renewing ahead of expiry waits this long before costing
- * another seat the same way. A seat falls due two days before its token runs
- * out, which leaves room for several waits.
+ * A failed exchange leaves its seat needing a sign-in before its access runs
+ * out, so after one the provider failed, renewing ahead of expiry waits this
+ * long before costing another seat the same way. A seat falls due two days
+ * before its token runs out, which leaves room for several waits.
  */
 const RENEWAL_PAUSE_MS = 6 * 60 * 60_000
+/** The wait after an exchange that never left this machine, which cost its seat nothing. */
+const UNREACHABLE_PAUSE_MS = 5 * 60_000
 
 /**
  * chatgpt.com can refuse a seat's access token while its refresh token is
@@ -44,7 +46,9 @@ const RENEWAL_PAUSE_MS = 6 * 60 * 60_000
  * at once; when the token that renewal brought is refused too, the next one
  * waits these steps after it, the last repeating for as long as the refresh
  * token is accepted. Only a refused or unverifiable refresh, which leaves the
- * seat's stamp in place, ends it at a sign-in.
+ * seat's stamp in place, ends it at a sign-in. A seat whose access token was
+ * good when its refresh failed serves on that token until it runs out or is
+ * refused.
  */
 export const ACCESS_REFUSAL_RETRY_MS: readonly number[] = [5 * 60_000, 30 * 60_000, 2 * 60 * 60_000, 6 * 60 * 60_000]
 
@@ -69,7 +73,7 @@ interface AccessRefusal {
   refusedAt: number
   /** The latest moment chatgpt.com accepted the token since the last refusal. */
   acceptedAt: number | null
-  /** Renewing stopped after ACCESS_REFUSAL_GIVE_UP_MS; the seat needs a sign-in. */
+  /** Renewing stopped, after ACCESS_REFUSAL_GIVE_UP_MS or because no exchange can follow; the seat needs a sign-in. */
   exhausted: boolean
   /** Renewals made because of it. */
   attempts: number
@@ -208,9 +212,15 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
 
   const afterRefusalRenewal = (seat: string, outcome: RefreshOutcome): void => {
     const known = accessRefusals.get(seat)
-    if (!known) return
-    if (outcome.status === "requires-reauth" || (outcome.status === "unavailable" && outcome.reason === "unknown-account")) {
+    // An exchange that never left is no attempt: the refusal stays due as it is.
+    if (!known || (outcome.status === "unavailable" && outcome.reason === "provider-unreachable")) return
+    if (outcome.status === "unavailable" && outcome.reason === "unknown-account") {
       accessRefusals.delete(seat)
+      return
+    }
+    if (outcome.status === "requires-reauth") {
+      known.nextAt = null
+      known.exhausted = true
       return
     }
     known.attempts++
@@ -260,6 +270,8 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
     if (outcome.status === "requires-reauth" && outcome.reason === "unverifiable") {
       renewalPausedUntil = now() + RENEWAL_PAUSE_MS
       console.error(`[chatgpt] renewing ahead of expiry paused until ${new Date(renewalPausedUntil).toISOString()}: the provider failed an exchange`)
+    } else if (outcome.status === "unavailable" && outcome.reason === "provider-unreachable") {
+      renewalPausedUntil = now() + UNREACHABLE_PAUSE_MS
     }
     return { due: due.map(candidate => candidate.seat), outcome }
   }
@@ -278,6 +290,23 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
     return age >= 0 && age < EXCHANGE_TIMEOUT_MS + 5_000
   }
 
+  // No exchange can follow: the last one spent the refresh token, or may have.
+  // The access token it was to replace is as good as it was before.
+  const renewalLost = (account: ChatGptAccount): boolean => account.exchangeStartedAt !== null && !exchangeOut(account)
+
+  /** Whether OpenAI answered the exchange that left the seat's stamp, with a refusal. */
+  const refusedExchange = (account: ChatGptAccount): boolean => {
+    const last = account.renewals?.at(-1)
+    return last?.outcome === "refused" && last.at >= (account.exchangeStartedAt ?? 0)
+  }
+
+  /** Whether a seat no renewal can follow still serves: to the end of its access, or until chatgpt.com refuses it. */
+  const servesOnLastAccess = (account: ChatGptAccount): account is ChatGptAccount & { accessToken: string; expiresAt: number } => {
+    if (!account.accessToken || account.expiresAt === null || account.expiresAt <= now()) return false
+    const refusal = accessRefusals.get(account.accountUserId)
+    return !refusal || refusal.acceptedAt !== null || refusal.refusedAt < tokenIssuedAt(account)
+  }
+
   const hasUsableToken = (account: ChatGptAccount): account is ChatGptAccount & { accessToken: string } =>
     Boolean(account.accessToken) && account.expiresAt !== null && account.expiresAt - now() > ACCESS_TOKEN_BUFFER_MS
 
@@ -294,22 +323,29 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
 
     seats() {
       return reader.readAccounts().map((account, index): ChatGptSeatView => {
-        const pending = account.exchangeStartedAt !== null && !exchangeOut(account)
+        const lost = renewalLost(account)
+        const signInBy = lost && servesOnLastAccess(account) ? account.expiresAt : null
+        const needsSignIn = lost && signInBy === null
         const claims = decodeCodexToken(account.accessToken)
-        const retryAt = pending ? null : refusalOf(account)?.nextAt ?? null
+        const retryAt = lost ? null : refusalOf(account)?.nextAt ?? null
         // A read-only instance cannot renew: once the token has run out, the
         // seat is out until the store's owner renews it.
-        const expired = readOnly && !pending && !hasUsableToken(account)
+        const expired = readOnly && !lost && !hasUsableToken(account)
         return {
           id: account.accountUserId,
           accountId: account.accountId,
           email: account.email,
           planType: claims?.planType ?? null,
-          eligible: !pending && !expired,
-          ...(pending ? { reason: "requires_reauth" as const } : expired ? { reason: "expired" as const } : {}),
+          eligible: !needsSignIn && !expired,
+          ...(needsSignIn ? { reason: "requires_reauth" as const } : expired ? { reason: "expired" as const } : {}),
           expiresAt: account.expiresAt,
           signedInAt: claims?.signedInAt ?? null,
           ...(retryAt !== null ? { renewalRetryAt: retryAt } : {}),
+          ...(lost ? { renewalLost: {
+            at: account.exchangeStartedAt!,
+            reason: refusedExchange(account) ? "refresh_rejected" as const : "refresh_unverified" as const,
+            signInBy,
+          } } : {}),
           ...(account.renewals ? { renewals: account.renewals } : {}),
           active: index === 0,
           storeIndex: index,
@@ -322,9 +358,13 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
     },
 
     async credentials(seat) {
+      const onLastAccess = (account: ChatGptAccount): SeatCredential => servesOnLastAccess(account)
+        ? { ok: true, account: { accountUserId: seat, accountId: account.accountId, accessToken: account.accessToken } }
+        : { ok: false, reason: "requires_reauth" }
       if (readOnly) {
         const account = reader.readAccount(seat)
         if (!account) return { ok: false, reason: "unknown" }
+        if (renewalLost(account)) return onLastAccess(account)
         if (hasUsableToken(account)) {
           return { ok: true, account: { accountUserId: seat, accountId: account.accountId, accessToken: account.accessToken } }
         }
@@ -336,6 +376,7 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
       if (!store || !refresher || !holdsLease()) return { ok: false, reason: "no_authority" }
       const account = store.readAccount(seat)
       if (!account) return { ok: false, reason: "unknown" }
+      if (renewalLost(account)) return onLastAccess(account)
       if (hasUsableToken(account)) {
         return { ok: true, account: { accountUserId: seat, accountId: account.accountId, accessToken: account.accessToken } }
       }
@@ -343,7 +384,12 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
       if (outcome.status === "refreshed") {
         return { ok: true, account: { accountUserId: seat, accountId: account.accountId, accessToken: outcome.accessToken } }
       }
-      return { ok: false, reason: outcome.status === "requires-reauth" ? "requires_reauth" : "no_authority" }
+      // The token is in its last minutes, which still serve when the provider
+      // cannot be reached or the exchange failed.
+      if (outcome.status === "unavailable" && !(outcome.reason === "provider-unreachable" && servesOnLastAccess(account))) {
+        return { ok: false, reason: "no_authority" }
+      }
+      return onLastAccess(account)
     },
 
     isServing: () => readOnly || holdsLease(),
@@ -354,7 +400,8 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
       const at = now()
       try {
         const accounts = reader.readAccounts().filter(account => !keptOut.has(account.accountUserId))
-        if (accounts.some(account => !account.accessToken || account.exchangeStartedAt !== null || refusalOf(account) ||
+        if (accounts.some(account => renewalLost(account) ? !servesOnLastAccess(account)
+          : !account.accessToken || account.exchangeStartedAt !== null || refusalOf(account) ||
             account.expiresAt === null || account.expiresAt - at <= ACCESS_TOKEN_BUFFER_MS)) return
         return usagePool(accounts)
       } catch (error) {
@@ -369,6 +416,7 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
         return "This Meridian is read-only (MERIDIAN_CREDENTIALS_READONLY=1): it serves its ChatGPT accounts' access tokens "
           + "but never renews them, and the instance that owns its store has not renewed these."
       }
+      if (reasons.has("no_authority") && holdsLease()) return "This Meridian could not renew its ChatGPT accounts' access tokens and tries again by itself."
       if (reasons.has("no_authority")) return "This Meridian does not hold refresh authority for its ChatGPT accounts."
       if (reasons.has("requires_reauth")) return "Every ChatGPT account this Meridian owns needs an interactive login."
       return "Every ChatGPT account this Meridian owns is spent or unavailable."
@@ -436,11 +484,20 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
     },
 
     accessRefused(seat, observedAt) {
-      if (readOnly) return
       const account = reader.readAccount(seat)
-      // A stamped seat needs a sign-in or is being renewed; a refusal read
-      // before its current token was issued was about one since replaced.
-      if (!account || account.exchangeStartedAt !== null || observedAt < tokenIssuedAt(account)) return
+      // A refusal read before the seat's current token was issued was about
+      // one since replaced.
+      if (!account || observedAt < tokenIssuedAt(account)) return
+      if (renewalLost(account)) {
+        if (!servesOnLastAccess(account)) return
+        accessRefusals.set(seat, {
+          firstRefusedAt: observedAt, refusedAt: observedAt, acceptedAt: null, exhausted: true,
+          attempts: 0, lastAttemptAt: null, nextAt: null,
+        })
+        console.error(`[chatgpt] chatgpt.com refused account ${seat}'s access token, and no renewal can replace it; it needs a sign-in`)
+        return
+      }
+      if (readOnly || account.exchangeStartedAt !== null) return
       let known = refusalOf(account)
       if (known && known.acceptedAt !== null && observedAt - known.refusedAt >= ACCESS_REFUSAL_QUIET_MS) {
         accessRefusals.delete(seat)
@@ -466,6 +523,10 @@ export function createOwnedCredentialSource(options: OwnedSourceOptions): ChatGp
     accessAccepted(seat, observedAt) {
       const known = accessRefusals.get(seat)
       if (!known || observedAt <= (known.lastAttemptAt ?? known.refusedAt)) return
+      // A usage read can accept the token that requests are refused with, and
+      // for a seat with no renewal to come the refusal is the last word.
+      const account = reader.readAccount(seat)
+      if (account && renewalLost(account)) return
       if (observedAt - known.refusedAt >= ACCESS_REFUSAL_QUIET_MS) {
         accessRefusals.delete(seat)
         return

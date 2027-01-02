@@ -3,10 +3,11 @@ import type { CodexPoolAccount } from "../codex/pool"
 import { decodeCodexToken } from "../codex/token"
 import type { ChatGptCredentialSource, ChatGptSeatView } from "./source"
 
-export function chatGptSeatBlocksInjection(seat: ChatGptSeatView, mode: ChatGptCredentialSource["mode"], now = Date.now()): boolean {
+export function chatGptSeatBlocksInjection(seat: ChatGptSeatView, mode: ChatGptCredentialSource["mode"]): boolean {
   if (mode !== "owned") return true
   // "expired": a read-only instance's login ran out, and it may not renew it.
-  return seat.reason !== "expired" && (seat.reason !== "requires_reauth" || (seat.expiresAt !== null && seat.expiresAt > now))
+  // "requires_reauth": its access ran out or was refused, and nothing renews it.
+  return seat.reason !== "expired" && seat.reason !== "requires_reauth"
 }
 
 const asPoolAccount = (seat: ChatGptAccess): CodexPoolAccount => ({
@@ -32,7 +33,7 @@ export function withInjectedChatGptSeats(own: ChatGptCredentialSource | undefine
         id: seat.accountUserId, accountId: seat.accountId, email: seat.email,
         planType: decodeCodexToken(seat.accessToken)?.planType ?? null,
         expiresAt: seat.expiresAt, eligible: true,
-        injected: { name: seat.name, source: seat.source },
+        injected: { name: seat.name, source: seat.source, signInBy: seat.signInBy },
       }))]
     },
     candidateSeats(model) {

@@ -19,7 +19,8 @@ export function trustedLoopback(c: Context): boolean {
 
 export function injectedTokenRoutes(deps: {
   readonly tokens: InjectedAccessTokens
-  readonly exportOwn: () => Promise<Pick<AccessTokenPush, "claude" | "chatgpt">>
+  /** `signInBy` on seats nothing renews, only for a caller that asks: an older receiver refuses a push with a field it does not know. */
+  readonly exportOwn: (withSignInBy: boolean) => Promise<Pick<AccessTokenPush, "claude" | "chatgpt">>
   readonly acceptClaude: (id: string) => Promise<string | undefined>
   readonly acceptChatGpt: (accountUserId: string) => string | undefined
 }) {
@@ -41,7 +42,7 @@ export function injectedTokenRoutes(deps: {
       if (refused) return refused
       try {
         const now = Date.now()
-        const own = await deps.exportOwn()
+        const own = await deps.exportOwn(c.req.query("sign_in_by") === "1")
         const document = JSON.stringify({ version: 1, generatedAt: new Date(now).toISOString(), ...own })
         if (Buffer.byteLength(document) > MAX_TOKEN_PUSH_BYTES || own.claude.length > 256 || own.chatgpt.length > 256) {
           return c.json({ code: "too_large", error: "The access token inventory exceeds the transfer limit." }, 413)

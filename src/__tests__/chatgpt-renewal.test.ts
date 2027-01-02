@@ -13,7 +13,8 @@
  * It makes no exchange for a younger token, none for a seat already waiting
  * for a sign-in, none without the lease, and none for six hours after the
  * provider failed one, since a failed exchange leaves its seat needing a
- * sign-in.
+ * sign-in. That seat serves on until its access token runs out or is refused:
+ * on 2027-01-02 one lost exchange closed a seat two days early.
  *
  * A running server looks once a minute. Shutting down, it waits for a renewal
  * still out before giving up the lease: that renewal may have spent its seat's
@@ -29,6 +30,7 @@ import { createChatGptCredentialStore, type ChatGptAccount } from "../proxy/chat
 import { acquireWriterLease } from "../proxy/chatgpt/lease"
 import { createOwnedCredentialSource, renewalDueAt, startRenewalSchedule } from "../proxy/chatgpt/owned"
 import { chatGptLockPath } from "../proxy/chatgpt/paths"
+import type { ChatGptSeatView, SeatCredential } from "../proxy/chatgpt/source"
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -298,10 +300,10 @@ describe("renewing owned seats ahead of expiry", () => {
 // out nor waiting for a sign-in: it was being listed as needing one, so every
 // renewal left a logout and a recovery in its record a second apart.
 describe("a seat read while its exchange is in flight", () => {
-  const view = (source: { seats(): Array<{ id: string; eligible: boolean; reason?: string }> }, id: string) =>
+  const view = (source: { seats(): ChatGptSeatView[] }, id: string) =>
     source.seats().find(seat => seat.id === id)!
 
-  it("keeps the state it had, and needs a sign-in only once the exchange fails", async () => {
+  it("keeps the state it had, and once the exchange fails serves on until its access runs out", async () => {
     await seed([account("due", NOW - 9 * DAY)])
     let answer!: (response: Response) => void
     const { source, sent } = owned(() => new Promise<Response>(resolve => { answer = resolve }))
@@ -315,7 +317,11 @@ describe("a seat read while its exchange is in flight", () => {
 
     answer(refused(401, { error: { code: "refresh_token_reused" } }))
     await pass
-    expect(view(source, "due")).toMatchObject({ eligible: false, reason: "requires_reauth" })
+    const lost = view(source, "due")
+    expect(lost).toMatchObject({ eligible: true, renewalLost: { at: NOW, reason: "refresh_rejected", signInBy: NOW + DAY } })
+    expect(lost.reason).toBeUndefined()
+    clock = NOW + DAY
+    expect(view(source, "due")).toMatchObject({ eligible: false, reason: "requires_reauth", renewalLost: { signInBy: null } })
   })
 
   it("needs a sign-in when the stamp is left from an exchange that never finished", async () => {
@@ -330,7 +336,8 @@ describe("a seat read while its exchange is in flight", () => {
     const source = createOwnedCredentialSource({ storePath, now: () => clock, readOnly: true })!
     held.push(source)
     expect(view(source, "fresh")).toMatchObject({ eligible: true })
-    expect(view(source, "old")).toMatchObject({ eligible: false, reason: "requires_reauth" })
+    expect(view(source, "fresh").renewalLost).toBeUndefined()
+    expect(view(source, "old")).toMatchObject({ eligible: true, renewalLost: { reason: "refresh_unverified", signInBy: NOW + DAY } })
   })
 
   it("on a read-only instance, is out once its access token has run out, until the owner renews it", async () => {
@@ -349,7 +356,130 @@ describe("a seat read while its exchange is in flight", () => {
     await seed([account("ahead", NOW - 9 * DAY, { exchangeStartedAt: NOW + 10 * 60_000 })])
     const source = createOwnedCredentialSource({ storePath, now: () => clock, readOnly: true })!
     held.push(source)
-    expect(view(source, "ahead")).toMatchObject({ eligible: false, reason: "requires_reauth" })
+    expect(view(source, "ahead")).toMatchObject({ renewalLost: { reason: "refresh_unverified", signInBy: NOW + DAY } })
+  })
+})
+
+describe("a seat whose renewal failed while its access is still good", () => {
+  const view = (source: ReturnType<typeof owned>["source"], id: string) => source.seats().find(seat => seat.id === id)!
+  const current: SeatCredential = { ok: true, account: { accountUserId: "due", accountId: "workspace-due", accessToken: token(NOW - 9 * DAY, NOW + DAY) } }
+  const failures: Array<[string, () => Response]> = [
+    ["refused", () => refused(401, { error: { code: "refresh_token_reused" } })],
+    ["failed by the provider", () => refused(503, {})],
+    ["cut off", () => { throw Object.assign(new Error("socket closed"), { code: "ECONNRESET" }) }],
+  ]
+  async function failed(reply: () => Response = failures[1]![1]) {
+    await seed([account("due", NOW - 9 * DAY)])
+    const rig = owned(reply)
+    await rig.source.acquire()
+    await rig.source.renewDue!()
+    return rig
+  }
+
+  for (const [name, reply] of failures) {
+    it(`serves to the end of it when the exchange was ${name}, with no second exchange`, async () => {
+      const { source, sent } = await failed(reply)
+      for (const at of [NOW + MINUTE, NOW + 7 * HOUR, NOW + DAY - MINUTE]) {
+        clock = at
+        expect(await source.renewDue!()).toEqual(nothing)
+        expect(await source.credentials("due")).toEqual(current)
+        expect(view(source, "due")).toMatchObject({ eligible: true, renewalLost: { at: NOW, signInBy: NOW + DAY } })
+      }
+      clock = NOW + DAY
+      expect(await source.credentials("due")).toEqual({ ok: false, reason: "requires_reauth" })
+      expect(view(source, "due")).toMatchObject({ eligible: false, reason: "requires_reauth" })
+      expect(await source.refreshSeat!("due")).toMatchObject({ status: "requires-reauth", reason: "interrupted" })
+      expect(sent).toEqual(["refresh-due"])
+    })
+  }
+
+  it("closes once chatgpt.com refuses that access, whatever a later usage read says, until it signs in", async () => {
+    const { source, sent } = await failed()
+    clock = NOW + HOUR
+    source.accessRefused!("due", clock)
+    source.accessAccepted!("due", clock + MINUTE)
+    clock += 7 * HOUR
+    source.accessAccepted!("due", clock)
+    expect(view(source, "due")).toMatchObject({ eligible: false, reason: "requires_reauth", renewalLost: { signInBy: null } })
+    expect(await source.credentials("due")).toEqual({ ok: false, reason: "requires_reauth" })
+    expect(await source.renewDue!()).toEqual(nothing)
+    expect(sent).toHaveLength(1)
+
+    const signedIn = account("due", clock)
+    source.connectAccount!({ ...signedIn, accessToken: signedIn.accessToken! })
+    expect(view(source, "due")).toMatchObject({ eligible: true })
+    expect(view(source, "due").renewalLost).toBeUndefined()
+  })
+
+  it("is not closed by a refusal of the token before it", async () => {
+    const { source } = await failed()
+    source.accessRefused!("due", NOW - 9 * DAY - MINUTE)
+    expect(view(source, "due").eligible).toBe(true)
+  })
+
+  it("is closed by chatgpt.com on a read-only instance too", async () => {
+    await failed()
+    const reader = createOwnedCredentialSource({ storePath, now: () => clock, readOnly: true })!
+    held.push(reader)
+    clock = NOW + MINUTE
+    expect(await reader.credentials("due")).toEqual(current)
+    reader.accessRefused!("due", clock)
+    expect(await reader.credentials("due")).toEqual({ ok: false, reason: "requires_reauth" })
+  })
+
+  it("is a witness for a refused turn as long as it serves", async () => {
+    const { source } = await failed()
+    const witnessed = () => source.refusalPool!("gpt-6.2-sol", new Set())?.pool?.accounts.map(seat => seat.accountUserId)
+    expect(witnessed()).toEqual(["due"])
+    source.accessRefused!("due", NOW + 1)
+    expect(witnessed()).toBeUndefined()
+  })
+})
+
+// A lookup that failed or a connection that was refused proves that nothing
+// was sent, so the refresh token is as good as before.
+describe("a renewal that never left this machine", () => {
+  const unreachable = () => { throw Object.assign(new Error("getaddrinfo ENOTFOUND auth.openai.com"), { code: "ENOTFOUND" }) }
+
+  it("costs its seat nothing and is tried again five minutes later", async () => {
+    await seed([account("due", NOW - 9 * DAY)])
+    let online = false
+    const { source, sent } = owned(refreshToken => online ? renewed(refreshToken) : unreachable())
+    await source.acquire()
+    expect((await source.renewDue!()).outcome).toMatchObject({ status: "unavailable", reason: "provider-unreachable", cause: "address not found" })
+    expect(onDisk("due")).toMatchObject({ refreshToken: "refresh-due", exchangeStartedAt: null })
+    expect(onDisk("due")?.renewals).toBeUndefined()
+    expect(source.seats()[0]).toMatchObject({ eligible: true })
+    expect(source.seats()[0]?.renewalLost).toBeUndefined()
+
+    online = true
+    clock = NOW + 5 * MINUTE - 1
+    expect(await source.renewDue!()).toEqual(nothing)
+    clock = NOW + 5 * MINUTE
+    expect((await source.renewDue!()).outcome).toMatchObject({ status: "refreshed" })
+    expect(sent).toEqual(["refresh-due", "refresh-due"])
+  })
+
+  it("does not count as an attempt for a seat whose access was refused", async () => {
+    await seed([account("refused", NOW - DAY)])
+    const { source } = owned(unreachable)
+    await source.acquire()
+    source.accessRefused!("refused", NOW)
+    for (let pass = 0; pass < 12; pass++) {
+      expect((await source.renewDue!()).outcome).toMatchObject({ reason: "provider-unreachable" })
+      clock += 5 * MINUTE
+    }
+    expect(source.seats()[0]?.renewalRetryAt).toBe(NOW)
+  })
+
+  it("leaves a request the last minutes of the access it was to replace", async () => {
+    await seed([account("due", NOW - 10 * DAY + 2 * MINUTE)])
+    const { source } = owned(unreachable)
+    await source.acquire()
+    expect(await source.credentials("due")).toMatchObject({ ok: true })
+    clock = NOW + 2 * MINUTE
+    expect(await source.credentials("due")).toEqual({ ok: false, reason: "no_authority" })
+    expect(source.describeUnavailable(new Set(["no_authority"]))).toContain("tries again by itself")
   })
 })
 
@@ -497,6 +627,8 @@ describe("a seat whose access token chatgpt.com refused", () => {
       await source.acquire()
       source.accessRefused!("refused", NOW)
       expect((await source.renewDue!()).outcome).toMatchObject({ status: "requires-reauth", accountUserId: "refused" })
+      // Its access was refused before the renewal, so there is none left to serve on.
+      expect(source.seats().find(seat => seat.id === "refused")).toMatchObject({ eligible: false, reason: "requires_reauth" })
 
       clock = NOW + 7 * HOUR
       source.accessRefused!("refused", clock)

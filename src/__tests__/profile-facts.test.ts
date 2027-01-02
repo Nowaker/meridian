@@ -364,6 +364,25 @@ describe("qualified current credential expiry facts", () => {
     expect(facts[1]!.title).toContain(new Date(now + 3 * hour).toLocaleString())
   })
 
+  test("a ChatGPT seat nothing renews any more counts down the same way and names OpenAI or the unknown result", () => {
+    const seat = { provider: "chatgpt", type: "chatgpt", loggedIn: true, loginState: "authenticated",
+      accessTokenExpiresAt: now + 2 * day, signInBy: now + 2 * day, firstUnauthedAt: now - hour }
+    const fact = (unauthedReason: string, extra = {}) => currentFacts({ ...seat, unauthedReason, ...extra })[1]!
+    expect(fact("refresh_rejected")).toMatchObject({ label: "Renewal refused", value: "stops in 2d 0h", tone: "warn" })
+    expect(fact("refresh_rejected").title).toStartWith("OpenAI refused to renew the login at ")
+    expect(fact("refresh_unverified")).toMatchObject({ label: "Renewal failed", value: "stops in 2d 0h", tone: "warn" })
+    expect(fact("refresh_unverified").title).toContain("got no usable answer, and is not repeated")
+    expect(fact("refresh_unverified", { loggedIn: false, loginState: "needs_login", accessTokenExpiresAt: now - 1 }))
+      .toMatchObject({ label: "Logged out", title: expect.stringContaining("got no usable answer") })
+  })
+
+  test("borrowed access whose own login cannot be renewed says where to sign in", () => {
+    const borrowed = (extra = {}) => currentFacts({ provider: "chatgpt", type: "chatgpt", loggedIn: false, loginState: "needs_login",
+      credentialSource: "injected", injectedSource: "mini", injectedExpiresAt: now + day, ...extra }).find(fact => fact.label === "Serving access")!
+    expect(borrowed().value).toEndWith("; sign in here to keep working when it is unavailable.")
+    expect(borrowed({ signInBy: now + day }).value).toEndWith(". mini cannot renew it: sign in there by then.")
+  })
+
   test("once that access token has run out the account is logged out, with why and since when", () => {
     const facts = currentFacts({ loggedIn: false, loginState: "needs_login", accessTokenExpiresAt: now - 1,
       firstUnauthedAt: now - 2 * hour, unauthedReason: "refresh_rejected" })

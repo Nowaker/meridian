@@ -36,6 +36,7 @@ import type { ChatGptCredentialSource } from "./source"
 
 const GREEN = "\x1b[32m"
 const RED = "\x1b[31m"
+const YELLOW = "\x1b[33m"
 const GREY = "\x1b[90m"
 const RESET = "\x1b[0m"
 
@@ -132,6 +133,7 @@ export function printChatGptSeats(seats: readonly ListEntry[], io: SeatCliIo = d
       : `${RED}✗ needs login (${seat.tokenState})${RESET}`
     io.log(`  ${seat.id.padEnd(20)} ${status}${seat.isActive ? " [active]" : ""}`)
     if (seat.aliases && seat.aliases.length > 0) io.log(`  ${"".padEnd(20)} ${GREY}also answers to: ${seat.aliases.join(", ")}${RESET}`)
+    if (seat.signInBy !== null) io.log(`  ${"".padEnd(20)} ${YELLOW}cannot be renewed: sign in again by ${new Date(seat.signInBy).toLocaleString()}${RESET}`)
     if (seat.freeSeatDeferred) {
       const first = seat.freeSeatDeferred.servedFirstBy
       io.log(`  ${"".padEnd(20)} ${GREY}free plan: ${first.join(", ")} serve${first.length === 1 ? "s" : ""} unpinned work first${RESET}`)

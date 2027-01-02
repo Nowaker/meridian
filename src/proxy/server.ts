@@ -17512,7 +17512,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   }
   const tokenRoutes = injectedTokenRoutes({
     tokens: injectedTokens,
-    async exportOwn() {
+    async exportOwn(withSignInBy) {
       const adopted = new Set(adoptedProfiles().map(p => p.id))
       const claude = await Promise.all(getEffectiveProfiles(finalConfig.profiles).filter(p => !adopted.has(p.id)).map(async p => {
         const profile = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, p.id)
@@ -17523,13 +17523,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }))
       const chatgpt = ownChatGptSource?.mode === "owned" ? ownChatGptSource.usagePool().pool?.accounts ?? [] : []
       const seatNames = new Map(chatGptProfiles?.catalogEntries().map(seat => [seat.accountUserId, seat.name]))
+      const views = new Map(ownChatGptSource?.seats().map(seat => [seat.id, seat]))
       return {
         claude: claude.filter(entry => entry !== undefined),
         chatgpt: chatgpt.flatMap(account => {
           const name = account.accountUserId && seatNames.get(account.accountUserId)
           if (!name || !account.accountUserId || !account.accountId || !account.accessToken || account.expiresAt === null) return []
+          const view = views.get(account.accountUserId)
+          if (view?.reason === "requires_reauth") return []
+          const signInBy = withSignInBy ? view?.renewalLost?.signInBy : undefined
           const entry = ownChatGptAccess({ name, accountUserId: account.accountUserId, accountId: account.accountId,
-            email: account.email, accessToken: account.accessToken, expiresAt: account.expiresAt }, Date.now())
+            email: account.email, accessToken: account.accessToken, expiresAt: account.expiresAt, ...(signInBy ? { signInBy } : {}) }, Date.now())
           return entry ? [entry] : []
         }),
       }
@@ -18793,7 +18797,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       status: outcome.status,
       profile: profile.id,
       reason: outcome.reason,
-      ...(outcome.status === "requires-reauth" && outcome.cause ? { cause: outcome.cause } : {}),
+      ...(outcome.cause ? { cause: outcome.cause } : {}),
     }, outcome.status === "requires-reauth" ? 401 : 503)
   })
 

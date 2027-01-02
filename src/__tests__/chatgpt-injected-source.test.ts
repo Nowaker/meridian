@@ -62,6 +62,14 @@ describe("the credentials a refused ChatGPT turn is proven on", () => {
     expect(witness(source, ["live"])).toEqual(["pushed-lapsed"])
   })
 
+  it("are the push where the instance's own login serves no longer, though its token has time left", async () => {
+    const own = ownSource({ refused: "live", serving: "live" })
+    const source = withInjectedChatGptSeats({ ...own, seats: () => own.seats().map(seat => ({ ...seat, expiresAt: Date.now() + 3_600_000,
+      ...(seat.id === "refused" ? { eligible: false, reason: "requires_reauth" as const } : { renewalLost: { at: 1, reason: "refresh_unverified" as const, signInBy: Date.now() + 3_600_000 } }) })) },
+    await push({ refused: "pushed-refused", serving: "unused" }))
+    expect(witness(source)).toEqual(["own-serving", "pushed-refused"])
+  })
+
   it("change with a push that replaces one of them, and with no other", async () => {
     const key = (tokens: InjectedAccessTokens, keptOut: readonly string[] = []) =>
       chatGptRefusalPoolKey(withInjectedChatGptSeats(undefined, tokens).refusalPool?.("gpt-6.2-sol", new Set(keptOut)))

@@ -903,8 +903,10 @@ function renderLoginRows(p, tableMode) {
     }
     return '<div class="cmd-row"><span class="cmd-label">Login:</span> '
       + '<button class="login-btn" data-profile="' + attr(p.id) + '" onclick="startChatGptRelogin(this)">Sign in again</button> '
-      + '<button class="switch-btn" style="margin-top:0" data-profile="' + attr(p.id) + '" onclick="renewChatGptSeat(this)">Renew now</button>'
-      + '<span class="cmd-note">Meridian renews the token by itself before it expires. Sign in again when the seat needs a login.</span>'
+      + (p.signInBy
+        ? '<span class="cmd-note" style="color:var(--yellow)">\\u26a0 This seat cannot be renewed any more. It works until ' + esc(new Date(p.signInBy).toLocaleString()) + '; sign in again by then.</span>'
+        : '<button class="switch-btn" style="margin-top:0" data-profile="' + attr(p.id) + '" onclick="renewChatGptSeat(this)">Renew now</button>'
+          + '<span class="cmd-note">Meridian renews the token by itself before it expires. Sign in again when the seat needs a login.</span>')
       + '</div>'
       + renderRenewalRow(p);
   }
@@ -3095,7 +3097,7 @@ async function renewChatGptSeat(button) {
   }
   var text = res && res.ok && data.status === 'refreshed'
     ? 'Renewed; valid until ' + new Date(data.expiresAt).toLocaleString() + '.'
-    : (data.error || ('Not renewed: ' + (data.reason || data.status || 'unknown') + '.'));
+    : (data.error || ('Not renewed: ' + (data.reason || data.status || 'unknown') + (data.cause ? ' (' + data.cause + ')' : '') + '.'));
   showLoginMessage(id, text, res && res.ok ? '' : 'err');
   button.disabled = false;
   button.textContent = 'Renew now';

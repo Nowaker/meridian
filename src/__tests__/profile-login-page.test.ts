@@ -168,6 +168,15 @@ test("an imported ChatGPT card offers connect by its own name instead of renewal
   expect(cards["imported-seat"]).not.toMatch(/renewChatGptSeat|switchProfile|startRemove/)
 })
 
+test("a ChatGPT card nothing renews any more says by when to sign in, in place of Renew now", () => {
+  const seat = { type: "chatgpt", loggedIn: true, loginState: "authenticated", owner: { name: "meridian", webSignIn: true } }
+  const cards = renderCards([{ ...seat, id: "renewing", signInBy: null }, { ...seat, id: "ending", signInBy: 1_800_000_000_000 }], [])
+  expect(cards.renewing).toContain("Renew now</button>")
+  expect(cards.ending).not.toContain("renewChatGptSeat")
+  expect(cards.ending).toContain("Sign in again</button>")
+  expect(cards.ending).toContain("It works until " + new Date(1_800_000_000_000).toLocaleString() + "; sign in again by then.")
+})
+
 test("the needs-login border is solid red, and an active card keeps its brand ring", () => {
   expect(profilePageHtml).toContain(".profile-card.needs-login { border-color: var(--red); }")
   // Declared after the active rule, so red wins the border and the ring stays.

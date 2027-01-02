@@ -27,7 +27,12 @@ export interface ChatGptSeatView {
   id: string
   /** Workspace identity, for the profile catalog. Never use as a seat key. */
   accountId?: string | null
-  injected?: { readonly name: string; readonly source?: string }
+  injected?: {
+    readonly name: string
+    readonly source?: string
+    /** When the login this access comes from stops at the machine that sent it, unless somebody signs in there; epoch ms. */
+    readonly signInBy?: number
+  }
   email: string | null
   planType: string | null
   /** Whether the external owner (or the owned store) currently lets this seat serve. */
@@ -40,12 +45,24 @@ export interface ChatGptSeatView {
   signedInAt?: number | null
   /** owned only: when Meridian renews the seat next because chatgpt.com refused its access token, epoch ms. */
   renewalRetryAt?: number | null
+  /** owned only: set once no renewal can follow any more, so that the seat serves on the access it has and then needs a sign-in. */
+  renewalLost?: ChatGptRenewalLost
   /** owned only: the seat's latest renewals, oldest first (credentials.ts `renewals`). No credential fields. */
   renewals?: readonly ChatGptRenewal[]
   /** The seat the credential owner itself would pick next. */
   active?: boolean
   /** 0-based position in the store; the owner's own account numbers are this plus one. */
   storeIndex?: number
+}
+
+/** A seat whose last token exchange spent, or may have spent, its refresh token. */
+export interface ChatGptRenewalLost {
+  /** When that exchange went out, epoch ms. */
+  at: number
+  /** Whether OpenAI refused the grant, or the exchange's result never became known. */
+  reason: "refresh_rejected" | "refresh_unverified"
+  /** When its access runs out, epoch ms; null once the seat no longer serves. */
+  signInBy: number | null
 }
 
 export type SeatUnavailableReason =

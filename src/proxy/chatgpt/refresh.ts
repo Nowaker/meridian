@@ -22,8 +22,13 @@
  *   lost the replacement" into a reused token and a dead account.
  *
  * The stamp is cleared only by the commit that records a result, or when the
- * provider states it declined to process the grant at all. That asymmetry is
- * deliberate: a 429 must not brand an account, and an unexplained silence must.
+ * failure proves the request never left this machine: the address could not be
+ * looked up, or the connection was refused. Nothing else proves that, a
+ * timeout and a reset least of all.
+ *
+ * Each exchange opens its own connection. Renewals in a row are a minute
+ * apart, and a grant sent down the last one's connection just as the provider
+ * closes it is lost with no answer.
  *
  * Every exchange the provider saw also goes into the seat's renewal history
  * (`ChatGptAccount.renewals`): a renewal in the same commit as its tokens, a
@@ -66,8 +71,8 @@ export type RequiresReauthReason =
 export type UnavailableReason =
   | "unknown-account"
   | "no-write-authority"
-  /** The provider stated it declined to process the grant, so the token is intact. */
-  | "provider-unavailable"
+  /** The exchange provably never left this machine, so the token is intact and a later attempt may send it. */
+  | "provider-unreachable"
 
 export type RefreshOutcome =
   | { status: "refreshed"; accountUserId: string; accessToken: string; expiresAt: number }
@@ -78,7 +83,7 @@ export type RefreshOutcome =
     /** Which refusal, or which failed status, in this module's words. Absent when the provider named neither. */
     cause?: string
   }
-  | { status: "unavailable"; accountUserId: string; reason: UnavailableReason }
+  | { status: "unavailable"; accountUserId: string; reason: UnavailableReason; cause?: string }
 
 /**
  * The refusals the Codex CLI itself tells apart, keyed by the provider's code.
@@ -97,6 +102,35 @@ function refusalCause(body: unknown): string | undefined {
   const nested = typeof error === "object" && error !== null ? (error as Record<string, unknown>).code : undefined
   const named = typeof error === "string" ? error : typeof nested === "string" ? nested : code
   return typeof named === "string" ? REFUSAL_CAUSES.get(named.toLowerCase()) : undefined
+}
+
+/** Errors met before a connection exists, so nothing can have been sent over it. */
+const UNSENT_CAUSES = new Map([
+  ["ENOTFOUND", "address not found"],
+  ["EAI_AGAIN", "address lookup failed"],
+  ["ECONNREFUSED", "connection refused"],
+])
+const LOST_CONNECTION = new Set(["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"])
+
+/** The system's or runtime's short name for an error: on the error itself in Bun, on its cause in Node. */
+function errorCode(error: unknown): string | undefined {
+  for (let at: unknown = error; at instanceof Error; at = at.cause) {
+    const { code } = at as { code?: unknown }
+    if (typeof code === "string" && /^\w{1,40}$/.test(code)) return code
+  }
+  return undefined
+}
+
+/** Why an exchange got no answer, in this module's words and never the error's own message. */
+function exchangeFailure(error: unknown): { cause: string; unsent: boolean } {
+  if (error instanceof Error && error.name === "TimeoutError") return { cause: "timed out", unsent: false }
+  const code = errorCode(error)
+  if (code === undefined) return { cause: "request failed", unsent: false }
+  const unsent = UNSENT_CAUSES.get(code)
+  if (unsent) return { cause: unsent, unsent: true }
+  if (LOST_CONNECTION.has(code)) return { cause: "connection lost", unsent: false }
+  if (/CERT|SSL|TLS|EPROTO/.test(code)) return { cause: `TLS failed (${code})`, unsent: false }
+  return { cause: `request failed (${code})`, unsent: false }
 }
 
 /** Narrower than `typeof fetch` so a test double is an ordinary function. */
@@ -154,11 +188,14 @@ async function discardBody(response: Response): Promise<void> {
   }
 }
 
-async function readJson(response: Response): Promise<unknown> {
+const UNREADABLE = "unreadable answer"
+
+/** The answer's JSON, or why there is none: the connection can still fail after the headers. */
+async function readJson(response: Response): Promise<{ body?: unknown; failure?: string }> {
   try {
-    return await response.json()
-  } catch {
-    return undefined
+    return { body: await response.json() }
+  } catch (error) {
+    return { failure: error instanceof SyntaxError ? UNREADABLE : exchangeFailure(error).cause }
   }
 }
 
@@ -228,7 +265,7 @@ export function createChatGptRefresher(options: ChatGptRefresherOptions): ChatGp
     try {
       response = await exchangeFetch(CHATGPT_TOKEN_URL, {
         method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Connection: "close" },
         body: new URLSearchParams({
           grant_type: "refresh_token",
           refresh_token: account.refreshToken,
@@ -238,8 +275,12 @@ export function createChatGptRefresher(options: ChatGptRefresherOptions): ChatGp
         redirect: "error",
         signal: AbortSignal.timeout(EXCHANGE_TIMEOUT_MS),
       })
-    } catch {
-      return reportUnrefreshable(accountUserId, "unverifiable")
+    } catch (error) {
+      const { cause, unsent } = exchangeFailure(error)
+      // A stamp that cannot be taken back stays, and with it the seat's sign-in.
+      if (!unsent || !stampExchange(accountUserId, null)) return reportUnrefreshable(accountUserId, "unverifiable", cause)
+      console.error(`[chatgpt] account ${accountUserId} not renewed (${cause}); nothing was sent, so it can be tried again`)
+      return { status: "unavailable", accountUserId, reason: "provider-unreachable", cause }
     }
 
     if (response.status === 429 || response.status >= 500) {
@@ -250,11 +291,12 @@ export function createChatGptRefresher(options: ChatGptRefresherOptions): ChatGp
     }
 
     if (!response.ok) {
-      return reportUnrefreshable(accountUserId, "rejected", refusalCause(await readJson(response)))
+      return reportUnrefreshable(accountUserId, "rejected", refusalCause((await readJson(response)).body) ?? `HTTP ${response.status}`)
     }
 
-    const parsed = parseTokenResponse(await readJson(response))
-    if (!parsed) return reportUnrefreshable(accountUserId, "unverifiable")
+    const { body, failure } = await readJson(response)
+    const parsed = parseTokenResponse(body)
+    if (!parsed) return reportUnrefreshable(accountUserId, "unverifiable", failure ?? UNREADABLE)
 
     const accessToken = parsed.accessToken
     const expiresAt = now() + parsed.expiresIn * 1000

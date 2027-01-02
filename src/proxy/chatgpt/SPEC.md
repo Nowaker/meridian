@@ -45,8 +45,14 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   - migration *moves* refresh authority rather than copying it;
   - the `exchangeStartedAt` stamp, written before an exchange goes out and
     cleared by the commit of its result, is what stops a second exchange: the
-    refresher and renewal pass refuse any stamped seat. For **listing** only,
-    a stamp means "needs a sign-in" once no exchange can still clear it. The
+    refresher and renewal pass refuse any stamped seat. Only an error that
+    proves the request never left (the lookup failed, the connection was
+    refused) takes the stamp back; a timeout or a reset never does. Each
+    exchange has its own connection, so none is lost on a reused one that the
+    provider is just closing;
+  - a stamp no exchange can still clear means "cannot be renewed any more", not
+    "closed": the seat serves on its access token until that runs out or
+    chatgpt.com refuses it, and is listed with `signInBy` until then. The
     lease holder asks its refresher which exchanges it has out; other readers
     (`MERIDIAN_CREDENTIALS_READONLY`) treat a stamp younger than the exchange
     timeout plus 5 s as in flight, so they may lag a lost sign-in by up to

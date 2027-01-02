@@ -26,7 +26,7 @@ import { describeCodexPlan, normalizeCodexPlanSlug } from "../codex/plan"
 import type { CodexResetCredits, CodexUsageEntry, CodexUsageWindow } from "../codex/types"
 import { codexWindowLabel, isWindowNotStarted } from "../codex/windows"
 import type { ChatGptRenewal } from "./credentials"
-import type { ChatGptCredentialMode, ChatGptSeatView, SeatUnavailableReason } from "./source"
+import type { ChatGptCredentialMode, ChatGptRenewalLost, ChatGptSeatView, SeatUnavailableReason } from "./source"
 import type { ChatGptRateLimit, ChatGptUsageWindow } from "./windows"
 
 export const CHATGPT_PROFILE_TYPE = "chatgpt"
@@ -94,6 +94,8 @@ export interface ChatGptProfile extends ChatGptPlanFields {
   signedInAt: number | null
   /** When Meridian renews the seat next because chatgpt.com refused its access token, epoch ms. */
   renewalRetryAt: number | null
+  /** Set once no renewal of this seat can follow (source.ts); null otherwise. */
+  renewalLost: ChatGptRenewalLost | null
   /** The seat's latest renewals, oldest first; empty for a seat Meridian does not renew. */
   renewals: readonly ChatGptRenewal[]
 }
@@ -268,6 +270,7 @@ export function chatGptProfiles(
       accessTokenExpiresAt: seat.expiresAt,
       signedInAt: seat.signedInAt ?? null,
       renewalRetryAt: seat.renewalRetryAt ?? null,
+      renewalLost: seat.renewalLost ?? null,
       renewals: seat.renewals ?? [],
       ...chatGptPlanFields(options.planTypes?.get(seat.id) ?? seat.planType),
     }
