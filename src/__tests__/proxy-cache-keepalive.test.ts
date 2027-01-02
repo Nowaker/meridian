@@ -393,6 +393,27 @@ describe("cache keepalive", () => {
     expect(beatCalls()).toHaveLength(1)
   })
 
+  it("beats past a strict usage reserve only while a recent reading shows room", async () => {
+    process.env.MERIDIAN_CACHE_KEEPALIVE = "1"
+    const proxy = createProxyServer({ port: 0, host: "127.0.0.1" })
+    const start = Date.now()
+    const reading = (utilization: number, at: number) => {
+      setSystemTime(new Date(at))
+      rateLimitStore.record("default", { status: "allowed", rateLimitType: "seven_day", utilization, resetsAt: start + 3 * 24 * 60 * MIN })
+    }
+    await turn(proxy, { "x-opencode-session": "ses_reserved" })
+    saveSettings({ usageReserves: { default: { seven_day: { floor: 25, ceiling: 25 }, strict: true } } })
+    try {
+      await tickAt(proxy, start + INTERVAL)
+      reading(0.25, start + INTERVAL + MIN)
+      await tickAt(proxy, start + INTERVAL + MIN)
+      expect(beatCalls()).toHaveLength(0)
+      reading(0.1, start + INTERVAL + 2 * MIN)
+      await tickAt(proxy, start + INTERVAL + 2 * MIN)
+      expect(beatCalls()).toHaveLength(1)
+    } finally { saveSettings({ usageReserves: undefined }) }
+  })
+
   it("beats only on the account the mapping was published under, never another", async () => {
     process.env.MERIDIAN_CACHE_KEEPALIVE = "1"
     const proxy = createProxyServer({

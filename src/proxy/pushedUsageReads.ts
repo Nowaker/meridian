@@ -2,7 +2,9 @@
  * When an account served on pushed access has its usage read. Nothing polls
  * such an account, so what needs its usage starts the read: a question about
  * its room (profiles-routing.spec.md, "An account signed in by a push answers
- * too") or a refused turn ("An instance with pushed seats proves capacity").
+ * too"), a refused turn ("An instance with pushed seats proves capacity") or
+ * work that wants an account under a strict usage reserve, which has a Claude
+ * account with a login of its own read here as well.
  */
 export type PushedUsageProvider = "claude" | "chatgpt"
 
@@ -22,7 +24,7 @@ export interface PushedUsageRead {
 /** The instance that owns the login polls the same rate-limited endpoint. */
 const READ_INTERVAL_MS = 2 * 60_000
 const PARALLEL_READS = 4
-/** How long a refused turn waits for the readings its proof lacks. */
+/** How long a refused turn waits for the readings its proof lacks, and work for the one a strict usage reserve lacks. */
 export const REFUSAL_READ_WAIT_MS = 3_000
 
 const access = ({ key, digest }: PushedUsageRead) => `${key}\u0000${digest}`

@@ -67,6 +67,8 @@ interface Harness {
   events: ChatGptTurnEvent[]
   turn(): Promise<Response>
   planSeatAvailable(seat: string): boolean
+  /** A keepalive beat on seat 0: sent, or why not. */
+  beat(): Promise<unknown>
 }
 
 /** The profile id a seat is known by: `user-0` for seat 0. */
@@ -81,11 +83,15 @@ function harness(options: {
   windows?: Record<string, CodexUsageWindow[]>
   /** Usage reserves, per seat. */
   reserves?: Record<string, UsageReserve>
+  /** What reading a seat under a strict reserve finds; without it no reserve is strict. */
+  strictly?: (seat: string) => CodexUsageWindow[] | null
 } = {}): Harness {
+  const pushed = new Map<string, CodexUsageWindow[]>()
   const h: Harness = {
     calls: [], events: [],
     turn: () => backend.handle({ context: {}, endpoint: "responses", route: "/v1/responses" }),
     planSeatAvailable: seat => backend.planSeatAvailable(seat, "gpt-5.6-luna"),
+    beat: () => backend.keepWarm({ sessionId: "ses", seat: seatId(0), model: "gpt-5.6-luna", contextTokens: 1, body: Buffer.from(JSON.stringify({ model: "gpt-5.6-luna", input: [] })) }, new AbortController().signal),
   }
   const backend = createChatGptBackend<object>({
     source: createExternalCredentialSource({ path: poolPath, now: () => NOW }),
@@ -99,6 +105,9 @@ function harness(options: {
     creditsPolicy: () => options.policy ?? "reserve",
     planWindows: (seat) => options.windows?.[seat] ? { windows: options.windows[seat]!, at: NOW - 60_000 } : null,
     usageReserve: (seat) => options.reserves?.[seat] ? { profile: profileOf(seat), reserve: options.reserves[seat]! } : null,
+    strictReserve: () => options.strictly !== undefined,
+    pushedWindows: seat => pushed.has(seat) ? { windows: pushed.get(seat)!, at: NOW } : null,
+    readUsage: async seats => { for (const seat of seats) { const found = options.strictly?.(seat); if (found) pushed.set(seat, found) } },
     hooks: { onTurn: (event) => h.events.push(event) },
     fetchImpl: async (_url, init) => {
       const token = new Headers(init.headers).get("authorization")!.replace("Bearer ", "")
@@ -126,6 +135,17 @@ describe("a ChatGPT seat its usage reserve holds back", () => {
 
     expect([0, 1, 2].map(n => h.planSeatAvailable(seatId(n)))).toEqual([false, true, false])
     expect(h.calls).toEqual([])
+  })
+
+  it("gets a keepalive beat under a strict reserve only once its usage has been read and shows room", async () => {
+    writePool([account(0)])
+    const beat = async (found: CodexUsageWindow[] | null) => {
+      const h = harness({ reserves: { [seatId(0)]: FLAT_WEEK_95 }, strictly: () => found })
+      return { outcome: await h.beat(), sent: h.calls.length }
+    }
+    expect(await beat(null)).toEqual({ outcome: { sent: false, reason: "seat_unavailable" }, sent: 0 })
+    expect(await beat(weekly(0.96))).toEqual({ outcome: { sent: false, reason: "seat_unavailable" }, sent: 0 })
+    expect(await beat(weekly(0.94))).toMatchObject({ outcome: { sent: true }, sent: 1 })
   })
 
   it("is passed over while its plan has quota left", async () => {

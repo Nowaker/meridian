@@ -235,6 +235,7 @@ afterEach(() => {
     routingManagedReasons: undefined, allowForcingForbiddenProfile: undefined, forcedActiveProfile: undefined, forcedActiveChatGptProfile: undefined,
   })
   globalThis.fetch = realFetch
+  resetCodexUsageCache()
   delete process.env.MERIDIAN_CHATGPT_CREDENTIALS
   if (savedPoolPath === undefined) delete process.env.MERIDIAN_CODEX_POOL_PATH
   else process.env.MERIDIAN_CODEX_POOL_PATH = savedPoolPath
@@ -281,9 +282,12 @@ describe("ChatGPT gateway routing", () => {
   })
 
   it("neither the unrestricted tier nor a warm passes a strict ChatGPT reserve, though a person who forces the seat does", async () => {
-    writePool([account(0), account(1)])
+    resetCodexUsageCache()
+    writePool([0, 1].map(n => account(n, { accessToken: pushedAccess(n) })))
     let used = 24
     respond = () => completed("pong", codexWindows([{ minutes: 10080, used, resetInS: 3 * 86400 }]))
+    wham = (url, authorization) => url.endsWith("/wham/usage") && authorization === `Bearer ${pushedAccess(0)}` ? Response.json({ user_id: "user-0", account_id: "workspace-0", plan_type: "pro",
+      rate_limit: { primary_window: { used_percent: used, limit_window_seconds: 604_800, reset_at: Math.floor(Date.now() / 1000) + 3 * 86_400 } } }) : undefined
     const { app } = await server("follow-external")
     const [seat, other] = ["seat0-pace-0", "seat1-pace-1"]
     const observedAt = Date.now()
@@ -3631,6 +3635,206 @@ describe("route availability on pushed ChatGPT seats alone", () => {
     expect(last).toMatchObject({ available: false, routable_allotment: 0, observed_at: null, reason })
     expect(JSON.stringify(last)).not.toContain("seat-0")
   }, 10_000)
+})
+
+describe("a strict usage reserve on a pushed seat nobody has read yet", () => {
+  const clock = Date.now
+  const WEEK_S = 7 * 86_400
+  const [strict, other] = ["seat-0", "seat-1"] as const
+  type App = Awaited<ReturnType<typeof server>>["app"]
+  let ahead = 0
+  /** What the usage endpoint says of the strict seat: percent used and when its week ends. */
+  let week: { readonly used: number; readonly endsInS: number } | "unreadable" = { used: 1, endsInS: 3 * 86_400 }
+  const usageReads = () => whamCalls.filter(call => call.url.endsWith("/wham/usage") && call.authorization === `Bearer ${pushedAccess(0)}`).length
+  const sentTo = () => upstreamCalls.map(call => call.accountId)
+  const post = (app: App, path: string, body: unknown, headers: Record<string, string> = {}) => app.fetch(new Request(`http://localhost${path}`, {
+    method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) }))
+  const put = async (app: App, body: unknown) => {
+    expect((await app.fetch(new Request("http://localhost/settings/api/routing", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }))).status).toBe(200)
+  }
+  const start = async (settings: Record<string, unknown> = {}) => {
+    process.env.MERIDIAN_CHATGPT_STORE_PATH = join(dir, "no-login-of-its-own.json")
+    process.env.MERIDIAN_CREDENTIALS_READONLY = "1"
+    const { app } = await server("owned")
+    await pushSeats(app, [pushedSeat(0), pushedSeat(1)])
+    await put(app, { usageReserves: { [strict]: { seven_day: { floor: 25, ceiling: 25 }, strict: true } }, profileOrder: [strict, other], ...settings })
+    return app
+  }
+  const tiers = () => {
+    const observedAt = Date.now()
+    return { version: 1, pools: { openai: { observedAt, validUntil: observedAt + 120_000, profiles: [strict, other], prioritized: [strict], unrestricted: [strict] } } }
+  }
+  const tier = (app: App, name: string) => post(app, "/loaner-tiers/v1/v1/responses", { ...LUNA, stream: false }, { "x-meridian-loaner-tier": name })
+  const work = (app: App, headers: Record<string, string> = {}) => post(app, "/v1/responses", { ...LUNA, stream: false }, headers)
+  const ROUTES: Record<string, { readonly refused: number; readonly go: (app: App) => Promise<Response> }> = {
+    warm: { refused: 429, go: async app => post(app, `/profiles/${strict}/warm`, {}) },
+    pin: { refused: 429, go: async app => work(app, { "x-meridian-profile": strict }) },
+    unrestricted: { refused: 503, go: async app => { await put(app, { routingLoanerTiers: tiers() }); return tier(app, "unrestricted") } },
+    prioritized: { refused: 503, go: async app => { await put(app, { routingLoanerTiers: tiers() }); return tier(app, "prioritized") } },
+    "ordinary work": { refused: 200, go: async app => work(app) },
+    "a stand-in for the active seat": { refused: 429, go: async app => {
+      saveSettings({ chatGptActiveSeat: "user-1__workspace-1" })
+      const answer = respond
+      respond = call => call.accountId === "workspace-1" ? rateLimited(codexWindows([{ minutes: 10080, used: 100, resetInS: 86_400 }])) : answer(call, 0)
+      return work(app)
+    } },
+    "a session placed by room": { refused: 200, go: async app => {
+      await put(app, { routing: "active+priority" })
+      return work(app, { "x-meridian-session": "a" })
+    } },
+  }
+
+  beforeEach(() => {
+    resetCodexUsageCache()
+    ahead = 0
+    Date.now = () => clock() + ahead
+    catalog = () => Response.json({ models: [{ slug: LUNA.model, visibility: "list", available_in_plans: ["pro"], supported_reasoning_levels: [{ effort: "low" }] }] })
+    wham = (url, authorization) => {
+      const n = [0, 1].find(seat => authorization === `Bearer ${pushedAccess(seat)}`)
+      if (!url.endsWith("/wham/usage") || n === undefined) return undefined
+      const said = n === 0 ? week : { used: 60, endsInS: 3 * 86_400 }
+      return said === "unreadable" ? undefined : Response.json({ user_id: `user-${n}`, account_id: `workspace-${n}`, plan_type: "pro",
+        rate_limit: { primary_window: { used_percent: said.used, limit_window_seconds: WEEK_S, reset_at: Math.floor(Date.now() / 1000) + said.endsInS } } })
+    }
+  })
+  afterEach(() => {
+    Date.now = clock
+    delete process.env.MERIDIAN_CREDENTIALS_READONLY
+    saveSettings({ routing: undefined, routingManagedExcludedProfiles: undefined })
+  })
+
+  for (const [route, { refused: status, go }] of Object.entries(ROUTES)) {
+    it(`has it read first and keeps ${route} off a seat at its limit`, async () => {
+      week = { used: 25, endsInS: 3 * 86_400 }
+      const app = await start()
+      const response = await go(app)
+      await response.text()
+      expect(response.status).toBe(status)
+      expect(sentTo()).not.toContain("workspace-0")
+      expect(usageReads()).toBe(1)
+    })
+
+    it.each([["below its limit", 10, 3 * 86_400], ["whose week has not started", 0, WEEK_S]])(`lets ${route} use a seat %s`, async (_name, used, endsInS) => {
+      week = { used, endsInS }
+      const app = await start()
+      const response = await go(app)
+      await response.text()
+      expect(response.status).toBe(200)
+      expect(sentTo().at(-1)).toBe("workspace-0")
+    })
+
+    it(`keeps ${route} off a seat whose usage cannot be read`, async () => {
+      week = "unreadable"
+      const app = await start()
+      const response = await go(app)
+      await response.text()
+      expect(response.status).toBe(status)
+      expect(sentTo()).not.toContain("workspace-0")
+    })
+  }
+
+  it("says that the usage could not be read and invites the same request again", async () => {
+    week = "unreadable"
+    const app = await start()
+    for (const response of [await ROUTES.pin!.go(app), await ROUTES.warm!.go(app)]) {
+      expect(response.status).toBe(429)
+      expect(response.headers.get("retry-after")).toBe("60")
+      const { error } = await response.json() as { error: { message: string; recovery: unknown } }
+      expect(error.message).toContain("could not be read")
+      expect(error.recovery).toEqual({ kind: "retry", retry_at: null, reason: "usage_unread" })
+    }
+    await put(app, { routingManagedExcludedProfiles: [other] })
+    const pool = await work(app, { "x-meridian-route-refusal": "1", "x-request-id": crypto.randomUUID() })
+    expect(pool.status).toBe(429)
+    const { error } = await pool.json() as { error: Record<string, unknown> }
+    expect(error).toMatchObject({ code: "no_routable_account", message: expect.stringContaining("could not be read"), recovery: { kind: "retry", retry_at: null, reason: "usage_unread" } })
+    // Nothing proves the pool out of capacity, so no client may leave it for another provider.
+    expect(error.route_refusal).toBeUndefined()
+    expect(upstreamCalls).toEqual([])
+    // One failed read is not repeated for every request.
+    expect(usageReads()).toBe(1)
+  })
+
+  it("waits for a reading only so long", async () => {
+    const answer = Promise.withResolvers<Response>()
+    const fetched = globalThis.fetch
+    globalThis.fetch = (((input: string | URL | Request, init?: RequestInit) => String(input).endsWith("/wham/usage") ? answer.promise : fetched(input, init)) as typeof fetch)
+    const app = await start()
+    const startedAt = performance.now()
+    expect((await ROUTES.pin!.go(app)).status).toBe(429)
+    expect(performance.now() - startedAt).toBeLessThan(REFUSAL_READ_WAIT_MS + 2_000)
+    expect(upstreamCalls).toEqual([])
+    // The reads of all servers in this process share their slots.
+    answer.resolve(new Response("{}", { status: 503 }))
+  }, 10_000)
+
+  it("does not take an old reading for room, and has it read again", async () => {
+    week = { used: 1, endsInS: 3 * 86_400 }
+    const app = await start()
+    await (await ROUTES.warm!.go(app)).text()
+    expect(sentTo()).toEqual(["workspace-0"])
+    week = { used: 30, endsInS: 3 * 86_400 }
+    ahead = 7 * 60_000
+    expect((await ROUTES.warm!.go(app)).status).toBe(429)
+    expect(sentTo()).toEqual(["workspace-0"])
+    expect(usageReads()).toBe(2)
+    // OpenAI may give everybody a new week early: the next reading opens the seat again.
+    week = { used: 0, endsInS: WEEK_S }
+    ahead = 14 * 60_000
+    expect((await ROUTES.warm!.go(app)).status).toBe(200)
+  })
+
+  it("is passed by a person's force alone, unread as it is", async () => {
+    week = "unreadable"
+    const app = await start({ allowForcingForbiddenProfile: true })
+    saveSettings({ allowForcingForbiddenProfile: true })
+    const activate = (force: boolean) => post(app, "/profiles/active", { profile: strict, ...(force ? { force } : {}) }, { origin: "http://localhost" })
+    expect(await (await activate(false)).json()).toMatchObject({ code: "usage_reserve", error: expect.stringContaining("could not be read") })
+    expect((await activate(true)).status).toBe(200)
+    await put(app, { routingLoanerTiers: tiers() })
+    expect((await tier(app, "unrestricted")).status).toBe(200)
+    expect(sentTo()).toEqual(["workspace-0"])
+  })
+
+  it("counts as open until somebody has read it, and closes with a reading at its limit", async () => {
+    week = { used: 25, endsInS: 3 * 86_400 }
+    const app = await start({ routing: "active+priority" })
+    const open = async () => (await (await app.fetch(new Request("http://localhost/profiles/sessions"))).json() as { chatgpt: { accounts: { account: string; open: boolean }[] } })
+      .chatgpt.accounts.find(({ account }) => account === strict)?.open
+    expect(await open()).toBe(true)
+    expect((await ROUTES.pin!.go(app)).status).toBe(429)
+    expect(await open()).toBe(false)
+  })
+
+  it("is activated once its reading shows room", async () => {
+    week = { used: 1, endsInS: 3 * 86_400 }
+    const app = await start()
+    expect((await post(app, "/profiles/active", { profile: strict })).status).toBe(200)
+  })
+
+  it("turns route availability for its tier positive once a question has had it read", async () => {
+    week = { used: 1, endsInS: 3 * 86_400 }
+    const app = await start()
+    await put(app, { routingLoanerTiers: tiers() })
+    const deadline = AbortSignal.timeout(8_000)
+    for (;;) {
+      const answer = await (await app.fetch(new Request(`http://localhost/profiles/route-availability?provider=chatgpt&model=${LUNA.model}&variant=low&loaner_tier=unrestricted`))).json() as { available: boolean }
+      if (answer.available) break
+      if (deadline.aborted) throw new Error(`still ${JSON.stringify(answer)}`)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    expect(upstreamCalls).toEqual([])
+  }, 10_000)
+
+  it("leaves a reserve that is not strict as it was: nobody waits for a reading", async () => {
+    week = { used: 90, endsInS: 3 * 86_400 }
+    const app = await start()
+    await put(app, { usageReserves: { [strict]: { seven_day: { floor: 25, ceiling: 25 } } } })
+    await (await ROUTES.pin!.go(app)).text()
+    expect(sentTo()).toEqual(["workspace-0"])
+    expect(usageReads()).toBe(0)
+  })
 })
 
 describe("a refused GPT turn on pushed seats", () => {

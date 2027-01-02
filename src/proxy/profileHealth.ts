@@ -196,7 +196,8 @@ const endOf = (profile: NoRoutableProfile): RecoveryReason => profile.ends ?? EN
 /**
  * How a pool refusal ends. One profile that frees by itself makes it a wait,
  * timed by the soonest of those that something proves; a pool in which every
- * profile needs somebody is `person`, a missing sign-in named first.
+ * profile needs somebody is `person`, a missing sign-in named first. One held
+ * only for want of a usage reading may be open at the next try.
  */
 export function poolRecovery(profiles: readonly NoRoutableProfile[]): RefusalRecovery {
   const freeing = profiles.filter(profile => recoveryFor(endOf(profile)).kind !== "person")
@@ -204,6 +205,7 @@ export function poolRecovery(profiles: readonly NoRoutableProfile[]): RefusalRec
     const ends = profiles.map(endOf)
     return recoveryFor(PERSON_ORDER.find(reason => ends.includes(reason)) ?? ends[0]!)
   }
+  if (freeing.some(profile => endOf(profile) === "usage_unread")) return recoveryFor("usage_unread")
   const pushOnly = freeing.length > 0 && freeing.every(profile => endOf(profile) === "awaiting_push")
   return recoveryFor(pushOnly ? "awaiting_push" : "no_capacity", earliestOpening(freeing.map(profile => ({ ...profile, resetsAt: provenAt(profile) }))))
 }

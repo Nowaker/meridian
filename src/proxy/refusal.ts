@@ -28,6 +28,8 @@ const KIND_OF = {
   upstream_timeout: "retry",
   /** Meridian's own load: bookkeeping full, a lock busy, a credential store not readable right now. */
   meridian_busy: "retry",
+  /** A strict usage reserve, and no recent reading of what the account has used. */
+  usage_unread: "retry",
   /** This turn's bookkeeping lost to another writer; nothing of it was recorded. */
   session_conflict: "retry",
   /** Meridian or the Claude Code process is being restarted. */

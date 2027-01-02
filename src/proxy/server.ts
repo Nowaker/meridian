@@ -299,6 +299,8 @@ import { canonicalRoutingExcludedProfileIds, evaluateRoutingProfileAccess, noEli
 import {
   describeUsageReserveHold,
   STRICT_USAGE_RESERVE_CAPABILITY,
+  strictReserveHold,
+  strictReserveUnread,
   newestClaudeWindows,
   usageReserveStates,
   parseUsageReserves,
@@ -308,6 +310,7 @@ import {
   usageReserveResponse,
   usageReserveView,
   type ReserveWindowReading,
+  type StrictReserveReading,
   type UsageReserveMap,
   type UsageReserveState,
 } from "./usageReserve"
@@ -2802,7 +2805,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         coolingDown: priorityExhaustion.isExhausted(recipe.profileId, claudeModelFamily(recipe.model)),
         spent: spentProfiles.get(recipe.profileId) !== undefined,
         benched: recipe.extendedContext && isExtendedContextKnownUnavailable(recipe.profileId, recipe.benchSessionKey),
-        reserveHeld: currentWeeklyReserveHolds([recipe.profileId]).has(recipe.profileId),
+        reserveHeld: currentWeeklyReserveHolds([recipe.profileId]).has(recipe.profileId)
+          || (strictReserve(recipe.profileId) && claudeReserveHold(recipe.profileId, usageReserves()) !== null),
         drawsExtraUsage: profileDrawsExtraUsage(recipe.profileId),
         closed: recipe.work !== undefined && !mayUseAccount(recipe.work, recipe.profileId),
         now: Date.now(),
@@ -3219,11 +3223,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       },
     }
   }
-  /** An account's windows by the newest reading of any source, its own login's or pushed access's. */
-  function newestObservedWindows(profileId: string) {
+  /** An account's newest usage snapshot of any source, its own login's or pushed access's. */
+  function newestUsageSnapshot(profileId: string) {
     const own = peekOAuthUsage(profileId)
     const pushed = peekOAuthUsage(pushedAccountKey(profileId), { followedProfileId: profileId, locallyOwned: false })
-    return newestClaudeWindows(pushed && (!own || pushed.fetchedAt > own.fetchedAt) ? pushed : own, rateLimitStore.getAll(profileId))
+    return pushed && (!own || pushed.fetchedAt > own.fetchedAt) ? pushed : own
+  }
+  function newestObservedWindows(profileId: string) {
+    return newestClaudeWindows(newestUsageSnapshot(profileId), rateLimitStore.getAll(profileId))
   }
   /** Whether an account's used-up five hours are all that closes it, by what has been observed. */
   function closedHome(profileId: string, modelFamily: ClaudeModelFamily, now: number): ClosedHome {
@@ -3407,7 +3414,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   /** The usage reserves a supervisor last wrote (usageReserve.ts), re-read per request. */
   const usageReserves = (): UsageReserveMap => readUsageReserves(getSetting("usageReserves"))
 
-  /** Whether the reserve on a profile also stops the unrestricted tier and warms. A person who forced the profile meant to pass it. */
+  /** Whether the reserve on a profile also stops the unrestricted tier and warms, and holds until a recent reading shows room. A person who forced the profile meant to pass it. */
   const strictReserve = (id: string, reserves = usageReserves()): boolean =>
     reserves[id]?.strict === true && forcedProfileId() !== id && liveForcedSeat()?.profile !== id
 
@@ -3415,9 +3422,56 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   function claudeReserveHold(profileId: string, reserves: UsageReserveMap, now = Date.now(), refresh = true): UsageReserveState | null {
     const reserve = reserves[profileId]
     if (!reserve) return null
+    if (strictReserve(profileId, reserves)) {
+      const reading = strictClaudeReading(profileId)
+      if (refresh && strictReserveUnread(reading, reserve, now, USAGE_RESERVE_READING_MAX_AGE_MS)) void readStrictClaudeUsage([profileId])
+      return strictReserveHold(reading, reserve, now)
+    }
     const snapshot = peekOAuthUsage(profileId)
     if (refresh && (!snapshot || now - snapshot.fetchedAt > USAGE_RESERVE_READING_MAX_AGE_MS)) refreshReserveReading(profileId)
     return usageReserveHold(newestClaudeWindows(snapshot, rateLimitStore.getAll(profileId)), reserve, now)
+  }
+
+  /** What a strict reserve on a Claude profile is judged on. The zeros assumed after a redeemed reset are no reading. */
+  function strictClaudeReading(profileId: string): StrictReserveReading {
+    const snapshot = newestUsageSnapshot(profileId)
+    const events = rateLimitStore.getAll(profileId).filter(event => typeof event.utilization === "number" && event.observedAt > (snapshot?.fetchedAt ?? Number.NEGATIVE_INFINITY))
+    return {
+      windows: newestClaudeWindows(snapshot, events),
+      readAt: window => events.find(event => event.rateLimitType === window)?.observedAt
+        ?? (snapshot && !snapshot.resetAssumed && snapshot.windows.length > 0 ? snapshot.fetchedAt : null),
+    }
+  }
+
+  /** Reads these profiles with the login or the pushed access each serves on, every one at most once in two minutes however many ask. */
+  async function readStrictClaudeUsage(profileIds: readonly string[]): Promise<void> {
+    const reads = await Promise.all(profileIds.map(async (id): Promise<PushedUsageRead[]> => {
+      const target = getEffectiveProfiles(finalConfig.profiles).find(p => p.id === id)
+      if ((target?.type ?? "claude-max") !== "claude-max") return []
+      const onFreshSnapshot = (snapshot: OAuthUsageSnapshot, observedAt: number) => reconcileQuotaUsage(id, snapshot, observedAt)
+      const pushed = await claudeAllowanceAccess(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id))
+      if (!pushed) return [{ key: id, digest: "own", run: async () => {
+        await fetchOAuthUsage({ profileId: id, claudeConfigDir: target?.claudeConfigDir, onFreshSnapshot })
+        return false
+      } }]
+      const accessToken = injectedTokens.claude(id).injection?.accessToken
+      return pushed.store && accessToken !== undefined ? [{ key: pushed.profileId, digest: createHash("sha256").update(accessToken).digest("hex"), run: async () => {
+        await fetchOAuthUsage({ ...pushed, force: true, onFreshSnapshot })
+        return false
+      } }] : []
+    }).map(async reads => reads.catch((err: unknown) => {
+      claudeLog("usage_reserve.reading_refresh_failed", { profile: profileIds.join(","), error: err instanceof Error ? err.message : String(err) })
+      return []
+    })))
+    await pushedUsageReads.readAll(reads.flat())
+  }
+
+  /** Before `claudeReserveHold` decides about work: has the profiles under a strict reserve read whose reading is missing or too old. Undefined when none is, else the bounded wait for them. */
+  function readStrictClaudeReserves(profileIds: readonly string[], signal: AbortSignal): Promise<void> | undefined {
+    const reserves = usageReserves()
+    const now = Date.now()
+    const unread = profileIds.filter(id => strictReserve(id, reserves) && strictReserveUnread(strictClaudeReading(id), reserves[id]!, now))
+    return unread.length === 0 ? undefined : settledWithin(readStrictClaudeUsage(unread), REFUSAL_READ_WAIT_MS, signal)
   }
 
   // Usage pages poll the snapshot a reserve is judged on; an instance nobody
@@ -3635,7 +3689,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       if (held.has(id)) return [{ id, reason: "held", resetsAt: knownUsageReset(id, now) }]
       if (input.noCvp?.(id)) return [{ id, reason: "no_cvp", resetsAt: null }]
       const reserve = input.reserveHold(id)
-      if (reserve) return [{ id, reason: "reserve_held", resetsAt: reserve.opensAt }]
+      if (reserve) return [{ id, reason: "reserve_held", resetsAt: reserve.opensAt, ...(reserve.unread ? { ends: "usage_unread" as const } : {}) }]
       const weekly = input.weeklyHolds?.get(id)
       if (weekly) return [{ id, reason: "weekly_held", resetsAt: weekly.until ?? null }]
       const spentUntil = benchedUntil.get(id)
@@ -6417,6 +6471,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const loanerAllowed = (id: string): boolean => !loanerTier || !loanerOrder ||
           (loanerOrder.includes(id) && claudeLoanerAllowed(id, { tier: loanerTier, model: cvpModel, requirements }, Date.now()))
         if (loanerTier && !loanerOrder) return refuseLoanerTier()
+        const tierReading = loanerOrder && readStrictClaudeReserves(options.forcedProfileId ? [options.forcedProfileId] : loanerOrder, requestAbort.controller.signal)
+        if (tierReading) await tierReading
         if (options.forcedProfileId && !loanerAllowed(options.forcedProfileId)) return refuseLoanerTier()
         if (loanerOrder?.length === 0) return loanerTierResponse(false, "tier_empty")
         const poolIds = claudePool.length > 0 ? claudePool.map(p => p.id) : [resolveProfile(finalConfig.profiles, finalConfig.defaultProfile).id]
@@ -6523,6 +6579,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             return exhaustive
           }
         }
+        // A strict reserve holds until a recent reading shows room, so the
+        // accounts this request may go to are read first where that is missing.
+        const strictReadingDue = loanerTier ? undefined : readStrictClaudeReserves(requestedProfileId !== undefined
+          ? [findProfileByIdOrAlias(claudePool, requestedProfileId)?.id ?? requestedProfileId]
+          : claudePool.length > 0 ? routingAccess.profiles.map(({ id }) => id) : poolIds, requestAbort.controller.signal)
+        if (strictReadingDue) await strictReadingDue
         // A pin carrying the requirement goes to that account, but not when its
         // map says it lacks CVP on the model: the client asked for CVP work on
         // that account, and sending it would only get it refused upstream. A
@@ -6789,7 +6851,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 const refusal = noRoutableAccount({ requestId: requestMeta.requestId, sessionKey, routing: routingMode,
                   lead: input.lead, reason: input.reason, lastTried: null, profiles })
                 if (attestPool && (input.provenProfiles || input.reason !== "extra_usage_off" &&
-                  profiles.length === effectivePool.length && profiles.every(p => p.reason === input.reason))) {
+                  profiles.length === effectivePool.length && profiles.every(p => p.reason === input.reason && p.ends !== "usage_unread"))) {
                   refusal.error.route_refusal = {
                     version: 1, phase: "before_inference", sent: false,
                     provider: "claude", model: attestPool, reason: input.reason === "quota_exhausted" ? "quota_exhausted" : "reserve_held",
@@ -6945,7 +7007,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 const retainedHold = retainOnlyProfile === undefined ? null : heldBy(retainOnlyProfile)
                 claudeLog("routing.usage_reserve_refused", { held: [...holds.keys()], retained: retainOnlyProfile ?? null })
                 return retainedHold && retainOnlyProfile !== undefined
-                  ? usageReserveResponse(`${heldMessage(retainOnlyProfile, retainedHold)}.`, retainedHold.opensAt, Date.now())
+                  ? usageReserveResponse(`${heldMessage(retainOnlyProfile, retainedHold)}.`, retainedHold, Date.now())
                   : refuseUnsent({ lead: "every eligible profile is held back by its usage reserve", reason: "reserve_held" })
               }
               if (serving.length < candidates.length) {
@@ -7004,7 +7066,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           const hold = claudeReserveHold(profile.id, reserves, now)
           if (hold && requestedProfileId) {
             claudeLog("routing.usage_reserve_refused", { held: [profile.id], pinned: true })
-            return usageReserveResponse(`${heldMessage(profile.id, hold)}.`, hold.opensAt, now)
+            return usageReserveResponse(`${heldMessage(profile.id, hold)}.`, hold, now)
           }
           if (hold) {
             const holds = new Map<string, UsageReserveState>([[profile.id, hold]])
@@ -15223,6 +15285,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   const chatGptOutlook = new ChatGptOutlook()
   let chatGptWatchedAt = 0
+  /** Whether a seat's usage reserve closes it. One only unread does not: the turn that wants the seat has it read first. */
+  const closedByReserve = (seat: string): boolean => {
+    const hold = chatGptBackend?.reserveHold(seat)
+    return !!hold && !hold.unread
+  }
   /** The seats ordinary work may use now. */
   const openChatGptProfiles = (): ChatGptProfile[] => {
     const route = chatGptProfiles?.route(undefined, "work")
@@ -15230,7 +15297,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const benched = new Set(chatGptExhaustion.snapshot().map(mark => mark.id))
     // Most Codex models refuse a free seat.
     return chatGptProfiles.profiles().filter(({ seat, eligible, planTier }) => eligible && planTier !== "free" && !benched.has(seat) && !route.excluded.has(seat)
-      && chatGptProfiles.loginState(seat) !== "needs_login" && !chatGptBackend.seatCreditState(seat).planSpent && chatGptBackend.reserveHold(seat) === null)
+      && chatGptProfiles.loginState(seat) !== "needs_login" && !chatGptBackend.seatCreditState(seat).planSpent && !closedByReserve(seat))
   }
   /** Every seat's newest known windows, noted for the outlook. Never fetches. */
   const watchChatGptSeats = (now: number): ReadonlyMap<string, SeatReading> => {
@@ -15580,6 +15647,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const profile = chatGptProfiles?.profileIdFor(seat)
       return profile !== undefined && strictReserve(profile)
     },
+    pushedWindows: (seat) => {
+      const entry = pushedChatGptUsage.get(seat)
+      return entry && entry.fetchedAt !== null ? { windows: entry.windows, at: entry.fetchedAt } : null
+    },
+    readUsage: async (seats, signal) => {
+      const pushed = pushedChatGptReads(seat => seats.includes(seat), () => false)
+      const own = pushed.length < seats.length ? refreshChatGptUsage() : undefined
+      await settledWithin(Promise.all([pushedUsageReads.readAll(pushed), own]), REFUSAL_READ_WAIT_MS, signal)
+    },
     // Only an internal hop carrying this instance's token may claim to be a
     // warm, which is what lets it use a seat excluded from work.
     route: (turn, context) => {
@@ -15711,6 +15787,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const pinnedPool = () => getEffectiveProfiles(finalConfig.profiles).filter(p => p.id === pinned?.id &&
         !canonicalRoutingExcludedProfileIds([p], userRoutingExcludedProfileIds()).includes(p.id) &&
         (!requirements.restricted || !holdsCvpAccess(p.id)) && (!requirements.cvp || cvpAccessOn(p.id, model)?.type !== "inactive"))
+      // What a strict reserve of the tier waits for; the answer after it counts the account.
+      if (tier) void readStrictClaudeReserves(claudeLoanerOrder(tier, now) ?? [], c.req.raw.signal)
       const candidates = (at: number) => pinned ? pinnedPool() : tier
         ? returnPool().filter(profile => claudeLoanerAllowed(profile.id, { tier, model, requirements }, at))
         : pool().profiles
@@ -15829,6 +15907,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const own = [...codexUsageReadings(chatGptSource.usagePool())].filter(([seat]) => !seats.get(seat)?.injected)
     const readings = new Map([...own, ...codexUsageReadings(chatGptSource.pushedUsagePool?.() ?? { error: null, pool: null })])
     const asked = [...seats.values()].filter(seat => route.kind === "pool" || seat.id === route.seat)
+    void chatGptBackend.readStrictReserves(asked.map(seat => seat.id).filter(seat => route.kind === "pinned" || !route.excluded.has(seat)), c.req.raw.signal)
     const judged = asked.map(seat => judgeSeat(seat, readings.get(seat.id), now))
     if (pushedReadWanted(query, judged, now)) {
       const reads = pushedChatGptReads(id => {
@@ -15892,7 +15971,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const takesWork = (seat: string) => {
       if (benchedIds.has(seat) || routedOut.has(seat) || !chatGptBackend) return !benchedIds.has(seat) && !routedOut.has(seat)
       const credits = chatGptBackend.seatCreditState(seat)
-      return (!credits.planSpent || credits.servingOnCredits) && chatGptBackend.reserveHold(seat) === null
+      return (!credits.planSpent || credits.servingOnCredits) && !closedByReserve(seat)
     }
     // When the first seat that cannot take work now may again: a bench, or the
     // spent window or reserve its usage reading names, since a seat nobody
@@ -17185,7 +17264,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const ids = routingAccess.access.eligibleProfileIds
     const now = Date.now()
     const reserves = usageReserves()
-    const reserved = new Set(ids.filter(id => claudeReserveHold(id, reserves, now, false) !== null))
+    const reserved = new Set(ids.filter(id => {
+      const hold = claudeReserveHold(id, reserves, now, false)
+      return hold !== null && !hold.unread
+    }))
     const candidates = ids.filter(id => !reserved.has(id))
     const evidenceFor = (id: string) => logins.judged.find(entry => entry.profile.id === id)
     let current = candidates
@@ -17966,6 +18048,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const names = (ids: readonly string[]) => ids.some(id => seatNames.has(id))
         const excluded = names(userRoutingExcludedProfileIds())
         const drained = chatGptCreditState(seat.seat).planSpent
+        await chatGptBackend?.readStrictReserves([seat.seat], c.req.raw.signal)
         const checkSupervisor = !excluded && forced?.profile !== seat.id && (!releaseRequired || getSetting("allowForcingForbiddenProfile") === true)
         const reserveHold = checkSupervisor ? chatGptReserveHold(seat.seat) : null
         const blocker: { readonly refusal: ActivationRefusal; readonly respond: (refusal: ActivationRefusal) => Response } | null =
@@ -18065,6 +18148,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       return c.json({ error: "releaseForceFor must contain a non-empty profile and a finite forcedAt number" }, 400)
     }
     const releaseForceFor = releaseTarget.data
+    await readStrictClaudeReserves([requested], c.req.raw.signal)
     const checkActivation = (): { readonly response: Response } | {
       readonly forced: ForcedProfile | null
       readonly forcePast: ActivationRefusal | null

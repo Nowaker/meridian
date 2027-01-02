@@ -9,6 +9,9 @@ import {
   parseUsageReserves,
   readUsageReserves,
   soonestOpening,
+  STRICT_RESERVE_READING_MAX_AGE_MS,
+  strictReserveHold,
+  strictReserveUnread,
   usageReserveAllowancePct,
   usageReserveHold,
   usageReserveResponse,
@@ -33,6 +36,40 @@ function at(u5: number, t5: number | null, u7: number, t7: number | null): Reser
 
 const PACED_5H: UsageReserve = { five_hour: { floor: 80, ceiling: 100 } }
 const FLAT_WEEK: UsageReserve = { seven_day: { floor: 95, ceiling: 95 } }
+
+describe("a strict reserve", () => {
+  const week = (utilization: number | null, resetsAt: number | null): ReserveWindowReading[] => [{ type: "seven_day", utilization, resetsAt }]
+  const judge = (windows: ReserveWindowReading[], at: number | null, reserve = FLAT_WEEK) => {
+    const reading = { windows, readAt: () => at }
+    const hold = strictReserveHold(reading, reserve, NOW)
+    expect(strictReserveUnread(reading, reserve, NOW)).toBe(at === null || hold?.unread === true || NOW - at > STRICT_RESERVE_READING_MAX_AGE_MS)
+    return hold === null ? "open" : hold.unread ? "unread" : "held"
+  }
+  const IN_TWO_DAYS = NOW + 48 * HOUR
+
+  it.each([
+    ["a recent reading shows room", week(0.94, IN_TWO_DAYS), NOW, "open"],
+    ["a recent reading shows none", week(0.95, IN_TWO_DAYS), NOW, "held"],
+    ["the week has not started", week(0, null), NOW, "open"],
+    ["the reading lists no week", [], NOW, "open"],
+    ["nobody has read it", [], null, "unread"],
+    ["the reading is as old as it may be", week(0.1, IN_TWO_DAYS), NOW - STRICT_RESERVE_READING_MAX_AGE_MS, "open"],
+    ["the reading is older", week(0.1, IN_TWO_DAYS), NOW - STRICT_RESERVE_READING_MAX_AGE_MS - 1, "unread"],
+    ["an older reading already showed no room", week(0.95, IN_TWO_DAYS), NOW - HOUR, "held"],
+    ["the reading does not say how much is used", week(null, IN_TWO_DAYS), NOW, "unread"],
+    ["some is used, and nothing says until when", week(0.5, null), NOW, "unread"],
+  ] as const)("when %s", (_name, windows, at, expected) => {
+    expect(judge([...windows], at)).toBe(expected)
+  })
+
+  it("wants a reading of every window it reserves, and names the one without", () => {
+    const reading = { windows: at(0.1, 0.5, 0.1, 0.5), readAt: (window: string) => window === "seven_day" ? NOW : null }
+    const hold = strictReserveHold(reading, { ...PACED_5H, ...FLAT_WEEK }, NOW)
+    expect(hold).toMatchObject({ window: "five_hour", unread: true, opensAt: null })
+    expect(describeUsageReserveHold(hold!)).toContain("5-hour usage could not be read")
+    expect(strictReserveHold(reading, FLAT_WEEK, NOW)).toBeNull()
+  })
+})
 
 describe("the allowance curve clamp(100t, floor, ceiling)", () => {
   const paced = { floor: 80, ceiling: 100 }
@@ -154,7 +191,7 @@ describe("what a card and a client are told", () => {
   })
 
   it("answers with Anthropic's rate-limit shape and when the soonest reserve opens", async () => {
-    const response = usageReserveResponse("held", NOW + 90_000, NOW)
+    const response = usageReserveResponse("held", { opensAt: NOW + 90_000 }, NOW)
     expect(response.status).toBe(429)
     expect(response.headers.get("retry-after")).toBe("90")
     expect(await response.json()).toEqual({ type: "error", error: { type: "rate_limit_error", message: "held", retry_after: 90,

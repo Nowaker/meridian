@@ -36,6 +36,13 @@ export const USAGE_RESERVE_WINDOW_MS: Readonly<Record<UsageReserveWindow, number
 /** How old a reading may grow before work for a reserved profile renews it. */
 export const USAGE_RESERVE_READING_MAX_AGE_MS = 60_000
 
+/**
+ * How old a reading may be and still let work past a strict reserve. Longer
+ * than the oldest a follower of another instance's readings normally has: up
+ * to three minutes old there, and fetched every two.
+ */
+export const STRICT_RESERVE_READING_MAX_AGE_MS = 6 * 60_000
+
 /** Percent of the window, `0 < floor <= ceiling <= 100`. */
 export interface UsageReserveBounds {
   readonly floor: number
@@ -48,7 +55,8 @@ export const STRICT_USAGE_RESERVE_CAPABILITY = "usage-reserve-strict-v1"
 /**
  * One profile's bounds per window; a window without an entry has no reserve.
  * `strict`: the unrestricted loaner tier and warms, which pass any other
- * reserve, stop at this one too. Only a person's force passes it.
+ * reserve, stop at this one too, and it holds until a recent reading shows
+ * room. Only a person's force passes it.
  */
 export type UsageReserve = Readonly<Partial<Record<UsageReserveWindow, UsageReserveBounds>>> & { readonly strict?: true }
 
@@ -143,6 +151,8 @@ export interface UsageReserveState {
    * the reading names no reset.
    */
   readonly opensAt: number | null
+  /** Held only because no recent reading shows room under a strict reserve. */
+  readonly unread?: true
 }
 
 function running(w: ReserveWindowReading | undefined, now: number): w is ReserveWindowReading & { resetsAt: number } {
@@ -198,6 +208,41 @@ export function usageReserveHold(
   return usageReserveStates(windows, reserve, now).find(state => state.held) ?? null
 }
 
+/** What a strict reserve is judged on: the windows, and when each was last read. */
+export interface StrictReserveReading {
+  readonly windows: readonly ReserveWindowReading[]
+  /** Epoch ms; null when nothing has read the window. */
+  readonly readAt: (window: UsageReserveWindow) => number | null
+}
+
+/** Whether a reading at most `maxAgeMs` old states what is used of a window. A window it does not list, or lists unused and without a reset, has not started. */
+function statesUsage({ windows, readAt }: StrictReserveReading, window: UsageReserveWindow, now: number, maxAgeMs: number): boolean {
+  const at = readAt(window)
+  if (at === null || now - at > maxAgeMs) return false
+  const w = windows.find(candidate => candidate.type === window)
+  if (!w) return true
+  return typeof w.utilization === "number" && Number.isFinite(w.utilization) && (w.resetsAt !== null || w.utilization === 0)
+}
+
+/** Whether a strict reserve has a window whose reading is missing or older than `maxAgeMs`. */
+export function strictReserveUnread(
+  reading: StrictReserveReading,
+  reserve: UsageReserve,
+  now: number,
+  maxAgeMs = STRICT_RESERVE_READING_MAX_AGE_MS,
+): boolean {
+  return USAGE_RESERVE_WINDOWS.some(window => reserve[window] !== undefined && !statesUsage(reading, window, now, maxAgeMs))
+}
+
+/** `usageReserveHold` for a strict reserve, which also holds while nothing recent shows room. */
+export function strictReserveHold(reading: StrictReserveReading, reserve: UsageReserve, now: number): UsageReserveState | null {
+  const states = usageReserveStates(reading.windows, reserve, now)
+  const held = states.find(state => state.held)
+  if (held) return held
+  const unread = states.find(state => !statesUsage(reading, state.window, now, STRICT_RESERVE_READING_MAX_AGE_MS))
+  return unread ? { ...unread, held: true, opensAt: null, unread: true } : null
+}
+
 /** `95`, `97.5`: a percentage to at most one decimal. */
 function pct(value: number): string {
   return String(Math.round(value * 10) / 10)
@@ -206,6 +251,7 @@ function pct(value: number): string {
 /** `weekly at 95%, capped at 95%` / `5-hour at 82%, 80% allowed now, paced from 80% to 100%`. */
 export function describeUsageReserveHold(state: UsageReserveState): string {
   const window = state.window === "five_hour" ? "5-hour" : "weekly"
+  if (state.unread) return `its ${window} usage could not be read, and a strict reserve takes no work until a recent reading shows room`
   const shape = state.floor === state.ceiling
     ? `capped at ${pct(state.ceiling)}%`
     : `${pct(state.allowancePct)}% allowed now, paced from ${pct(state.floor)}% to ${pct(state.ceiling)}%`
@@ -291,12 +337,13 @@ export function usageReserveView(
  * Work Meridian will not send because every profile it could go to is held
  * back by its usage reserve - or a request that named a held one. Anthropic's
  * rate-limit shape, so a client waits instead of failing, and told when the
- * soonest reserve opens: the share kept back is not spent to answer it.
+ * soonest reserve opens: the share kept back is not spent to answer it. A
+ * hold for want of a reading invites the same request again.
  */
-export function usageReserveResponse(message: string, opensAt: number | null, now: number): Response {
+export function usageReserveResponse(message: string, { opensAt, unread }: Pick<UsageReserveState, "opensAt" | "unread">, now: number): Response {
   const seconds = retryAfterSeconds({ status: 429, resetAtMs: opensAt, now })
   return new Response(JSON.stringify(errorEnvelope("anthropic", {
-    type: "rate_limit_error", message, ...retryAfterBodyFields(seconds), recovery: recoveryFor("account_held", opensAt),
+    type: "rate_limit_error", message, ...retryAfterBodyFields(seconds), recovery: recoveryFor(unread ? "usage_unread" : "account_held", opensAt),
   })), {
     status: 429,
     headers: { "Content-Type": "application/json", ...retryAfterHeaders(seconds) },

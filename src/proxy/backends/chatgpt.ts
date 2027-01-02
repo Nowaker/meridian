@@ -55,8 +55,12 @@ import { requestedSpeedOfTier } from "../fastMode"
 import {
   describeUsageReserveHold,
   soonestOpening,
+  strictReserveHold,
+  strictReserveUnread,
+  USAGE_RESERVE_READING_MAX_AGE_MS,
   usageReserveHold,
   type ReserveWindowReading,
+  type StrictReserveReading,
   type UsageReserve,
   type UsageReserveState,
 } from "../usageReserve"
@@ -227,8 +231,12 @@ export interface ChatGptBackendOptions<Ctx> {
    * the plan is billed first and the turn would spend the share kept back.
    */
   usageReserve?: (seat: string) => { profile: string; reserve: UsageReserve } | null
-  /** Whether the reserve on a seat also stops the unrestricted tier and warms, which pass any other. */
+  /** Whether the reserve on a seat also stops the unrestricted tier and warms, which pass any other, and holds until a recent reading shows room. */
   strictReserve?: (seat: string) => boolean
+  /** A seat's plan windows as last read with access another instance pushed, which `planWindows` leaves out; only a strict reserve is judged on them. */
+  pushedWindows?: (seat: string) => { windows: readonly CodexUsageWindow[]; at: number } | null
+  /** Has these seats' usage read, as far as their last reads allow another. Resolves when that is in, bounded, or once `signal` aborts. */
+  readUsage?: (seats: readonly string[], signal: AbortSignal) => Promise<void>
   /** The operator's Reasoning Summary level, read per turn; undefined keeps the client's. */
   reasoningSummary?: () => ReasoningSummaryLevel | undefined
   /** A pool turn on plan quota was answered in full: what a keepalive beat could repeat. */
@@ -258,6 +266,8 @@ export interface ChatGptBackend<Ctx> extends UpstreamBackend<Ctx> {
   seatCreditState(seat: string): ChatGptSeatCreditState
   /** The window a seat's usage reserve holds it back on, from its newest reading; null when none does. */
   reserveHold(seat: string): UsageReserveState | null
+  /** Before `reserveHold` decides about work: has the seats under a strict reserve read whose reading is missing or too old, and waits for that, bounded. */
+  readStrictReserves(seats: readonly string[], signal: AbortSignal): Promise<void>
   /**
    * The soonest the seat may take work again, from what keeps it out now: its
    * bench, its spent plan window, or its usage reserve. Null when nothing
@@ -401,21 +411,41 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
   }
 
   /** The seat's windows by the rule its quota entry is drawn by, so a card and dispatch hold the same seat back. */
-  const newestWindows = (seat: string): ReserveWindowReading[] => {
-    const read = options.planWindows?.(seat) ?? null
-    return seatWindows({
-      usage: read ? { windows: [...read.windows], fetchedAt: read.at, stale: false } : undefined,
-      observed: observed.get(seat),
-    }).windows
+  const newestReading = (seat: string, read = options.planWindows?.(seat) ?? null) => seatWindows({
+    usage: read ? { windows: [...read.windows], fetchedAt: read.at, stale: false } : undefined,
+    observed: observed.get(seat),
+  })
+  const newestWindows = (seat: string): ReserveWindowReading[] => newestReading(seat).windows
+
+  /** What a strict reserve is judged on: pushed access's readings count as well, which nothing else here sees. */
+  const strictReading = (seat: string): StrictReserveReading => {
+    const own = options.planWindows?.(seat) ?? null
+    const pushed = options.pushedWindows?.(seat) ?? null
+    const { windows, fetchedAt } = newestReading(seat, pushed && pushed.at > (own?.at ?? 0) ? pushed : own)
+    return { windows, readAt: () => fetchedAt }
   }
 
   const reserveHold = (seat: string): UsageReserveState | null => {
     const declared = options.usageReserve?.(seat)
-    return declared ? usageReserveHold(newestWindows(seat), declared.reserve, now()) : null
+    if (!declared) return null
+    return options.strictReserve?.(seat) ? strictReserveHold(strictReading(seat), declared.reserve, now())
+      : usageReserveHold(newestWindows(seat), declared.reserve, now())
   }
 
   /** The hold no route passes. */
-  const strictReserveHold = (seat: string): UsageReserveState | null => options.strictReserve?.(seat) ? reserveHold(seat) : null
+  const unpassableHold = (seat: string): UsageReserveState | null => options.strictReserve?.(seat) ? reserveHold(seat) : null
+
+  const readStrictReserves = async (seats: readonly string[], signal: AbortSignal): Promise<void> => {
+    const unreadFor = (maxAgeMs?: number) => seats.filter(seat => {
+      const declared = options.strictReserve?.(seat) ? options.usageReserve?.(seat) : null
+      return !!declared && strictReserveUnread(strictReading(seat), declared.reserve, now(), maxAgeMs)
+    })
+    const unread = unreadFor()
+    if (unread.length > 0) return options.readUsage?.(unread, signal)
+    // Work keeps the reading young, so that the next turns need not wait for one.
+    const aging = unreadFor(USAGE_RESERVE_READING_MAX_AGE_MS)
+    if (aging.length > 0) void options.readUsage?.(aging, signal)
+  }
 
   /** When the seat's spent plan window resets, by the newer of its usage reading and its last response; null when none is spent. */
   const planResetOf = (seat: string): number | null => {
@@ -477,12 +507,13 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
   const planSeatAvailable = (seat: string, model: string | undefined, tier?: LoanerTier): boolean =>
     source.candidateSeats(model).includes(seat) && !(source.reserveSeats?.(model) ?? []).includes(seat) &&
-    !exhaustion.isExhausted(seat) && !refusesModel(seat, model) && !readingSpent(seat) && (tier === "unrestricted" ? strictReserveHold(seat) : reserveHold(seat)) === null
+    !exhaustion.isExhausted(seat) && !refusesModel(seat, model) && !readingSpent(seat) && (tier === "unrestricted" ? unpassableHold(seat) : reserveHold(seat)) === null
 
   return {
     provider: "chatgpt",
     observedLimits: () => observed,
     reserveHold,
+    readStrictReserves,
     releaseRenewedBenches,
     seatOpensAt(seat) {
       const bench = exhaustion.snapshot().find(mark => mark.id === seat)?.until
@@ -494,6 +525,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
 
     async keepWarm(kept, signal) {
       const { seat, model } = kept
+      await readStrictReserves([seat], signal)
       if (!planSeatAvailable(seat, model)) return { sent: false, reason: "seat_unavailable" }
       const credential = await source.credentials(seat, { model, spendCredits: false })
       if (!credential.ok) return { sent: false, reason: credential.reason }
@@ -646,6 +678,8 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         await refreshOnce()
       }
 
+      await readStrictReserves(routable.filter(seat => !stampedSpent.includes(seat)), inbound.signal)
+
       // Plan quota first; a spent plan only as the seat's policy allows. A
       // seat benched for any reason but its plan stays out entirely, and so
       // does one its usage reserve holds back while its plan has quota left.
@@ -668,7 +702,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         const reason = benched.get(seat)
         if (reason !== undefined && reason !== "quota_spent") { uncertainty.add(seat); reasons.add("quota_exhausted"); continue }
         const planLeft = !stampedSpent.includes(seat) && reason === undefined && !readingSpent(seat)
-        const hold = !planLeft ? null : route.warm !== true && applyLocalReserve ? reserveHold(seat) : strictReserveHold(seat)
+        const hold = !planLeft ? null : route.warm !== true && applyLocalReserve ? reserveHold(seat) : unpassableHold(seat)
         if (hold) { reasons.add("reserved"); reserveHeld.set(seat, hold); continue }
         if (planLeft) { planTier.push(seat); continue }
         reasons.add("quota_exhausted")
@@ -965,7 +999,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         // The credential's owner renews an expired token; only a refused or missing login needs somebody.
         if (refusedCredential) return named("logged_out", null, refusedCredential === "expired" || refusedCredential === "no_authority" ? { ends: "account_unavailable" } : {})
         const hold = reserveHeld.get(seat)
-        if (hold) return named("reserve_held", hold.opensAt)
+        if (hold) return named("reserve_held", hold.opensAt, hold.unread ? { ends: "usage_unread" } : {})
         const mark = benchedMarks.get(seat)
         if (mark) return named(mark.reason === "requires_reauth" ? "logged_out" : "spent", mark.until, { provenAt })
         return named("spent", planResetOf(seat))
